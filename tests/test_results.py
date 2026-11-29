@@ -149,22 +149,22 @@ def test_a_placement_without_records_still_counts(tmp_path):
         "a": (["w0", "w1"], Outcome.WORKER_REPLACED), "b": (["w0"], Outcome.COMPLETED)}
 
 
-@pytest.mark.parametrize("launches", [0, 2])
+@pytest.mark.parametrize("launches", [0, 3])
 @pytest.mark.parametrize("exit, outcome", [("preempted", Outcome.PREEMPTED),
                                            ("drained", Outcome.WORKER_REPLACED)])
 def test_a_malformed_record_keeps_its_valid_siblings(tmp_path, launches, exit, outcome):
     """An unreadable incarnation record is a launch nothing is known about: the worker's valid
     records still count (a preemption stays preempted), and with it the worker launched twice.
-    Loading never fails on it, with or without launch files."""
+    Its launch files fill in a launch no record shows (the third). Loading never fails on it."""
     run = slurm_run(tmp_path)
     record(run / "results/r/_workers", "w0", 1, ["agent-001", "agent-002"], exit)
     write(run / "results/r/_workers/w0" / f"{2:032x}.json", {"agents": None})
-    for n in range(1, launches + 1):  # the two records' launches
+    for n in range(1, launches + 1):  # the two records' launches, and one without a record
         write(run / "launch" / f"w0-{n:032x}.env", "WORKER_ID=w0\n")
     r = results.load(run)
     assert r.outcome is outcome and {a.outcome for a in r.agents} == {outcome}
-    assert [(i.exit, i.recorded) for i in r.workers[0].incarnations] == [
-        (exit, True), (None, False)]
+    assert [(i.id[-1], i.exit, i.recorded) for i in r.workers[0].incarnations] == [
+        ("1", exit, True), ("2", None, False), *([("3", None, False)] if launches else [])]
 
 
 @pytest.mark.parametrize("receipt, outcome, why", [
@@ -212,3 +212,13 @@ def test_the_results_command_needs_no_controller(tmp_path, monkeypatch):
         out = CliRunner().invoke(cli.app, argv)
         assert out.exit_code == 0, out.output
         assert json.loads(out.output)["outcome"] == "completed"
+
+
+def test_files_named_like_a_run_layout_are_not_a_run(tmp_path):
+    """A plain file called `results` or `experiment`, or a folder called attempt.json, is no
+    Slurm run directory or sweep attempt."""
+    write(tmp_path / "results", "x")
+    write(tmp_path / "experiment", "x")
+    (tmp_path / "attempt.json").mkdir()
+    with pytest.raises(ValueError, match="not a local run bundle"):
+        results.load(tmp_path)

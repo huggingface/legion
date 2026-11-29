@@ -188,7 +188,7 @@ def load(path: str | Path) -> RunResult:
     bundles = [p.parent for p in sorted(root.glob(".legion/*/run.json")) if _bundle(p.parent)]
     if len(bundles) == 1:  # before the Slurm layout: a local run dir may hold experiment/ too
         return _local(bundles[0], _bundle(bundles[0]))
-    if any((root / p).exists() for p in ("experiment", "results", RECEIPT)):
+    if (root / "experiment").is_dir() or (root / "results").is_dir() or (root / RECEIPT).is_file():
         return _slurm(root)  # a sweep attempt may hold only its receipt (setup failed early)
     found = f"{len(bundles)} run bundles under .legion/" if bundles else "no run"
     raise ValueError(f"{root}: not a local run bundle or a Slurm run directory ({found})")

@@ -274,6 +274,36 @@ async def test_the_incarnation_record_says_drained_only_after_a_drain(tmp_path, 
         "drained" if end == "drain" else None, ["researcher-0001"])
 
 
+@pytest.mark.parametrize("end", ["terminate", "abandon"])
+async def test_a_drain_cut_short_is_not_drained(tmp_path, monkeypatch, end):
+    """A local run's stop sends a drain, then SIGTERM after its grace: terminate() (or a stale
+    slot's abandon()) during the drain cancels the Trials unverified, so neither the record nor
+    the last heartbeat says drained."""
+    monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
+    monkeypatch.setenv("SWARM", "sw")
+    ctrl = FakeController()
+    ctrl.batches = [[AssignCommand(agent="researcher-0001", type="researcher", spec=spec(),
+                                   restore=False),
+                     PromptCommand(agent="researcher-0001", prompt_id="p", text="go")]]
+    worker, adapters = make_worker(tmp_path, ctrl, incarnation="inc-1")
+    worker.adapter_factory = lambda name, sp: adapters.setdefault(
+        name, ScriptedAdapter(tmp_path / "home" / name, hang=True))  # the turn outlasts the grace
+    run = asyncio.create_task(worker.run())
+    await until(lambda: "researcher-0001" in adapters and adapters["researcher-0001"].sent)
+    draining = asyncio.create_task(worker.drain("stop"))
+    await until(lambda: worker.draining)
+    await asyncio.sleep(0.1)  # the drain waits for the turn
+    if end == "abandon":
+        await worker.abandon("404")
+    else:
+        await worker.terminate("SIGTERM")
+    assert await asyncio.wait_for(run, 5) == 0
+    await asyncio.wait_for(draining, 5)
+    record = json.loads((tmp_path / "results/sw/_workers" / WID / "inc-1.json").read_text())
+    assert record["exit"] is None
+    assert not any(hb.drained for hb in ctrl.heartbeats)
+
+
 async def test_worker_sends_its_incarnation_on_polls_and_heartbeats(tmp_path):
     cfg = WorkerConfig.from_env({
         "LEGION_URL": "http://c", "LEGION_TOKEN": "t", "WORKER_ID": WID,

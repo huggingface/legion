@@ -1002,7 +1002,8 @@ class Worker:
                 "drain: %d agents finished in %.1f s, %s; bucket %s", len(self.agents),
                 loop.time() - t0, f"NOT synced: {', '.join(unsynced)}" if unsynced else "all synced",
                 self.sync.stats.since(snap) if self.sync else {})
-        self._drain_done = True
+        # terminate(), abandon() or a preemption cut it short: its Trials were cancelled
+        self._drain_done = not (self._terminating or self.stale)
         self._drained.set()
 
     async def abandon(self, why: str) -> None:

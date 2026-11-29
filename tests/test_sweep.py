@@ -16,6 +16,7 @@ from legion.controller.preflight import PreflightReport
 from legion.harbor import sources
 from legion.harbor.results import write_json
 from legion.results import Outcome
+from legion.specrender import read_env_file
 from legion.sweep import Attempt, make_plan
 
 from .harbor import fake_worker
@@ -270,16 +271,10 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     assert [a["attempt_id"] for a in row["attempts"]] == [run.name]
 
 
-def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_path, monkeypatch):
-    """A cell from scratch: r0's worker crashes (an infrastructure failure), r1 completes with
-    a 0 reward. Each attempt's receipt, its row and `legion.results` give the same run and
-    attempt IDs and agree on the outcome, offline, with the spec's ${VLLM_URL} exported."""
-    spec = matrix.parent / "spec.yaml"
-    spec.write_text(spec.read_text().replace("urls: [http://model.example/v1]", "urls: ['${VLLM_URL}']"))
-    matrix.write_text("infrastructure_retries: 1\nrun_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
-                      "      task:\n        selector: task-a\n")
-    monkeypatch.setenv("VLLM_URL", "http://model.example/v1")
-    # the Hub (the task pin, the bucket check) and the model probe
+def _fake_cluster(monkeypatch, root: Path, *, crash: bool) -> None:
+    """A fresh sweep attempt's world, faked where tests cannot reach: the Hub (the task pin, the
+    bucket check), the model probe, Slurm (each job up at once) and the run's controller, whose
+    swarm runs one agent to a 0 reward at once. `crash`: r0's worker crashes."""
     monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
 
@@ -287,7 +282,6 @@ def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_pat
         return PreflightReport(swarm=s.swarm, ok=True, results=[])
 
     monkeypatch.setattr("legion.controller.preflight.run_preflight", preflight)
-    root = tmp_path / "runs"
     swarms: dict[str, dict] = {}  # what the run's controller holds: name -> {released}
     jobs: set[str] = set()  # live Slurm job names
 
@@ -319,7 +313,7 @@ def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_pat
             name = request.url.params["swarm"]
             return httpx.Response(200, json=[{
                 "id": "worker-1", "job_id": None if swarms[name]["released"] else "555",
-                "agents": ["agent-001"], "crashes": int(name.endswith("-r0"))}])
+                "agents": ["agent-001"], "crashes": int(crash and name.endswith("-r0"))}])
         if path == f"/swarms/{name}/loop":
             return httpx.Response(200, json=[{"per_agent": {"agent-001": {"done_reason": "max_rounds"}}}])
         if path == f"/swarms/{name}/pause":
@@ -349,8 +343,22 @@ def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_pat
     monkeypatch.setattr(client, "connect", lambda _: httpx.Client(
         base_url="https://controller.example", transport=httpx.MockTransport(http)))
     monkeypatch.setattr(ops, "_slurm", slurm)
+
+
+def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_path, monkeypatch):
+    """A cell from scratch: r0's worker crashes (an infrastructure failure), r1 completes with
+    a 0 reward. Each attempt's receipt, its row and `legion.results` give the same run and
+    attempt IDs and agree on the outcome, offline, with the spec's ${VLLM_URL} exported."""
+    spec = matrix.parent / "spec.yaml"
+    spec.write_text(spec.read_text().replace("urls: [http://model.example/v1]", "urls: ['${VLLM_URL}']"))
+    matrix.write_text("infrastructure_retries: 1\nrun_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
+                      "      task:\n        selector: task-a\n")
+    monkeypatch.setenv("VLLM_URL", "http://model.example/v1")
+    root = tmp_path / "runs"
+    _fake_cluster(monkeypatch, root, crash=True)
     result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
     assert result.exit_code == 0, result.output
+    monkeypatch.delenv("VLLM_URL")  # results read the attempt alone
 
     [row] = [json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines()]
     runs = [root / a["run"] for a in row["attempts"]]
@@ -367,3 +375,42 @@ def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_pat
         assert (r.task.get("selector"), r.planned_agents) == ("task-a", 1), r.reasons  # offline
         assert "VLLM_URL=http://model.example/v1" in (run / "run.env").read_text().splitlines()
     assert row["status"] == "completed" and results.load(runs[1]).agent("agent-001").reward == 0.0
+
+
+def test_an_attempt_keeps_shell_values_but_never_secrets(matrix, tmp_path, monkeypatch):
+    """The attempt's run.env gets the spec's ${VAR}s this shell set, as bash and legion read
+    them back, and no secret from the shell: not a key the spec names (whatever its name), a
+    secret-looking name, a per-run token or a --secrets value. Names cluster.env or --secrets
+    set keep those values; one run.env cannot hold as written is left out."""
+    shell = {"PLAIN": "plain-value", "SPACED": "a b # c", "QUOTED": "it's", "LINES": "one\ntwo",
+             "MY_PROVIDER_BEARER": "bearer-value-1", "EXTRA_API_KEY": "key-value-1",
+             "LEGION_TOKEN": "shell-token-1", "DUPLICATE": "dup-value-1",
+             "FROM_PROFILE": "shell-profile-1", "FROM_SECRETS": "shell-secrets-1"}
+    spec = matrix.parent / "spec.yaml"
+    spec.write_text(spec.read_text().replace(
+        "  urls: [http://model.example/v1]\n",
+        "  urls: [http://model.example/v1]\n  api_key_env: MY_PROVIDER_BEARER\n")
+        + "workers:\n  env:\n" + "".join(f"    V{i}: '${{{n}}}'\n" for i, n in enumerate(shell)))
+    matrix.write_text("matrix:\n  trial:\n    a:\n      task:\n        selector: task-a\n")
+    for name, value in shell.items():
+        monkeypatch.setenv(name, value)
+    profile, secrets = tmp_path / "cluster.env", tmp_path / "secrets.env"
+    profile.write_text("FROM_PROFILE=profile-value-1\n")
+    secrets.write_text("FROM_SECRETS=file-value-1\nOTHER=dup-value-1\n")
+    secrets.chmod(0o600)
+    root = tmp_path / "runs"
+    _fake_cluster(monkeypatch, root, crash=False)
+    CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root), "--profile", str(profile),
+                             "--secrets", str(secrets)])
+    [run] = [path.parent for path in root.glob("*/*/attempt.json")]
+    text, values = (run / "run.env").read_text(), read_env_file(run / "run.env")
+    assert (values["PLAIN"], values["SPACED"], values["FROM_SECRETS"]) == (
+        "plain-value", "a b # c", "file-value-1")
+    sourced = check_output(["bash", "-c", 'set -a; . "$1"; printf %s "$SPACED"', "-",
+                            str(run / "run.env")], text=True)
+    assert sourced == "a b # c"
+    for value in ("bearer-value-1", "key-value-1", "shell-token-1", "dup-value-1",
+                  "shell-profile-1", "shell-secrets-1", "it's", "one"):
+        assert value not in text, value
+    assert not {"QUOTED", "LINES", "FROM_PROFILE", "DUPLICATE"} & values.keys()
+    assert read_env_file(run / "cluster.env")["FROM_PROFILE"] == "profile-value-1"

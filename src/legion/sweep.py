@@ -319,8 +319,10 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
 
 def _keep_exported(plan: Plan, cell: Cell, run: Path, secrets_file: Path | None) -> None:
     """The spec's ${VAR}s this shell filled (`export VLLM_URL=...`) go to the attempt's run.env,
-    so it reads the same offline (legion.results). Never a secret: not one the spec names, one
-    with a secret-looking name or one from the secrets file; cluster.env's stay there."""
+    so it reads the same offline (legion.results). Never a secret from the shell: not one the
+    spec names (a key, a token, a world token), one with a secret-looking name or a value from
+    the secrets file. cluster.env's and the secrets file's names keep their values (later wins);
+    a value with a newline or a single quote is left out."""
     # deferred, as in rundir: the name pattern lives with the controller
     from legion.controller.localrun import SECRET_NAME
 
@@ -328,11 +330,14 @@ def _keep_exported(plan: Plan, cell: Cell, run: Path, secrets_file: Path | None)
     # the plan's order: the shell, then the profile, then the secrets file
     later = {**(read_env_file(cluster) if cluster.is_file() else {}),
              **(read_file(secrets_file) if secrets_file is not None else {})}
+    secret = {n for n, _ in rundir.secret_names(cell.raw)} | {*rundir.TOKENS,
+                                                               *rundir.token_names(cell.raw)}
     exported = {
-        name: os.environ[name] for name, (_, why) in rundir.spec_keys(cell.raw).items()
-        if os.environ.get(name) and name not in later and not why.startswith("secret:")
-        and name not in rundir.TOKENS and not SECRET_NAME.search(name)
-        and os.environ[name] not in plan.credentials}
+        name: value for name in rundir.spec_keys(cell.raw)
+        if (value := os.environ.get(name)) and name not in later and name not in secret
+        and not SECRET_NAME.search(name) and value not in plan.credentials
+        # a value run.env cannot hold as written (rundir._quote): the jobs source it with bash
+        and not any(c in value for c in "\n\r'")}
     if exported:
         rundir.write_run_env(run / rundir.RUN_ENV, cell.raw, str(plan.source.parent), {},
                              rundir.InitReport(), exported)

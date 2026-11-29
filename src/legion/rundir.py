@@ -122,6 +122,27 @@ def spec_keys(data: Any, cluster: Mapping[str, str] | None = None) -> dict[str, 
                 walk(x, path)
 
     walk(data, "")
+    named = secret_names(data)
+    cluster = cluster or {}
+    for name, (default, _) in out.items():
+        where = paths[name][0] + (f" (+{len(paths[name]) - 1} more)" if len(paths[name]) > 1 else "")
+        if name in cluster:
+            from legion.controller.localrun import SECRET_NAME
+
+            secret = name in TOKENS or SECRET_NAME.search(name) or name in {n for n, _ in named}
+            note = f"cluster.env: {'set, not shown' if secret else cluster[name]}"
+        else:
+            note = f"default: {default}" if default is not None else "required: no default"
+        out[name] = (default, f"{where} ({note})")
+    for name, where in named:
+        if isinstance(name, str) and "${" not in name and name not in out and name not in TOKENS:
+            out[name] = (None, f"secret: {where}")
+    return out
+
+
+def secret_names(data: Any) -> list[tuple[Any, str]]:
+    """(name, where) of every secret the raw spec names: HF_TOKEN, the inference keys, the
+    resources' tokens, the types' secrets. A name may be None or not a string (not set)."""
     named = [("HF_TOKEN", "bucket sync and the Hub")]
     named.append(((data.get("comms") or {}).get("invite_env"), "comms.invite_env"))
     # the inference keys (a swarm's or a Harbor run's block, a type's or a role's own), and a
@@ -140,21 +161,7 @@ def spec_keys(data: Any, cluster: Mapping[str, str] | None = None) -> dict[str, 
               if isinstance(o, dict) and isinstance(o.get("env"), dict)]
     named += [(s, f"types.{n}.secrets") for n, t in (data.get("types") or {}).items()
               if isinstance(t, dict) for s in t.get("secrets") or []]
-    cluster = cluster or {}
-    for name, (default, _) in out.items():
-        where = paths[name][0] + (f" (+{len(paths[name]) - 1} more)" if len(paths[name]) > 1 else "")
-        if name in cluster:
-            from legion.controller.localrun import SECRET_NAME
-
-            secret = name in TOKENS or SECRET_NAME.search(name) or name in {n for n, _ in named}
-            note = f"cluster.env: {'set, not shown' if secret else cluster[name]}"
-        else:
-            note = f"default: {default}" if default is not None else "required: no default"
-        out[name] = (default, f"{where} ({note})")
-    for name, where in named:
-        if isinstance(name, str) and "${" not in name and name not in out and name not in TOKENS:
-            out[name] = (None, f"secret: {where}")
-    return out
+    return named
 
 
 def token_names(data: Any) -> list[str]:
