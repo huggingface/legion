@@ -81,9 +81,10 @@ infrastructure outcome.
 
 - `RunResult`
   - `run_id`: the logical run. A sweep attempt's run directory holds its receipt,
-    `attempt.json`. Its `run_id` and `attempt` are used when it records them, else the attempt's
-    name without its `-rN` suffix and that `N`. Without a receipt, `run_id` is the swarm's name,
-    even one ending in `-rN`, and `attempt` is 0.
+    `attempt.json`. Its `run_id` and `attempt` are used when it records them (`legion sweep`
+    does, matching its `rows.jsonl`), else the attempt's name without its `-rN` suffix and that
+    `N`. Without a receipt, `run_id` is the swarm's name, even one ending in `-rN`, and
+    `attempt` is 0.
   - `attempt_id`: this execution, the run directory's name.
   - `swarm`, `compute` (`local` or `slurm`), `root` (absolute where it was loaded), `outcome`
     and `reasons`.
