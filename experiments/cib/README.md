@@ -79,6 +79,6 @@ uv run --with ../cib-harbor/adapter python experiments/cib/parity.py --dataset .
 Add `--case <task-id>` to run and score just one case with incomplete coverage allowed.
 Running the same configuration again reuses admitted cases and waits for live local controllers.
 Unavailable attempts are retained when the driver starts a retry. Use a fresh output directory
-for a new model, gateway configuration or manifest. If a sparse dataset checkout leaves Git LFS
-pointer files in place of task archives, include the root `.gitattributes` and fetch the archives
-before launching.
+for a new model, gateway configuration or manifest. Legion's task downloads fetch the Git LFS
+archives themselves, even with `GIT_LFS_SKIP_SMUDGE=1` or without `git lfs install`; they need
+`git-lfs` on `PATH` and fail rather than hand an LFS pointer file to a Trial.
