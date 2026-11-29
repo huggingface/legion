@@ -9,9 +9,11 @@ runs the other teammates, the judges and a model gateway (`model-compat`) in its
 
 ## Setup
 
-- Linux, rootless Podman 4+ (the spec's default backend), Python 3.12+, uv, Git and Git LFS.
-  With dockerd, set `BACKEND=docker`.
-- Read access to the private dataset through Git: `hf auth login --add-to-git-credential`.
+- Linux, rootless Podman 4+ (the spec's default backend), Python 3.12+, uv and Git (plus Git
+  LFS for the parity clone in [A whole dimension](#a-whole-dimension)). With dockerd, set
+  `BACKEND=docker`.
+- Read access to the private dataset: `hf auth login --add-to-git-credential` covers both the
+  workers' Hub download and task selection (which reads the dataset with Git).
 - On an HF cluster CPU node, use Legion’s [Podman setup](../../docs/slurm.md).
 - Inference is paid, including the partner and judge calls of team episodes.
 

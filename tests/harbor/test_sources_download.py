@@ -1,17 +1,23 @@
 """Task downloads (sources.download_tasks): a Hub dataset's tasks from a huggingface_hub
 snapshot of the pinned revision, so Git LFS files arrive as files (#174); other repositories
-through Harbor's TaskClient. The Hub is faked: a local snapshot_download over in-memory
-revisions, filtered with huggingface_hub's own allow_patterns matching."""
+through Harbor's TaskClient. The Hub is faked: a snapshot_download over in-memory revisions
+that lays out the Hub cache as huggingface_hub 2.2 does (snapshots/<commit>/ links into the
+repo's blobs/, and for large files into the cache-wide blobs/),
+filtered with huggingface_hub's own allow_patterns matching."""
 
 import asyncio
+import hashlib
+import os
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 from harbor.models.task.id import GitTaskId
 from huggingface_hub.utils import filter_repo_objects
 
+from legion import secrets_file
 from legion.harbor import sources
 
 REPO = "HuggingFaceSwarms/collaborative-intelligence-benchmark"
@@ -30,32 +36,46 @@ def files(task: str, contents: dict[str, bytes]) -> dict[str, bytes]:
 
 
 class Hub:
-    """snapshot_download over {(repo_id, revision): {path: bytes}}, recording its calls."""
+    """snapshot_download over {(repo_id, revision): {path: bytes, or a Path to link to}} into
+    a Hub cache, recording its calls; `gate`, when set, holds each call until it opens."""
 
-    def __init__(self, revisions):
-        self.revisions = revisions
-        self.calls = []
+    def __init__(self, cache: Path, revisions):
+        self.cache, self.revisions = cache, revisions
+        self.calls, self.returned = [], []
+        self.gate: threading.Event | None = None
 
-    def __call__(self, repo_id, *, repo_type, revision, allow_patterns, local_dir, token):
+    def __call__(self, repo_id, *, repo_type, revision, allow_patterns, token):
         self.calls.append({"repo_id": repo_id, "repo_type": repo_type, "revision": revision,
                            "allow_patterns": allow_patterns, "token": token})
+        if self.gate is not None:
+            self.gate.wait()
         repo = self.revisions[(repo_id, revision)]
+        storage = self.cache / f"datasets--{repo_id.replace('/', '--')}"
+        snapshot = storage / "snapshots" / (revision or "0" * 40)
         links = [name for name, data in repo.items() if isinstance(data, Path)]
         for name in {*filter_repo_objects(repo, allow_patterns=allow_patterns), *links}:
-            path = Path(local_dir) / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(repo[name], Path):  # a link: what a hostile snapshot might hold
-                path.symlink_to(repo[name])
-            else:
-                path.write_bytes(repo[name])
-        (Path(local_dir) / ".cache" / "huggingface").mkdir(parents=True)  # as the real one
-        return str(local_dir)
+            link = snapshot / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(repo[name], Path):  # what a corrupt or hostile cache might hold
+                link.symlink_to(repo[name])
+                continue
+            sha = hashlib.sha256(repo[name]).hexdigest()  # large (Xet) files: the shared store
+            blob = (self.cache / "blobs" / sha[:2] / sha if len(repo[name]) > 1024
+                    else storage / "blobs" / sha)
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            blob.write_bytes(repo[name])
+            link.unlink(missing_ok=True)
+            link.symlink_to(os.path.relpath(blob, link.parent))
+        self.returned.append(revision)
+        return str(snapshot)
 
 
 @pytest.fixture
-def hub(monkeypatch):
+def hub(tmp_path, monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
-    hub = Hub({(REPO, FIRST): {**files("tasks/sharing", SHARING),
+    monkeypatch.setattr(secrets_file, "_secrets", {})  # no secrets file's values
+    hub = Hub(tmp_path / "hub-cache",
+              {(REPO, FIRST): {**files("tasks/sharing", SHARING),
                                **files("tasks/other", {"task.toml": b"[agent]\n"}),
                                "README.md": b"# CIB\n"},
                (REPO, SECOND): files("tasks/sharing", {**SHARING, "task.toml": b"[v2]\n"})})
@@ -68,7 +88,13 @@ def task(path="tasks/sharing", commit=FIRST, url=URL) -> sources.ResolvedTask:
                                 commit or "d" * 40, "cib@1")
 
 
+def place(task: sources.ResolvedTask, directory: Path) -> Path:
+    """Where the task goes: Harbor's TaskClient layout, <directory>/<hash>/<name>."""
+    return directory / task.task_id.get_local_path().relative_to(sources.TASK_CACHE_DIR)
+
+
 def tree(path: Path) -> dict[str, bytes]:
+    assert not any(p.is_symlink() for p in path.rglob("*"))
     return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*"))
             if p.is_file()}
 
@@ -78,31 +104,61 @@ def tree(path: Path) -> dict[str, bytes]:
     (f"{URL}.git", REPO),
     (f"{URL}/", REPO),
     (f"{URL}.git/", REPO),
-    ("https://huggingface.co/datasets/org/name", "org/name"),
+    ("https://hf.co/datasets/org/name", "org/name"),
+    ("https://HuggingFace.co:443/datasets/org/name", "org/name"),
     (f"http://huggingface.co/datasets/{REPO}", None),
+    ("https://huggingface.co:8443/datasets/org/name", None),
+    ("https://user:pass@huggingface.co/datasets/org/name", None),
+    ("https://huggingface.co:x/datasets/org/name", None),
     (f"https://github.com/{REPO}.git", None),
     (f"https://huggingface.co/{REPO}", None),  # a model
     (f"https://huggingface.co/spaces/{REPO}", None),
     (f"{URL}/tree/main", None),
     (f"{URL}?x=1", None),
     ("https://huggingface.co/datasets/org/.git", None),
+    ("https://huggingface.co/datasets/org/..", None),
+    ("https://huggingface.co/datasets/../name", None),
+    ("https://huggingface.co/datasets/org/name%2Fsub", None),
     ("https://huggingface.co.evil.com/datasets/org/name", None),
+    ("https:///datasets/org/name", None),
     ("file:///tmp/dataset", None),
 ])
 def test_hub_dataset_urls(url, repo_id):
     assert sources.hub_dataset(url) == repo_id
 
 
+@pytest.mark.parametrize(("endpoint", "url", "repo_id"), [
+    ("http://127.0.0.1:8080", "http://127.0.0.1:8080/datasets/org/name", "org/name"),
+    ("http://127.0.0.1:8080", "https://127.0.0.1:8080/datasets/org/name", None),
+    ("http://127.0.0.1:8080", "https://huggingface.co/datasets/org/name", "org/name"),
+    ("", "https:///datasets/org/name", None),
+])
+def test_hub_dataset_urls_with_an_endpoint(monkeypatch, endpoint, url, repo_id):
+    monkeypatch.setattr(sources.constants, "ENDPOINT", endpoint)
+    assert sources.hub_dataset(url) == repo_id
+
+
 async def test_a_hub_task_is_its_snapshot_at_the_pinned_revision(hub, tmp_path, monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "hf_x")
     path = await sources.download_task(task(), tmp_path / "sources")
-    assert tree(path) == SHARING  # the LFS archives' contents, and nothing else of the repo
+    assert path == place(task(), tmp_path / "sources")
+    assert tree(path) == SHARING  # the LFS archives' contents as files, nothing else
     assert hub.calls == [{"repo_id": REPO, "repo_type": "dataset", "revision": FIRST,
                           "allow_patterns": ["tasks/sharing/*"], "token": "hf_x"}]
-    # Harbor's TaskClient layout: <directory>/<hash of the task id>/<name>
-    assert path.name == "sharing" and path.parent.parent == tmp_path / "sources"
-    assert [p.name for p in (tmp_path / "sources").iterdir() if p.name.startswith(".")] == [
-        ".lock"]  # no snapshot left behind
+
+
+@pytest.mark.parametrize(("env", "token"), [({}, "hf_file"), ({"HF_TOKEN": ""}, None)])
+async def test_the_token_from_the_secrets_file(hub, tmp_path, monkeypatch, env, token):
+    """A worker given a secrets file (Slurm) has HF_TOKEN there, not in its environment."""
+    if env:
+        monkeypatch.setenv("HF_TOKEN", env["HF_TOKEN"])
+    else:
+        secrets = tmp_path / "secrets.env"
+        secrets.write_text("HF_TOKEN=hf_file\n")
+        secrets.chmod(0o600)
+        secrets_file.load({secrets_file.SECRETS_FILE_ENV: str(secrets)})
+    await sources.download_task(task(), tmp_path / "sources")
+    assert hub.calls[0]["token"] == token
 
 
 async def test_one_snapshot_per_revision_for_a_batch(hub, tmp_path):
@@ -118,23 +174,36 @@ async def test_one_snapshot_per_revision_for_a_batch(hub, tmp_path):
     assert [t.local_path for t in tasks] == paths
 
 
-async def test_a_pinned_download_is_reused_and_an_unpinned_one_is_not(hub, tmp_path):
+@pytest.mark.parametrize("commit", [None, ""])
+async def test_a_pinned_download_is_reused_and_an_unpinned_one_is_not(hub, tmp_path, commit):
     hub.revisions[(REPO, None)] = hub.revisions[(REPO, FIRST)]
     for _ in range(2):
-        await sources.download_tasks([task(), task(commit=None)], tmp_path / "sources")
+        await sources.download_tasks([task(), task(commit=commit)], tmp_path / "sources")
     assert [c["revision"] for c in hub.calls] == [FIRST, None, None]
 
 
 async def test_a_download_from_before_the_snapshots_is_replaced(hub, tmp_path):
-    """Harbor's Git download of the same task, with an LFS pointer for an archive (#174), has
-    no marker: it is downloaded again."""
+    """Harbor's Git download of a task, with an LFS pointer for an archive (#174), has no
+    marker: it is downloaded again, and a marked sibling at the same revision is left alone."""
     directory = tmp_path / "sources"
-    stale = directory / task().task_id.get_local_path().relative_to(sources.TASK_CACHE_DIR)
+    kept = await sources.download_task(task("tasks/other"), directory)
+    inode = (kept / "task.toml").stat().st_ino
+    stale = place(task(), directory)
     (stale / "tests").mkdir(parents=True)
     (stale / "tests" / "runtime.tar.gz").write_bytes(POINTER)
     (stale / "leftover").write_text("x")
-    assert await sources.download_task(task(), directory) == stale
+    assert await sources.download_tasks([task("tasks/other"), task()], directory) == [kept, stale]
     assert tree(stale) == SHARING
+    assert hub.calls[-1]["allow_patterns"] == ["tasks/sharing/*"]
+    assert (kept / "task.toml").stat().st_ino == inode
+
+
+async def test_a_task_named_like_the_marker_is_not_taken_for_done(hub, tmp_path):
+    hub.revisions[(REPO, FIRST)] = files("tasks/.legion-hub", {"task.toml": b"odd\n"})
+    stale = place(task("tasks/.legion-hub"), tmp_path / "sources")
+    stale.mkdir(parents=True)  # Harbor's download, unmarked
+    assert tree(await sources.download_task(task("tasks/.legion-hub"),
+                                            tmp_path / "sources")) == {"task.toml": b"odd\n"}
 
 
 async def test_glob_characters_in_a_task_path_match_only_themselves(hub, tmp_path):
@@ -146,21 +215,37 @@ async def test_glob_characters_in_a_task_path_match_only_themselves(hub, tmp_pat
 
 
 async def test_a_missing_task_path_fails(hub, tmp_path):
+    missing = task("tasks/nope")
     with pytest.raises(FileNotFoundError, match=f"No task at tasks/nope in dataset {REPO}"):
-        await sources.download_task(task("tasks/nope"), tmp_path / "sources")
+        await sources.download_task(missing, tmp_path / "sources")
+    assert missing.local_path is None
 
 
-@pytest.mark.parametrize(("link", "error"), [("tasks/sharing/escape", "must not be symlinks"),
-                                             ("tasks/sharing", "leaves the repository")])
+@pytest.mark.parametrize("path", [".", "a/.."])
+async def test_a_task_path_must_be_in_the_repository(hub, tmp_path, path):
+    bad = task(path)
+    with pytest.raises(ValueError, match="must be a relative path"):
+        await sources.download_task(bad, tmp_path / "sources")
+    assert bad.local_path is None and hub.calls == []
+
+
+@pytest.mark.parametrize(("link", "error"), [
+    ("tasks/sharing/escape", "outside the Hub cache's blobs"),  # a file link out of the cache
+    ("tasks/sharing/dir", "outside the Hub cache's blobs"),  # a folder link
+    ("tasks/sharing", "goes through a link"),  # the task folder itself
+    ("tasks", "goes through a link"),  # a folder on the way to it
+])
 async def test_links_in_a_snapshot_are_rejected(hub, tmp_path, link, error):
     outside = tmp_path / "outside"
-    outside.mkdir()
+    (outside / "sharing").mkdir(parents=True)
     (outside / "secret").write_text("x")
-    repo = hub.revisions[(REPO, FIRST)]
-    if link == "tasks/sharing":  # the task folder itself, leaving the snapshot
-        hub.revisions[(REPO, FIRST)] = {"tasks/sharing": outside}
+    target = {"tasks/sharing/escape": outside / "secret", "tasks/sharing/dir": outside,
+              "tasks/sharing": outside, "tasks": outside}[link]
+    revisions = hub.revisions[(REPO, FIRST)]
+    if link in ("tasks/sharing", "tasks"):
+        hub.revisions[(REPO, FIRST)] = {link: target}
     else:
-        repo[link] = outside / "secret"
+        revisions[link] = target
     with pytest.raises(ValueError, match=error):
         await sources.download_task(task(), tmp_path / "sources")
 
@@ -173,12 +258,31 @@ async def test_concurrent_downloads_into_one_directory_take_turns(hub, tmp_path)
     assert tree(paths[0]) == SHARING
 
 
+async def test_a_cancelled_download_places_nothing_after_it_lets_go(hub, tmp_path):
+    """Cancelling leaves the snapshot's thread running: it must not write the task once the
+    lock is released, where another worker may be placing it."""
+    hub.gate = threading.Event()
+    download = asyncio.create_task(sources.download_task(task(), tmp_path / "sources"))
+    while not hub.calls:
+        await asyncio.sleep(0.01)
+    download.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await download
+    hub.gate.set()
+    while not hub.returned:
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    assert not place(task(), tmp_path / "sources").exists()
+    assert tree(await sources.download_task(task(), tmp_path / "sources")) == SHARING
+
+
 def git_repo(root: Path) -> str:
     """A local Git repository with tasks/local: its commit."""
     (root / "tasks" / "local").mkdir(parents=True)
     (root / "tasks" / "local" / "task.toml").write_text("[local]\n")
-    for args in (["init", "-q", "-b", "main"], ["add", "-A"],
-                 ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "t"]):
+    commit = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+              "commit", "-qm", "t"]
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"], commit):
         subprocess.run(["git", *args], cwd=root, check=True)
     return subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True,
                           capture_output=True, text=True).stdout.strip()
@@ -189,6 +293,9 @@ async def test_other_repositories_go_through_harbor(hub, tmp_path, monkeypatch):
     """A non-Hub repository (here a local Git one) downloads with Harbor's TaskClient, in a
     batch with a Hub task, each result in its task's place."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
     local = task("tasks/local", git_repo(tmp_path / "repo"), (tmp_path / "repo").as_uri())
     paths = await sources.download_tasks([local, task()], tmp_path / "sources")
     assert tree(paths[0]) == {"task.toml": b"[local]\n"}

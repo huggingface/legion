@@ -105,7 +105,9 @@ agent's Trial gets only its own task (instruction, files and tests).
 
 Workers download a Hub dataset's task with `huggingface_hub` (a snapshot of just the task's
 folder at the pinned revision), so Git LFS files arrive as files and need no `git-lfs`. Task
-selection still reads the repository with Git.
+selection still reads the repository with Git. A snapshot keeps no Git file modes: Harbor makes
+`tests/test.sh` and `solution/solve.sh` executable, but any other script a task runs directly
+needs a `chmod +x` (in its Dockerfile, say) or an explicit interpreter (`bash script.sh`).
 
 For a private dataset, the process resolving the task needs Git credentials with read
 access, and the worker downloading it needs `HF_TOKEN` (or a saved `hf auth login`).

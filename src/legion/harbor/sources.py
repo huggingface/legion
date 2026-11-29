@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -19,6 +20,8 @@ from harbor.models.task.id import GitTaskId
 from harbor.registry.client.git_repo import GitRepoRegistryClient, resolve_repo_source
 from harbor.tasks.client import TaskClient
 from huggingface_hub import constants, snapshot_download
+from huggingface_hub.errors import HFValidationError
+from huggingface_hub.utils import validate_repo_id
 
 from legion.secrets_file import secret_env
 
@@ -109,17 +112,37 @@ async def pin_tasks(settings: TaskSettings, names: list[str]) -> dict:
     return manifest
 
 
-def hub_dataset(git_url: str) -> str | None:
-    """The repo id of a Hub dataset URL (https://huggingface.co/datasets/<org>/<name>, with or
-    without .git or a trailing /), or None for any other URL."""
-    url = urlsplit(git_url)
-    parts = [part for part in url.path.split("/") if part]
-    hosts = {"huggingface.co", urlsplit(constants.ENDPOINT).hostname}
-    if (url.scheme != "https" or url.hostname not in hosts or url.query or url.fragment
-            or len(parts) != 3 or parts[0] != "datasets"):
+_HUB_ORIGINS = {("https", "huggingface.co", 443), ("https", "hf.co", 443)}
+
+
+def _origin(url) -> tuple[str, str, int | None] | None:
+    try:
+        port = url.port or {"https": 443, "http": 80}.get(url.scheme)
+    except ValueError:  # a port that isn't one
         return None
-    name = parts[2].removesuffix(".git")
-    return f"{parts[1]}/{name}" if name else None
+    return (url.scheme, url.hostname, port) if url.hostname else None
+
+
+def hub_dataset(git_url: str) -> str | None:
+    """The repo id of a Hub dataset URL (https://huggingface.co/datasets/<org>/<name>, or hf.co,
+    or the HF_ENDPOINT's host; with or without .git or a trailing /), or None for any other URL
+    (Harbor downloads those with Git)."""
+    url = urlsplit(git_url)
+    endpoint = urlsplit(constants.ENDPOINT)
+    origins = _HUB_ORIGINS | ({_origin(endpoint)} if endpoint.scheme in ("http", "https")
+                              and endpoint.hostname else set())
+    parts = url.path.split("/")[1:]
+    if parts and parts[-1] == "":
+        parts.pop()  # a trailing /
+    if (url.username is not None or url.password is not None or url.query or url.fragment
+            or _origin(url) not in origins or len(parts) != 3 or parts[0] != "datasets"):
+        return None
+    repo_id = f"{parts[1]}/{parts[2].removesuffix('.git')}"
+    try:
+        validate_repo_id(repo_id)
+    except HFValidationError:
+        return None
+    return repo_id
 
 
 def _task_path(task_id: GitTaskId) -> PurePosixPath:
@@ -138,19 +161,47 @@ def _done(target: Path) -> Path:
     """The marker, beside a task's download, that the Hub snapshot of it is complete. A target
     without one (Harbor's Git download, which could hold Git LFS pointers, or an interrupted
     one) is downloaded again."""
-    return target.parent / ".legion-hub"
+    return target.parent / f".{target.name}.legion-hub"
+
+
+def _raise(error: OSError):
+    raise error
+
+
+def _task_in_snapshot(snapshot: Path, path: PurePosixPath) -> Path:
+    """The task's folder in a cached snapshot (<cache>/<repo>/snapshots/<commit>), checked: real
+    folders all the way, and its files regular files or the cache's links into its blobs (the
+    repo's, or the cache-wide store huggingface_hub keeps Xet files in)."""
+    blobs = [(snapshot / ".." / ".." / "blobs").resolve(),
+             (snapshot / ".." / ".." / ".." / "blobs").resolve()]
+    source = snapshot
+    for part in path.parts:
+        source /= part
+        if source.is_symlink():
+            raise ValueError(f"Task path {path} goes through a link in the snapshot")
+    if not source.is_dir():
+        raise FileNotFoundError(f"no {path}")
+    for directory, dirs, files in source.walk(on_error=_raise):
+        for entry in [directory / name for name in dirs + files]:
+            if not entry.is_symlink():
+                continue
+            try:
+                resolved = entry.resolve(strict=True)
+            except (OSError, RuntimeError) as error:
+                raise ValueError(f"Broken link in the task's snapshot: {entry}") from error
+            if not (any(map(resolved.is_relative_to, blobs)) and resolved.is_file()):
+                raise ValueError(f"Link outside the Hub cache's blobs in the task: {entry}")
+    return source
 
 
 def _place(source: Path, target: Path) -> None:
-    """Copy a task's snapshot to target, replacing what was there."""
-    for directory, dirs, files in source.walk():
-        for name in dirs + files:
-            if (directory / name).is_symlink():
-                raise ValueError(f"Task files must not be symlinks: {directory / name}")
+    """Copy a task's snapshot (its files, not the cache's links) to target, replacing what was
+    there, then mark it done."""
     target.parent.mkdir(parents=True, exist_ok=True)
+    _done(target).unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as staging:
         staged = Path(staging) / target.name
-        shutil.copytree(source, staged)
+        shutil.copytree(source, staged, symlinks=False)
         if target.is_symlink() or target.is_file():
             target.unlink()
         elif target.exists():
@@ -160,22 +211,25 @@ def _place(source: Path, target: Path) -> None:
 
 
 def _download_snapshot(repo_id: str, revision: str | None,
-                       tasks: dict[PurePosixPath, list[Path]], directory: Path) -> None:
-    """One snapshot of a dataset revision for all of its tasks: each task path's files go to
-    its targets."""
-    with tempfile.TemporaryDirectory(dir=directory, prefix=".snapshot-") as staging:
-        root = Path(staging).resolve()
-        snapshot_download(repo_id=repo_id, repo_type="dataset", revision=revision,
-                          allow_patterns=[f"{glob.escape(str(path))}/*" for path in tasks],
-                          local_dir=root, token=secret_env().get("HF_TOKEN") or None)
-        for path, targets in tasks.items():
-            source = root / path
-            if not source.resolve().is_relative_to(root):
-                raise ValueError(f"Task path {path} leaves the repository")
-            if source.is_symlink() or not source.is_dir():
-                raise FileNotFoundError(f"No task at {path} in dataset {repo_id} at "
-                                        f"{revision or 'main'}")
-            for target in targets:
+                       tasks: dict[PurePosixPath, list[Path]],
+                       cancelled: threading.Event, placing: threading.Lock) -> None:
+    """One snapshot of a dataset revision for all of its tasks, in the Hub cache (shared, and
+    available offline once there); each task path's files go to its targets. Once cancelled,
+    nothing more is placed."""
+    snapshot = Path(snapshot_download(
+        repo_id=repo_id, repo_type="dataset", revision=revision,
+        allow_patterns=[f"{glob.escape(str(path))}/*" for path in tasks],
+        token=secret_env().get("HF_TOKEN") or None))
+    for path, targets in tasks.items():
+        try:
+            source = _task_in_snapshot(snapshot, path)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"No task at {path} in dataset {repo_id} at "
+                                    f"{revision or 'main'}") from None
+        for target in targets:
+            with placing:
+                if cancelled.is_set():
+                    return
                 _place(source, target)
 
 
@@ -206,26 +260,42 @@ async def download_tasks(tasks: list[ResolvedTask], directory: Path) -> list[Pat
     (huggingface_hub, which fetches Git LFS files as files); another repository's go through
     Harbor's TaskClient (Git). A pinned task downloaded before is reused."""
     hub: dict[tuple[str, str | None], dict[PurePosixPath, list[Path]]] = {}
-    other = [task.task_id for task in tasks if hub_dataset(task.task_id.git_url) is None]
+    paths: dict[GitTaskId, Path] = {}
+    other = []
+    for task in tasks:
+        task_id = task.task_id
+        if (repo_id := hub_dataset(task_id.git_url)) is None:
+            other.append(task_id)
+        else:
+            path = _task_path(task_id)
+            paths[task_id] = target = _target(task_id, directory)
+            revision = task_id.git_commit_id or None
+            hub.setdefault((repo_id, revision), {}).setdefault(path, [])
+            if target not in hub[(repo_id, revision)][path]:
+                hub[(repo_id, revision)][path].append(target)
     async with _locked(directory):
-        for task in tasks:
-            task_id = task.task_id
-            if (repo_id := hub_dataset(task_id.git_url)) is None:
-                continue
-            task.local_path = target = _target(task_id, directory)
-            pinned = re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", task_id.git_commit_id or "")
-            if pinned and target.is_dir() and _done(target).exists():
-                continue
-            targets = hub.setdefault((repo_id, task_id.git_commit_id), {})
-            same_path = targets.setdefault(_task_path(task_id), [])
-            if target not in same_path:
-                same_path.append(target)
         for (repo_id, revision), targets in hub.items():
-            await asyncio.to_thread(_download_snapshot, repo_id, revision, targets, directory)
+            if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", revision or ""):
+                targets = {path: stale for path, places in targets.items()
+                           if (stale := [t for t in places if not _done(t).is_file()])}
+            if targets:
+                await _in_thread(_download_snapshot, repo_id, revision, targets)
         if other:
             downloaded = await TaskClient().download_tasks(other, output_dir=directory)
-            paths = dict(zip(other, downloaded.paths, strict=True))
-            for task in tasks:
-                if task.task_id in paths:
-                    task.local_path = paths[task.task_id]
+            paths.update(zip(other, downloaded.paths, strict=True))
+    for task in tasks:
+        task.local_path = paths[task.task_id]
     return [task.local_path for task in tasks]
+
+
+async def _in_thread(download, *args) -> None:
+    """Run a snapshot download in a thread. If this is cancelled the thread runs on, so stop it
+    placing tasks, and wait for a placement under way, before the caller releases its lock."""
+    cancelled, placing = threading.Event(), threading.Lock()
+    try:
+        await asyncio.to_thread(download, *args, cancelled, placing)
+    except BaseException:
+        cancelled.set()
+        with placing:  # at most one task's copy
+            pass
+        raise
