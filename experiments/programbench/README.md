@@ -13,6 +13,7 @@ successful benchmark submission.
 - Set `HF_REPO_ID` to its `<your-username>/<name>`, `HF_REPO_TOKEN` to a credential with
   write access to it, and `HF_INFERENCE_TOKEN` to a model credential with Inference Providers
   permission for your personal billing account. Keep those credentials separate.
+- Git LFS (`git-lfs`) must be on `PATH` where the worker runs: the pinned task has LFS files.
 - Git must be installed in the task image. Configure HF Git authentication if
   your task dataset requires it.
 

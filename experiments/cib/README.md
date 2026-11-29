@@ -71,6 +71,7 @@ still handles.
 ```sh
 git clone https://huggingface.co/datasets/HuggingFaceSwarms/collaborative-intelligence-benchmark ../cib-harbor
 git -C ../cib-harbor checkout 2404577cc0b03402a86b7195ac62500664f3a75e
+git -C ../cib-harbor lfs install --local  # without it, the pull leaves pointer files
 git -C ../cib-harbor lfs pull
 uv run --with ../cib-harbor/adapter python experiments/cib/parity.py --dataset ../cib-harbor \
   --output results/cib/sharing --concurrency 2
@@ -81,4 +82,5 @@ Running the same configuration again reuses admitted cases and waits for live lo
 Unavailable attempts are retained when the driver starts a retry. Use a fresh output directory
 for a new model, gateway configuration or manifest. Legion's task downloads fetch the Git LFS
 archives themselves, even with `GIT_LFS_SKIP_SMUDGE=1` or without `git lfs install`; they need
-`git-lfs` on `PATH` and fail rather than hand an LFS pointer file to a Trial.
+`git-lfs` on `PATH` where the workers run, and fail rather than hand an LFS pointer file to a
+Trial. The parity clone above is plain Git, so it still needs the `lfs install` line.

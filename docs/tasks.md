@@ -108,6 +108,11 @@ credentials with read access. Configure your existing HF login for Git, for
 example with `hf auth login --add-to-git-credential`. Do not put tokens in the URL
 or commit them in the spec.
 
+A task with Git LFS files needs `git-lfs` on the `PATH` of the process downloading it (the
+HF Jobs worker installs it). Legion fetches those files itself, even with
+`GIT_LFS_SKIP_SMUDGE=1` or without `git lfs install`, and fails the download rather than
+hand a Trial an LFS pointer file.
+
 ## Pass values to a task (`workers.env`)
 
 A task's `task.toml` can read values from the worker under `[environment.env]`, as

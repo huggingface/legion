@@ -29,7 +29,8 @@ HF_HUB_VERSION = "2.2.0"
 _BOOTSTRAP = r"""set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH" DEBIAN_FRONTEND=noninteractive
 t0=$(date +%s)
-command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3 >/dev/null; }
+missing=$(for p in python3 git-lfs; do command -v $p >/dev/null || echo $p; done)
+[ -z "$missing" ] || { apt-get update -qq && apt-get install -y -qq $missing >/dev/null; }
 curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1
 uv tool install -q huggingface_hub=={hub} >/dev/null 2>&1
 mkdir -p /opt/wheels
