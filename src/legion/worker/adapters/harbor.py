@@ -282,7 +282,8 @@ class HarborAdapter:
         roster = h.roster if self.agent in h.roster else {**h.roster, self.agent: h.role}
         return build_agent_instructions(
             self.agent, roster, {"tools": h.tools.get("tools", {})}, h.team, h.role_text,
-            run_id=os.environ.get("SWARM"))  # as the upstream launcher: the run (swarm) a board spans
+            # as the upstream launcher: the run (swarm) a board spans, for agents sharing resources
+            run_id=os.environ.get("SWARM") if h.resources else None)
 
     def _endpoint(self, channel: Any, base_url: str) -> None:
         """The Trial's endpoint (`base_url`, as build_trial_config picked it) into its channel,

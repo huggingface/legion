@@ -46,36 +46,42 @@ dataset's `grading/score.py`. Its command line is in the card's
 **Team-size sweep**
 
 `sweep.yaml` runs [`legion sweep`](../../docs/sweeps.md) on the HF cluster over team size N ∈ {1, 2, 4, 8} and 12
-numeric problems (48 runs) with Qwen3.5-9B. Every agent gets the same 32,768 output tokens and 25 minutes from the
-team's first turn. A team stops early once its board has been quiet for 90 s. N = 1 is one agent with no board,
-like the card's independent agents, and is re-prompted until its budget or time runs out. Serve the model as in the
-card, on a GPU node:
+numeric problems (48 runs) with Qwen3.5-9B. Every cell runs the same loop: one prompt, wake-ups on board posts, a stop
+once every agent has been idle for 90 s or 25 minutes after the team's first turn, then the final prompt. Every agent
+may write 32,768 output tokens. N = 1 is one agent with no board and no `team.md`, like the card's independent agents:
+nothing wakes it, so it gets its first round and the final one. Serve the model as in the card, on a GPU node:
 
 ```sh
+GPU_PARTITION=hopper-b300   # any GPU partition
 sbatch -p "$GPU_PARTITION" --time=8:00:00 scripts/slurm/serve-vllm.sbatch Qwen/Qwen3.5-9B --language-model-only \
   --default-chat-template-kwargs '{"enable_thinking": false}' \
   --override-generation-config '{"temperature": 1.0, "top_p": 1.0, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}'
 ```
 
-Then run the sweep driver on a CPU node, with the cluster profile and secrets of a
-[single Slurm run](../../docs/slurm.md) (`HF_TOKEN` must read the dataset). Running the same command again resumes it:
+Then run the sweep driver on a CPU node, with the cluster profile (it sets `SLURM_PARTITION`) and secrets of a
+[single Slurm run](../../docs/slurm.md). `HF_TOKEN` must be able to read the dataset. Running the same command again
+resumes the sweep:
 
 ```sh
-export VLLM_URL=http://<vllm node>:8000/v1 BUCKET_ID=<namespace>/<private bucket> SLURM_PARTITION=hopper-cpu
+export VLLM_URL=http://<vllm node>:8000/v1 BUCKET_ID=<namespace>/<private bucket>
 uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --plan
 uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --secrets secrets.env --root runs/aops-sweep
 ```
 
-To score it, download the dataset's grader at the sweep's revision. Then run it on each completed cell's Trials
-(`artifacts` in `rows.jsonl`). The last line is the cell's majority vote as JSON. These are integer answers, so the
+To score it, download the dataset's grader at the sweep's revision and give it each agent's latest Trial, read with
+[`legion results`](../../docs/results.md). That is one vote per agent. The output has one line per completed cell: its
+majority vote as JSON, or `not scored` when the run had an infrastructure outcome. These are integer answers, so the
 exact grader is the official score and no judge is needed:
 
 ```sh
 hf download HuggingFaceSwarms/aops-math-bench --repo-type dataset --include 'grading/*' --local-dir aops-math-bench \
   --revision 46ab5e618aff64fd5e148297a785e1a3bb1bfc84
-jq -r 'select(.status == "completed") | [.axes.team, .axes.problem, .artifacts] | @tsv' runs/aops-sweep/rows.jsonl |
-  while IFS=$'\t' read -r team problem trials; do
-    printf '%s\t%s\t' "$team" "$problem"
-    python aops-math-bench/grading/score.py "runs/aops-sweep/$trials" | tail -n 1
+root=runs/aops-sweep
+jq -r 'select(.status == "completed") | [.axes.team, .axes.problem, .selected_attempt] | @tsv' "$root/rows.jsonl" |
+  while IFS=$'\t' read -r team problem run; do
+    out=$(uv run legion results "$root/$run" < /dev/null |
+      jq -r 'select(.outcome == "completed") | .root as $r | .agents[] | "\($r)/\(.trials[-1].result_path)"' |
+      xargs -r uv run python aops-math-bench/grading/score.py | tail -n 1)
+    printf '%s\t%s\t%s\n' "$team" "$problem" "${out:-not scored}"
   done
 ```

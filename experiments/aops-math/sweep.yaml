@@ -4,7 +4,7 @@ spec: spec.yaml
 max_runs: 6
 max_agents: 24
 infrastructure_retries: 1
-run_timeout: 1h
+run_timeout: 2h       # from submission: Slurm queueing and startup, 25m, the last turn and the final round
 overrides:
   compute:
     kind: slurm
@@ -63,9 +63,8 @@ matrix:
       task:
         selector: math-182aed76e34cc226
   team:
-    # One agent alone, as the dataset card's independent agents: no board and no team.md. Nothing
-    # wakes it, so it is re-prompted at each turn's end until its tokens or the 25 minutes run out
-    # (max_rounds caps the re-prompts once it has answered).
+    # One agent alone, as the dataset card's independent agents: the team's loop and budget, with
+    # no board and no team.md. Nothing wakes it, so it has its first round, then the final one.
     n1:
       agents:
         count: 1
@@ -79,13 +78,8 @@ matrix:
       resources:
         message_board: null
       loop:
-        every: turn_end
-        on: []
+        on: []          # no board events without a board
         notices: null
-        wake: null
-        while:
-          quiet: null
-          max_rounds: 10
     n2:
       agents:
         count: 2
