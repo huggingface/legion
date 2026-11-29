@@ -922,13 +922,19 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                          ("worker slots", "bucket", "providers", "board", "world", "dashboard")),
                        check_venv({**env, **values})]
         return rep
-    # secrets known once compiled (a Harbor resource's default token_env): their lines too
-    more = {s for ts in spec.types.values() for s in ts.secrets} - set(spec_keys(data))
+    # secrets known once compiled (a Harbor resource's default token_env, an inference key whose
+    # name is a ${VAR}): their lines too
+    def compiled_secrets(ts) -> list[str]:
+        key = (ts.inference or spec.inference).key_env
+        return [*ts.secrets, *([key] if key else [])]
+
+    more = {s for ts in spec.types.values() for s in compiled_secrets(ts)} - set(spec_keys(data))
     if more:
-        compiled = {n: {"secrets": [s for s in ts.secrets if s in more]}
+        compiled = {n: {"secrets": [s for s in compiled_secrets(ts) if s in more]}
                     for n, ts in spec.types.items()}
         write_run_env(d / RUN_ENV, {"types": compiled}, str(experiment or exp),
                       {k: v for k, v in fill.items() if k in more}, rep)
+        values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # for the checks below
     unset = [n for n, (default, why) in spec_keys(data).items()  # `NAME=` substitutes ""
              if default is None and not why.startswith("secret:") and not values.get(n)
              and not env.get(n)]

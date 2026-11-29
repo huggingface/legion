@@ -68,6 +68,11 @@ uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --pla
 uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --secrets secrets.env --root runs/aops-sweep
 ```
 
+To use the HF router instead of vLLM, set `VLLM_URL=https://router.huggingface.co/v1` and
+`INFERENCE_KEY_ENV=HF_INFERENCE_TOKEN`, and put `HF_INFERENCE_TOKEN=<an inference-only token>` in the `--secrets`
+file. `legion init` copies it into each run's `run.env`. Never use `HF_TOKEN` here: it would reach every agent's
+container. The router reports no context window, so the sweep falls back to `CONTEXT_WINDOW` (default 262144).
+
 To score it, download the dataset's grader at the sweep's revision and give it each agent's latest Trial, read with
 [`legion results`](../../docs/results.md). That is one vote per agent. The output has one line per completed cell: its
 majority vote as JSON, or `not scored` when the run had an infrastructure outcome. These are integer answers, so the
@@ -81,7 +86,7 @@ jq -r 'select(.status == "completed") | [.axes.team, .axes.problem, .selected_at
   while IFS=$'\t' read -r team problem run; do
     out=$(uv run legion results "$root/$run" < /dev/null |
       jq -r 'select(.outcome == "completed") | .root as $r | .agents[] | "\($r)/\(.trials[-1].result_path)"' |
-      xargs -r uv run python aops-math-bench/grading/score.py | tail -n 1)
+      xargs -d '\n' -r uv run python aops-math-bench/grading/score.py | tail -n 1)
     printf '%s\t%s\t%s\n' "$team" "$problem" "${out:-not scored}"
   done
 ```

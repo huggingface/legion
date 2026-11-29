@@ -14,6 +14,8 @@ overrides:
   inference:
     urls:
       - ${VLLM_URL}
+    api_key_env: ${INFERENCE_KEY_ENV:-}       # empty: no key (vLLM); HF_INFERENCE_TOKEN for the HF router
+    context_window: ${CONTEXT_WINDOW:-262144} # Qwen3.5-9B's; only used when the server reports none
   task:
     revision: 46ab5e618aff64fd5e148297a785e1a3bb1bfc84   # Harbor-only tasks, grading/score.py
   loop:
