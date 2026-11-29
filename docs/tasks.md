@@ -103,15 +103,15 @@ task:
 The team stays one type on one worker and board, and can't be resized in a run. Each
 agent's Trial gets only its own task (instruction, files and tests).
 
-For a private dataset, the process resolving and downloading the task needs Git
-credentials with read access. Configure your existing HF login for Git, for
-example with `hf auth login --add-to-git-credential`. Do not put tokens in the URL
-or commit them in the spec.
+Workers download a Hub dataset's task with `huggingface_hub` (a snapshot of just the task's
+folder at the pinned revision), so Git LFS files arrive as files and need no `git-lfs`. Task
+selection still reads the repository with Git.
 
-A task with Git LFS files needs `git-lfs` on the `PATH` of the process downloading it (the
-HF Jobs worker installs it). Legion fetches those files itself, even with
-`GIT_LFS_SKIP_SMUDGE=1` or without `git lfs install`, and fails the download rather than
-hand a Trial an LFS pointer file.
+For a private dataset, the process resolving the task needs Git credentials with read
+access, and the worker downloading it needs `HF_TOKEN` (or a saved `hf auth login`).
+Configure your existing HF login for Git, for example with
+`hf auth login --add-to-git-credential`. Do not put tokens in the URL or commit them in
+the spec.
 
 ## Pass values to a task (`workers.env`)
 

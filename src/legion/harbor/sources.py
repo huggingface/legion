@@ -1,20 +1,26 @@
 """Resolve Hub tasks through Harbor's registry or repository discovery: one for every agent,
-or one per agent (pin_tasks)."""
+or one per agent (pin_tasks); download them from the Hub (download_tasks)."""
 
 import asyncio
 import fcntl
+import glob
 import os
 import re
 import shutil
-import stat
+import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
+from harbor.constants import TASK_CACHE_DIR
 from harbor.models.task.id import GitTaskId
 from harbor.registry.client.git_repo import GitRepoRegistryClient, resolve_repo_source
-from harbor.tasks.client import TaskClient, TaskDownloadConfig
+from harbor.tasks.client import TaskClient
+from huggingface_hub import constants, snapshot_download
+
+from legion.secrets_file import secret_env
 
 from .config import TaskSettings
 
@@ -103,130 +109,80 @@ async def pin_tasks(settings: TaskSettings, names: list[str]) -> dict:
     return manifest
 
 
-# A Git LFS pointer file (spec v1, github.com/git-lfs/git-lfs/blob/main/docs/spec.md): at most
-# 1024 bytes, `version` first, the other keys sorted, every line ending in a newline (git-lfs
-# also reads CRLF, which a checkout's eol conversion can give it).
-_LFS_POINTER_SIZE = 1024
-_LFS_POINTER = re.compile(
-    rb"version https://(?:git-lfs|hawser)\.github\.com/spec/v1\r?\n"
-    rb"(?:ext-[0-9]-[0-9a-z]+ sha256:[0-9a-f]{64}\r?\n)*"
-    rb"oid sha256:[0-9a-f]{64}\r?\n"
-    rb"size [0-9]+\r?\n")
-
-# What `git lfs install` configures, for the clone: without it Git checks LFS files out as
-# their pointers.
-_LFS_FILTER = {"filter.lfs.clean": "git-lfs clean -- %f",
-               "filter.lfs.smudge": "git-lfs smudge -- %f",
-               "filter.lfs.process": "git-lfs filter-process",
-               "filter.lfs.required": "true"}
+def hub_dataset(git_url: str) -> str | None:
+    """The repo id of a Hub dataset URL (https://huggingface.co/datasets/<org>/<name>, with or
+    without .git or a trailing /), or None for any other URL."""
+    url = urlsplit(git_url)
+    parts = [part for part in url.path.split("/") if part]
+    hosts = {"huggingface.co", urlsplit(constants.ENDPOINT).hostname}
+    if (url.scheme != "https" or url.hostname not in hosts or url.query or url.fragment
+            or len(parts) != 3 or parts[0] != "datasets"):
+        return None
+    name = parts[2].removesuffix(".git")
+    return f"{parts[1]}/{name}" if name else None
 
 
-class LfsPointerError(RuntimeError):
-    """A task file is still a Git LFS pointer, not the file it points to."""
+def _task_path(task_id: GitTaskId) -> PurePosixPath:
+    path = PurePosixPath(task_id.path.as_posix())
+    if path.is_absolute() or not path.parts or {".", ".."} & set(path.parts):
+        raise ValueError(f"Task path {task_id.path} must be a relative path in the repository")
+    return path
 
 
-def _is_pointer(path: Path) -> bool:
-    """path is a regular file (not followed through a symlink) holding a Git LFS pointer."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:  # a symlink, or gone
-        return False
-    with open(fd, "rb") as file:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):  # never read a FIFO or a device
-            return False
-        data = file.read(_LFS_POINTER_SIZE + 1)
-    return len(data) <= _LFS_POINTER_SIZE and _LFS_POINTER.fullmatch(data) is not None
+def _target(task_id: GitTaskId, directory: Path) -> Path:
+    """Where Harbor's TaskClient puts the task: <directory>/<hash of the task id>/<name>."""
+    return directory / task_id.get_local_path().relative_to(TASK_CACHE_DIR)
 
 
-def lfs_pointers(root: Path) -> list[Path]:
-    """The regular files under root (symlinks not followed) that hold Git LFS pointers."""
-    if root.is_symlink():
-        return []
-    return sorted(directory / name for directory, _, files in root.walk()
-                  for name in files if _is_pointer(directory / name))
+def _done(target: Path) -> Path:
+    """The marker, beside a task's download, that the Hub snapshot of it is complete. A target
+    without one (Harbor's Git download, which could hold Git LFS pointers, or an interrupted
+    one) is downloaded again."""
+    return target.parent / ".legion-hub"
 
 
-def _pointer_error(pointers: list[str], why: str) -> LfsPointerError:
-    more = f" and {len(pointers) - 5} more" if len(pointers) > 5 else ""
-    return LfsPointerError(f"{why}; Git LFS pointers would be task data: "
-                           f"{', '.join(pointers[:5])}{more}")
+def _place(source: Path, target: Path) -> None:
+    """Copy a task's snapshot to target, replacing what was there."""
+    for directory, dirs, files in source.walk():
+        for name in dirs + files:
+            if (directory / name).is_symlink():
+                raise ValueError(f"Task files must not be symlinks: {directory / name}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+        staged = Path(staging) / target.name
+        shutil.copytree(source, staged)
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.exists():
+            shutil.rmtree(target)
+        staged.rename(target)
+    _done(target).touch()
 
 
-async def _git(repo: Path, *args: str, input: bytes = b"", config: dict[str, str] | None = None,
-               skip_smudge: bool = True) -> bytes:
-    """git in repo, with literal pathspecs; skip_smudge=False lets the LFS filter fetch."""
-    env = {**os.environ, "GIT_LITERAL_PATHSPECS": "1"}
-    if not skip_smudge:
-        env.pop("GIT_LFS_SKIP_SMUDGE", None)
-    options = [arg for key, value in (config or {}).items() for arg in ("-c", f"{key}={value}")]
-    process = await asyncio.create_subprocess_exec(
-        "git", *options, *args, cwd=repo, env=env, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    stdout, stderr = await process.communicate(input)
-    if process.returncode:
-        raise RuntimeError(f"git {args[0]} failed: {stderr.decode(errors='replace').strip()}")
-    return stdout
-
-
-class _TaskClient(TaskClient):
-    """Harbor's TaskClient, materializing Git LFS files whatever Git's LFS configuration.
-
-    Harbor 0.25.0 runs `git lfs pull` only when the checkout's root .gitattributes names the LFS
-    filter, but its sparse checkout holds just the task paths, and it ignores the pull's status.
-    So with smudging off (GIT_LFS_SKIP_SMUDGE=1, or no `git lfs install`) a task kept its pointer
-    files (#174). This hook runs after each checkout instead: the task files whose attributes
-    (read from the index, root .gitattributes included) name the LFS filter and that hold a
-    pointer are checked out again by exact path with the filter configured in the clone and
-    smudging on, and any that stay pointers fail the download."""
-
-    async def _pull_lfs_files(self, repo_dir: Path,
-                              task_download_configs: list[TaskDownloadConfig]) -> None:
-        pointers = await self._lfs_pointers(repo_dir, task_download_configs)
-        if not pointers:
-            return
-        if shutil.which("git-lfs") is None:
-            raise _pointer_error(pointers, "git-lfs is not on PATH")
-        for key, value in _LFS_FILTER.items():  # for Harbor's later checkouts in this clone too
-            await self._run_git("git", "config", "--local", key, value, cwd=repo_dir)
-        for pointer in pointers:
-            (repo_dir / pointer).unlink()
-        try:  # git checks a missing file out again (smudged); one git-lfs process fetches all
-            await _git(repo_dir, "checkout", "HEAD", "--pathspec-from-file=-",
-                       "--pathspec-file-nul", input=b"\0".join(p.encode() for p in pointers),
-                       config={"lfs.fetchinclude": "", "lfs.fetchexclude": ""},  # the host's
-                       skip_smudge=False)
-        except RuntimeError as error:
-            raise _pointer_error(pointers, str(error)) from error
-        if left := [p for p in pointers if await asyncio.to_thread(_is_pointer, repo_dir / p)]:
-            raise _pointer_error(left, "the LFS checkout left them unmaterialized")
-
-    async def _lfs_pointers(self, repo_dir: Path,
-                            task_download_configs: list[TaskDownloadConfig]) -> list[str]:
-        """The task files the LFS filter applies to that hold a pointer."""
-        sources = []
-        for config in task_download_configs:
-            source = config.source_path.as_posix()
-            # a path through a symlink is Harbor's to reject (as it does, when it copies)
-            if not any((repo_dir / Path(*config.source_path.parts[:i])).is_symlink()
-                       for i in range(1, len(config.source_path.parts) + 1)):
-                sources.append(source)
-        if not sources:
-            return []
-        files = await _git(repo_dir, "ls-files", "-z", "--", *sources)
-        if not files:
-            return []
-        attributes = (await _git(repo_dir, "check-attr", "--cached", "-z", "--stdin", "filter",
-                                 input=files)).split(b"\0")
-        # -z output: path, attribute, value, ... for each path
-        lfs = [path.decode() for path, value in zip(attributes[0::3], attributes[2::3],
-                                                    strict=False) if value == b"lfs"]
-        return [p for p in lfs if await asyncio.to_thread(_is_pointer, repo_dir / p)]
+def _download_snapshot(repo_id: str, revision: str | None,
+                       tasks: dict[PurePosixPath, list[Path]], directory: Path) -> None:
+    """One snapshot of a dataset revision for all of its tasks: each task path's files go to
+    its targets."""
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".snapshot-") as staging:
+        root = Path(staging).resolve()
+        snapshot_download(repo_id=repo_id, repo_type="dataset", revision=revision,
+                          allow_patterns=[f"{glob.escape(str(path))}/*" for path in tasks],
+                          local_dir=root, token=secret_env().get("HF_TOKEN") or None)
+        for path, targets in tasks.items():
+            source = root / path
+            if not source.resolve().is_relative_to(root):
+                raise ValueError(f"Task path {path} leaves the repository")
+            if source.is_symlink() or not source.is_dir():
+                raise FileNotFoundError(f"No task at {path} in dataset {repo_id} at "
+                                        f"{revision or 'main'}")
+            for target in targets:
+                _place(source, target)
 
 
 @asynccontextmanager
 async def _locked(directory: Path):
-    """Hold directory/.lock: workers sharing a sources directory download one at a time (Harbor
-    replaces a task's directory in place). Polled, so a cancelled wait leaves nothing behind."""
+    """Hold directory/.lock: workers sharing a sources directory download one at a time.
+    Polled, so a cancelled wait leaves nothing behind."""
     directory.mkdir(parents=True, exist_ok=True)
     lock = os.open(directory / ".lock", os.O_RDWR | os.O_CREAT, 0o644)
     try:
@@ -245,26 +201,31 @@ async def download_task(task: ResolvedTask, directory: Path) -> Path:
     return (await download_tasks([task], directory))[0]
 
 
-def _verified(task_path: Path) -> Path:
-    """The marker, beside a task's download (Harbor's <output_dir>/<id hash>/<name>), that its
-    LFS files were materialized: older downloads may hold pointers."""
-    return task_path.parent / ".legion-lfs"
-
-
 async def download_tasks(tasks: list[ResolvedTask], directory: Path) -> list[Path]:
-    """Download tasks, with their Git LFS files: Harbor clones each repository once for all of
-    its tasks. A cached download from before LFS files were materialized is checked, and
-    downloaded again if it holds pointers."""
-    ids = [task.task_id for task in tasks]
+    """Download tasks into directory. A Hub dataset's tasks come from one snapshot per revision
+    (huggingface_hub, which fetches Git LFS files as files); another repository's go through
+    Harbor's TaskClient (Git). A pinned task downloaded before is reused."""
+    hub: dict[tuple[str, str | None], dict[PurePosixPath, list[Path]]] = {}
+    other = [task.task_id for task in tasks if hub_dataset(task.task_id.git_url) is None]
     async with _locked(directory):
-        downloaded = await _TaskClient().download_tasks(ids, output_dir=directory)
-        unverified = [r.path for r in downloaded.results
-                      if r.cached and not _verified(r.path).exists()]
-        if any([await asyncio.to_thread(lfs_pointers, path) for path in unverified]):
-            downloaded = await _TaskClient().download_tasks(ids, output_dir=directory,
-                                                            overwrite=True)
-        for result in downloaded.results:
-            _verified(result.path).touch()
-    for task, result in zip(tasks, downloaded.results, strict=True):
-        task.local_path = result.path
+        for task in tasks:
+            task_id = task.task_id
+            if (repo_id := hub_dataset(task_id.git_url)) is None:
+                continue
+            task.local_path = target = _target(task_id, directory)
+            pinned = re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", task_id.git_commit_id or "")
+            if pinned and target.is_dir() and _done(target).exists():
+                continue
+            targets = hub.setdefault((repo_id, task_id.git_commit_id), {})
+            same_path = targets.setdefault(_task_path(task_id), [])
+            if target not in same_path:
+                same_path.append(target)
+        for (repo_id, revision), targets in hub.items():
+            await asyncio.to_thread(_download_snapshot, repo_id, revision, targets, directory)
+        if other:
+            downloaded = await TaskClient().download_tasks(other, output_dir=directory)
+            paths = dict(zip(other, downloaded.paths, strict=True))
+            for task in tasks:
+                if task.task_id in paths:
+                    task.local_path = paths[task.task_id]
     return [task.local_path for task in tasks]
