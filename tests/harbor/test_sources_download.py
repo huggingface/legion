@@ -52,6 +52,7 @@ class Hub:
         repo = self.revisions[(repo_id, revision)]
         storage = self.cache / f"datasets--{repo_id.replace('/', '--')}"
         snapshot = storage / "snapshots" / (revision or "0" * 40)
+        self.modes(0o755)
         links = [name for name, data in repo.items() if isinstance(data, Path)]
         for name in {*filter_repo_objects(repo, allow_patterns=allow_patterns), *links}:
             link = snapshot / name
@@ -63,11 +64,18 @@ class Hub:
             blob = (self.cache / "blobs" / sha[:2] / sha if len(repo[name]) > 1024
                     else storage / "blobs" / sha)
             blob.parent.mkdir(parents=True, exist_ok=True)
+            blob.unlink(missing_ok=True)
             blob.write_bytes(repo[name])
+            blob.chmod(0o444)
             link.unlink(missing_ok=True)
             link.symlink_to(os.path.relpath(blob, link.parent))
+        self.modes(0o555)  # as huggingface_hub 2.2 leaves a shared cache: read-only
         self.returned.append(revision)
         return str(snapshot)
+
+    def modes(self, mode: int):
+        for directory, _, _ in self.cache.walk() if self.cache.exists() else []:
+            directory.chmod(mode)
 
 
 @pytest.fixture
@@ -110,6 +118,7 @@ def tree(path: Path) -> dict[str, bytes]:
     ("https://huggingface.co:8443/datasets/org/name", None),
     ("https://user:pass@huggingface.co/datasets/org/name", None),
     ("https://huggingface.co:x/datasets/org/name", None),
+    ("https://huggingface.co:0/datasets/org/name", None),
     (f"https://github.com/{REPO}.git", None),
     (f"https://huggingface.co/{REPO}", None),  # a model
     (f"https://huggingface.co/spaces/{REPO}", None),
@@ -132,6 +141,10 @@ def test_hub_dataset_urls(url, repo_id):
     ("http://127.0.0.1:8080", "https://127.0.0.1:8080/datasets/org/name", None),
     ("http://127.0.0.1:8080", "https://huggingface.co/datasets/org/name", "org/name"),
     ("", "https:///datasets/org/name", None),
+    ("http://127.0.0.1:bad", "file:///datasets/org/name", None),
+    ("http://127.0.0.1:bad", "https:///datasets/org/name", None),
+    ("http://127.0.0.1:0", "http://127.0.0.1/datasets/org/name", None),
+    ("http://127.0.0.1:0", "http://127.0.0.1:0/datasets/org/name", "org/name"),
 ])
 def test_hub_dataset_urls_with_an_endpoint(monkeypatch, endpoint, url, repo_id):
     monkeypatch.setattr(sources.constants, "ENDPOINT", endpoint)
@@ -198,6 +211,17 @@ async def test_a_download_from_before_the_snapshots_is_replaced(hub, tmp_path):
     assert (kept / "task.toml").stat().st_ino == inode
 
 
+async def test_a_marker_without_its_task_is_not_taken_for_done(hub, tmp_path):
+    """`rm -rf <hash>/*` leaves the dotfile marker behind: the task is downloaded again."""
+    path = await sources.download_task(task(), tmp_path / "sources")
+    shutil.rmtree(path)
+    assert tree(await sources.download_task(task(), tmp_path / "sources")) == SHARING
+    path.rename(path.with_name("moved"))
+    path.write_text("not a task")
+    assert tree(await sources.download_task(task(), tmp_path / "sources")) == SHARING
+    assert len(hub.calls) == 3
+
+
 async def test_a_task_named_like_the_marker_is_not_taken_for_done(hub, tmp_path):
     hub.revisions[(REPO, FIRST)] = files("tasks/.legion-hub", {"task.toml": b"odd\n"})
     stale = place(task("tasks/.legion-hub"), tmp_path / "sources")
@@ -229,18 +253,22 @@ async def test_a_task_path_must_be_in_the_repository(hub, tmp_path, path):
     assert bad.local_path is None and hub.calls == []
 
 
-@pytest.mark.parametrize(("link", "error"), [
-    ("tasks/sharing/escape", "outside the Hub cache's blobs"),  # a file link out of the cache
-    ("tasks/sharing/dir", "outside the Hub cache's blobs"),  # a folder link
-    ("tasks/sharing", "goes through a link"),  # the task folder itself
-    ("tasks", "goes through a link"),  # a folder on the way to it
+@pytest.mark.parametrize(("link", "to", "error"), [
+    ("tasks/sharing/escape", "secret", "outside the Hub cache's blobs"),  # out of the cache
+    ("tasks/sharing/dir", "outside", "outside the Hub cache's blobs"),  # a folder
+    ("tasks/sharing/blobs", "blobs", "outside the Hub cache's blobs"),  # the blobs folder
+    ("tasks/sharing/broken", "missing", "Broken link"),
+    ("tasks/sharing/loop", "loop", "Broken link"),  # a link to itself
+    ("tasks/sharing", "outside", "goes through a link"),  # the task folder itself
+    ("tasks", "outside", "goes through a link"),  # a folder on the way to it
 ])
-async def test_links_in_a_snapshot_are_rejected(hub, tmp_path, link, error):
+async def test_links_in_a_snapshot_are_rejected(hub, tmp_path, link, to, error):
     outside = tmp_path / "outside"
     (outside / "sharing").mkdir(parents=True)
     (outside / "secret").write_text("x")
-    target = {"tasks/sharing/escape": outside / "secret", "tasks/sharing/dir": outside,
-              "tasks/sharing": outside, "tasks": outside}[link]
+    snapshot = hub.cache / f"datasets--{REPO.replace('/', '--')}" / "snapshots" / FIRST
+    target = {"secret": outside / "secret", "outside": outside, "missing": tmp_path / "nope",
+              "blobs": hub.cache / "blobs", "loop": snapshot / link}[to]
     revisions = hub.revisions[(REPO, FIRST)]
     if link in ("tasks/sharing", "tasks"):
         hub.revisions[(REPO, FIRST)] = {link: target}
@@ -258,20 +286,29 @@ async def test_concurrent_downloads_into_one_directory_take_turns(hub, tmp_path)
     assert tree(paths[0]) == SHARING
 
 
-async def test_a_cancelled_download_places_nothing_after_it_lets_go(hub, tmp_path):
+async def test_a_cancelled_download_places_nothing_after_it_lets_go(hub, tmp_path,
+                                                                    monkeypatch):
     """Cancelling leaves the snapshot's thread running: it must not write the task once the
     lock is released, where another worker may be placing it."""
-    hub.gate = threading.Event()
+    hub.gate, exited = threading.Event(), threading.Event()
+    run = sources._download_snapshot
+
+    def download_snapshot(*args):
+        try:
+            run(*args)
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(sources, "_download_snapshot", download_snapshot)
     download = asyncio.create_task(sources.download_task(task(), tmp_path / "sources"))
-    while not hub.calls:
+    while not hub.calls and not download.done():
         await asyncio.sleep(0.01)
+    assert not download.done()
     download.cancel()
     with pytest.raises(asyncio.CancelledError):
         await download
     hub.gate.set()
-    while not hub.returned:
-        await asyncio.sleep(0.01)
-    await asyncio.sleep(0.1)
+    assert await asyncio.to_thread(exited.wait, 10)
     assert not place(task(), tmp_path / "sources").exists()
     assert tree(await sources.download_task(task(), tmp_path / "sources")) == SHARING
 

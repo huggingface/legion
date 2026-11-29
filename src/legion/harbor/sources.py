@@ -117,7 +117,7 @@ _HUB_ORIGINS = {("https", "huggingface.co", 443), ("https", "hf.co", 443)}
 
 def _origin(url) -> tuple[str, str, int | None] | None:
     try:
-        port = url.port or {"https": 443, "http": 80}.get(url.scheme)
+        port = {"https": 443, "http": 80}.get(url.scheme) if url.port is None else url.port
     except ValueError:  # a port that isn't one
         return None
     return (url.scheme, url.hostname, port) if url.hostname else None
@@ -129,8 +129,9 @@ def hub_dataset(git_url: str) -> str | None:
     (Harbor downloads those with Git)."""
     url = urlsplit(git_url)
     endpoint = urlsplit(constants.ENDPOINT)
-    origins = _HUB_ORIGINS | ({_origin(endpoint)} if endpoint.scheme in ("http", "https")
-                              and endpoint.hostname else set())
+    origins = set(_HUB_ORIGINS)
+    if endpoint.scheme in ("http", "https") and (origin := _origin(endpoint)) is not None:
+        origins.add(origin)
     parts = url.path.split("/")[1:]
     if parts and parts[-1] == "":
         parts.pop()  # a trailing /
@@ -162,6 +163,10 @@ def _done(target: Path) -> Path:
     without one (Harbor's Git download, which could hold Git LFS pointers, or an interrupted
     one) is downloaded again."""
     return target.parent / f".{target.name}.legion-hub"
+
+
+def _cached(target: Path) -> bool:
+    return target.is_dir() and not target.is_symlink() and _done(target).is_file()
 
 
 def _raise(error: OSError):
@@ -201,7 +206,10 @@ def _place(source: Path, target: Path) -> None:
     _done(target).unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as staging:
         staged = Path(staging) / target.name
-        shutil.copytree(source, staged, symlinks=False)
+        # the files' contents: the cache's modes (read-only blobs and folders) stay behind
+        shutil.copytree(source, staged, symlinks=False, copy_function=shutil.copyfile)
+        for directory, _, _ in staged.walk():
+            directory.chmod(directory.stat().st_mode | 0o700)
         if target.is_symlink() or target.is_file():
             target.unlink()
         elif target.exists():
@@ -277,7 +285,7 @@ async def download_tasks(tasks: list[ResolvedTask], directory: Path) -> list[Pat
         for (repo_id, revision), targets in hub.items():
             if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", revision or ""):
                 targets = {path: stale for path, places in targets.items()
-                           if (stale := [t for t in places if not _done(t).is_file()])}
+                           if (stale := [t for t in places if not _cached(t)])}
             if targets:
                 await _in_thread(_download_snapshot, repo_id, revision, targets)
         if other:
