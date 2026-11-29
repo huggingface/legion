@@ -68,10 +68,19 @@ uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --pla
 uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --secrets secrets.env --root runs/aops-sweep
 ```
 
-To use the HF router instead of vLLM, set `VLLM_URL=https://router.huggingface.co/v1` and
-`INFERENCE_KEY_ENV=HF_INFERENCE_TOKEN`, and put `HF_INFERENCE_TOKEN=<an inference-only token>` in the `--secrets`
-file. `legion init` copies it into each run's `run.env`. Never use `HF_TOKEN` here: it would reach every agent's
-container. The router reports no context window, so the sweep falls back to `CONTEXT_WINDOW` (default 262144).
+To use the HF router instead of vLLM, skip the `sbatch` step, export `VLLM_URL=https://router.huggingface.co/v1`,
+and put these two lines in the `--secrets` file:
+
+```sh
+INFERENCE_KEY_ENV=HF_INFERENCE_TOKEN
+HF_INFERENCE_TOKEN=<an inference-only token>
+```
+
+Both must be in the secrets file, not just exported. The sweep copies only non-secret exports into each run's
+`run.env`, and `INFERENCE_KEY_ENV` looks like a secret name. Never use `HF_TOKEN` as the key: it would reach every
+agent's container. The router reports no context window, so the sweep falls back to `CONTEXT_WINDOW` (default
+262144). The vLLM flags above (thinking off, sampling) don't apply there: the router's provider serves with its own
+defaults.
 
 To score it, download the dataset's grader at the sweep's revision and give it each agent's latest Trial, read with
 [`legion results`](../../docs/results.md). That is one vote per agent. The output has one line per completed cell: its
