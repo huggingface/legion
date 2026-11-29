@@ -103,10 +103,17 @@ task:
 The team stays one type on one worker and board, and can't be resized in a run. Each
 agent's Trial gets only its own task (instruction, files and tests).
 
-For a private dataset, the process resolving and downloading the task needs Git
-credentials with read access. Configure your existing HF login for Git, for
-example with `hf auth login --add-to-git-credential`. Do not put tokens in the URL
-or commit them in the spec.
+Workers download a Hub dataset's task with `huggingface_hub` (a snapshot of just the task's
+folder at the pinned revision), so Git LFS files arrive as files and need no `git-lfs`. Task
+selection still reads the repository with Git. A snapshot keeps no Git file modes: Harbor makes
+`tests/test.sh` and `solution/solve.sh` executable, but any other script a task runs directly
+needs a `chmod +x` (in its Dockerfile, say) or an explicit interpreter (`bash script.sh`).
+
+For a private dataset, the process resolving the task needs Git credentials with read
+access, and the worker downloading it needs `HF_TOKEN` (or a saved `hf auth login`).
+Configure your existing HF login for Git, for example with
+`hf auth login --add-to-git-credential`. Do not put tokens in the URL or commit them in
+the spec.
 
 ## Pass values to a task (`workers.env`)
 

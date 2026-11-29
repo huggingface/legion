@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import timedelta
 
 import httpx
@@ -59,11 +60,12 @@ class FakeController:
         return httpx.Response(404)
 
 
-def make_worker(tmp_path, ctrl: FakeController, *, deadline_in: float = 3600, sync=None, adapters=None):
+def make_worker(tmp_path, ctrl: FakeController, *, deadline_in: float = 3600, sync=None, adapters=None,
+                incarnation=None):
     cfg = WorkerConfig(url="http://controller", token="tok", worker_id=WID, swarm="sw", type="researcher",
                        deadline=utcnow() + timedelta(seconds=deadline_in), bucket=None,
                        work_root=tmp_path / "agents", heartbeat_interval=0.1, flush_interval=0.05,
-                       sync_interval=0.2, poll_min_interval=0.02)
+                       sync_interval=0.2, poll_min_interval=0.02, incarnation=incarnation)
     adapters = adapters if adapters is not None else {}
 
     def factory(name, spec):
@@ -247,6 +249,29 @@ async def test_stale_slot_exits_zero_without_sync(tmp_path, status):
     ctrl.fail_next = [status] * 50
     assert await asyncio.wait_for(run, 5) == 0
     assert adapters["researcher-0001"].stops == 1 and sync.pushed == []
+
+
+@pytest.mark.parametrize("end", ["drain", "terminate", "abandon"])
+async def test_the_incarnation_record_says_drained_only_after_a_drain(tmp_path, monkeypatch, end):
+    """legion.results reads `exit: drained` as a launch whose Trials ended and were verified.
+    terminate() (a local run's forced stop) and abandon() (a stale slot) cancel them unverified:
+    their record keeps no exit."""
+    monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
+    monkeypatch.setenv("SWARM", "sw")
+    ctrl = FakeController()
+    ctrl.batches = [[AssignCommand(agent="researcher-0001", type="researcher", spec=spec(),
+                                   restore=False)]]
+    worker, adapters = make_worker(tmp_path, ctrl, incarnation="inc-1")
+    run = asyncio.create_task(worker.run())
+    await until(lambda: "researcher-0001" in adapters)
+    if end == "abandon":
+        ctrl.fail_next = [404] * 50
+    else:
+        await getattr(worker, end)("test")
+    assert await asyncio.wait_for(run, 5) == 0
+    record = json.loads((tmp_path / "results/sw/_workers" / WID / "inc-1.json").read_text())
+    assert (record["exit"], record["agents"]) == (
+        "drained" if end == "drain" else None, ["researcher-0001"])
 
 
 async def test_worker_sends_its_incarnation_on_polls_and_heartbeats(tmp_path):

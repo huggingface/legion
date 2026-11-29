@@ -40,6 +40,14 @@ zero counts as a completed result. Attempts with replaced workers are kept
 separate because their artifact copies can be incomplete. [Slurm result
 preservation](https://github.com/huggingface/legion/issues/121)
 
-`rows.jsonl` has one row per cell with its task pin, input fingerprint, attempt
-history and the selected completed artifact directory. Each experiment can
-read the verifier files there to compute its team and sweep scores.
+`rows.jsonl` has one row per cell with its `run_id`, task pin, input fingerprint,
+attempt history (each attempt's `attempt_id` is its run directory's name) and the
+selected completed artifact directory. Each attempt's `attempt.json` records the
+same `run_id` and its attempt number, so `legion.results.load(<attempt dir>)` gives
+matching IDs, with each agent's outcome and reward ([run results](results.md)). Its
+`run.env` also keeps the values the spec's `${VAR}`s took from your shell (`VLLM_URL`, say), so
+the attempt reads the same offline. Secrets are never kept there: names the spec uses as keys or
+tokens, secret-looking names and values from `--secrets`. `cluster.env`'s values stay in that
+file.
+Each experiment can read the verifier files there to compute its team and sweep
+scores.

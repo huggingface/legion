@@ -10,10 +10,16 @@ import pytest
 from typer.testing import CliRunner
 
 import legion
-from legion import client, ops, rundir
+from legion import client, ops, results, rundir
 from legion.cli import app
+from legion.controller.preflight import PreflightReport
+from legion.harbor import sources
 from legion.harbor.results import write_json
+from legion.results import Outcome
 from legion.sweep import Attempt, make_plan
+
+from .harbor import fake_worker
+from .test_rundir import FakeBucket
 
 
 @pytest.fixture
@@ -257,3 +263,107 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     else:
         assert (root / row["artifacts"] / "agent-001" / "trials" / artifact.parent.name
                 / "result.json").samefile(artifact)
+    # legion.results names the attempt as the row does
+    r = results.load(run)
+    assert (r.run_id, r.attempt_id, r.attempt) == (row["run_id"], run.name, 0)
+    assert row["run_id"] == f"sweep-test-{plan.cells[0].key}"
+    assert [a["attempt_id"] for a in row["attempts"]] == [run.name]
+
+
+def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_path, monkeypatch):
+    """A cell from scratch: r0's worker crashes (an infrastructure failure), r1 completes with
+    a 0 reward. Each attempt's receipt, its row and `legion.results` give the same run and
+    attempt IDs and agree on the outcome, offline, with the spec's ${VLLM_URL} exported."""
+    spec = matrix.parent / "spec.yaml"
+    spec.write_text(spec.read_text().replace("urls: [http://model.example/v1]", "urls: ['${VLLM_URL}']"))
+    matrix.write_text("infrastructure_retries: 1\nrun_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
+                      "      task:\n        selector: task-a\n")
+    monkeypatch.setenv("VLLM_URL", "http://model.example/v1")
+    # the Hub (the task pin, the bucket check) and the model probe
+    monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
+
+    async def preflight(s, secrets, client):
+        return PreflightReport(swarm=s.swarm, ok=True, results=[])
+
+    monkeypatch.setattr("legion.controller.preflight.run_preflight", preflight)
+    root = tmp_path / "runs"
+    swarms: dict[str, dict] = {}  # what the run's controller holds: name -> {released}
+    jobs: set[str] = set()  # live Slurm job names
+
+    def http(request):
+        path, parts = request.url.path, request.url.path.split("/")
+        name = parts[2] if len(parts) > 2 and parts[1] == "swarms" else None
+        if path == "/healthz":
+            return httpx.Response(200, json={"ok": True, "process": 1})
+        if path == f"/swarms/{name}/preflight":
+            return httpx.Response(200, json={"ok": True, "unverified": 0, "results": []})
+        if path == f"/swarms/{name}/tools":  # Harbor's built-in tools
+            return httpx.Response(200, json={"version": "0" * 16, "tools": []})
+        if request.method == "PUT" and path == f"/swarms/{name}":  # created: its worker ran
+            swarms[name] = {"released": False}
+            trial = Path(root, name.rsplit("-", 2)[1], name, "results", name, "agent-001",
+                         "trials", f"{name}-agent-001-t1", "result.json")
+            trial.parent.mkdir(parents=True)
+            write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 0}}})
+            return httpx.Response(200, json={})
+        if path == f"/swarms/{name}" and name in swarms:
+            return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
+                "agents_total": 1, "pending_prompts": 0,
+                "released": {"unsynced": {}} if swarms[name]["released"] else None,
+                "types": {"agent": {"loop": {"state": "done"}, "replicas": 1, "health": "ok",
+                                    "agents_by_state": {"idle": 1}}}}})
+        if path.startswith("/swarms/") and name not in swarms:
+            return httpx.Response(404, json={"detail": "no such swarm"})
+        if path == "/workers":
+            name = request.url.params["swarm"]
+            return httpx.Response(200, json=[{
+                "id": "worker-1", "job_id": None if swarms[name]["released"] else "555",
+                "agents": ["agent-001"], "crashes": int(name.endswith("-r0"))}])
+        if path == f"/swarms/{name}/loop":
+            return httpx.Response(200, json=[{"per_agent": {"agent-001": {"done_reason": "max_rounds"}}}])
+        if path == f"/swarms/{name}/pause":
+            swarms[name]["released"] = True
+            return httpx.Response(200, json={})
+        if path == "/swarms":
+            return httpx.Response(200, json=[{"swarm": n, "released": s["released"]}
+                                             for n, s in swarms.items()])
+        if path == "/checkpoint":
+            return httpx.Response(200, json={"files": 1})
+        pytest.fail(f"unexpected controller call {request.method} {path}")
+
+    def slurm(*argv):
+        stdout = ""
+        if argv[0] == "sbatch":  # the run's controller job: up at once
+            jobs.add(argv[argv.index("-J") + 1])
+            Path(argv[-1], "hosts", "controller.host").write_text("controller.example:443\n")
+            stdout = "123\n"
+        elif argv[0] == "squeue" and "-n" in argv:
+            stdout = "".join("RUNNING\n" for n in argv[argv.index("-n") + 1].split(",") if n in jobs)
+        elif argv[0] == "scancel":
+            jobs.difference_update(argv[1:])
+        elif argv[0] == "sacct":
+            stdout = "worker-1|555|COMPLETED|0:0\n"
+        return CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(client, "connect", lambda _: httpx.Client(
+        base_url="https://controller.example", transport=httpx.MockTransport(http)))
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+
+    [row] = [json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines()]
+    runs = [root / a["run"] for a in row["attempts"]]
+    assert [a["attempt_id"] for a in row["attempts"]] == [r.name for r in runs]
+    assert [r.name.rsplit("-", 1)[1] for r in runs] == ["r0", "r1"]
+    expected = [(Outcome.WORKER_LOST, "infrastructure_failure"), (Outcome.COMPLETED, "completed")]
+    for n, (run, attempt, (outcome, phase)) in enumerate(zip(runs, row["attempts"], expected,
+                                                            strict=True)):
+        receipt = json.loads((run / "attempt.json").read_text())
+        r = results.load(run)
+        assert (receipt["run_id"], receipt["attempt"], receipt["phase"]) == (row["run_id"], n, phase)
+        assert (r.run_id, r.attempt_id, r.attempt) == (row["run_id"], attempt["attempt_id"], n)
+        assert r.outcome is outcome, r.reasons
+        assert (r.task.get("selector"), r.planned_agents) == ("task-a", 1), r.reasons  # offline
+        assert "VLLM_URL=http://model.example/v1" in (run / "run.env").read_text().splitlines()
+    assert row["status"] == "completed" and results.load(runs[1]).agent("agent-001").reward == 0.0

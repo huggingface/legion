@@ -267,6 +267,9 @@ class Attempt(BaseModel):
     failure: str | None = None
     note: str | None = None
     input_hash: str | None = None
+    # the attempt's identity as legion.results reads it: the cell's run and this attempt's N
+    run_id: str | None = None
+    attempt: int | None = None
 
 
 class _Paused(Exception):
@@ -310,7 +313,29 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
     report = rundir.init(run, profile=profile, secrets_file=secrets_file)
     if report.failed:
         raise ValueError("legion init failed: " + ", ".join(c.name for c in report.checks if c.ok is False))
+    _keep_exported(plan, cell, run, secrets_file)
     return input_hash
+
+
+def _keep_exported(plan: Plan, cell: Cell, run: Path, secrets_file: Path | None) -> None:
+    """The spec's ${VAR}s this shell filled (`export VLLM_URL=...`) go to the attempt's run.env,
+    so it reads the same offline (legion.results). Never a secret: not one the spec names, one
+    with a secret-looking name or one from the secrets file; cluster.env's stay there."""
+    # deferred, as in rundir: the name pattern lives with the controller
+    from legion.controller.localrun import SECRET_NAME
+
+    cluster = run / rundir.CLUSTER_ENV
+    # the plan's order: the shell, then the profile, then the secrets file
+    later = {**(read_env_file(cluster) if cluster.is_file() else {}),
+             **(read_file(secrets_file) if secrets_file is not None else {})}
+    exported = {
+        name: os.environ[name] for name, (_, why) in rundir.spec_keys(cell.raw).items()
+        if os.environ.get(name) and name not in later and not why.startswith("secret:")
+        and name not in rundir.TOKENS and not SECRET_NAME.search(name)
+        and os.environ[name] not in plan.credentials}
+    if exported:
+        rundir.write_run_env(run / rundir.RUN_ENV, cell.raw, str(plan.source.parent), {},
+                             rundir.InitReport(), exported)
 
 
 def _jobs_active(names: list[str]) -> bool:
@@ -552,20 +577,24 @@ def _attempts(root: Path, cell: Cell) -> list[Path]:
 
 
 def _rows(root: Path, plan: Plan) -> list[dict]:
+    """One row per cell. `run_id` and each attempt's `attempt_id` are legion.results'."""
+    sweep_id = json.loads((root / "sweep.json").read_text())["id"]
     rows = []
     for cell in plan.cells:
         attempts = []
         for path in _attempts(root, cell):
             run = path.parent
             attempt = _load(run)
-            attempts.append({"run": str(run.relative_to(root)), "status": attempt.phase,
-                             "failure": attempt.failure, "note": attempt.note})
+            attempts.append({"run": str(run.relative_to(root)), "attempt_id": run.name,
+                             "status": attempt.phase, "failure": attempt.failure,
+                             "note": attempt.note})
         selected = attempts[-1] if attempts else {}
         artifacts = None
         if selected.get("status") == "completed":
             relative = Path(selected["run"])
             artifacts = str(relative / "results" / relative.name)
-        rows.append({**cell.describe(), "status": selected.get("status", "pending"),
+        rows.append({**cell.describe(), "run_id": f"sweep-{sweep_id}-{cell.key}",
+                     "status": selected.get("status", "pending"),
                      "selected_attempt": selected.get("run"), "artifacts": artifacts, "attempts": attempts})
     return rows
 
@@ -662,9 +691,10 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
                         break
                     pending.pop(0)
                     if run is None:
-                        run = root / cell.key / f"sweep-{sweep_id}-{cell.key}-r{index}"
+                        run_id = f"sweep-{sweep_id}-{cell.key}"
+                        run = root / cell.key / f"{run_id}-r{index}"
                         run.mkdir(parents=True, exist_ok=True)
-                        _save(run, Attempt())
+                        _save(run, Attempt(run_id=run_id, attempt=index))
                     say(f"{run.name}: {_load(run).phase}")
                     future = pool.submit(_run_attempt, plan, cell, run, profile, secrets_file, stop, init_lock)
                     active[future] = (cell, run, index)
