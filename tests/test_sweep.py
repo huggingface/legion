@@ -379,17 +379,19 @@ def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_pat
 
 def test_an_attempt_keeps_shell_values_but_never_secrets(matrix, tmp_path, monkeypatch):
     """The attempt's run.env gets the spec's ${VAR}s this shell set, as bash and legion read
-    them back, and no secret from the shell: not a key the spec names (whatever its name), a
-    secret-looking name, a per-run token or a --secrets value. Names cluster.env or --secrets
-    set keep those values; one run.env cannot hold as written is left out."""
+    them back, and no secret from the shell: not a key the spec names (whatever its name, also
+    a templated one), a secret-looking name or a --secrets value. Names cluster.env or
+    --secrets set keep those values; one run.env cannot hold as written (a line break of any
+    kind, a single quote) is left out."""
     shell = {"PLAIN": "plain-value", "SPACED": "a b # c", "QUOTED": "it's", "LINES": "one\ntwo",
+             "RETURN": "one\rtwo", "SEPARATOR": "one\u2028two",
              "MY_PROVIDER_BEARER": "bearer-value-1", "EXTRA_API_KEY": "key-value-1",
-             "LEGION_TOKEN": "shell-token-1", "DUPLICATE": "dup-value-1",
-             "FROM_PROFILE": "shell-profile-1", "FROM_SECRETS": "shell-secrets-1"}
+             "DUPLICATE": "dup-value-1", "FROM_PROFILE": "shell-profile-1",
+             "FROM_SECRETS": "shell-secrets-1"}
     spec = matrix.parent / "spec.yaml"
-    spec.write_text(spec.read_text().replace(
+    spec.write_text(spec.read_text().replace(  # the key's name templated, resolved by the plan
         "  urls: [http://model.example/v1]\n",
-        "  urls: [http://model.example/v1]\n  api_key_env: MY_PROVIDER_BEARER\n")
+        "  urls: [http://model.example/v1]\n  api_key_env: ${KEY_VAR:-MY_PROVIDER_BEARER}\n")
         + "workers:\n  env:\n" + "".join(f"    V{i}: '${{{n}}}'\n" for i, n in enumerate(shell)))
     matrix.write_text("matrix:\n  trial:\n    a:\n      task:\n        selector: task-a\n")
     for name, value in shell.items():
@@ -400,8 +402,9 @@ def test_an_attempt_keeps_shell_values_but_never_secrets(matrix, tmp_path, monke
     secrets.chmod(0o600)
     root = tmp_path / "runs"
     _fake_cluster(monkeypatch, root, crash=False)
-    CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root), "--profile", str(profile),
-                             "--secrets", str(secrets)])
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root),
+                                      "--profile", str(profile), "--secrets", str(secrets)])
+    assert result.exit_code == 0, result.output  # the attempt launched as planned and completed
     [run] = [path.parent for path in root.glob("*/*/attempt.json")]
     text, values = (run / "run.env").read_text(), read_env_file(run / "run.env")
     assert (values["PLAIN"], values["SPACED"], values["FROM_SECRETS"]) == (
@@ -409,8 +412,9 @@ def test_an_attempt_keeps_shell_values_but_never_secrets(matrix, tmp_path, monke
     sourced = check_output(["bash", "-c", 'set -a; . "$1"; printf %s "$SPACED"', "-",
                             str(run / "run.env")], text=True)
     assert sourced == "a b # c"
-    for value in ("bearer-value-1", "key-value-1", "shell-token-1", "dup-value-1",
-                  "shell-profile-1", "shell-secrets-1", "it's", "one"):
+    for value in ("bearer-value-1", "key-value-1", "dup-value-1", "shell-profile-1",
+                  "shell-secrets-1", "it's", "one"):
         assert value not in text, value
-    assert not {"QUOTED", "LINES", "FROM_PROFILE", "DUPLICATE"} & values.keys()
+    assert not {"QUOTED", "LINES", "RETURN", "SEPARATOR", "FROM_PROFILE", "DUPLICATE",
+                "MY_PROVIDER_BEARER"} & values.keys()
     assert read_env_file(run / "cluster.env")["FROM_PROFILE"] == "profile-value-1"

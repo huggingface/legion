@@ -127,6 +127,29 @@ def test_secrets_fill_without_echo_and_never_overwrite(tmp_path, monkeypatch):
     assert r.exit_code == 1 and "FAIL secrets file" in r.output
 
 
+def test_an_inference_key_named_by_a_var_is_kept_from_secrets(tmp_path):
+    """`api_key_env: ${INFERENCE_KEY_ENV:-}`: the key's name is known once the spec resolves.
+    --secrets fills it in run.env, commented as the inference key, with no "not read" note;
+    a later init keeps it and says so once."""
+    spec = {**SPEC, "inference": {"urls": ["http://fake.invalid/v1"],
+                                  "api_key_env": "${INFERENCE_KEY_ENV:-}"}}
+    src, run, sec = _folder(tmp_path, spec), tmp_path / "r", tmp_path / "secrets.env"
+    sec.write_text("INFERENCE_KEY_ENV=HF_INFERENCE_TOKEN\nHF_INFERENCE_TOKEN=hf-secret-1\nOTHER=x\n")
+    sec.chmod(0o600)
+    rep = rundir.init(run, src, secrets_file=sec, env={})
+    assert read_env_file(run / "run.env")["HF_INFERENCE_TOKEN"] == "hf-secret-1"
+    assert ("# secret: types.researcher.inference.api_key_env\nHF_INFERENCE_TOKEN=hf-secret-1\n"
+            in (run / "run.env").read_text())
+    assert [n for n in rep.notes if "not read by the spec" in n] == [
+        "--secrets: not read by the spec, not written: OTHER"]
+
+    sec.write_text("INFERENCE_KEY_ENV=HF_INFERENCE_TOKEN\nHF_INFERENCE_TOKEN=hf-secret-2\n")
+    rep = rundir.init(run, secrets_file=sec, env={})
+    assert read_env_file(run / "run.env")["HF_INFERENCE_TOKEN"] == "hf-secret-1"
+    assert [n for n in rep.notes if "HF_INFERENCE_TOKEN" in n] == [
+        "run.env HF_INFERENCE_TOKEN: kept, differs from the --secrets file"]
+
+
 def test_spec_check_fails_on_an_empty_required_var(tmp_path):
     t = SPEC["types"]["researcher"]
     spec = {**SPEC, "types": {"researcher": {**t, "env": {"NOTE": "${NS}"}}}}

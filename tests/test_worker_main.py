@@ -282,8 +282,8 @@ async def test_a_drain_cut_short_is_not_drained(tmp_path, monkeypatch, end):
     monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
     monkeypatch.setenv("SWARM", "sw")
     ctrl = FakeController()
-    ctrl.batches = [[AssignCommand(agent="researcher-0001", type="researcher", spec=spec(),
-                                   restore=False),
+    ctrl.batches = [[AssignCommand(agent="researcher-0001", type="researcher",
+                                   spec=spec(turn_timeout="10m"), restore=False),  # no timeout
                      PromptCommand(agent="researcher-0001", prompt_id="p", text="go")]]
     worker, adapters = make_worker(tmp_path, ctrl, incarnation="inc-1")
     worker.adapter_factory = lambda name, sp: adapters.setdefault(
