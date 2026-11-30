@@ -10,9 +10,17 @@ from urllib.parse import urlsplit
 
 import yaml
 from huggingface_hub import get_token
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from legion.models import NO_KEY, Inference
+from legion.registry import load
 
 PI_VERSION = "1.5.0"
 
@@ -43,6 +51,35 @@ HARNESSES = {
                                "AWS_BEARER_TOKEN_BEDROCK": ""}),
 }
 HarnessName = Literal["pi", "codex", "claude-code"]
+
+
+def api_format(harness, inference, where="inference"):
+    """The wire API a role of `harness` speaks on `inference`: Pi's is the block's; Codex's and
+    Claude Code's, left unset, the one their Harbor class speaks. ValueError: one it does not."""
+    if harness == "pi":
+        return inference.api_format
+    speaks = [f.value for f in load(HARNESSES[harness].agent).MODEL_CONNECTION.supported_api_formats]
+    if "api_format" not in inference.model_fields_set and len(speaks) == 1:
+        return speaks[0]
+    if inference.api_format not in speaks:
+        raise ValueError(f"{where}.api_format: harness {harness} speaks {', '.join(speaks)}, "
+                         f"not {inference.api_format}")
+    return inference.api_format
+
+
+def reasoning_effort(harness, inference, where="inference"):
+    """`inference.reasoning_effort` (Pi's levels) as the harness takes it, Codex's "none" for
+    "off". ValueError: a level its Harbor class does not take."""
+    value = inference.reasoning_effort
+    if value is None or harness == "pi":
+        return value
+    value = "none" if harness == "codex" and value == "off" else value
+    try:
+        load(HARNESSES[harness].agent).options_model.model_validate({"reasoning_effort": value})
+    except ValidationError:
+        raise ValueError(f"{where}.reasoning_effort: harness {harness} does not take "
+                         f"{inference.reasoning_effort}") from None
+    return value
 # Legion's own resource providers and tools, shipped inside the package.
 BUILTIN = Path(__file__).resolve().parent / "builtin"
 

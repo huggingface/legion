@@ -93,6 +93,7 @@ Pi implementers on docker.
 agents:
   roles:
     implementer:
+      harness: pi                # set in every role, as `environment`
       environment:
         backend: docker
     reviewer:
@@ -132,8 +133,8 @@ enforced (nor, as before, on sandbox backends). `legion launch` warns when that 
 ## Known gaps
 
 - Harness versions are Harbor's defaults for Codex and Claude Code; only Pi's is pinned.
-- No LiteLLM or OpenRouter connections and no agent gateway yet; Codex and Claude Code call
-  their provider directly.
+- No LiteLLM or OpenRouter connections. `resources.gateway` relays only Chat Completions (Pi), so
+  a run with a gateway refuses Codex and Claude Code roles; they call their provider directly.
 - Board rules are not enforced in mixed-backend runs (HTTP transport) until the board server
   enforces them.
 - Sandbox roles cannot spawn agents: that needs the controller reachable from remote
