@@ -122,6 +122,27 @@ def spec_keys(data: Any, cluster: Mapping[str, str] | None = None) -> dict[str, 
                 walk(x, path)
 
     walk(data, "")
+    named = secret_names(data)
+    cluster = cluster or {}
+    for name, (default, _) in out.items():
+        where = paths[name][0] + (f" (+{len(paths[name]) - 1} more)" if len(paths[name]) > 1 else "")
+        if name in cluster:
+            from legion.controller.localrun import SECRET_NAME
+
+            secret = name in TOKENS or SECRET_NAME.search(name) or name in {n for n, _ in named}
+            note = f"cluster.env: {'set, not shown' if secret else cluster[name]}"
+        else:
+            note = f"default: {default}" if default is not None else "required: no default"
+        out[name] = (default, f"{where} ({note})")
+    for name, where in named:
+        if isinstance(name, str) and "${" not in name and name not in out and name not in TOKENS:
+            out[name] = (None, f"secret: {where}")
+    return out
+
+
+def secret_names(data: Any) -> list[tuple[Any, str]]:
+    """(name, where) of every secret the raw spec names: HF_TOKEN, the inference keys, the
+    resources' tokens, the types' secrets. A name may be None or not a string (not set)."""
     named = [("HF_TOKEN", "bucket sync and the Hub")]
     named.append(((data.get("comms") or {}).get("invite_env"), "comms.invite_env"))
     # the inference keys (a swarm's or a Harbor run's block, a type's or a role's own), and a
@@ -140,21 +161,7 @@ def spec_keys(data: Any, cluster: Mapping[str, str] | None = None) -> dict[str, 
               if isinstance(o, dict) and isinstance(o.get("env"), dict)]
     named += [(s, f"types.{n}.secrets") for n, t in (data.get("types") or {}).items()
               if isinstance(t, dict) for s in t.get("secrets") or []]
-    cluster = cluster or {}
-    for name, (default, _) in out.items():
-        where = paths[name][0] + (f" (+{len(paths[name]) - 1} more)" if len(paths[name]) > 1 else "")
-        if name in cluster:
-            from legion.controller.localrun import SECRET_NAME
-
-            secret = name in TOKENS or SECRET_NAME.search(name) or name in {n for n, _ in named}
-            note = f"cluster.env: {'set, not shown' if secret else cluster[name]}"
-        else:
-            note = f"default: {default}" if default is not None else "required: no default"
-        out[name] = (default, f"{where} ({note})")
-    for name, where in named:
-        if isinstance(name, str) and "${" not in name and name not in out and name not in TOKENS:
-            out[name] = (None, f"secret: {where}")
-    return out
+    return named
 
 
 def token_names(data: Any) -> list[str]:
@@ -175,9 +182,14 @@ def _quote(v: str) -> str:
     return v if re.fullmatch(r"[\w./:@,+=%-]*", v) or "'" in v else f"'{v}'"
 
 
+def _note_unused(fill: Mapping[str, str], read: Any, rep: InitReport) -> None:
+    if unused := sorted(set(fill) - set(read)):
+        rep.notes.append(f"--secrets: not read by the spec, not written: {', '.join(unused)}")
+
+
 def write_run_env(path: Path, data: Any, folder: str, fill: Mapping[str, str],
                   rep: InitReport, derived: Mapping[str, str] | None = None,
-                  cluster: Mapping[str, str] | None = None) -> None:
+                  cluster: Mapping[str, str] | None = None, note_unused: bool = True) -> None:
     """Create or complete run.env (mode 600): a missing key is appended, commented out when it
     has no value (the spec's default, or `cluster`'s value from cluster.env, then applies);
     `fill` (the --secrets file) sets keys that are missing or commented out. A set key is never
@@ -230,9 +242,8 @@ def write_run_env(path: Path, data: Any, folder: str, fill: Mapping[str, str],
         elif name not in commented:
             new += [f"# {comment}", f"#{name}={default or ''}"]
             rep.created.append(f"{RUN_ENV} {name}")
-    unused = sorted(set(fill) - set(keys) - set(tokens))
-    if unused:
-        rep.notes.append(f"--secrets: not read by the spec, not written: {', '.join(unused)}")
+    if note_unused:
+        _note_unused(fill, [*keys, *tokens], rep)
     if not new and not filled:
         return
     text = "\n".join(lines + new) + "\n"
@@ -277,8 +288,25 @@ def shipped_folders(spec_file: Path) -> list[Path]:
     return [Path(str(data[f"{k}_dir"])) for k in ("tools", "resources") if data.get(f"{k}_dir")]
 
 
+def copy_experiment_tree(src: Path, dst: Path, *, exclude: Path | None = None,
+                         symlinks: bool = False) -> None:
+    """Copy inputs, checking excluded file identities even below linked directories."""
+    excluded = exclude.stat() if exclude is not None else None
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = {"__pycache__"}
+        if excluded is not None:
+            for name in names:
+                path = Path(directory) / name
+                if path.exists() and os.path.samestat(path.stat(), excluded):
+                    ignored.add(name)
+        return ignored
+
+    shutil.copytree(src, dst, symlinks=symlinks, dirs_exist_ok=True, ignore=ignore)
+
+
 def copy_experiment(src: Path | None, dst: Path, rep: InitReport,
-                    need: str | None = "spec.yaml") -> None:
+                    need: str | None = "spec.yaml", *, exclude: Path | None = None) -> None:
     """Copy the experiment folder (links followed; any folder holding `need`) into an absent or
     empty `dst`; else report how the copy differs from `src`, and change nothing."""
     if dst.is_dir() and any(dst.iterdir()):
@@ -305,8 +333,7 @@ def copy_experiment(src: Path | None, dst: Path, rep: InitReport,
     if links:
         rep.checks.append(Check("links", True, "copied as files from outside the folder (check "
                                 "none is a secret)", [f"{p} -> {t}" for p, t in links], warn=True))
-    shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__"))
+    copy_experiment_tree(src, dst, exclude=exclude)
     rep.created.append(f"{dst} (copy of {src})")
 
 
@@ -868,8 +895,11 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     if experiment and m and m[1] and m[2] and not Path(m[2]).is_absolute() \
             and (Path(experiment) / m[2]).is_dir() and not (exp / m[2]).is_dir():
         derived[m[1]] = str((Path(experiment) / m[2]).resolve())  # world.dir, relative to --from
+    # the note on --secrets keys the spec does not read waits for the compiled spec's secrets
     write_run_env(d / RUN_ENV, data, str(experiment or exp), fill, rep, derived,
-                  read_env_file(d / CLUSTER_ENV) if (d / CLUSTER_ENV).is_file() else None)
+                  read_env_file(d / CLUSTER_ENV) if (d / CLUSTER_ENV).is_file() else None,
+                  note_unused=False)
+    read = [*spec_keys(data), *token_names(data)]
     cluster = read_env_file(d / CLUSTER_ENV) if (d / CLUSTER_ENV).is_file() else {}
     jobs_secrets: dict[str, str] = {}  # the profile's SECRETS_FILE, as common.sh's source_env_600
     if sf := cluster.get("SECRETS_FILE") or env.get("SECRETS_FILE"):
@@ -905,14 +935,22 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                        *(Check(n, None, "skipped: needs the spec") for n in
                          ("worker slots", "bucket", "providers", "board", "world", "dashboard")),
                        check_venv({**env, **values})]
+        _note_unused(fill, read, rep)
         return rep
-    # secrets known once compiled (a Harbor resource's default token_env): their lines too
-    more = {s for ts in spec.types.values() for s in ts.secrets} - set(spec_keys(data))
-    if more:
-        compiled = {n: {"secrets": [s for s in ts.secrets if s in more]}
+    # secrets known once compiled (a Harbor resource's default token_env, an inference key whose
+    # name is a ${VAR}): their lines too
+    def key(ts) -> str | None:
+        return (ts.inference or spec.inference).key_env
+
+    more = {s for ts in spec.types.values() for s in [*ts.secrets, key(ts)] if s} - set(read)
+    if more:  # each under what names it in the compiled spec: its run.env comment says so
+        compiled = {n: {"secrets": [s for s in ts.secrets if s in more],
+                        "inference": {"api_key_env": key(ts)} if key(ts) in more else None}
                     for n, ts in spec.types.items()}
         write_run_env(d / RUN_ENV, {"types": compiled}, str(experiment or exp),
-                      {k: v for k, v in fill.items() if k in more}, rep)
+                      {k: v for k, v in fill.items() if k in more}, rep, note_unused=False)
+        values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # for the checks below
+    _note_unused(fill, [*read, *more], rep)
     unset = [n for n, (default, why) in spec_keys(data).items()  # `NAME=` substitutes ""
              if default is None and not why.startswith("secret:") and not values.get(n)
              and not env.get(n)]
