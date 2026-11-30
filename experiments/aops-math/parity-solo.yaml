@@ -1,0 +1,36 @@
+# Parity arm "one agent": the dataset card's setups/flock_9a82a24/solo.yaml on today's legion. Run it 4 times per
+# problem (4 seeds) for the card's "one agent" and "4 independent agents (maj@4)" rows. README.md, "Parity with the card".
+name: ${RUN_NAME:-aops-parity-solo}
+model: ${MODEL:-Qwen/Qwen3.5-9B}
+naming: consecutive-id
+inference:
+  urls:
+    - ${SERVER_URL}
+task:
+  repo: https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench
+  selector: math-${TASK_ID}
+  revision: 46ab5e618aff64fd5e148297a785e1a3bb1bfc84   # agents' network blocked except the model server
+agents:
+  count: 1
+tools: []
+environment:
+  backend: podman
+workers:
+  agents_per_worker: 1
+  turn_timeout: 6m
+loop:
+  prompt: "Continue until /app/answer.txt holds your final answer, then stop."
+  every: 24h          # no timed re-prompts: the card's pacer ran with --rounds 1
+  wake:
+    min_gap: 20s
+    max: null
+  while:
+    until: 30m
+    quiet: 45s        # the card's pacer: stop once the agent has been idle 45 s, then the final round
+    max_rounds: 1000
+    agent_output_tokens: 32768   # the card's agent_usd 0.032768 at $1 per 1M output tokens
+  final:
+    prompt: "The run is ending. Make sure /app/answer.txt holds just your final answer (the value only), then stop."
+limits:
+  run_timeout_seconds: 2400
+  agent_max_turns: 60

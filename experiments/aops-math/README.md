@@ -14,6 +14,8 @@ The folder has the spec and the prompt; the board tools are legion's own:
   write a post to a file and post it with `path`, so math, quotes and `$` never pass through the shell; `read` and
   `wait` with `unread` and `compact` return only unseen posts, one line each.
 - `sweep.yaml`: team size 1 to 8 over 12 problems on the HF cluster ("Team-size sweep" below).
+- `parity-solo.yaml`, `parity-team-4.yaml`, `parity-team.md`, `parity-sweep.yaml`: the dataset card's runs as closely
+  as legion allows ("Parity with the card" below).
 
 Each agent may write at most 32,768 output tokens, reasoning included (`loop.while.agent_output_tokens`). The task
 revision pinned in the spec blocks the agents' network, except the model server.
@@ -98,4 +100,61 @@ jq -r 'select(.status == "completed") | [.axes.team, .axes.problem, .selected_at
       xargs -d '\n' -r uv run python aops-math-bench/grading/score.py | tail -n 1)
     printf '%s\t%s\t%s\n' "$team" "$problem" "${out:-not scored}"
   done
+```
+
+**Parity with the card**
+
+The dataset card's [Results](https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench#results) (Qwen3.5-9B,
+numeric, thinking off: one agent 51.9, 4 independent agents maj@4 57.8, team of 4 71.0) came from Flock `9a82a24` with
+the specs in the card's
+[`setups/flock_9a82a24/`](https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench/tree/3f6f3d5f1f03ea2fc92b303c91036085a957aadb/setups/flock_9a82a24).
+These files rerun its two arms on today's legion:
+
+- `parity-solo.yaml`: one agent, no board and no tools (the card's `solo.yaml`). Run it 4 times per problem: the mean
+  reward is the "one agent" row and the majority vote of the 4 runs is the "4 independent agents" row.
+- `parity-team-4.yaml` with `parity-team.md`: 4 agents on one `#general` board (the card's `team_4.yaml` and
+  `team.md`): the majority vote of its 4 agents is the "team of 4" row.
+- `parity-sweep.yaml`: both arms over the 200 numeric tasks, 4 solo seeds (`solo-s1` to `solo-s4`) and one team per
+  task, 1000 runs. Each arm is the matching spec plus the Slurm overrides and `until_from: first_turn`.
+
+What they keep from the card: the model and its serving (the vLLM command above: thinking off, temperature 1.0, top_p
+1.0, top_k 40, presence penalty 0), the loop and final prompts, `until: 30m`, a cap of 32,768 output tokens per agent,
+`turn_timeout: 6m`, `agent_max_turns: 60`, `run_timeout_seconds: 2400`, the board rules of the card's runs
+(`max_len: 1000`, 5 s between posts, 40 posts per agent, wake on mention, thread and channel posts, wake gap 20 s), and
+the end of the card's pacer (`--rounds 1`, quiet 45 s): no re-prompts, and the loop stops with the final round once
+every agent has been idle for 45 s (`while.quiet: 45s`). `parity-team.md` is the card's `team.md` with the tool lines
+rewritten for legion's built-in board tools, and it tells the agents to read and wait with `unread` and `compact`, as
+the card's board tool always did.
+
+What differs, and can move scores:
+
+- The tasks are pinned at `46ab5e6`, which blocks the agents' network except the model server and adds a line to
+  each `instruction.md` ("Do not look anything up online ..."). The card's agents had open internet, so they could
+  `pip install` sympy or numpy; these can't.
+- Sampling must come from the server. Flock `9a82a24` also sent it in every request (`inference.extra_body`), which
+  legion doesn't have, so a server started without the `--override-generation-config` above samples differently.
+- The board tools are legion's built-in ones. `post` takes `text` or `path` and has no `/tmp/msg.txt` default, does
+  not retry a `min_post_gap` refusal, and returns the full message; `wait` waits at most 25 s (the card's tool: 30 s
+  by default, up to 60) and returns the agent's own new posts; called with `{}`, `read` and `wait` return the whole
+  board as JSON.
+- The card's maj@4 for independents averages every 4-subset of 8 solo runs per problem; 4 seeds give one subset, so
+  expect the same mean with more noise. The card's numeric results use 198 of the 200 tasks.
+
+Run it like `sweep.yaml` (same vLLM server, profile and secrets; `--root runs/aops-parity`). To score it, take
+each agent's latest Trial with `legion results` and pass one arm's Trials of one problem to the dataset's
+`grading/score.py` (downloaded as in "Team-size sweep"): the solo arm's 4 seeds vote together. Each output line is the
+vote as JSON; the per-agent rewards are in each Trial's verifier result.
+
+```sh
+root=runs/aops-parity
+jq -r 'select(.status == "completed") | [.axes.arm, .axes.problem, .selected_attempt] | @tsv' "$root/rows.jsonl" |
+  while IFS=$'\t' read -r arm problem run; do
+    uv run legion results "$root/$run" < /dev/null | jq -r --arg arm "${arm%%-s*}" --arg problem "$problem" \
+      'select(.outcome == "completed") | .root as $r | .agents[] | [$arm, $problem, "\($r)/\(.trials[-1].result_path)"] | @tsv'
+  done > trials.tsv
+cut -f1,2 trials.tsv | sort -u | while IFS=$'\t' read -r arm problem; do
+  out=$(awk -F '\t' -v a="$arm" -v p="$problem" '$1 == a && $2 == p { print $3 }' trials.tsv |
+    xargs -d '\n' -r uv run python aops-math-bench/grading/score.py | tail -n 1)
+  printf '%s\t%s\t%s\n' "$arm" "$problem" "$out"
+done
 ```
