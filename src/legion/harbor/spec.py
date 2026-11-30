@@ -442,9 +442,6 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
             inherit[name] = api
         own[name] = (role.inference.model_copy(update={"api_format": api})
                      if role.inference and api != role.inference.api_format else role.inference)
-        if "gateway" in spec.resources and api != "openai_chat_completions":
-            raise ValueError(f"{where}.api_format: resources.gateway relays only "
-                             "openai_chat_completions")
     # the roles on the run's block share it (one provider, one max_working): resolved there when
     # they agree, else each gets its own copy
     run_inference, apis = spec.inference, set(inherit.values())

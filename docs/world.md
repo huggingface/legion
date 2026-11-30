@@ -362,12 +362,18 @@ resources:
   with a gateway.
 - Each Trial gets a new token when it starts; its end, the next Trial's token and the agent
   leaving the worker revoke it. The gateway names the agent from the token, never from its headers. Agents
-  send it as `X-World-Token` (Pi too, through its models.json headers): the jobs proxy drops
-  `Authorization` on public ports (docs/open-models.md).
-- `POST /inference/chat/completions` goes to the agent's own endpoint (`inference`) with its key
-  and the router's bill-to header. Only the agent's model is allowed (403), in at most 16 MiB
-  (413). The answer streams through; the gateway asks for usage on the last chunk and counts each call into the agent's
-  tokens as it ends, so `legion status` and `limits.budget_usd` see a turn's cost while it runs
+  send it as `X-World-Token` (Pi through its models.json headers, Codex through its provider's
+  `env_http_headers`, Claude Code through `ANTHROPIC_CUSTOM_HEADERS`): the jobs proxy drops
+  `Authorization` on public ports (docs/open-models.md). The harness's own key variable holds the
+  token, never the key.
+- `POST /inference/chat/completions`, `/inference/responses` (Codex) or
+  `/inference/v1/messages` (Claude Code), the one of the agent's `inference.api_format`, goes to
+  the agent's own endpoint (`inference`) with its key as that API takes it (a bearer, or
+  Anthropic's `x-api-key`) and the router's bill-to header. Another API's path is 404. Only the
+  agent's model is allowed (403), in at most 16 MiB (413). The answer streams through; the
+  gateway reads each call's usage (Chat Completions: it asks for it on the last chunk;
+  Responses: `response.completed`; Messages: `message_start` and `message_delta`) and counts it
+  into the agent's tokens as it ends, so `legion status` and `limits.budget_usd` see a turn's cost while it runs
   (Pi's turn-end usage is then not counted again); a call the agent drops (a killed turn) ends
   upstream too, its usage unknown. Once the agent's cost reaches its
   `loop.while.agent_usd`, further calls get 402, except in its final round.
@@ -377,7 +383,12 @@ resources:
 - Any other path is 404, a call without a live token 401, a ninth call in flight 429. One log
   line per call (refusals at WARNING); the export `resources/gateway/usage.json` has each agent's
   calls and tokens.
-- Sandboxes keep the open web. No board route: the board stays on `transport: http`.
+- Sandboxes keep the open web. No board route: the board stays on `transport: http`, so a
+  private Space board still doesn't work for sandbox roles until the gateway relays the board.
+- The gateway counts tokens only, and only what a call reports. A stream cut mid-way is
+  under-counted: Messages counts only its input, Responses nothing if cut before its terminal
+  event. Costs outside the token counts are not tracked: server tools such as web search,
+  Claude betas such as 1M context or fast mode, and Responses' background mode.
 
 ### Env worlds
 

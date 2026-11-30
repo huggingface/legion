@@ -371,6 +371,7 @@ class HarborAdapter:
             bound = self.resources.bind(self.agent, tc)
             if gateway is not None:  # the inference key stays on this worker
                 gateway.route(self.agent, tc.agent, key, self.spec.resolved_model.headers)
+                launch.behind_gateway(tc.agent, config.harness)
             if tc.environment.mounts and config.environment.backend in SANDBOXES:
                 raise RuntimeError(f"{config.environment.backend} has no mounts: use the "
                                    "resources' http transport")

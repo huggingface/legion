@@ -6,10 +6,13 @@ service keys. It listens on a port of the worker job, which the controller expos
   next bind and `remove` revoke it. The gateway names the agent itself, never trusting its
   headers. The token comes as `X-World-Token` (or a bearer): the jobs proxy drops
   `Authorization`.
-- `POST /inference/chat/completions`: to the agent's own upstream (`route`: what the Trial
-  would have called) with the real key added, only for the agent's model. The answer streams
-  through as it arrives; each call's usage (forced on with `stream_options.include_usage`) is
-  emitted as a `usage` event (`watch`), which the worker counts as the agent's, live.
+- `POST /inference/chat/completions`, `/inference/responses` (Codex), `/inference/v1/messages`
+  (Claude Code): the one of the agent's API (its `inference.api_format`), to the agent's own
+  upstream (`route`: what the Trial would have called) with the real key added as that API takes
+  it, only for the agent's model. The answer streams through as it arrives; each call's usage
+  (Chat Completions: forced on with `stream_options.include_usage`; Responses: its
+  `response.completed`; Messages: `message_start` and `message_delta`) is emitted as a `usage`
+  event (`watch`), which the worker counts as the agent's, live.
   Once the agent's cost reaches its `loop.while.agent_usd` (`capped`, the worker's), 402,
   except in its final round.
 - `GET /world/manifest`, `POST /world/tools/<name>`: to resources.world (transport gateway),
@@ -43,7 +46,11 @@ from legion.world.protocol import TOKEN_HEADER
 PORT = 8790
 CALLS_MAX = 8  # calls one agent has in flight; more are refused with 429
 INFERENCE_MAX = 16 << 20  # a chat request's body; a world call's is resources.world's cap
-FORWARD_IN = ("content-type", "accept")
+FORWARD_IN = ("content-type", "accept", "anthropic-version", "anthropic-beta")
+# `inference.api_format` -> its path, under /inference here and after the upstream's URL
+APIS = {"openai_chat_completions": "/chat/completions", "openai_responses": "/responses",
+        "anthropic_messages": "/v1/messages"}
+ANTHROPIC_VERSION = "2023-06-01"
 FORWARD_OUT = ("content-type", "retry-after")
 log = logging.getLogger("legion.gateway")
 
@@ -59,6 +66,7 @@ class Upstream:
     key: str
     model: str
     headers: dict
+    api: str = "openai_chat_completions"
 
 
 class Server(uvicorn.Server):
@@ -86,6 +94,40 @@ def _chunk_usage(data):
     choices = data.get("choices") or [{}]
     u = data.get("usage") or (choices[0].get("usage") if isinstance(choices[0], dict) else None)
     return u if isinstance(u, dict) else None
+
+
+def api_usage(api, data, last=None):
+    """The usage one answer or stream event of `api` reports, as Pi counts it, or None. Messages
+    streams it in parts (`message_start`, then `message_delta`): `last` is what came before."""
+    if not isinstance(data, dict):
+        return None
+    if api == "openai_responses":  # input_tokens holds the cached ones
+        # any terminal event (completed, incomplete, failed) is billed; the others carry null
+        answer = data.get("response", data)
+        u = answer.get("usage") if isinstance(answer, dict) else None
+        if not isinstance(u, dict):
+            return None
+        read = (u.get("input_tokens_details") or {}).get("cached_tokens") or 0
+        return TokenUsage(input=max(0, (u.get("input_tokens") or 0) - read), cache_read=read,
+                          output=u.get("output_tokens") or 0,
+                          reasoning=(u.get("output_tokens_details") or {}).get("reasoning_tokens")
+                          or 0)
+    if api == "anthropic_messages":  # input_tokens leaves the cache reads and writes out
+        u = (data.get("message") or {}).get("usage") if data.get("type") == "message_start" \
+            else data.get("usage")
+        if not isinstance(u, dict):
+            return None
+        last = last or TokenUsage()
+
+        def kept(key, before):  # a missing or null field keeps what came before
+            return before if u.get(key) is None else u[key]
+
+        return TokenUsage(input=kept("input_tokens", last.input),
+                          cache_read=kept("cache_read_input_tokens", last.cache_read),
+                          cache_write=kept("cache_creation_input_tokens", last.cache_write),
+                          output=kept("output_tokens", last.output))
+    u = _chunk_usage(data)
+    return usage(u) if u else None
 
 
 def _no_constant(name):
@@ -165,8 +207,9 @@ class Resource:
         """The agent's inference through here: keep its upstream (`agent`, its Trial's Harbor
         AgentConfig after the bind, and `key`) and give the Trial this URL and its token in place
         of the key. `headers`: the upstream's own (the router's bill-to)."""
+        api = getattr(agent.model_api_format, "value", agent.model_api_format)
         self.upstreams[name] = Upstream(agent.base_url.rstrip("/"), key, agent.model_name,
-                                        dict(headers))
+                                        dict(headers), api or "openai_chat_completions")
         agent.env[agent.model_api_key_name] = self.tokens[name]
         agent.base_url = f"{self.url}/inference"
 
@@ -222,7 +265,8 @@ class Resource:
         name = self.names.get(token) if token else None
         if name is None:
             return self._refuse(None, path, 401, "no valid gateway token")
-        inference = path == "/inference/chat/completions" and request.method == "POST"
+        inference = (request.method == "POST"
+                     and path.split("?")[0].removeprefix("/inference") in APIS.values())
         world = (path.startswith("/world/") and self.world is not None
                  and self.world.options.transport == "gateway")
         if not (inference or world):
@@ -252,10 +296,13 @@ class Resource:
                 self.inflight[name] -= 1
 
     async def _inference(self, name, request, body, started):
-        path = "/inference/chat/completions"
+        path = request.scope["path"]  # without the query (Claude Code's `?beta=true`)
+        query = request.scope.get("query_string", b"").decode("latin-1")
         up = self.upstreams.get(name)
         if up is None:
             return self._refuse(name, path, 403, "no inference route for this agent")
+        if path != f"/inference{APIS[up.api]}":
+            return self._refuse(name, path, 404, f"the agent's API is {up.api}")
         if self.capped(name):
             return self._refuse(name, path, 402, "the agent's budget (loop.while.agent_usd) "
                                                  "is used up")
@@ -268,19 +315,26 @@ class Resource:
         if payload.get("model") != up.model:
             return self._refuse(name, path, 403, f"model must be {up.model}")
         stream = bool(payload.get("stream"))
-        if stream:  # usage on the last chunk, also when the agent did not ask for it
-            payload["stream_options"] = {**(payload.get("stream_options") or {}),
+        if stream and up.api == "openai_chat_completions":  # usage on the last chunk, also
+            payload["stream_options"] = {**(payload.get("stream_options") or {}),  # unasked
                                          "include_usage": True}
-        headers = {k: v for k, v in request.headers.items() if k in FORWARD_IN}
-        headers |= {**up.headers, "Authorization": f"Bearer {up.key}"}
+        headers = {k: v for k, v in request.headers.items() if k in FORWARD_IN} | up.headers
+        if up.api == "anthropic_messages":  # Anthropic's own key header
+            headers |= {"x-api-key": up.key,
+                        "anthropic-version": headers.get("anthropic-version", ANTHROPIC_VERSION)}
+        else:
+            headers["Authorization"] = f"Bearer {up.key}"
+        # only Claude Code's Messages calls need their query (`?beta=true`)
+        url = f"{up.url}{APIS[up.api]}" + (
+            f"?{query}" if query and up.api == "anthropic_messages" else "")
         try:
             r = await self.client.send(self.client.build_request(
-                "POST", f"{up.url}/chat/completions", json=payload, headers=headers), stream=True)
+                "POST", url, json=payload, headers=headers), stream=True)
         except httpx.HTTPError as exc:
             return self._refuse(name, path, 502, f"upstream unreachable ({type(exc).__name__})")
-        return Relay(self, name, r, stream, started)
+        return Relay(self, name, r, stream, started, up.api, path)
 
-    def _count(self, name, used, status, started):
+    def _count(self, name, used, status, started, path="/inference/chat/completions"):
         """One inference call's end: its usage to the agent's counters (emit) and the totals."""
         total = self.totals.setdefault(name, {"calls": 0, "tokens": TokenUsage().model_dump()})
         total["calls"] += 1
@@ -291,7 +345,7 @@ class Resource:
         tokens = (f"{used.input + used.cache_read} in, {used.output} out" if used is not None
                   else "no usage")
         (log.info if isinstance(status, int) and status < 400 else log.warning)(
-            "gateway %s /inference/chat/completions: %s, %s, %.0f ms", name, status, tokens,
+            "gateway %s %s: %s, %s, %.0f ms", name, path, status, tokens,
             (time.monotonic() - started) * 1000)
 
 
@@ -302,9 +356,11 @@ class Relay(StreamingResponse):
     arrived was answered in full (usage comes on its last chunk): a client that hangs up after
     it, before `[DONE]`, is not a broken-off call."""
 
-    def __init__(self, gateway, name, response, stream, started):
+    def __init__(self, gateway, name, response, stream, started,
+                 api="openai_chat_completions", path="/inference/chat/completions"):
         self.gateway, self.name, self.r, self.stream, self.started = (
             gateway, name, response, stream, started)
+        self.api, self.path = api, path
         self.last, self.done, self.closed = None, False, False
         super().__init__(self.relay(), response.status_code,
                          {k: response.headers[k] for k in FORWARD_OUT if k in response.headers})
@@ -331,13 +387,11 @@ class Relay(StreamingResponse):
         self.gateway.inflight[self.name] -= 1
         answered = self.done or (self.stream and self.last is not None)
         self.gateway._count(self.name, self.last, self.status_code if answered else "broken off",
-                            self.started)
+                            self.started, self.path)
         await self.r.aclose()
 
-    @staticmethod
-    def _usage(data):
+    def _usage(self, data):
         try:
-            u = _chunk_usage(json.loads(data))
-            return usage(u) if u else None
+            return api_usage(self.api, json.loads(data), self.last)
         except (ValueError, TypeError):  # not JSON, or not numbers: no usage from it
             return None

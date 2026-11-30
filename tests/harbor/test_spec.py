@@ -832,10 +832,18 @@ def test_a_gateway_runs_on_sandbox_hf_jobs_workers(tmp_path):
     assert (resources["world"]["transport"], resources["message_board"]["transport"]) == (
         "gateway", "http")
     inference = data.get("inference")
-    data["inference"] = {"urls": ["https://m.example/v1"], "api_format": "openai_responses"}
+    # every API the gateway relays: Responses on Pi, Messages on Claude Code (key and URL kept)
+    data["inference"] = {"urls": ["https://m.example/v1"], "api_format": "openai_responses",
+                         "api_key_env": "M_KEY"}
     (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
-    with pytest.raises(ValueError, match="resources.gateway relays only openai_chat_completions"):
-        compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    data["inference"] = {"urls": ["https://api.anthropic.com"], "api_key_env": "ANTH"}
+    claude = yaml.safe_load(yaml.safe_dump({**data, "harness": "claude-code"}))
+    claude["agents"]["roles"]["safety"].pop("inference")  # its own vLLM block: on the run's
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(claude))
+    swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    assert {ts.resolved_model.inference.api_format for ts in swarm.types.values()} == {
+        "anthropic_messages"}
     data["inference"] = inference
     data["environment"] = {"backend": "e2b"}
     env = {"name": "ants", "upstream": "http://u", "secret_env": "ANT_ENV_SECRET",

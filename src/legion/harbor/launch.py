@@ -24,6 +24,7 @@ from harbor.models.trial.config import (
 from harbor.trial.trial import Trial
 
 from legion.models import NO_KEY_ENV, loopback_url
+from legion.world.protocol import TOKEN_HEADER
 
 from .config import HARNESSES, PI_VERSION, SANDBOXES, Config, api_format, reasoning_effort
 from .envs import ENVIRONMENTS
@@ -133,6 +134,19 @@ def build_trial_config(
         environment=environment_config(config),
         extra_instructions=[agent_instructions],
     )
+
+
+def behind_gateway(agent, harness):
+    """The Trial's `agent` after resources.gateway took its route (its key variable now holds the
+    gateway token): the harness also sends the token as TOKEN_HEADER, since the HF Jobs proxy
+    drops `Authorization`. Pi: in its models.json (legion.harbor.agent)."""
+    key = agent.model_api_key_name
+    if harness == "claude-code":
+        agent.env["ANTHROPIC_CUSTOM_HEADERS"] = f"{TOKEN_HEADER}: {agent.env[key]}"
+    elif harness == "codex":  # a provider entry of Codex's own config; Harbor adds its base_url
+        agent.kwargs["config"] = {"model_provider": "legion", "model_providers": {"legion": {
+            "name": "legion", "env_key": key, "wire_api": "responses",
+            "env_http_headers": {TOKEN_HEADER: key}}}}
 
 
 async def run_experiment(config: Config):
