@@ -222,3 +222,94 @@ def test_files_named_like_a_run_layout_are_not_a_run(tmp_path):
     (tmp_path / "attempt.json").mkdir()
     with pytest.raises(ValueError, match="not a local run bundle"):
         results.load(tmp_path)
+
+
+# --------------------------------------------------------------------------- majority vote
+
+
+def team(root: Path, answers: list[tuple[float | None, str | None]], task: str = "ns/t-1",
+         answer_file: str = "verifier/grade.json") -> Path:
+    """A Slurm run whose agent-00N has a Trial with reward answers[N-1][0] (None: no verifier
+    result) and the answer answers[N-1][1] (None: none recorded), as the math verifiers write it."""
+    write(root / "experiment" / "spec.yaml", SPEC.replace("count: 2", f"count: {len(answers)}"))
+    for n, (reward, answer) in enumerate(answers, 1):
+        trial = root / "results/r" / f"agent-{n:03d}" / "trials" / f"r-agent-{n:03d}-t1"
+        doc = {"task_name": task, "verifier_result": None if reward is None else {
+            "rewards": {"reward": reward}}}
+        write(trial / "result.json", doc)
+        if answer is not None:
+            write(trial / answer_file, {"passed": reward == 1, "submission": answer}
+                  if answer_file.endswith(".json") else answer)
+    return root
+
+
+@pytest.mark.parametrize("answers, score, groups", [
+    ([(1, "42"), (0, "41"), (0, " 4 1\n"), (0, "7")], 0.0, {"<correct>": 1, "41": 2, "7": 1}),
+    ([(1, "42"), (1, "\\frac{84}{2}"), (0, "41"), (0, "7")], 1.0,  # correct answers: one group
+     {"<correct>": 2, "41": 1, "7": 1}),
+    ([(1, "42"), (1, "42"), (0, "41"), (0, "41")], 0.5, {"<correct>": 2, "41": 2}),
+    ([(1, "42"), (0, "41"), (0, "7")], 1 / 3, {"<correct>": 1, "41": 1, "7": 1}),
+    ([(0, "1"), (0, "2"), (0, "2"), (0, "3")], 0.0, {"1": 1, "2": 2, "3": 1}),  # all wrong
+    ([(1, "42"), (0, ""), (0, None), (0, "  \n")], 1.0, {"<correct>": 1}),  # no answer: no vote
+    ([(0, ""), (0, None)], 0.0, {}),  # no vote cast
+])
+def test_a_team_majority_vote(tmp_path, answers, score, groups):
+    """maj@k as the aops-math-bench grader scored it: every correct answer is one group, wrong
+    ones are grouped by their text without whitespace, a tie scores the chance of picking right."""
+    s = results.majority_vote([team(tmp_path, answers)])
+    [vote] = s.votes
+    assert (vote.task, vote.k, vote.score, vote.groups) == ("ns/t-1", len(answers), score, groups)
+    assert vote.accuracy == sum(r == 1 for r, _ in answers) / len(answers)
+    assert (s.scored, s.maj_at_k, s.k, vote.outcome) == (1, score, [len(answers)], Outcome.COMPLETED)
+
+
+def test_a_fractional_reward_is_correct_from_the_threshold(tmp_path):
+    run = team(tmp_path, [(0.5, "42"), (0.5, "42"), (0.25, "7")])
+    assert results.majority_vote([run]).votes[0].groups == {"42": 2, "7": 1}
+    vote = results.majority_vote([run], threshold=0.5).votes[0]
+    assert (vote.score, vote.groups, vote.accuracy) == (1.0, {"<correct>": 2, "7": 1}, 2 / 3)
+
+
+def test_solo_seeds_vote_by_task(tmp_path):
+    """by="task" pools the given runs' agents per Harbor task (k solo seeds); by="run" keeps a
+    vote per run. A task with a voter that did not complete is not scored."""
+    seeds = [team(tmp_path / f"s{n}", [a]) for n, a in enumerate([(0, "7"), (1, "42"), (0, "7")])]
+    other = [team(tmp_path / "o0", [(1, "1")], task="ns/t-2"),
+             team(tmp_path / "o1", [(None, None)], task="ns/t-2")]  # no verifier result
+    s = results.majority_vote(seeds + other, by="task")
+    assert [(v.task, v.k, v.score, v.groups) for v in s.votes] == [
+        ("ns/t-1", 3, 0.0, {"7": 2, "<correct>": 1}), ("ns/t-2", 2, None, {"<correct>": 1})]
+    assert s.votes[1].outcome is Outcome.UNKNOWN and s.votes[1].votes[1].correct is None
+    assert (s.scored, s.unscored, s.maj_at_k, s.accuracy) == (1, 1, 0.0, 1 / 3)
+    per_run = results.majority_vote(seeds, by="run")
+    assert [(v.runs, v.score) for v in per_run.votes] == [(["s0"], 0.0), (["s1"], 1.0), (["s2"], 0.0)]
+    with pytest.raises(ValueError, match="by"):
+        results.majority_vote(seeds, by="seed")
+
+
+def test_the_answer_source_is_configurable(tmp_path):
+    """The default falls back to the task's /app/answer.txt artifact; a source can be any file or
+    JSON field in the Trial directory, and must stay inside it."""
+    run = team(tmp_path, [(1, "42"), (0, "7"), (0, "7")], answer_file="artifacts/app/answer.txt")
+    assert results.majority_vote([run]).votes[0].groups == {"<correct>": 1, "7": 2}
+    trial = run / "results/r/agent-002/trials/r-agent-002-t1"
+    write(trial / "verifier/judgment.json", {"final": {"answer": 8}})
+    vote = results.majority_vote([run], answer=["verifier/judgment.json:final.answer",
+                                                "artifacts/app/answer.txt"]).votes[0]
+    assert [v.answer for v in vote.votes] == ["42", "8", "7"] and vote.score == 1 / 3
+    for bad in ("/app/answer.txt", "../x.txt", ""):
+        with pytest.raises(ValueError, match="inside the Trial"):
+            results.majority_vote([run], answer=bad)
+
+
+def test_the_results_command_votes(tmp_path):
+    runs = [str(team(tmp_path / f"s{n}", [(n % 2, str(n % 2))])) for n in range(3)]
+    out = CliRunner().invoke(cli.app, ["results", *runs, "--vote", "task", "--threshold", "1"])
+    assert out.exit_code == 0, out.output
+    s = json.loads(out.output)
+    assert (s["by"], s["k"], s["maj_at_k"], s["votes"][0]["groups"]) == (
+        "task", [3], 0.0, {"0": 2, "<correct>": 1})
+    out = CliRunner().invoke(cli.app, ["results", *runs])
+    assert out.exit_code == 0 and len(json.loads(out.output)) == 3, out.output
+    out = CliRunner().invoke(cli.app, ["results", runs[0], "--answer", "a.txt"])
+    assert out.exit_code == 1 and "need --vote" in out.output
