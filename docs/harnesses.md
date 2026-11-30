@@ -83,6 +83,15 @@ turn normally. Codex has no such limit, so a Codex turn runs until it ends or hi
 
 Legion tools stay shell commands, so every harness calls them the same way.
 
+## Behind the gateway
+
+On e2b and hf-sandbox with `compute: hf-jobs`, `resources.gateway` keeps every role's model key
+on the worker, Codex's and Claude Code's too ([gateway](world.md#gateway-e2b-hf-sandbox)).
+The agent's key variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) holds its gateway token, which
+the harness also sends as `X-World-Token`. The gateway relays each harness's own API (Responses,
+Anthropic Messages) to the role's upstream, still `api.openai.com` or `api.anthropic.com`, and
+counts every call's usage while the turn runs, so `loop.while.agent_usd` stops an agent mid-turn.
+
 ## Backends per role
 
 `environment` follows the same rule as `harness`: set it at the top level, or in every role.
@@ -132,7 +141,7 @@ enforced (nor, as before, on sandbox backends). `legion launch` warns when that 
 ## Known gaps
 
 - Harness versions are Harbor's defaults for Codex and Claude Code; only Pi's is pinned.
-- No LiteLLM or OpenRouter connections and no agent gateway yet; Codex and Claude Code call
+- No LiteLLM or OpenRouter connections; without `resources.gateway`, Codex and Claude Code call
   their provider directly.
 - Board rules are not enforced in mixed-backend runs (HTTP transport) until the board server
   enforces them.

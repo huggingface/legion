@@ -415,9 +415,6 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
                                  f"{', '.join(speaks)}, not {api}")
         own[name] = (inference.model_copy(update={"api_format": api})
                      if api != inference.api_format else role.inference)
-        if "gateway" in spec.resources and api != "openai_chat_completions":
-            raise ValueError(f"{where}.api_format: resources.gateway relays only "
-                             "openai_chat_completions")
     board = spec.resources.get("message_board") or {}
     if any(remote.values()) and board.get("space_id") and board.get("private") is not False:
         raise ValueError("resources.message_board.private: set it to false: a private Space's "
