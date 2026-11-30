@@ -2,7 +2,7 @@
 
 `legion.results.load(path)` reads a finished run into one typed result: an outcome for each
 Trial, each agent and the run, the run and attempt IDs, the spec's limits and task, timing, and
-the paths of Harbor's own Trial files and of the resources' exports (the board's). Experiment scorers read this instead of parsing `.legion/`
+the paths of Harbor's own Trial files and of the resources' exports (the board's). Analysis reads this instead of parsing `.legion/`
 bundles, `run.json` or Slurm run directories themselves. `legion results PATH` prints the same
 result as JSON. Neither needs a controller.
 
@@ -76,7 +76,7 @@ such as no Trials or an unverified one, takes the receipt's outcome instead of `
 | none, phase `setup_failed` | `harness_error` |
 | any other, or an attempt that has not settled | `unknown` |
 
-A sweep or a scorer decides what to retry. Every outcome except `completed` is an
+A sweep or your analysis decides what to retry. Every outcome except `completed` is an
 infrastructure outcome.
 
 ## Fields

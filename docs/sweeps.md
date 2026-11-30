@@ -51,5 +51,5 @@ not a name the spec uses as a key or token, not a secret-looking name, and not a
 `--secrets`. A value with a line break or a single quote is left out too. Names that `cluster.env`
 or `--secrets` set keep those values. `run.env` (mode 600) still holds what `legion init` writes
 to it: the per-run tokens and the `--secrets` keys the spec reads.
-Each experiment can read the verifier files there to compute its team and sweep
-scores.
+Each Trial's score is its Harbor verifier's reward; aggregate rewards across cells from
+`legion.results`, not a per-experiment scorer ([grading](tasks.md#grade-in-the-verifier)).

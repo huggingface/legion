@@ -41,9 +41,12 @@ casually: controller, worker and CLI all import it.
 ## Experiments and datasets
 - A dataset (env) repo holds plain Harbor tasks only: `tasks/<name>/`, generators, and graders
   and checks that run through Harbor. No legion specs, imports, tool modules, drivers or
-  `.legion/` readers.
-- Everything legion-specific for an env lives in `experiments/<exp>/`: `spec.yaml` (plus variant
-  specs), `team.md`, `tools/`, sweep scripts, `score.py`/`metrics.py` and a README. Pin the
+  `.legion/` readers. It must run and grade with plain `harbor run`, no legion installed.
+- Grading, LLM judges included, lives in the task's Harbor verifier (`tests/`), not in post-hoc
+  scripts. See docs/tasks.md ("Grade in the verifier", "Check it runs without Legion").
+- Everything legion-specific for an env lives in `experiments/<exp>/`: specs (`spec.yaml`,
+  variants, `sweep.yaml`), `team.md` or prompts, and a README. No `score.py`, `metrics.py` or
+  `tools/`: stats across runs come from Harbor's job metrics and `legion.results`. Pin the
   dataset with `task.revision`; never point `tools_dir` or another path into a dataset download.
 - The entry point is a spec that `Spec.load` accepts, launched with `legion launch` (always
   through a controller). No foreign config formats or dataset CLIs. `legion.harbor.launch.run_experiment`

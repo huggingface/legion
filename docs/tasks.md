@@ -57,13 +57,97 @@ paths from the publishing machine. Build and verify it with Harbor before
 publishing, including a known successful submission and an incorrect submission.
 Commit the task to the dataset and record the full commit SHA.
 
+## Grade in the verifier
+
+A task grades itself. Its grading lives in `tests/`: Harbor runs `tests/test.sh` after the
+agent, and the script writes the reward to `/logs/verifier/reward.txt` (one number) or
+`/logs/verifier/reward.json` (named numeric rewards) ([verifier contract][h-verifier]). That
+includes LLM judges: the judge call belongs in `tests/`, not in a script that rescores a run
+afterwards. Legion keeps the reward Harbor records, and nothing downstream regrades it.
+
+For a judge that needs an API key, set the verifier up like this in `task.toml`:
+
+```toml
+artifacts = ["/app/answer.md"]  # what the judge grades; top level, before any section
+
+[verifier]
+environment_mode = "separate"
+network_mode = "allowlist"
+allowed_hosts = ["router.huggingface.co"]  # the judge's host, nothing else
+timeout_sec = 600
+
+[verifier.env]
+JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
+```
+
+- Pass the key through `[verifier.env]`, never `[environment.env]` or the task files, so it
+  reaches only the verifier.
+- `environment_mode = "separate"` runs the verifier in a fresh container the agent never
+  touched. It doesn't see the agent's files, so list what it grades in `artifacts`.
+- `network_mode = "allowlist"` lets the verifier reach the judge's host and nothing else.
+- Write a judgment artifact next to the reward, such as `/logs/verifier/judgment.json` with the
+  judge model, its raw reply and the parsed score, so a grade can be audited without rerunning it.
+- Fail loudly. When the judge call fails or its reply doesn't parse, exit non-zero without
+  writing a reward file: Harbor then records a verifier error, which
+  [`legion.results`](results.md#outcomes) reports as `harness_error`, not a graded 0. Score 0
+  only when the judge actually ruled the answer wrong.
+
+Upstream judge adapters mostly use shared mode and a public network ([omnimath][h-omnimath]):
+the verifier then runs in the agent's container with open egress. We recommend separate and
+allowlist instead, so nothing the agent left behind can reach the judge key. Harbor 0.25.0,
+Legion's pin, enforces `allowlist` on the `podman`, `docker` and `e2b` backends; `hf-sandbox`
+rejects it.
+
+References, pinned to one Harbor commit:
+
+- [Verifier contract][h-verifier] and the [verifier config schema][h-config].
+- A minimal LLM-judge task: [llm-judge-example][h-llm-judge].
+- Judge adapters: [omnimath][h-omnimath], and [hle][h-hle], which writes `judgment.json` and
+  fails loudly when the judge errors.
+- Rubric judges, if you want them: [RewardKit judge criteria][h-rewardkit].
+- In-house: [IMO-ProofBench](https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench/tree/706935f0f3421427ede77f9bc47dc2d2b706f7de)
+  runs a Kimi judge in a separate, allowlisted verifier and writes `reward.json` and
+  `judgment.json`.
+
+A Trial's reward is the score. Across Trials, `harbor run` reports Harbor's job metrics: the
+[mean of each reward key][h-mean], and [pass@k][h-pass-at-k] only when every reward is a single
+0 or 1. For a legion run, [`legion.results`](results.md) gives each Trial's `rewards` and
+outcome; it doesn't aggregate them, so average completed Trials the way Harbor does rather
+than writing a scorer per experiment.
+
+[h-verifier]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/docs-mintlify/tasks/verifier.mdx
+[h-config]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/src/harbor/models/task/config.py#L580
+[h-llm-judge]: https://github.com/harbor-framework/harbor/tree/cf4bd0043f4e3a91847edf1b799343caf74cf182/examples/tasks/llm-judge-example
+[h-omnimath]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/adapters/omnimath/src/omnimath/task-template/task.toml#L37-L43
+[h-hle]: https://github.com/harbor-framework/harbor/tree/cf4bd0043f4e3a91847edf1b799343caf74cf182/adapters/hle/src/hle
+[h-rewardkit]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/docs-mintlify/rewardkit/judge-criteria.mdx
+[h-mean]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/src/harbor/job.py#L783-L799
+[h-pass-at-k]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/src/harbor/utils/pass_at_k.py#L44-L51
+
+## Check it runs without Legion
+
+A dataset is ready for Legion when it doesn't need Legion:
+
+```sh
+# a clean environment with only Harbor, at the version in Legion's pyproject.toml
+uv venv /tmp/harbor-only && uv pip install -p /tmp/harbor-only 'harbor==0.25.0'
+/tmp/harbor-only/bin/harbor run -p tasks/my-task -a oracle  # the reference solution scores full reward
+/tmp/harbor-only/bin/harbor run -p tasks/my-task -a nop     # doing nothing scores 0
+grep -rniI legion tasks/                                    # prints nothing
+```
+
+`harbor run` uses Docker by default; add `-e podman` where there is no Docker.
+
+The `grep` covers `legion`, `LEGION_*` and `.legion/`: a task that names them depends on
+Legion, and that part belongs in `experiments/<exp>/`.
+
 ## Where things live
 
 - **The dataset** holds plain Harbor tasks: `tasks/<task-name>/`, plus any generators, graders
   and checks that run through Harbor. It has no legion specs, imports, tool modules or drivers,
   and nothing that reads `.legion/`, so it runs under Harbor alone.
-- **Legion's `experiments/<exp>/`** holds everything legion-specific for it: `spec.yaml` (and
-  variant specs), `team.md`, `tools/`, sweep scripts, scorers and a README
+- **Legion's `experiments/<exp>/`** holds only the specs (`spec.yaml`, variants and any
+  `sweep.yaml`), `team.md` or prompts, and a README
   ([experiments/README.md](../experiments/README.md)). The spec pins the dataset with
   `task.revision`; no path in it points into a dataset download.
 
