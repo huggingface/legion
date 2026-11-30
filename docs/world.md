@@ -438,6 +438,9 @@ resources:
         # ready, action, advertise: the same shape
 ```
 
+A route's optional `timeout_s` (seconds, default: the gateway's 30) is how long the upstream may
+take to answer; the tool's manifest advertises it plus 30 s as `x-legion-timeout_s`.
+
 You run the env process (the upstream) yourself, through legion's launcher:
 
 ```sh

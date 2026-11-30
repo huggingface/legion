@@ -49,6 +49,7 @@ class Route(BaseModel):
     parameters: dict[str, Any] = Field(
         default_factory=lambda: {"type": "object", "properties": {}})
     read_only: bool = False
+    timeout_s: float | None = Field(default=None, gt=0)  # upstream read timeout; None: the client's
 
     @field_validator("path")
     @classmethod
@@ -98,7 +99,9 @@ class Config(BaseModel):
 
     def manifest(self) -> dict[str, Any]:
         tools = [{"name": name, "description": r.description, "parameters": r.parameters,
-                  **({"annotations": {"readOnlyHint": True}} if r.read_only else {})}
+                  **({"annotations": {"readOnlyHint": True}} if r.read_only else {}),
+                  # the in-container tool reads for this long: after the gateway's own timeout
+                  **({"x-legion-timeout_s": r.timeout_s + 30} if r.timeout_s else {})}
                  for name, r in self.tools.items()]
         # the version changes whenever the tools do
         version = hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()[:12]
@@ -137,8 +140,10 @@ async def call(config: Config, client: httpx.AsyncClient, tool: str, args: dict[
     query = {k: v for k, v in args.items() if k in route.query}
     body = {k: v for k, v in args.items() if k not in route.query}
     try:
+        timeout = (httpx.Timeout(route.timeout_s, connect=10) if route.timeout_s
+                   else httpx.USE_CLIENT_DEFAULT)
         r = await client.request(route.method, route.path, params=query, headers=headers,
-                                 json=None if route.method == "GET" else body)
+                                 timeout=timeout, json=None if route.method == "GET" else body)
     except httpx.HTTPError as e:  # its text may quote a header: the type only
         raise ToolError(f"upstream unreachable ({type(e).__name__})", "upstream_unreachable",
                         retry_after_s=5) from None
