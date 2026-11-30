@@ -7,6 +7,7 @@ Container networks are faked at their command boundary (legion.harbor.networking
 import asyncio
 import json
 import math
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -41,6 +42,8 @@ TASK = {
 SESSIONS = "/logs/agent/pi/sessions"
 NATIVE = {"codex": "codex exec ", "claude-code": "claude --verbose"}  # what each call runs
 KILL_PI = legion_agent.kill_command(LegionPi.PROCESS)
+KILLS = [legion_agent.kill_command(server.PROCESS) for server in (
+    LegionPi, legion_agent.LegionCodex, legion_agent.LegionClaudeCode)]
 
 
 class Fakes:
@@ -125,15 +128,15 @@ class FakeEnv:
             return ExecResult(return_code=0 if f.probe_ok else 1)
         if user == "root":
             f.root.append(command)
-        if command.endswith(KILL_PI):
+        if any(command.endswith(kill) for kill in KILLS):
             if f.kill_fails:
                 return ExecResult(return_code=1)
             self.killed = True
             for gate in f.gates.values():
                 gate.set()
             return ExecResult(return_code=0)
-        if "rm -f /logs/agent/pi.txt" in command:
-            self._remote("/logs/agent/pi.txt").unlink(missing_ok=True)
+        if cleared := re.search(r"rm -f (/logs/agent/\S+)", command):  # the last call's output
+            self._remote(cleared[1]).unlink(missing_ok=True)
         if "CODEX_RUNTIME_ID" in command:  # Codex asks the agent's uid and gid
             return ExecResult(return_code=0, stdout="CODEX_RUNTIME_ID 0 0\n")
         harness = next((h for h, call in NATIVE.items() if call in command), None)
@@ -155,7 +158,7 @@ class FakeEnv:
         if failure == "exit":
             return ExecResult(return_code=1, stderr="boom")
         if harness:
-            return self._native(harness, n, prompt)
+            return self._native(harness, n, prompt, failure)
         message = {
             "role": "assistant",
             "content": [{"type": "text", "text": f"reply-{n}"}],
@@ -181,7 +184,7 @@ class FakeEnv:
         return ExecResult(return_code=0)
 
 
-    def _native(self, harness, n, prompt):
+    def _native(self, harness, n, prompt, failure=None):
         """A Codex or Claude Code call: its JSON-lines output (one reply, its usage) and one
         line more in its session file, where the real CLI keeps it under /logs/agent."""
         if harness == "codex":
@@ -197,9 +200,10 @@ class FakeEnv:
             events = [{"type": "assistant", "message": {"content": [
                           {"type": "text", "text": f"reply-{n}"},
                           {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}},
-                      {"type": "result", "is_error": False, "usage": {
+                      {"type": "result", "is_error": failure == "max_turns", "usage": {
                           "input_tokens": 1000, "cache_read_input_tokens": 500,
-                          "output_tokens": 100}}]
+                          "output_tokens": 100}}
+                      | ({"subtype": "error_max_turns"} if failure == "max_turns" else {})]
         (self.logs_dir / out).write_text("".join(json.dumps(e) + "\n" for e in events))
         path = self.logs_dir / session
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -369,6 +373,11 @@ async def test_one_trial_across_bursts(fakes, tmp_path):
     (session,) = a.session_files(sid)
     assert session == a.home / "sessions" / "s.jsonl" and a.session_dir == a.root  # purge()
     assert len(session.read_text().splitlines()) == 2
+    # Harbor's post-run hook (it writes trajectory.json) gets the Trial's totals: run() leaves
+    # its context empty, so Harbor calls it
+    context = AgentContext()
+    fakes.trials[0].agent.populate_context_post_run(context)
+    assert (context.n_input_tokens, context.n_output_tokens) == (3000, 200)
 
 
 def native_spec(harness):
@@ -381,13 +390,14 @@ def native_spec(harness):
     return compile_spec(spec, TASK).types["agent"]
 
 
+@pytest.mark.parametrize("mounted", [True, False])  # False: hf-sandbox, e2b
 @pytest.mark.parametrize("harness, key, resume, session", [
     ("codex", "OPENAI_API_KEY", "codex exec resume --last ",
      "2026/11/26/rollout-2026-11-26T10-00-00-s.jsonl"),
     ("claude-code", "ANTHROPIC_API_KEY", "--continue ", "projects/-app/s.jsonl"),
 ])
 async def test_codex_and_claude_code_turns_resume_their_sessions(
-        fakes, tmp_path, monkeypatch, harness, key, resume, session):
+        fakes, tmp_path, monkeypatch, harness, key, resume, session, mounted):
     """Harbor's own Codex and Claude Code under the turn server: each call gets only the role's
     key, under the harness's own name (never another role's key or the worker's Hub token),
     usage comes from the call's output, and the native session files are kept at their paths and
@@ -403,9 +413,11 @@ async def test_codex_and_claude_code_turns_resume_their_sessions(
                 "ANTHROPIC_BASE_URL": "https://elsewhere.example",
                 "OPENAI_BASE_URL": "https://elsewhere.example/v1",
                 "CODEX_AUTH_JSON_PATH": str(login), "CODEX_FORCE_AUTH_JSON": "1",
-                "CLAUDE_FORCE_OAUTH": "1", "CLAUDE_CODE_USE_BEDROCK": "1"}
+                "CLAUDE_FORCE_OAUTH": "1", "CLAUDE_CODE_USE_BEDROCK": "1",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "elsewhere-model"}
     for name, value in operator.items():
         monkeypatch.setenv(name, value)
+    fakes.mounted = mounted
     spec = native_spec(harness)
     own = secrets[spec.resolved_model.inference.key_env]
     a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", spec)
@@ -431,10 +443,12 @@ async def test_codex_and_claude_code_turns_resume_their_sessions(
                   "codex-secret", "aws-secret"} - {own}
         assert not others & set(env.values()), sorted(env)
         assert not [v for v in env.values() if "elsewhere" in v or str(login) in v]
+        if harness == "claude-code":  # every model alias is the role's model
+            assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "native-model"
     assert not [f for f in fakes.files if f.endswith("auth.json")]  # no login uploaded
+    await a.close()  # unmounted: the second turn's session comes with Harbor's download
     (path,) = a.session_files(sid)
     assert path == a.home / "sessions" / session and len(path.read_text().splitlines()) == 2
-    await a.close()
 
     shutil.rmtree(a.root / "trials")  # a relaunched worker: only the synced home is back
     b = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", spec)
@@ -570,8 +584,12 @@ async def test_stop_when_idle_keeps_the_trial_and_close_runs_the_verifier(fakes,
     assert [e.kind for e in await read(events, "exited")] == ["exited"]
 
 
-async def test_stop_kills_a_turn_in_flight(fakes, tmp_path):
-    a = adapter(tmp_path)
+@pytest.mark.parametrize("harness", ["pi", "codex", "claude-code"])
+async def test_stop_kills_a_turn_in_flight(fakes, tmp_path, monkeypatch, harness):
+    for name in ("OPENAI_ROLE_KEY", "ANTHROPIC_ROLE_KEY"):
+        monkeypatch.setenv(name, "role-secret")
+    a = adapter(tmp_path) if harness == "pi" else make_adapter(
+        tmp_path / "work" / "agent-0000", "agent-0000", native_spec(harness))
     _, events = await start(a)
     fakes.hold = {1}
     await a.send("a")
@@ -580,13 +598,14 @@ async def test_stop_kills_a_turn_in_flight(fakes, tmp_path):
     await a.stop()
     evs = await read(events, "exited")
     assert [(e.kind, e.status) for e in evs] == [("turn_ended", "interrupted"), ("exited", None)]
-    assert any(c.endswith(KILL_PI) for c in fakes.root)
+    assert any(c.endswith(KILLS[["pi", "codex", "claude-code"].index(harness)])
+               for c in fakes.root)
     assert a.alive()
     _, events = await start(a)  # same Trial; the queued prompt was dropped
     await a.send("b")
     await read(events, "turn_ended")
-    assert len(fakes.trials) == 1 and len(fakes.pi) == 2 and "queued" not in fakes.pi[1]
-    assert "TASK" in fakes.pi[1]  # the killed first turn used no tokens: the task goes again
+    assert len(fakes.trials) == 1 and len(fakes.pi) == 2 and "queued" not in fakes.prompts[1]
+    assert "TASK" in fakes.prompts[1]  # the killed first turn used no tokens: the task goes again
 
 
 async def test_a_new_trial_gets_the_saved_sessions(fakes, tmp_path):
@@ -976,31 +995,38 @@ def test_read_turn_counts_compaction(tmp_path):
 DONE = {"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 1}}
 
 
-@pytest.mark.parametrize("parse, events, error, ended, transient", [
+@pytest.mark.parametrize("parse, events, error, ended, transient, api", [
     # Codex: a failed turn (rate-limited: the loop backs off), a recovered reconnect, a refusal
     ("codex_turn", [{"type": "turn.failed", "error": {"message": "429 Too Many Requests"}}],
-     "429 Too Many Requests", False, True),
-    ("codex_turn", [{"type": "error", "message": "Reconnecting... 1/5"}, DONE], None, True, None),
+     "429 Too Many Requests", False, True, True),
+    ("codex_turn", [{"type": "error", "message": "Reconnecting... 1/5"}, DONE], None, True, None,
+     None),
     ("codex_turn", [{"type": "error", "message": "401 Unauthorized"}], "401 Unauthorized", False,
-     False),
+     False, True),
     # Claude Code: an API error, the turn limit (a normal end), a call cut before its result
     ("claude_turn", [{"type": "result", "is_error": True, "subtype": "success",
                       "result": "API Error: 429 rate_limit_error"}],
-     "API Error: 429 rate_limit_error", False, True),
+     "API Error: 429 rate_limit_error", False, True, True),
     ("claude_turn", [{"type": "result", "is_error": True, "subtype": "error_max_turns"}], None,
-     True, None),
+     True, None, None),
     ("claude_turn", [{"type": "result", "is_error": True, "subtype": "success",
-                      "result": "Invalid API key"}], "Invalid API key", False, False),
-    ("claude_turn", [], None, False, None),
+                      "result": "Invalid API key"}], "Invalid API key", False, False, True),
+    # a local failure, in `errors` (no `result`): a restored session it cannot read starts fresh
+    ("claude_turn", [{"type": "result", "is_error": True, "subtype": "error_during_execution",
+                      "errors": ["No conversation found to continue"]}],
+     "No conversation found to continue", False, False, False),
+    ("claude_turn", [], None, False, None, None),
 ])
-def test_native_turn_outputs(tmp_path, parse, events, error, ended, transient):
+def test_native_turn_outputs(tmp_path, parse, events, error, ended, transient, api):
     """(error, ended) as the turn server takes them: an error fails the turn (a transient one is
-    retried with backoff); `ended` makes a non-zero exit no error."""
+    retried with backoff); `ended` makes a non-zero exit no error. Only the model API's errors
+    (`api`) keep a restored session that failed its first turn."""
     path = tmp_path / "out.txt"
     path.write_text("".join(json.dumps(e) + "\n" for e in events))
     _, _, got, done = getattr(legion_agent, parse)(path)
     assert (got, done) == (error, ended)
     assert transient is None or transient_error(got) is transient
+    assert api is None or (legion_agent.TurnServer.model_error(None, got) is not None) is api
 
 
 @pytest.mark.parametrize("server, cli", [
@@ -1298,8 +1324,11 @@ async def test_unmounted_failed_turn_does_not_replay_previous_output(fakes, tmp_
     await a.close()
 
 
-async def test_turn_cap_is_reported_as_max_turns(fakes, tmp_path):
-    a = adapter(tmp_path)
+@pytest.mark.parametrize("harness", ["pi", "claude-code"])
+async def test_turn_cap_is_reported_as_max_turns(fakes, tmp_path, monkeypatch, harness):
+    monkeypatch.setenv("ANTHROPIC_ROLE_KEY", "anthropic-secret")
+    a = adapter(tmp_path) if harness == "pi" else make_adapter(
+        tmp_path / "work" / "agent-0000", "agent-0000", native_spec(harness))
     a.spec.harbor.config["limits"]["agent_max_turns"] = 1
     fakes.fail = lambda n: "max_turns"
     _, events = await start(a)

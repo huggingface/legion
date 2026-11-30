@@ -710,6 +710,16 @@ async def test_a_native_harness_needs_its_key_on_the_controller(store, clock):
     assert r.status_code == 400
     assert r.json()["detail"].endswith("codex needs the secret OPENAI_KEY, which is not set on "
                                        "the controller")
+    # an empty value is no key either, nor does preflight: false skip the check
+    for secrets, block in (({"OPENAI_KEY": ""}, {}), ({}, {"preflight": False})):
+        app = create_app(store, TOKEN, clock=clock, secret_source=secrets,
+                         inference_transport=fake_models.transport())
+        native_type = native("codex", "m", "https://api.openai.com/v1", "OPENAI_KEY")
+        native_type["inference"] |= block
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
+                                     headers={"Authorization": f"Bearer {TOKEN}"}) as c:
+            r = await put(c, pspec(ROUTER, codex=native_type))
+        assert r.status_code == 400 and "needs the secret OPENAI_KEY" in r.json()["detail"]
 
 
 @pytest.mark.parametrize("namespace", ["", "huggingface"])

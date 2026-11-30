@@ -102,6 +102,7 @@ Pi implementers on docker.
 agents:
   roles:
     implementer:
+      harness: pi                # set in every role, as `environment`
       environment:
         backend: docker
     reviewer:

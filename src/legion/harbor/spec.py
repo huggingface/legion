@@ -20,7 +20,14 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from harbor.utils.env import is_sensitive_env_key
-from pydantic import AfterValidator, BeforeValidator, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from legion.buckets import BucketId
 from legion.models import (
@@ -38,7 +45,6 @@ from legion.models import (
     max_workers,
     parse_duration,
 )
-from legion.registry import load
 from legion.world.protocol import ADMIN_TOKEN_ENV
 
 from .config import (
@@ -53,6 +59,8 @@ from .config import (
     RoleName,
     RoleSettings,
     Settings,
+    api_format,
+    reasoning_effort,
 )
 
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -194,6 +202,16 @@ class Spec(Config):
     def backend_of(self, role: Role) -> str:
         return (role.environment or self.environment).backend
 
+    @model_serializer(mode="wrap")
+    def _dump(self, handler):
+        """Without the run's harness or environment when the roles set them: the dump
+        validates again (_top_or_every_role)."""
+        data = handler(self)
+        for field in ("harness", "environment"):
+            if any(getattr(r, field) is not None for r in (self.agents.roles or {}).values()):
+                data.pop(field, None)
+        return data
+
     def _top_or_every_role(self, field):
         """`field` is the run's (no role sets it) or every role's, never both: as agents.count
         and agents.roles."""
@@ -303,8 +321,8 @@ class Spec(Config):
             if options is not None and options.get("transport") == "unix":
                 raise ValueError(f"resources.{name}.transport: roles on different backends "
                                  "all reach it over the network: remove transport: unix")
-            if options is not None:
-                options["transport"] = "http"
+            if options is not None:  # http, unless it goes through the gateway
+                options.setdefault("transport", "http")
         if mixed and loopback_url((self.resources.get("world") or {}).get("url") or ""):
             raise ValueError("resources.world.url: roles on different backends reach the world "
                              "over the network, so not on localhost: use an address their "
@@ -382,41 +400,46 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
     # the inference key goes into every agent's container: never the token a remote worker
     # syncs the bucket and starts sandboxes with
     hub_compute = spec.compute.kind in ("slurm", "hf-jobs")
-    remote = {n: hub_compute or spec.backend_of(r) in SANDBOXES for n, r in roles.items()}
+    remote = hub_compute or any(spec.backend_of(r) in SANDBOXES for r in roles.values())
     # the blocks the roles run on: a role's own, else the run's (unused when every role has one)
     for name, role in roles.items():
         where = f"agents.roles.{name}.inference" if role.inference else "inference"
-        if remote[name] and (role.inference or spec.inference).key_env == "HF_TOKEN":
+        if remote and (role.inference or spec.inference).key_env == "HF_TOKEN":
             raise ValueError(f"{where}.api_key_env: HF_TOKEN is the workers' Hub token (bucket, "
                              "sandboxes; the router's default key) and would reach every "
                              "agent's container: name an inference-only token, e.g. "
                              "HF_INFERENCE_TOKEN")
-    own = {}  # each role's compiled block: its own (or the run's) with api_format resolved
+    own, inherit = {}, {}  # each role's compiled block; the roles on the run's: their API
     for name, role in roles.items():  # here, not in Spec: a worker's config has no inference
         kind, harness = spec.harness_of(role), HARNESSES[spec.harness_of(role)]
         inference = role.inference or spec.inference
         where = f"agents.roles.{name}.inference" if role.inference else "inference"
         if harness.host and not (inference.urls and all(
-                urlsplit(u).hostname == harness.host for u in inference.urls)):
+                (p := urlsplit(u)).scheme == "https" and p.hostname == harness.host
+                and p.port in (None, 443) for u in inference.urls)):
             raise ValueError(f"agents.roles.{name}: harness {kind} runs only models at "
                              f"https://{harness.host}: set the role's inference.urls to it and "
                              "its api_key_env")
         if harness.host and not inference.api_key_env:
             raise ValueError(f"{where}.api_key_env: name the secret holding the role's "
                              f"{harness.key} (its agents get it under that name)")
-        api = inference.api_format
-        if kind != "pi":  # Pi: the block's, as written
-            # the APIs Harbor's agent class speaks; unset with only one of them: that one
-            speaks = [f.value for f in load(harness.agent).MODEL_CONNECTION.supported_api_formats]
-            if "api_format" not in inference.model_fields_set and len(speaks) == 1:
-                api = speaks[0]
-            elif api not in speaks:
-                raise ValueError(f"{where}.api_format: harness {kind} speaks "
-                                 f"{', '.join(speaks)}, not {api}")
-        own[name] = (inference.model_copy(update={"api_format": api})
-                     if api != inference.api_format else role.inference)
+        api = api_format(kind, inference, where)
+        reasoning_effort(kind, inference, where)  # one the harness does not take: refused here
+        if role.inference is None:
+            inherit[name] = api
+        own[name] = (role.inference.model_copy(update={"api_format": api})
+                     if role.inference and api != role.inference.api_format else role.inference)
+    # the roles on the run's block share it (one provider, one max_working): resolved there when
+    # they agree, else each gets its own copy
+    run_inference, apis = spec.inference, set(inherit.values())
+    if len(apis) == 1:
+        run_inference = spec.inference.model_copy(update={"api_format": apis.pop()})
+    else:
+        for name, api in inherit.items():
+            if api != spec.inference.api_format:
+                own[name] = spec.inference.model_copy(update={"api_format": api})
     board = spec.resources.get("message_board") or {}
-    if any(remote.values()) and board.get("space_id") and board.get("private") is not False:
+    if remote and board.get("space_id") and board.get("private") is not False:
         raise ValueError("resources.message_board.private: set it to false: a private Space's "
                          "gate needs the workers' Hub token in every agent's container")
     for where, w in [("workers", spec.workers)] + [
@@ -515,7 +538,7 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
         "swarm": spec.name,
         "namespace": spec.namespace,
         "bucket_id": spec.bucket_id,
-        "inference": lifetime(spec.inference),
+        "inference": lifetime(run_inference),
         "types": types,
         "dashboard": spec.dashboard,
         "stop_on_success": spec.stop_on_success,

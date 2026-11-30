@@ -52,6 +52,9 @@ MAX_ERRORS = 3  # failed turns in a row before the Trial ends
 SYNC = 600  # seconds between session downloads when /logs/agent is not mounted (hf-sandbox)
 PULL_WAIT = 15  # seconds pull_sessions() may take
 STOP_GRACE = 30  # seconds stop() waits for a killed turn to report
+# a harness's own error that came from the model's API (an HTTP status, an API error), not a
+# local failure
+API_ERROR = re.compile(r"\b[45]\d\d\b|\bapi\b|rate.?limit|overloaded|auth", re.IGNORECASE)
 
 
 def kill_command(process: str) -> str:
@@ -142,8 +145,8 @@ def codex_turn(path):
         elif kind == "turn.completed":
             u = event.get("usage") or {}
             cached = int(u.get("cached_input_tokens") or 0)  # inside input_tokens
-            usage += TokenUsage(input=int(u.get("input_tokens") or 0) - cached, cache_read=cached,
-                                output=int(u.get("output_tokens") or 0))
+            usage += TokenUsage(input=max(0, int(u.get("input_tokens") or 0) - cached),
+                                cache_read=cached, output=int(u.get("output_tokens") or 0))
             error, ended = None, True  # reconnect notices before it were recovered
         elif kind == "turn.failed":
             error = str((event.get("error") or {}).get("message") or "Codex turn failed")
@@ -173,9 +176,12 @@ def claude_turn(path):
                                 cache_read=int(u.get("cache_read_input_tokens") or 0),
                                 cache_write=int(u.get("cache_creation_input_tokens") or 0))
             # the turn limit (limits.agent_max_turns) ends a turn, as Pi's does, without error
-            ended = not event.get("is_error") or event.get("subtype") == "error_max_turns"
+            subtype = str(event.get("subtype") or "")
+            ended = subtype == "error_max_turns" or not (
+                event.get("is_error") or subtype.startswith("error"))
             if not ended:
-                error = str(event.get("result") or event.get("subtype") or "Claude Code failed")
+                error = str(event.get("result") or "; ".join(map(str, event.get("errors") or ()))
+                            or subtype or "Claude Code failed")
     return messages, usage, error, ended
 
 
@@ -192,6 +198,7 @@ class TurnServer:
     busy = False  # a turn is in flight
     _killed = False
     _env = None
+    _totals = None  # run()'s tokens, for populate_context_post_run
 
     def read_turn(self, path):
         """(messages, TokenUsage, the harness's own error or None, whether the call ended
@@ -202,6 +209,19 @@ class TurnServer:
         """The call stopped at limits.agent_max_turns (its turn ends with reason max_turns)."""
         return False
 
+    def model_error(self, error):
+        """`error` (the harness's own) if it is the model API's, not a local failure such as a
+        session `--continue` cannot read: only the latter makes a restored session start fresh."""
+        return error if error and API_ERROR.search(error) else None
+
+    def populate_context_post_run(self, context):
+        """Harbor's conversion of the sessions (trajectory.json), then the Trial's totals: the
+        context run() leaves empty, so Harbor calls this when it ends."""
+        with suppress(Exception):  # a trajectory that fails to convert never fails the Trial
+            super().populate_context_post_run(AgentContext())
+        for name, value in (self._totals or AgentContext()).model_dump(exclude_none=True).items():
+            setattr(context, name, value)
+
     async def run(self, instruction, environment, context):
         # resume() sets this private flag around run(); that call is one --continue turn.
         if self._resume:
@@ -210,7 +230,8 @@ class TurnServer:
         self.idle = asyncio.Event()
         self.idle.set()
         self._synced = float("-inf")  # unmounted: the first turn's sessions are pulled at once
-        totals = AgentContext(n_input_tokens=0, n_output_tokens=0, n_cache_tokens=0)
+        self._totals = totals = AgentContext(n_input_tokens=0, n_output_tokens=0,
+                                             n_cache_tokens=0)
         deadline = time.monotonic() + ch.trial_seconds
         fresh = not ch.restore  # no Pi session in this environment yet
         if ch.restore:
@@ -222,38 +243,33 @@ class TurnServer:
         ch.ready.set()
         errors = 0
         check = ch.restore  # until a turn runs on the restored sessions
-        try:
-            while errors < MAX_ERRORS:
-                prompt = await self._next_prompt(environment, deadline)
-                if prompt is None:
-                    return
-                # an empty first prompt (`loop.prompt: ""`): the task's instruction alone, as
-                # the upstream launcher sends it
-                text = (f"{instruction}\n\n{prompt}" if prompt else instruction) if fresh else prompt
-                ended, used, model_error = await self._turn(text, fresh, environment, totals)
-                transient = ended.data.get("reason") == "model_transport"
-                # the model's own error (a 500) says nothing about the restored sessions
-                if check and ended.status == "error" and not model_error and not used:
-                    ch.restore_error = f"--continue failed: {ended.error}"[:500]
-                    self.why = "resume failed"  # the adapter's next start raises ResumeError
-                    return
-                check = check and ended.status != "completed" and not used
-                # A first turn that failed before using tokens left nothing to --continue.
-                fresh = fresh and ended.status != "completed" and not used
-                if ended.status != "error":
-                    errors = 0
-                elif not transient:  # a 429 storm is the loop's to back off, not a failure
-                    errors += 1
-            self.why = f"{MAX_ERRORS} failed turns in a row"
-            # none worked on the restored sessions, and the model refused the history itself (a
-            # 500 or 401 outage over two Trial starts must not wipe every agent's context): the
-            # next start begins a fresh one
-            if check and re.search(r"\b(400|413|422)\b", ended.error or ""):
-                ch.restore_error = f"{self.why} on the restored sessions: {ended.error}"[:500]
-        finally:
-            # A filled context stops Harbor recounting only the last turn after run().
-            for name, value in totals.model_dump(exclude_none=True).items():
-                setattr(context, name, value)
+        while errors < MAX_ERRORS:
+            prompt = await self._next_prompt(environment, deadline)
+            if prompt is None:
+                return
+            # an empty first prompt (`loop.prompt: ""`): the task's instruction alone, as
+            # the upstream launcher sends it
+            text = (f"{instruction}\n\n{prompt}" if prompt else instruction) if fresh else prompt
+            ended, used, model_error = await self._turn(text, fresh, environment, totals)
+            transient = ended.data.get("reason") == "model_transport"
+            # the model's own error (a 500) says nothing about the restored sessions
+            if check and ended.status == "error" and not model_error and not used:
+                ch.restore_error = f"--continue failed: {ended.error}"[:500]
+                self.why = "resume failed"  # the adapter's next start raises ResumeError
+                return
+            check = check and ended.status != "completed" and not used
+            # A first turn that failed before using tokens left nothing to --continue.
+            fresh = fresh and ended.status != "completed" and not used
+            if ended.status != "error":
+                errors = 0
+            elif not transient:  # a 429 storm is the loop's to back off, not a failure
+                errors += 1
+        self.why = f"{MAX_ERRORS} failed turns in a row"
+        # none worked on the restored sessions, and the model refused the history itself (a
+        # 500 or 401 outage over two Trial starts must not wipe every agent's context): the
+        # next start begins a fresh one
+        if check and re.search(r"\b(400|413|422)\b", ended.error or ""):
+            ch.restore_error = f"{self.why} on the restored sessions: {ended.error}"[:500]
 
     async def _next_prompt(self, environment, deadline):
         """The next prompt, every queued one joined; None when the channel closes or, while
@@ -297,7 +313,7 @@ class TurnServer:
         try:
             try:
                 if not cleared:
-                    remote = (self.environment_logs_dir / self._OUTPUT_FILENAME).as_posix()
+                    remote = (self.environment_logs_dir / self.OUTPUT).as_posix()
                     await self.exec_as_agent(environment, f"rm -f {shlex.quote(remote)}")
                     cleared = True
                 if first:
@@ -333,7 +349,7 @@ class TurnServer:
             ended = AdapterEvent("turn_ended", status=status, data=data,
                                  error=error if status == "error" else None)
             ch.emit(ended)
-            return ended, usage != TokenUsage(), own_error
+            return ended, usage != TokenUsage(), self.model_error(own_error)
         finally:
             self.busy = False
             self.idle.set()
@@ -418,6 +434,9 @@ class LegionPi(TurnServer, Pi):
     def read_turn(self, path):
         return *read_turn(path), terminal_pi_error(path, self.channel.max_turns), False
 
+    def model_error(self, error):
+        return error  # Pi's own error is always its provider's (terminal_pi_error)
+
     def capped(self, path):
         max_turns = self.channel.max_turns
         return (max_turns is not None and terminal_pi_error(path, max_turns) is None
@@ -467,3 +486,11 @@ class LegionClaudeCode(TurnServer, ClaudeCode):
 
     def read_turn(self, path):
         return claude_turn(path)
+
+    def capped(self, path):
+        return any(e.get("type") == "result" and e.get("subtype") == "error_max_turns"
+                   for e in _events(path))
+
+    def _model_alias_env(self, model, *, all_aliases):
+        """Harbor's model aliases, all the role's model: never the worker's own settings."""
+        return dict.fromkeys(super()._model_alias_env(model, all_aliases=all_aliases), model)

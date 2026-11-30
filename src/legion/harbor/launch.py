@@ -26,7 +26,7 @@ from harbor.trial.trial import Trial
 from legion.models import NO_KEY_ENV, loopback_url
 from legion.world.protocol import TOKEN_HEADER
 
-from .config import HARNESSES, PI_VERSION, SANDBOXES, Config
+from .config import HARNESSES, PI_VERSION, SANDBOXES, Config, api_format, reasoning_effort
 from .envs import ENVIRONMENTS
 from .harnesses.pi import attach_pi_setup, terminal_pi_error
 from .instructions import build_agent_instructions
@@ -99,8 +99,8 @@ def build_trial_config(
     agent_kwargs = {"version": PI_VERSION} if pi else {}
     if config.harness != "codex":  # Codex has no turn limit
         agent_kwargs["max_turns"] = config.limits.agent_max_turns
-    if inference.reasoning_effort is not None:
-        agent_kwargs["reasoning_effort"] = inference.reasoning_effort
+    if (effort := reasoning_effort(config.harness, inference)) is not None:
+        agent_kwargs["reasoning_effort"] = effort
     return TrialConfig(
         task=(
             TaskConfig(path=resolved.local_path)
@@ -120,7 +120,7 @@ def build_trial_config(
             skip_model_parsing=True,
             base_url=url,  # always explicit, so no *_BASE_URL in the worker's env moves it
             model_api_key_name=key_name,
-            model_api_format=inference.api_format,
+            model_api_format=api_format(config.harness, inference),
             env={
                 **harness.mask,
                 key_name: api_key,

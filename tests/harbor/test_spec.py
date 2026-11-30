@@ -8,9 +8,10 @@ from pydantic import ValidationError
 import legion.harbor
 from legion.controller.jobs import HubJobsClient
 from legion.controller.reconcile import reconcile
-from legion.harbor.config import Config
+from legion.harbor.config import Config, reasoning_effort
 from legion.harbor.spec import Spec, compile_spec, substitute
 from legion.models import SwarmSpec, load_spec_yaml, loop_refusals
+from legion.ops import UNENFORCED, SpecError, check_spec, keep_pins, role_lines
 
 EXAMPLES = Path(__file__).parent / "examples"
 RESOURCES = Path(legion.harbor.__file__).parent / "builtin" / "resources"
@@ -193,6 +194,17 @@ def test_spec_checks(tmp_path, edit, error):
      "harness claude-code runs only models at https://api.anthropic.com"),
     (lambda d: d.update(harness="codex", inference={"urls": ["https://api.openai.com/v1"]}),
      "inference.api_key_env: name the secret holding the role's OPENAI_API_KEY"),
+    # plain http, or another port: the key would leave unencrypted or elsewhere
+    (lambda d: d.update(harness="codex", inference={
+        "urls": ["http://api.openai.com/v1"], "api_key_env": "K"}),
+     "harness codex runs only models at https://api.openai.com"),
+    (lambda d: d.update(harness="claude-code", inference={
+        "urls": ["https://api.anthropic.com:8443"], "api_key_env": "K"}),
+     "harness claude-code runs only models at https://api.anthropic.com"),
+    # a reasoning level the harness does not take (Claude Code has no "minimal")
+    (lambda d: d.update(harness="claude-code", inference={
+        "urls": ["https://api.anthropic.com"], "api_key_env": "K", "reasoning_effort": "minimal"}),
+     "inference.reasoning_effort: harness claude-code does not take minimal"),
     # an api_format the harness's Harbor class does not speak
     (lambda d: d.update(harness="claude-code", inference={
         "urls": ["https://api.anthropic.com"], "api_key_env": "K",
@@ -608,8 +620,6 @@ def test_a_role_name_prefix_reaches_its_type_and_needs_words_naming(tmp_path):
 
 
 def test_naming_consecutive_id_updates_never_rename_running_agents(tmp_path):
-    from legion.ops import SpecError, keep_pins
-
     old = consecutive_swarm(tmp_path)
     grown = consecutive_swarm(tmp_path, reviewers=3)  # the last role may grow
     keep_pins(old, grown)
@@ -627,8 +637,6 @@ def test_naming_consecutive_id_updates_never_rename_running_agents(tmp_path):
 def test_one_task_per_agent_refuses_a_resize_in_a_run(tmp_path):
     """A type whose agents each run their own task (sources.pin_tasks): an update keeps the
     pinned map, so a count that changes the agents is refused, never an agent without a task."""
-    from legion.ops import SpecError, keep_pins
-
     def swarm(count):
         (tmp_path / "spec.yaml").write_text(
             "name: crew\nmodel: m\nnaming: consecutive-id\ntask:\n"
@@ -650,8 +658,6 @@ def test_naming_consecutive_id_a_raised_ramp_gets_consecutive_names(tmp_path, st
     """The last role's ramp raised (count 1 -> 3): its new agents get agent-NNN names, never
     `<type>-NNNN` (the ramp is compared too, not only the replicas, which a ramp keeps at 0)."""
     from legion.controller.naming import replica_names
-    from legion.ops import keep_pins
-
     old = consecutive_swarm(tmp_path, ramp="{start: 1, add: 1, every: 10m}")
     raised = consecutive_swarm(tmp_path, reviewers=3, ramp="{start: 1, add: 1, every: 10m}")
     assert raised.types["reviewer"].replicas == old.types["reviewer"].replicas == 0
@@ -675,7 +681,7 @@ async def test_the_controller_refuses_a_naming_change_in_a_running_swarm(tmp_pat
     assert r.status_code == 400 and "names never change in a run" in r.text, r.text
 
 
-def test_each_role_runs_its_own_harness(tmp_path, capsys):
+def test_each_role_runs_its_own_harness(tmp_path):
     """Pi, Codex and Claude Code in one run: each role's type gets its harness, and Pi's (the
     default) compiles as it did before."""
     data = load_spec_yaml(COMPILE)
@@ -702,12 +708,23 @@ def test_each_role_runs_its_own_harness(tmp_path, capsys):
         "answers": "openai_chat_completions", "safety": "openai_responses",
         "review": "anthropic_messages"}
     assert swarm.types["answers"].inference is None
-    from legion.ops import role_lines
-
     assert role_lines(swarm) == [
         "role answers: harness pi, model Qwen/Qwen3.8-27B, backend hf-sandbox",
         "role review: harness claude-code, model claude-x, backend hf-sandbox",
         "role safety: harness codex, model gpt-x, backend hf-sandbox"]
+    # every role on the run's block (one provider, one max_working): resolved there, once
+    data.update(harness="codex", inference={"urls": ["https://api.openai.com/v1"],
+                                            "api_key_env": "OAI", "reasoning_effort": "off"})
+    data["agents"]["roles"] = {"answers": roles["answers"] | {"harness": None},
+                               "safety": {"pricing": [3, 15, 0.3],
+                                          "workers": {"agents_per_worker": 1, "max_extra": 2}}}
+    data["agents"]["roles"]["answers"].pop("harness")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    assert swarm.inference.api_format == "openai_responses"
+    assert {n: (ts.inference, ts.resolved_model.provider_name) for n, ts in swarm.types.items()} == {
+        "answers": (None, "inference"), "safety": (None, "inference")}
+    assert reasoning_effort("codex", swarm.inference) == "none"  # Codex's word for Pi's "off"
 
 
 def test_each_role_runs_on_its_own_backend(tmp_path):
@@ -733,6 +750,13 @@ def test_each_role_runs_on_its_own_backend(tmp_path):
         "safety": ["MSGBOARD_OPERATOR_TOKEN", "E2B_API_KEY"]}
     worker = Spec.model_validate(types["safety"].harbor.config)  # as the worker rebuilds it
     assert worker.environment.backend == "e2b"
+    spec = Spec.load(tmp_path / "spec.yaml", env={})  # run.json's dump validates again
+    assert Spec.model_validate(spec.model_dump(mode="json")).roles() == spec.roles()
+    # the podman role's key may not be the run's Hub token either: the run starts sandboxes
+    roles["answers"]["inference"] = {"hf_router": {}}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match=r"agents.roles.answers.inference.api_key_env: HF_TOKEN"):
+        compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
     # every role reaches the board over the network; a single-backend run keeps its transport
     # (test_compile_gives_one_harbor_type_per_role)
     assert all(ts.harbor.resources["message_board"]["transport"] == "http"
@@ -740,8 +764,6 @@ def test_each_role_runs_on_its_own_backend(tmp_path):
 
 
 def test_launch_warns_that_board_rules_over_http_are_not_enforced(tmp_path):
-    from legion.ops import UNENFORCED, check_spec
-
     data = load_spec_yaml(COMPILE)
     data["resources"]["message_board"]["rules"] = {"max_len": 1000}
     for name in ("team.md", "answers.md", "round.md"):
@@ -785,6 +807,15 @@ def test_a_gateway_runs_on_sandbox_hf_jobs_workers(tmp_path):
     data["environment"] = {"backend": "hf-sandbox"}  # the other sandbox backend
     (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
     Spec.load(tmp_path / "spec.yaml", env={})
+    # roles on both sandbox backends: the world keeps the gateway, the board goes on http
+    mixed = yaml.safe_load(yaml.safe_dump(data))
+    mixed.pop("environment")
+    for role, backend in zip(mixed["agents"]["roles"].values(), ["hf-sandbox", "e2b"]):
+        role["environment"] = {"backend": backend}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(mixed))
+    resources = Spec.load(tmp_path / "spec.yaml", env={}).resources
+    assert (resources["world"]["transport"], resources["message_board"]["transport"]) == (
+        "gateway", "http")
     inference = data.get("inference")
     # every API the gateway relays: Responses on Pi, Messages on Claude Code (key and URL kept)
     data["inference"] = {"urls": ["https://m.example/v1"], "api_format": "openai_responses",

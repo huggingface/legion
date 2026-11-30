@@ -23,6 +23,8 @@ legion's additions (lines marked `legion:`; unused options keep the upstream beh
 - `kickoff`: posted once to the first channel at start (every worker posts it under one key).
 - `private: false` with a reused Space that is private: start fails (a private Space's gate
   would need the HF token in every agent's container).
+- Agents never get a Hub token: a board behind a private Space's gate that they would reach
+  directly (no rule proxy, which adds it on the worker) is refused at start.
 - A worker restarted on the same state dir (local compute shares it) renames the earlier
   `operator.token` to `operator.token.<ns>` instead of failing to create it.
 """
@@ -215,6 +217,18 @@ class Resource:
     def _ruled(self):  # legion:
         return self.options.rules is not None and self.options.transport == "unix"
 
+    def _gated(self):  # legion:
+        """The board is a private Space: its gate refuses a call without a Hub token."""
+        if self.space is not None:
+            return self.space.private
+        if not (httpx.URL(self.options.url or "").host or "").endswith(".hf.space"):
+            return False
+        try:
+            with httpx.Client(base_url=self.url, timeout=15) as probe:
+                return probe.get("/v1/health").status_code in (401, 403, 404)
+        except httpx.HTTPError:  # unreachable: the board's own start says so
+            return False
+
     def _gate(self):
         """Client options for a private Space: its gate takes the launcher's HF token."""
         hf_token = self.hf_token
@@ -244,6 +258,12 @@ class Resource:
                         f"Board Space {self.space.space_id} is private (message_board.private: "
                         "false): make it public or use another Space"
                     )
+            if not self._ruled() and await asyncio.to_thread(self._gated):  # legion:
+                raise RuntimeError(
+                    f"Board {self.url} is a private Space, whose gate takes a Hub token, and "
+                    "agents never get one: make the Space public, or set rules (transport unix) "
+                    "so agents reach it through this worker's proxy"
+                )
             # Retries outlast a restart that follows wait_ready().
             self.client = Client(
                 self.url,
@@ -494,11 +514,7 @@ class Resource:
     def bind(self, name):
         credential = self.credentials[name]
         env = {"MSGBOARD_URL": self.url, "MSGBOARD_TOKEN": credential["token"]}
-        gate = self._gate()
-        if gate:
-            # Client.from_env sends the gate credential and board token separately.
-            env["MSGBOARD_HF_TOKEN"] = gate["headers"]["Authorization"].removeprefix("Bearer ")
-        mounts = []
+        mounts = []  # legion: never a Hub token (a private Space's gate): start() refused those
         hosts = [urlsplit(self.url).hostname]
         source = self._proxy(name) if self._ruled() else self.socket_path  # legion: or a proxy
         if self._ruled():  # legion: the agent's token, the board's path and gate stay with its proxy
