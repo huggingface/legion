@@ -4,7 +4,6 @@ Harbor's default), and the docker and podman environments on a fake subprocess (
 in an argv)."""
 
 import asyncio
-import collections
 import importlib.metadata
 import os
 import re
@@ -23,7 +22,7 @@ from harbor.models.trial.paths import TrialPaths
 from legion import secrets_file
 from legion.harbor import envs, launch
 from legion.harbor.config import Config
-from legion.harbor.envs import E2B, ENVIRONMENTS, HFSandbox, sandbox_name
+from legion.harbor.envs import ENVIRONMENTS, HFSandbox, sandbox_name
 
 EXAMPLES = Path(__file__).parent / "examples"
 
@@ -69,33 +68,40 @@ def test_sandbox_name_is_short_for_a_digest_image():
 
 
 async def test_e2b_trials_of_one_task_build_its_template_once(monkeypatch, tmp_path):
-    """Two Trials starting at once: one builds the template, the other waits for it (E2B
-    cancels a build when a second one of the same template starts)."""
-    built, builds = set(), []
+    """Two Trials starting at once on Harbor's own E2B environment (ENVIRONMENTS["e2b"]): one
+    builds the template, the other waits for it (E2B cancels a build when a second one of the
+    same template starts). legion relies on Harbor for this since 0.27."""
+    built, builds = {}, []
 
-    async def build(self):
-        builds.append(self._template_name)
+    async def build(self, replacing=None):
+        builds.append(self._tag_ref)
         await asyncio.sleep(0)  # the other Trial's turn, mid-build
-        built.add(self._template_name)
+        built[self._tag_ref] = "b1"
+        return "b1", False
 
-    async def exists(self):
-        return self._template_name in built
+    async def resolve(self):
+        return built.get(self._tag_ref)
 
-    monkeypatch.setattr(E2B, "_create_template", build)
-    monkeypatch.setattr(E2B, "_does_template_exist", exists)
-    monkeypatch.setattr(e2b.E2BEnvironment, "start", lambda self, force_build: _done())
-    monkeypatch.setattr(envs, "_E2B_BUILDS", collections.defaultdict(asyncio.Lock))  # this loop's
+    async def create(self):
+        self._sandbox = object()
+
+    monkeypatch.setattr(e2b.E2BEnvironment, "_build_template", build)
+    monkeypatch.setattr(e2b.E2BEnvironment, "_resolve_tag", resolve)
+    monkeypatch.setattr(e2b.E2BEnvironment, "_create_sandbox", create)
+    monkeypatch.setattr(e2b.E2BEnvironment, "_prepare_sandbox", lambda self: _done())
     (tmp_path / "environment").mkdir()
 
     def env(session):
         return EnvironmentFactory.create_environment_from_config(
-            TrialEnvironmentConfig(type="e2b", import_path=ENVIRONMENTS["e2b"]),
+            TrialEnvironmentConfig(type="e2b", import_path=ENVIRONMENTS["e2b"],
+                                   kwargs={"sandbox_timeout_sec": 3600, "renew_interval_sec": 0}),
             environment_dir=tmp_path / "environment", environment_name="t", session_id=session,
             trial_paths=TrialPaths(tmp_path / session),
             task_env_config=EnvironmentConfig(docker_image="python:3.12"))
 
-    await asyncio.gather(env("a").start(force_build=False), env("b").start(force_build=False))
-    assert len(builds) == 1
+    a, b = env("a"), env("b")
+    await asyncio.gather(a.start(force_build=False), b.start(force_build=False))
+    assert len(builds) == 1 and a.template_ref == b.template_ref
 
 
 async def _done():
@@ -103,10 +109,10 @@ async def _done():
 
 
 def test_the_copied_start_matches_the_pinned_harbor():
-    """HFSandbox.start is Harbor 0.25.0's, copied: a Harbor upgrade must re-copy it (and check
+    """HFSandbox.start is Harbor 0.27.0's, copied: a Harbor upgrade must re-copy it (and check
     that _EnvOffArgv still sees `compose exec -e NAME=value`, and whether Podman still needs
     `--no-TTY` rewritten). legion.harbor.podman_compose patches podman-compose 1.5's rec_subs."""
-    assert importlib.metadata.version("harbor") == "0.25.0"
+    assert importlib.metadata.version("harbor") == "0.27.0"
     assert importlib.metadata.version("podman-compose") == "1.5.0"
 
 

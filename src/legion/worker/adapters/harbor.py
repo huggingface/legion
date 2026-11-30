@@ -358,9 +358,10 @@ class HarborAdapter:
                 job_timeout=math.ceil(parse_duration(self.spec.turn_timeout).total_seconds()) + 60,
                 namespace=config.namespace or None)
         elif config.environment.backend == "e2b":  # the sandbox's lifetime: the Trial's and setup
-            tc.environment.kwargs["sandbox_timeout_secs"] = (
-                math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S)
-        # legion's subclasses: no secret in an argv (docker, podman); hf-sandbox's namespace
+            tc.environment.kwargs.update(  # fixed: Harbor 0.27 renews it unless the interval is 0
+                sandbox_timeout_sec=math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S,
+                renew_interval_sec=0)
+        # legion's subclasses: no secret in an argv (docker, podman); hf-sandbox's name, token
         tc.environment.import_path = ENVIRONMENTS[config.environment.backend]
         gateway = self.resources.providers.get("gateway") if self.resources is not None else None
         if self.resources is not None:

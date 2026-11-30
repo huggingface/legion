@@ -41,7 +41,7 @@ from legion.secrets_file import exposed, secret_env
 log = logging.getLogger(__name__)
 
 RESULTS_ENV = "LEGION_RESULTS_DIR"
-# what a Trial is graded on; Harbor 0.25.0 moves a multi-step Trial's verifier files under steps/
+# what a Trial is graded on; Harbor 0.27.0 moves a multi-step Trial's verifier files under steps/
 TRIAL_RESULTS = ("result.json", "config.json", "verifier", "steps/*/verifier")
 
 

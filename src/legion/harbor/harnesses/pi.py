@@ -6,7 +6,7 @@ from pathlib import Path
 
 from harbor.trial.hooks import TrialEvent
 
-# Harbor 0.25 writes models.json after AGENT_START and does not expose Pi's
+# Harbor 0.27 writes models.json after AGENT_START and does not expose Pi's
 # supportsDeveloperRole setting. Use Pi's native extension hook instead.
 PI_CONFIG_DIR = "/tmp/harbor-pi-agent"
 HF_CHAT_EXTENSION = """export default function (pi) {
