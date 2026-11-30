@@ -30,7 +30,7 @@ from .envs import ENVIRONMENTS
 from .harnesses.pi import attach_pi_setup, terminal_pi_error
 from .instructions import build_agent_instructions
 from .networking import TrialNetworks
-from .resources import Resources
+from .resources import Resources, for_backend
 from .results import now, safe_error, write_json
 from .sources import download_task, resolve_task
 from .tools.bundle import build_tool_bundle
@@ -191,7 +191,7 @@ async def _run_experiment(config: Config):
     secrets = [api_key]
     resources = Resources(
         config.resources_dir,
-        config.resources,
+        for_backend(config.resources, config.environment.backend),
         run_dir=run_dir,
         agents=names,
         secrets=secrets,

@@ -52,9 +52,10 @@ MAX_ERRORS = 3  # failed turns in a row before the Trial ends
 SYNC = 600  # seconds between session downloads when /logs/agent is not mounted (hf-sandbox)
 PULL_WAIT = 15  # seconds pull_sessions() may take
 STOP_GRACE = 30  # seconds stop() waits for a killed turn to report
-# a harness's own error that came from the model's API (an HTTP status, an API error), not a
-# local failure
-API_ERROR = re.compile(r"\b[45]\d\d\b|\bapi\b|rate.?limit|overloaded|auth", re.IGNORECASE)
+# a harness's own error that came from the model's API (an HTTP status, an API error, an SDK's
+# connection error), not a local failure
+API_ERROR = re.compile(r"\b[45]\d\d\b|\bapi|rate.?limit|overloaded|auth|connection",
+                       re.IGNORECASE)
 
 
 def kill_command(process: str) -> str:
@@ -212,7 +213,7 @@ class TurnServer:
     def model_error(self, error):
         """`error` (the harness's own) if it is the model API's, not a local failure such as a
         session `--continue` cannot read: only the latter makes a restored session start fresh."""
-        return error if error and API_ERROR.search(error) else None
+        return error if error and (API_ERROR.search(error) or transient_error(error)) else None
 
     def populate_context_post_run(self, context):
         """Harbor's conversion of the sessions (trajectory.json), then the Trial's totals: the

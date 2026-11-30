@@ -1016,6 +1016,12 @@ DONE = {"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 
                       "errors": ["No conversation found to continue"]}],
      "No conversation found to continue", False, False, False),
     ("claude_turn", [], None, False, None, None),
+    # a timeout or a dropped connection is the model's: a restored session keeps it
+    ("codex_turn", [{"type": "error", "message": "Request timed out"}], "Request timed out",
+     False, True, True),
+    ("claude_turn", [{"type": "result", "is_error": True, "subtype": "success",
+                      "result": "APIConnectionError: Connection error."}],
+     "APIConnectionError: Connection error.", False, None, True),
 ])
 def test_native_turn_outputs(tmp_path, parse, events, error, ended, transient, api):
     """(error, ended) as the turn server takes them: an error fails the turn (a transient one is

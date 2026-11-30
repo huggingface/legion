@@ -204,12 +204,24 @@ class Spec(Config):
 
     @model_serializer(mode="wrap")
     def _dump(self, handler):
-        """Without the run's harness or environment when the roles set them: the dump
-        validates again (_top_or_every_role)."""
+        """Without the run's harness or environment when the roles set them, nor an
+        `api_format` a block left unset (a harness's default then): the dump validates and
+        compiles again (_top_or_every_role, api_format)."""
         data = handler(self)
+        roles = self.agents.roles or {}
         for field in ("harness", "environment"):
-            if any(getattr(r, field) is not None for r in (self.agents.roles or {}).values()):
+            if any(getattr(r, field) is not None for r in roles.values()):
                 data.pop(field, None)
+        native = {r.inference is None for r in self.roles().values()  # blocks Codex or
+                  if self.harness_of(r) != "pi"}  # Claude Code resolve: True, the run's
+        dumped_roles = (data.get("agents") or {}).get("roles") or {}  # a partial dump has fewer
+        dumped = [(data, self.inference, True in native)] + [
+            (dumped_roles.get(n) or {}, r.inference, self.harness_of(r) != "pi")
+            for n, r in roles.items() if r.inference]
+        for where, block, resolved in dumped:
+            if (resolved and "api_format" not in block.model_fields_set
+                    and isinstance(where.get("inference"), dict)):
+                where["inference"].pop("api_format", None)
         return data
 
     def _top_or_every_role(self, field):
@@ -316,12 +328,13 @@ class Spec(Config):
         if sandboxed and (board or {}).get("rules"):
             # no mounts, no rule proxy: the board runs its rules unenforced and warns
             board.setdefault("transport", "http")
-        for name in ("message_board", "world") if mixed else ():
+        for name in ("message_board", "world") if mixed or sandboxed else ():
             options = self.resources.get(name)
             if options is not None and options.get("transport") == "unix":
-                raise ValueError(f"resources.{name}.transport: roles on different backends "
-                                 "all reach it over the network: remove transport: unix")
-            if options is not None:  # http, unless it goes through the gateway
+                raise ValueError(f"resources.{name}.transport: roles on a sandbox or on "
+                                 "different backends reach it over the network: remove "
+                                 "transport: unix")
+            if options is not None and mixed:  # http, unless it goes through the gateway
                 options.setdefault("transport", "http")
         if mixed and loopback_url((self.resources.get("world") or {}).get("url") or ""):
             raise ValueError("resources.world.url: roles on different backends reach the world "
@@ -442,9 +455,12 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
             if api != spec.inference.api_format:
                 own[name] = spec.inference.model_copy(update={"api_format": api})
     board = spec.resources.get("message_board") or {}
-    if remote and board.get("space_id") and board.get("private") is not False:
-        raise ValueError("resources.message_board.private: set it to false: a private Space's "
-                         "gate needs the workers' Hub token in every agent's container")
+    direct = (any(spec.backend_of(r) in SANDBOXES for r in roles.values())
+              or board.get("transport") == "http")  # agents without the worker's proxy socket
+    if direct and board.get("space_id") and board.get("private") is not False:
+        raise ValueError("resources.message_board.private: set it to false: agents never get a "
+                         "Hub token, and agents without the worker's proxy socket (sandboxes, "
+                         "transport http) cannot pass a private Space's gate")
     for where, w in [("workers", spec.workers)] + [
             (f"agents.roles.{n}.workers", r.workers) for n, r in roles.items() if r.workers]:
         if bad := sorted(k for k in w.env or {} if is_sensitive_env_key(k)):
