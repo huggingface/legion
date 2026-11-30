@@ -260,7 +260,8 @@ def test_a_team_majority_vote(tmp_path, answers, score, groups):
     [vote] = s.votes
     assert (vote.task, vote.k, vote.score, vote.groups) == ("ns/t-1", len(answers), score, groups)
     assert vote.accuracy == sum(r == 1 for r, _ in answers) / len(answers)
-    assert (s.scored, s.maj_at_k, s.k, vote.outcome) == (1, score, [len(answers)], Outcome.COMPLETED)
+    assert (s.scored, s.maj_at_k, s.k, vote.outcome) == (1, score, len(answers), Outcome.COMPLETED)
+    assert (s.k_counts, vote.reason) == ({len(answers): 1}, None)
 
 
 def test_a_fractional_reward_is_correct_from_the_threshold(tmp_path):
@@ -280,6 +281,7 @@ def test_solo_seeds_vote_by_task(tmp_path):
     assert [(v.task, v.k, v.score, v.groups) for v in s.votes] == [
         ("ns/t-1", 3, 0.0, {"7": 2, "<correct>": 1}), ("ns/t-2", 2, None, {"<correct>": 1})]
     assert s.votes[1].outcome is Outcome.UNKNOWN and s.votes[1].votes[1].correct is None
+    assert s.votes[1].reason == "1 of 2 voters did not complete"
     assert (s.scored, s.unscored, s.maj_at_k, s.accuracy) == (1, 1, 0.0, 1 / 3)
     per_run = results.majority_vote(seeds, by="run")
     assert [(v.runs, v.score) for v in per_run.votes] == [(["s0"], 0.0), (["s1"], 1.0), (["s2"], 0.0)]
@@ -307,9 +309,54 @@ def test_the_results_command_votes(tmp_path):
     out = CliRunner().invoke(cli.app, ["results", *runs, "--vote", "task", "--threshold", "1"])
     assert out.exit_code == 0, out.output
     s = json.loads(out.output)
-    assert (s["by"], s["k"], s["maj_at_k"], s["votes"][0]["groups"]) == (
-        "task", [3], 0.0, {"0": 2, "<correct>": 1})
+    assert (s["by"], s["k"], s["k_counts"], s["maj_at_k"], s["votes"][0]["groups"]) == (
+        "task", 3, {"3": 1}, 0.0, {"0": 2, "<correct>": 1})
+    out = CliRunner().invoke(cli.app, ["results", *runs, "--vote", "task", "--k", "4"])
+    assert out.exit_code == 0, out.output
+    s = json.loads(out.output)
+    assert (s["k"], s["scored"], s["unscored"], s["maj_at_k"]) == (4, 0, 1, None)
+    assert s["votes"][0]["reason"] == "3 voters, fewer than k=4"
     out = CliRunner().invoke(cli.app, ["results", *runs])
     assert out.exit_code == 0 and len(json.loads(out.output)) == 3, out.output
-    out = CliRunner().invoke(cli.app, ["results", runs[0], "--answer", "a.txt"])
-    assert out.exit_code == 1 and "need --vote" in out.output
+    for flag in (["--answer", "a.txt"], ["--threshold", "0.5"], ["--k", "3"]):
+        out = CliRunner().invoke(cli.app, ["results", runs[0], *flag])
+        assert out.exit_code == 1 and "need --vote" in out.output, flag
+    out = CliRunner().invoke(cli.app, ["results", runs[0], "--vote", "task", "--k", "0"])
+    assert out.exit_code == 1 and "k: at least 1" in out.output
+
+
+def seeds(root: Path, tasks: dict[str, list[tuple[float, str]]]) -> list[Path]:
+    """One solo run per seed and task: tasks[task][n] is seed n's reward and answer."""
+    return [team(root / f"{task.replace('/', '-')}-s{n}", [a], task=task)
+            for task, answers in tasks.items() for n, a in enumerate(answers)]
+
+
+def test_a_short_vote_is_mixed_in_unless_k_is_given(tmp_path):
+    """Without k, a task with 2 of its 3 seeds is maj@2 and averages in, and the summary shows
+    the mix; with k, it is unscored with its reason."""
+    runs = seeds(tmp_path, {"ns/a": [(1, "1"), (1, "1"), (0, "2")],
+                            "ns/b": [(0, "2"), (0, "2"), (1, "1")],
+                            "ns/c": [(1, "1"), (1, "1")]})  # a seed missing
+    s = results.majority_vote(runs, by="task")
+    assert [(v.task, v.k, v.score) for v in s.votes] == [("ns/a", 3, 1.0), ("ns/b", 3, 0.0),
+                                                         ("ns/c", 2, 1.0)]
+    assert (s.k, s.k_counts, s.scored, s.unscored, s.maj_at_k) == (None, {3: 2, 2: 1}, 3, 0, 2 / 3)
+    assert json.loads(s.model_dump_json())["k_counts"] == {"3": 2, "2": 1}
+    s = results.majority_vote(runs, by="task", k=3)
+    assert [(v.task, v.score, v.accuracy, v.reason) for v in s.votes] == [
+        ("ns/a", 1.0, 2 / 3, None), ("ns/b", 0.0, 1 / 3, None),
+        ("ns/c", None, None, "2 voters, fewer than k=3")]
+    assert (s.k, s.k_counts, s.scored, s.unscored, s.maj_at_k) == (3, {3: 2}, 2, 1, 0.5)
+    assert s.votes[2].groups == {"<correct>": 2}  # still shown
+
+
+def test_a_vote_with_more_than_k_voters_is_unscored(tmp_path):
+    """A run given twice (or a team larger than k) is not trimmed to k: it is unscored."""
+    run = team(tmp_path, [(1, "1"), (0, "2"), (0, "2")])
+    s = results.majority_vote([run], k=2)
+    assert (s.votes[0].score, s.votes[0].reason, s.unscored) == (
+        None, "3 voters, more than k=2", 1)
+    s = results.majority_vote([run, run], by="task", k=3)
+    assert (s.votes[0].k, s.votes[0].reason) == (6, "6 voters, more than k=3")
+    with pytest.raises(ValueError, match="k: at least 1"):
+        results.majority_vote([run], k=0)

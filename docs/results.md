@@ -123,6 +123,7 @@ An experiment needs no scoring script of its own.
 ```sh
 legion results --vote run runs/team-n4                      # a team: one vote over its 4 agents
 legion results --vote task runs/solo-s0 runs/solo-s1 runs/solo-s2 runs/solo-s3  # 4 solo seeds
+legion results --vote task --k 4 runs/solo-s*                # only tasks with all 4 seeds scored
 legion results --vote run RUN_DIR --answer verifier/judgment.json:final.answer --threshold 0.5
 ```
 
@@ -130,9 +131,10 @@ legion results --vote run RUN_DIR --answer verifier/judgment.json:final.answer -
 from legion import results
 
 team = results.majority_vote(["runs/team-n4"])                      # by="run"
-solo = results.majority_vote([f"runs/solo-s{n}" for n in range(4)], by="task")
+solo = results.majority_vote([f"runs/solo-s{n}" for n in range(4)], by="task", k=4)
 solo.maj_at_k, solo.accuracy                     # means over the scored votes
 [(v.task, v.k, v.score, v.groups) for v in solo.votes]
+[(v.task, v.reason) for v in solo.votes if v.score is None]  # why a vote is not scored
 ```
 
 - **Grouping.** `by="run"` votes over each run's agents, per task (a team's maj@N).
@@ -153,14 +155,22 @@ solo.maj_at_k, solo.accuracy                     # means over the scored votes
   correct one, such as 0.5 for two groups of 2. No vote cast scores 0. These are the semantics of
   the `aops-math-bench` grader the team-size study used.
 - **Scored.** A vote is scored only when every voter completed with a reward; otherwise its
-  `score` and `accuracy` are `None` and it counts in `unscored`. Its `outcome` is the voting
-  runs' (`completed` when every run is), so a run that timed out after its agents were graded is
-  scored but shows `timeout`.
+  `score` and `accuracy` are `None`, `reason` says why and it counts in `unscored`. Its
+  `outcome` is the voting runs' (`completed` when every run is), so a run that timed out after
+  its agents were graded is scored but shows `timeout`.
+- **k.** A vote's `k` is its voters, so a task with only 3 of its 4 seeds, or a run with fewer
+  agents, is maj@3 and still averages into `maj_at_k`. Pass `k` (`--k`) to score only votes with
+  exactly k voters: a shorter one is unscored ("3 voters, fewer than k=4"). A longer one is
+  unscored too ("more than k"): it is usually a run given twice or a task that two runs share,
+  and scoring a subset would mean choosing which voters to drop. Without `k`, the summary's
+  `k_counts` counts the scored votes per k (`{"4": 20, "3": 2}`) and its `k` is `null` when they
+  differ, so a mixed set shows.
 
 Each vote (`MajorityVote`) has `task`, `runs`, `k`, `score`, `accuracy` (the voters' mean
-correctness), `outcome`, `groups` (`<correct>` or the wrong answer: its votes) and `votes` (each
-agent's `reward`, `correct` and `answer`). The summary adds `maj_at_k` and `accuracy`, the means
-over the scored votes, with `k`, `scored` and `unscored`.
+correctness), `reason` (why it is unscored), `outcome`, `groups` (`<correct>` or the wrong
+answer: its votes) and `votes` (each agent's `reward`, `correct` and `answer`). The summary adds
+`maj_at_k` and `accuracy`, the means over the scored votes, with `k` (the k asked for, else the
+scored votes' when they share one), `k_counts`, `scored` and `unscored`.
 
 ## Where it reads from
 

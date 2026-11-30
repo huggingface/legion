@@ -283,18 +283,22 @@ def results_(
              + ", ".join(results.ANSWER) + ".")] = None,
     threshold: float | None = typer.Option(
         None, "--threshold", help="--vote: the reward a correct answer has at least (default 1)."),
+    k: int | None = typer.Option(
+        None, "--k", metavar="N",
+        help="--vote: score only votes with exactly N voters; a shorter or longer one is "
+             "unscored, with its reason."),
 ) -> None:
     """Print a finished run's result as JSON (docs/results.md): its outcome, each agent's and
     Trial's outcome and reward, and the paths of Harbor's result.json and verifier files; a list
     for several runs. With --vote, their majority vote (maj@k) per task and its means. Read a
     Slurm run after `legion stop --release`. Offline: no controller."""
-    if vote is None and (answer or threshold is not None):
-        _fail(["--answer and --threshold need --vote"])
+    if vote is None and (answer or threshold is not None or k is not None):
+        _fail(["--answer, --threshold and --k need --vote"])
     try:
         if vote is not None:
             summary = results.majority_vote(
                 run_dirs, by=vote, answer=answer or results.ANSWER,
-                threshold=1.0 if threshold is None else threshold)
+                threshold=1.0 if threshold is None else threshold, k=k)
             typer.echo(summary.model_dump_json(indent=2))
         elif len(run_dirs) == 1:
             typer.echo(results.load(run_dirs[0]).model_dump_json(indent=2))

@@ -32,6 +32,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -530,8 +531,9 @@ class MajorityVote(BaseModel):
     task: str  # Harbor's task name
     runs: list[str]  # the attempt_ids voting
     k: int  # the voters: one per agent
-    score: float | None  # maj@k; None unless every voter completed
-    accuracy: float | None  # the voters' mean correctness; None unless every voter completed
+    score: float | None  # maj@k; None unless every voter completed (and, given k, there are k)
+    accuracy: float | None  # the voters' mean correctness; None when score is
+    reason: str | None = None  # why score is None
     outcome: Outcome  # the runs' outcome: completed when every one is
     groups: dict[str, int]  # CORRECT or a wrong answer: its votes
     votes: list[Vote]
@@ -544,9 +546,10 @@ class MajoritySummary(BaseModel):
     by: Literal["run", "task"]
     answer: list[str]
     threshold: float
-    k: list[int]  # the scored votes' sizes
+    k: int | None  # the scored votes' k: the k asked for, else theirs; None when they differ
+    k_counts: dict[int, int]  # each k: its scored votes, so a mixed set shows
     scored: int
-    unscored: int  # a voter did not complete
+    unscored: int  # a voter did not complete, or there are not k voters
     maj_at_k: float | None  # the scored votes' mean score
     accuracy: float | None  # the scored votes' mean accuracy
     votes: list[MajorityVote]
@@ -554,14 +557,17 @@ class MajoritySummary(BaseModel):
 
 def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", "task"] = "run",
                   answer: str | list[str] | tuple[str, ...] = ANSWER,
-                  threshold: float = 1.0) -> MajoritySummary:
+                  threshold: float = 1.0, k: int | None = None) -> MajoritySummary:
     """maj@k over the agents' latest Trials (docs/results.md, "Majority vote"). `by="run"` votes
     over each run's agents (a team's maj@N); `by="task"` pools the agents of every given run that
     ran the same task (maj@k over k solo seeds). An agent's answer is the first `answer` source
-    present in its Trial directory; it is correct when its reward is at least `threshold`.
-    ValueError for an unknown `by` or a source outside the Trial directory."""
+    present in its Trial directory; it is correct when its reward is at least `threshold`. Given
+    `k`, a vote with fewer or more than k voters is not scored. ValueError for an unknown `by`, a
+    `k` below 1 or a source outside the Trial directory."""
     if by not in ("run", "task"):
         raise ValueError(f"by: 'run' or 'task', not {by!r}")
+    if k is not None and k < 1:
+        raise ValueError(f"k: at least 1, not {k}")
     sources = [answer] if isinstance(answer, str) else list(answer)
     for source in sources:
         rel = Path(source.partition(":")[0])
@@ -589,18 +595,28 @@ def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", 
         votes = [v for _, v in pool if v is not None]
         voting = list({id(r): r for r, _ in pool}.values())  # each run once, in order
         score, groups = _tally(v for v in votes if v.correct is not None)
-        complete = len(votes) == len(pool) > 0 and all(v.correct is not None for v in votes)
+        reasons = []
+        if len(votes) < len(pool):
+            reasons.append("a run has no agents")
+        if missing := sum(v.correct is None for v in votes):
+            reasons.append(f"{missing} of {len(votes)} voters did not complete")
+        if k is not None and len(votes) != k:
+            reasons.append(f"{len(votes)} voters, {'fewer' if len(votes) < k else 'more'} "
+                           f"than k={k}")
         out.append(MajorityVote(
             task=key[-1], runs=[r.attempt_id for r in voting], k=len(votes),
-            score=score if complete else None,
-            accuracy=sum(bool(v.correct) for v in votes) / len(votes) if complete else None,
+            score=None if reasons else score,
+            accuracy=None if reasons else sum(bool(v.correct) for v in votes) / len(votes),
+            reason="; ".join(reasons) or None,
             outcome=next((o for o in _ORDER[1:] if any(r.outcome is o for r in voting)),
                          Outcome.COMPLETED),
             groups=groups, votes=votes))
     scored = [v for v in out if v.score is not None]
+    k_counts = dict(sorted(Counter(v.k for v in scored).items(), reverse=True))
     return MajoritySummary(
-        by=by, answer=sources, threshold=threshold, k=sorted({v.k for v in scored}),
-        scored=len(scored), unscored=len(out) - len(scored),
+        by=by, answer=sources, threshold=threshold,
+        k=k if k is not None else next(iter(k_counts)) if len(k_counts) == 1 else None,
+        k_counts=k_counts, scored=len(scored), unscored=len(out) - len(scored),
         maj_at_k=sum(v.score for v in scored) / len(scored) if scored else None,
         accuracy=sum(v.accuracy for v in scored) / len(scored) if scored else None,
         votes=out)
