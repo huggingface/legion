@@ -149,7 +149,7 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
     """An env world behind the gateway: the world job's launcher reads its block and roster."""
     env = {"BUCKET_ID": "ns/runs", "BOARD_URL": "https://board.example", "PYBOT_REPO": "ns/bot"}
     swarm = experiment_spec(monkeypatch, pins, "pybot",
-                            "2912d7995a255d58179d5fca7047e11a31ee80e3", env)
+                            "3ced113ea5823a316fe021b554d7f8a74dec60be", env)
     assert all("PYBOT_ENV_SECRET" in ts.secrets for ts in swarm.types.values())
     config, names = env_world.load(EXPERIMENTS / "pybot" / "spec.yaml", {})
     assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}pybot:7860"
