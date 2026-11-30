@@ -81,7 +81,7 @@ JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
 ```
 
 - Pass the key through `[verifier.env]`, never `[environment.env]` or the task files, so it
-  reaches only the verifier. Under Legion, whether the worker has it depends on `compute`
+  reaches only the verifier. Under Legion, name it in the spec's `task.secrets`
   ([Pass values to a task](#pass-values-to-a-task-workersenv)).
 - `environment_mode = "separate"` runs the verifier in a fresh container the agent never
   touched. It doesn't see the agent's files, so list what it grades in `artifacts`.
@@ -235,19 +235,30 @@ secret goes in the worker host's environment instead: on Slurm add `NAME=value` 
 which every worker job sources ([Slurm](slurm.md)). The
 [pybot spec](../experiments/pybot/spec.yaml) is a working example.
 
-`[verifier.env]` reads the worker's environment the same way, when the verifier runs. Legion
-has no spec field for a verifier-only secret such as a judge's `JUDGE_API_KEY` yet
-([#196](https://github.com/huggingface/legion/issues/196)), so today:
+`[verifier.env]` is resolved when the verifier runs, through the secrets the worker holds
+(its secrets file on Slurm, its environment elsewhere), never through the agent's env. Name a
+verifier-only secret, such as a judge's `JUDGE_API_KEY`, in `task.secrets`:
 
-- `compute: local`: export it in the shell that launches the run; local workers inherit it.
-- `compute: slurm`: add `JUDGE_API_KEY=...` to `run.env` by hand. `legion init --secrets` copies
-  only the names the spec uses. Give the judge its own name: the worker unsets the inference key
-  and the other secrets the spec names before Trials run. A verifier that reads
-  `${HF_INFERENCE_TOKEN}` then makes Harbor raise `ValueError` while resolving `[verifier.env]`,
-  before `tests/test.sh` runs (`harness_error`); `${HF_INFERENCE_TOKEN:-}` resolves to empty.
-- `compute: hf-jobs`: not possible. A worker job receives only the inference key and the
-  resources' and backend's tokens, so a verifier that needs its own key there fails to grade,
-  remote `e2b` runs included (Slurm refuses `e2b`).
+```yaml
+task:
+  repo: https://huggingface.co/datasets/your-org/your-tasks
+  revision: <published-commit-sha>
+  selector: my-task
+  secrets: [JUDGE_API_KEY]  # read by the task's [verifier.env]
+```
+
+- Legion passes each name to the workers as it passes the inference key: from the launching
+  shell (`compute: local`), `run.env` (`compute: slurm`: `legion init --secrets` copies it
+  there) or the controller's secrets (`compute: hf-jobs`).
+- On Slurm the worker keeps it out of its environment, like its other secrets. Legion's verifier
+  resolves `${JUDGE_API_KEY}` for the verifier's command only, so the agent phase and the
+  worker's other Trials never see it.
+- The value goes on the container engine's command line by name only, and Legion replaces it
+  with `[REDACTED]` in the Trial's `verifier/` files.
+- A verifier may also read a secret the spec already names, such as the inference key
+  (`${HF_INFERENCE_TOKEN}`), without listing it.
+- A `${NAME}` that the worker doesn't hold and that has no default makes Harbor raise
+  `ValueError` before `tests/test.sh` runs (`harness_error`). `${NAME:-}` resolves to empty.
 
 ## Choose a compatible environment
 

@@ -20,6 +20,7 @@ from harbor.models.trial.config import (
     EnvironmentConfig,
     TaskConfig,
     TrialConfig,
+    VerifierConfig,
 )
 from harbor.trial.trial import Trial
 
@@ -36,6 +37,7 @@ from .results import now, safe_error, write_json
 from .sources import download_task, resolve_task
 from .tools.bundle import build_tool_bundle
 from .tools.setup import TOOLS_MANIFEST, attach_tool_setup
+from .verifier import VERIFIER
 
 
 def environment_config(config):
@@ -132,6 +134,10 @@ def build_trial_config(
             kwargs=agent_kwargs,
         ),
         environment=environment_config(config),
+        # `[verifier.env]` resolved through secret_env() when the verifier runs (a Slurm worker's
+        # secrets are not in os.environ); `task.secrets` named so they stay off argv and logs
+        verifier=VerifierConfig(import_path=VERIFIER, kwargs=(
+            {"secrets": list(config.task.secrets)} if config.task.secrets else {})),
         extra_instructions=[agent_instructions],
     )
 

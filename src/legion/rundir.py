@@ -143,7 +143,7 @@ def spec_keys(data: Any, cluster: Mapping[str, str] | None = None) -> dict[str, 
 
 def secret_names(data: Any) -> list[tuple[Any, str]]:
     """(name, where) of every secret the raw spec names: HF_TOKEN, the inference keys, the
-    resources' tokens, the types' secrets. A name may be None or not a string (not set)."""
+    resources' tokens, the types' secrets, a Harbor task's `secrets`. A name may be None or not a string (not set)."""
     named = [("HF_TOKEN", "bucket sync and the Hub")]
     named.append(((data.get("comms") or {}).get("invite_env"), "comms.invite_env"))
     # the inference keys (a swarm's or a Harbor run's block, a type's or a role's own), and a
@@ -162,6 +162,9 @@ def secret_names(data: Any) -> list[tuple[Any, str]]:
               if isinstance(o, dict) and isinstance(o.get("env"), dict)]
     named += [(s, f"types.{n}.secrets") for n, t in (data.get("types") or {}).items()
               if isinstance(t, dict) for s in t.get("secrets") or []]
+    task = data.get("task")  # a Harbor spec's verifier secrets
+    named += [(s, "task.secrets") for s in (task.get("secrets") or [] if isinstance(task, dict)
+                                            else [])]
     return named
 
 

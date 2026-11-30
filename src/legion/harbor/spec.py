@@ -471,11 +471,10 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
             raise ValueError(f"{where}.env: {', '.join(bad)} cannot be set here: the block is "
                              "stored in the spec and lands in the worker job's plain env, so "
                              "names containing KEY/TOKEN/SECRET/PASSWORD/CREDENTIAL/AUTH are "
-                             "refused (even if harmless). Put a task secret in the worker host's "
-                             "environment instead: on Slurm add NAME=value to run.env, which "
-                             "every worker job sources, and the task's ${NAME} reads it there. "
-                             "On hf-jobs only the inference key and resource tokens are passed "
-                             "as secrets")
+                             "refused (even if harmless). Name a secret the task's verifier "
+                             "reads in task.secrets; for another task secret, use the worker "
+                             "host's environment: on Slurm add NAME=value to run.env, which "
+                             "every worker job sources, and the task's ${NAME} reads it there")
     for name, options in spec.resources.items():
         if options.get("token_env") == ADMIN_TOKEN_ENV:
             raise ValueError(f"resources.{name}.token_env: {ADMIN_TOKEN_ENV} is the world's "
@@ -483,8 +482,8 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
                              "(its LEGION_WORLD_TOKEN)")
     # besides the inference key (the provider's): what the workers read on their own host
     # sandboxes start with the worker's HF token (hf-sandbox) or E2B key (e2b); an HF Jobs
-    # worker needs the HF token for its bucket either way
-    shared = resource_secrets(spec)
+    # worker needs the HF token for its bucket either way; the task's verifier its `secrets`
+    shared = resource_secrets(spec) + spec.task.secrets
 
     def secrets(backend):
         """A role's workers' secrets: the resources', and its backend's (and compute's)."""
