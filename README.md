@@ -9,7 +9,7 @@ progress and model usage.
 
 Run from a laptop, on Hugging Face Jobs, or through Slurm. Use Hugging Face
 Inference Providers or your own OpenAI-compatible model endpoint, and add tools
-as Python functions. Each role runs Pi, Codex or Claude Code
+as Python functions. Each role runs Pi, Codex, Claude Code or Antigravity
 ([harnesses](docs/harnesses.md)).
 
 Legion was called Flock until 2026-11-24; [docs/migrations.md](docs/migrations.md) maps the old

@@ -25,6 +25,7 @@ from harbor.models.trial.config import (
 from harbor.trial.trial import Trial
 
 from legion.models import NO_KEY_ENV, loopback_url, wire_api_format
+from legion.registry import load
 from legion.world.protocol import TOKEN_HEADER
 
 from .config import (
@@ -103,7 +104,7 @@ def build_trial_config(
     pi = config.harness == "pi"
     url = agent_url(inference.endpoint_for(run, name), backend)
     agent_kwargs = {"version": PI_VERSION} if pi else {}
-    if config.harness != "codex":  # Codex has no turn limit
+    if "max_turns" in load(harness.agent).options_model.model_fields:  # not Codex, Antigravity
         agent_kwargs["max_turns"] = config.limits.agent_max_turns
     if (effort := reasoning_effort(config.harness, inference)) is not None:
         agent_kwargs["reasoning_effort"] = effort

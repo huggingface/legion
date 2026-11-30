@@ -1,4 +1,4 @@
-"""legion's turn server: a Harbor installed agent (Pi, Codex, Claude Code) inside one long-lived
+"""legion's turn server: a Harbor installed agent (Pi, Codex, Claude Code, Antigravity) inside one long-lived
 Trial, one native CLI call per prompt.
 
 A HarborAdapter (legion.worker.adapters.harbor) selects it through AgentConfig(import_path=the
@@ -6,7 +6,7 @@ harness's `agent`, legion.harbor.config.HARNESSES) and sets `channel` after Tria
 
 run(): put back the agent's saved sessions if the channel says so, signal ready, then one turn
 per prompt: turn 1 is Harbor's instruction plus the prompt, later turns Harbor's native resume
-(`pi --continue`, `codex exec resume --last`, `claude --continue`). Prompts queued during a turn
+(`pi --continue`, `codex exec resume --last`, `claude --continue`, `agy --continue`). Prompts queued during a turn
 are joined into the next one. After each turn the turn's messages and token usage (from the
 harness's own output of that call: `read_turn`) go back as legion events, and the session files
 are copied to the channel's `home`, where legion's BucketSync pushes them. Harbor writes the
@@ -37,6 +37,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from harbor.agents.installed.antigravity_cli import AntigravityCli
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
 from harbor.agents.installed.pi import Pi
@@ -222,6 +223,55 @@ def claude_turn(path):
                 error = str(event.get("result") or "; ".join(map(str, event.get("errors") or ()))
                             or subtype or "Claude Code failed")
     return messages, usage, error, ended
+
+
+def antigravity_turn(path):
+    """(messages, usage, error, ended) of one `agy --output-format stream-json` call: its steps
+    in order, tool steps as legion's toolCall and its replies as text (the `result`'s response
+    when nothing streamed), the `result` usage (else each step's, the largest seen per step: a
+    repeat restates a running total, as Harbor reads it; cache reads are not part of
+    input_tokens), and the `result` status."""
+    steps, usage, result = {}, {}, None
+    for event in _events(path):
+        if event.get("event") == "result":
+            result = event.get("result") if isinstance(event.get("result"), dict) else {}
+            continue
+        step = event.get("step_update") if event.get("event") == "step_update" else None
+        if not isinstance(step, dict):
+            continue
+        index = step.get("step_index")
+        index = index if isinstance(index, int) and not isinstance(index, bool) else -1
+        if step.get("step_type") == "tool":
+            steps.setdefault(index, {"type": "toolCall", "name": step.get("tool_name") or "tool"})
+        elif step.get("step_type") == "agent_response" and step.get("text_delta"):
+            # deltas add up while ACTIVE; a DONE update restates the step's text
+            text = step["text_delta"]
+            if step.get("state") != "DONE":
+                text = steps.get(index, {}).get("text", "") + text
+            steps[index] = {"type": "text", "text": text}
+        if isinstance(step.get("usage"), dict):
+            u, seen = _agy_usage(step["usage"]), usage.get(index, TokenUsage())
+            usage[index] = TokenUsage(**{k: max(getattr(seen, k), getattr(u, k))
+                                         for k in ("input", "output", "cache_read")})
+    blocks = [steps[i] for i in sorted(steps)]
+    if not any(b["type"] == "text" for b in blocks) and (result or {}).get("response"):
+        blocks.append({"type": "text", "text": str(result["response"])})
+    messages = [{"role": "assistant", "content": [b]} for b in blocks]
+    if result is not None and isinstance(result.get("usage"), dict):
+        total = _agy_usage(result["usage"])
+    else:
+        total = sum(usage.values(), TokenUsage())
+    if result is None:  # cut off: Harbor's exec error (with agy's AGY_ERROR line) says why
+        return messages, total, None, False
+    status = str(result.get("status") or "")
+    if status == "SUCCESS":
+        return messages, total, None, True
+    return messages, total, str(result.get("error") or f"agy: {status or 'no status'}"), False
+
+
+def _agy_usage(u):
+    return TokenUsage(input=int(u.get("input_tokens") or 0), output=int(u.get("output_tokens") or 0),
+                      cache_read=int(u.get("cache_read_tokens") or 0))
 
 
 class TurnServer:
@@ -689,3 +739,40 @@ class LegionClaudeCode(TurnServer, ClaudeCode):
     def _model_alias_env(self, model, *, all_aliases):
         """Harbor's model aliases, all the role's model: never the worker's own settings."""
         return dict.fromkeys(super()._model_alias_env(model, all_aliases=all_aliases), model)
+
+
+class LegionAntigravity(TurnServer, AntigravityCli):
+    """Harbor's AntigravityCli has no native resume: legion declares it and adds agy's own
+    `--continue` to the turn's command on later turns. agy keeps its conversations under
+    $HOME, so after each turn they are copied to SESSIONS (and back on a restore)."""
+
+    capabilities = AntigravityCli.capabilities.model_copy(update={"resume": True})
+    SESSIONS = Path("sessions")
+    SESSION_GLOB = "conversations/*"  # <uuid>.db, with its -wal/-shm while agy has it open
+    OUTPUT = AntigravityCli._STREAM_LOG_FILENAME
+    PROCESS = "agy --dangerously-skip-permissions"
+    # how Harbor 0.25.0's run() starts the turn: tests/harbor/test_adapter.py checks it, so a
+    # Harbor upgrade that changes it fails there instead of every later turn starting afresh
+    AGY = "$HOME/.local/bin/agy --dangerously-skip-permissions"
+    HOME = '"$HOME/.gemini/antigravity-cli/conversations"'
+
+    async def exec_as_agent(self, environment, command, *args, **kwargs):
+        if self._resume and command.startswith(self.AGY):
+            command = command.replace(self.AGY, f"{self.AGY} --continue", 1)
+        return await super().exec_as_agent(environment, command, *args, **kwargs)
+
+    def read_turn(self, path):
+        return antigravity_turn(path)
+
+    def _saved(self):
+        return shlex.quote((self.environment_logs_dir / self.SESSIONS / "conversations").as_posix())
+
+    async def _pull(self, environment, output):
+        await self.exec_as_agent(environment, f"mkdir -p {self._saved()} && "
+                                 f"if [ -d {self.HOME} ]; then cp -a {self.HOME}/. {self._saved()}/; fi")
+        await super()._pull(environment, output)
+
+    async def _restore(self, environment):
+        await super()._restore(environment)
+        await self.exec_as_agent(environment, f"mkdir -p {self.HOME} && "
+                                 f"if [ -d {self._saved()} ]; then cp -a {self._saved()}/. {self.HOME}/; fi")

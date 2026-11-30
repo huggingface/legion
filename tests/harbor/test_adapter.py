@@ -50,7 +50,8 @@ TASK = {
     "task": {"git_url": "https://example.com/tasks.git", "git_commit_id": "c" * 40, "path": "t"},
 }
 SESSIONS = "/logs/agent/pi/sessions"
-NATIVE = {"codex": "codex exec ", "claude-code": "claude --verbose"}  # what each call runs
+NATIVE = {"codex": "codex exec ", "claude-code": "claude --verbose",  # what each call runs
+          "antigravity": legion_agent.LegionAntigravity.AGY}
 KILL_PI = legion_agent.kill_command(LegionPi.PROCESS)
 KILLS = [legion_agent.kill_command(server.PROCESS) for server in (
     LegionPi, legion_agent.LegionCodex, legion_agent.LegionClaudeCode)]
@@ -161,8 +162,12 @@ class FakeEnv:
         f.pi_env.append(env)
         n = len(f.pi)
         words = shlex.split(command)
-        prompt = (next(v for k, v in env.items() if k.startswith("CLAUDE_CODE_INSTRUCTION_"))
-                  if harness == "claude-code" else words[words.index("2>&1") - 1])
+        if harness == "claude-code":
+            prompt = next(v for k, v in env.items() if k.startswith("CLAUDE_CODE_INSTRUCTION_"))
+        elif harness == "antigravity":
+            prompt = next(w for w in words if w.startswith("--prompt=")).removeprefix("--prompt=")
+        else:
+            prompt = words[words.index("2>&1") - 1]
         f.prompts.append(prompt)
         if n in f.hold or prompt.endswith("[hold]"):  # [hold]: a tiny run's long turn
             await f.gate(n).wait()
@@ -213,8 +218,9 @@ class FakeEnv:
 
 
     def _native(self, harness, n, prompt, failure=None):
-        """A Codex or Claude Code call: its JSON-lines output (one reply, its usage) and one
-        line more in its session file, where the real CLI keeps it under /logs/agent."""
+        """A Codex, Claude Code or Antigravity call: its JSON-lines output (one reply, its
+        usage) and one line more in its session file, where the real CLI keeps it under
+        /logs/agent (agy under $HOME: there after legion copies it)."""
         if harness == "codex":
             out, session = "codex.txt", "sessions/2026/11/26/rollout-2026-11-26T10-00-00-s.jsonl"
             events = [{"type": "item.completed",
@@ -223,6 +229,21 @@ class FakeEnv:
                        "item": {"type": "command_execution", "command": "ls"}},
                       {"type": "turn.completed", "usage": {
                           "input_tokens": 1500, "cached_input_tokens": 500, "output_tokens": 100}}]
+        elif harness == "antigravity":
+            out, session = "antigravity-stream.jsonl", "sessions/conversations/c.db"
+            events = [{"event": "init", "conversation_id": "c"},
+                      {"event": "step_update", "step_update": {
+                          "step_index": 1, "state": "ACTIVE", "step_type": "agent_response",
+                          "text_delta": "reply-"}},
+                      {"event": "step_update", "step_update": {
+                          "step_index": 1, "state": "DONE", "step_type": "agent_response",
+                          "text_delta": f"reply-{n}"}},
+                      {"event": "step_update", "step_update": {
+                          "step_index": 2, "state": "DONE", "step_type": "tool",
+                          "tool_name": "run_command", "usage": {"input_tokens": 7}}},
+                      {"event": "result", "result": {"status": "SUCCESS", "usage": {
+                          "input_tokens": 1000, "cache_read_tokens": 500,
+                          "output_tokens": 100}}}]
         else:
             out, session = "claude-code.txt", "sessions/projects/-app/s.jsonl"
             events = [{"type": "assistant", "message": {"content": [
@@ -424,10 +445,12 @@ async def test_one_trial_across_bursts(fakes, tmp_path):
 
 
 def native_spec(harness):
-    """pi-hf.yaml's agents on Codex or Claude Code, at their provider's API."""
+    """pi-hf.yaml's agents on Codex, Claude Code or Antigravity, at their provider's API."""
     spec = Spec.load(EXAMPLES / "pi-hf.yaml", env={})
     url, key = {"codex": ("https://api.openai.com/v1", "OPENAI_ROLE_KEY"),
-                "claude-code": ("https://api.anthropic.com", "ANTHROPIC_ROLE_KEY")}[harness]
+                "claude-code": ("https://api.anthropic.com", "ANTHROPIC_ROLE_KEY"),
+                "antigravity": ("https://generativelanguage.googleapis.com",
+                                "GEMINI_ROLE_KEY")}[harness]
     spec.harness, spec.model = harness, "native-model"
     spec.inference = Inference(urls=[url], api_key_env=key)  # api_format: Harbor's
     return compile_spec(spec, TASK).types["agent"]
@@ -438,14 +461,17 @@ def native_spec(harness):
     ("codex", "OPENAI_API_KEY", "codex exec resume --last ",
      "2026/11/26/rollout-2026-11-26T10-00-00-s.jsonl"),
     ("claude-code", "ANTHROPIC_API_KEY", "--continue ", "projects/-app/s.jsonl"),
+    ("antigravity", "GEMINI_API_KEY", "--continue ", "conversations/c.db"),
 ])
-async def test_codex_and_claude_code_turns_resume_their_sessions(
+async def test_native_harness_turns_resume_their_sessions(
         fakes, tmp_path, monkeypatch, harness, key, resume, session, mounted):
-    """Harbor's own Codex and Claude Code under the turn server: each call gets only the role's
+    """Harbor's own Codex, Claude Code and Antigravity under the turn server (Antigravity's
+    resume is legion's: `agy --continue`): each call gets only the role's
     key, under the harness's own name (never another role's key or the worker's Hub token),
     usage comes from the call's output, and the native session files are kept at their paths and
     put back for a relaunched worker's Trial, whose first turn resumes them."""
-    secrets = {"OPENAI_ROLE_KEY": "openai-secret", "ANTHROPIC_ROLE_KEY": "anthropic-secret"}
+    secrets = {"OPENAI_ROLE_KEY": "openai-secret", "ANTHROPIC_ROLE_KEY": "anthropic-secret",
+               "GEMINI_ROLE_KEY": "gemini-secret"}
     for name, value in secrets.items():  # a worker holding both (each type's has only its own)
         monkeypatch.setenv(name, value)
     login = tmp_path / "auth.json"
@@ -457,7 +483,9 @@ async def test_codex_and_claude_code_turns_resume_their_sessions(
                 "OPENAI_BASE_URL": "https://elsewhere.example/v1",
                 "CODEX_AUTH_JSON_PATH": str(login), "CODEX_FORCE_AUTH_JSON": "1",
                 "CLAUDE_FORCE_OAUTH": "1", "CLAUDE_CODE_USE_BEDROCK": "1",
-                "CLAUDE_CODE_SUBAGENT_MODEL": "elsewhere-model"}
+                "CLAUDE_CODE_SUBAGENT_MODEL": "elsewhere-model",
+                "GOOGLE_API_KEY": "google-secret", "AGY_ADC_AUTH": "true",
+                "GOOGLE_GEMINI_BASE_URL": "https://elsewhere.example"}
     for name, value in operator.items():
         monkeypatch.setenv(name, value)
     fakes.mounted = mounted
@@ -471,7 +499,7 @@ async def test_codex_and_claude_code_turns_resume_their_sessions(
     messages = [e.message for e in evs if e.kind == "message"]  # in legion's (Pi's) shape
     assert messages[0]["content"][0]["text"] == "reply-1" and evs[-1].status == "completed"
     calls = [b for m in messages for b in m["content"] if b.get("type") == "toolCall"]
-    assert calls and (harness == "codex" or calls[0]["arguments"] == {"command": "ls"})
+    assert calls and (harness != "claude-code" or calls[0]["arguments"] == {"command": "ls"})
     u = evs[-2].usage
     assert (evs[-2].model, u.input, u.cache_read, u.output) == ("native-model", 1000, 500, 100)
     await a.stop()  # the burst ends: its sessions (pulled when unmounted), then their summary
@@ -486,11 +514,13 @@ async def test_codex_and_claude_code_turns_resume_their_sessions(
     assert resume not in fakes.pi[0] and "TASK" in fakes.prompts[0]
     assert resume in fakes.pi[1] and "TASK" not in fakes.prompts[1]
     url = {"codex": ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-           "claude-code": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}[harness]
+           "claude-code": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
+           "antigravity": ("GOOGLE_GEMINI_BASE_URL",
+                           "https://generativelanguage.googleapis.com")}[harness]
     for env in fakes.pi_env:
         assert env[key] == own and env[url[0]] == url[1]  # the role's key, at the role's URL
         others = {*secrets.values(), "test-inference-secret", "oauth-secret", "auth-secret",
-                  "codex-secret", "aws-secret"} - {own}
+                  "codex-secret", "aws-secret", "google-secret"} - {own}
         assert not others & set(env.values()), sorted(env)
         assert not [v for v in env.values() if "elsewhere" in v or str(login) in v]
         if harness == "claude-code":  # every model alias is the role's model

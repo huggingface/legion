@@ -124,8 +124,15 @@ class HarborAdapter:
 
     def session_files(self, session_id: str | None) -> list[Path]:
         """Every session file of the agent, at its path under the harness's session dir: one
-        session dir per agent, and the harness's resume takes up the newest."""
-        return sorted((self.home / "sessions").rglob("*.jsonl"))
+        session dir per agent, and the harness's resume takes up the newest. They are what its
+        turn server keeps (its SESSION_GLOB): Antigravity's are SQLite files, not JSON lines."""
+        # local: the Harbor stack is imported only where Trials run (as in _new_trial)
+        from legion.harbor.config import HARNESSES
+        from legion.registry import load
+
+        harness = ((self.spec.harbor.config if self.spec.harbor else None) or {}).get("harness")
+        pattern = load(HARNESSES[harness or "pi"].agent).SESSION_GLOB
+        return sorted(p for p in (self.home / "sessions").glob(pattern) if p.is_file())
 
     def artifact_files(self) -> list[Path]:
         """The kept Trials' files, without those still being written (write_scrubbed's

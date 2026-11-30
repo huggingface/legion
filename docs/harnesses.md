@@ -1,6 +1,6 @@
 # Harnesses
 
-Each role runs one agent harness: Pi (the default), Codex or Claude Code. A run can mix them,
+Each role runs one agent harness: Pi (the default), Codex, Claude Code or Antigravity. A run can mix them,
 for example a Claude Code planner, Pi implementers on an open model and a Codex reviewer, all on
 one board.
 
@@ -14,16 +14,18 @@ Set `harness` at the top level for every role, or in every role of `agents.roles
 | `pi` | any `inference` block (HF router, your servers, `hf_jobs`) | the block's, as written | `api_key_env`, as today |
 | `codex` | OpenAI's, at `https://api.openai.com/v1` | `openai_responses` | `OPENAI_API_KEY` |
 | `claude-code` | Anthropic's, at `https://api.anthropic.com` | `anthropic_messages` | `ANTHROPIC_API_KEY` |
+| `antigravity` | Gemini, at `https://generativelanguage.googleapis.com` | `google_generate_content` | `GEMINI_API_KEY` |
 
-A Codex or Claude Code role may leave `api_format` out: launch takes the one API Harbor's agent
-class for that harness speaks. A value it does not speak is refused at launch.
+A Codex, Claude Code or Antigravity role may leave `api_format` out: launch takes the one API
+Harbor's agent class for that harness speaks. A value it does not speak is refused at launch.
 
-Other combinations are refused at launch. A Codex or Claude Code role needs its own
+Other combinations are refused at launch. A Codex, Claude Code or Antigravity role needs its own
 `inference` block with that URL and an `api_key_env`: the secret's name on your machine (and
 the controller's). Its agents get the value under the harness's own name, and only that key:
 no other role's key and no Hub token. Settings in the worker's own environment (a local worker
-has your shell's) never change that: a Claude or Codex login, `CODEX_API_KEY`, Bedrock mode or
-a `*_BASE_URL` are masked, and the URL is always the role's. Anthropic URLs leave out `/v1`
+has your shell's) never change that: a Claude or Codex login, `CODEX_API_KEY`, Bedrock mode,
+Antigravity's ADC login (`AGY_ADC_AUTH`) or a `*_BASE_URL` are masked, and the URL is always the
+role's. Anthropic URLs leave out `/v1`
 ([model endpoints](open-models.md)). Neither provider's model list gives the context window
 legion reads, so set `context_window`. `max_tokens` is Pi's alone and refused for these roles.
 
@@ -52,13 +54,21 @@ agents:
         urls: [https://api.openai.com/v1]
         api_key_env: OPENAI_API_KEY
         context_window: 400000
+    researcher:
+      harness: antigravity
+      model: gemini-2.5-pro
+      pricing: [1.25, 10, 0.31]
+      inference:
+        urls: [https://generativelanguage.googleapis.com]
+        api_key_env: GEMINI_API_KEY
+        context_window: 1000000
 ```
 
 `legion init` and `legion launch` print each role's harness, model and backend.
 
 ## Checks before the run
 
-- The controller refuses the apply when a Codex or Claude Code role's key is not set on it.
+- The controller refuses the apply when a Codex, Claude Code or Antigravity role's key is not set on it.
   The error names the secret, never its value. A Pi role keeps its behaviour (a warning, and
   preflight reports it unverified).
 - Preflight probes each role on its block's `api_format`, resolved as above
@@ -68,18 +78,18 @@ agents:
 
 Every harness runs under one turn server (`legion.harbor.agent`) on Harbor's own agent class.
 Each prompt is one call of the harness's CLI, and later prompts use the harness's native resume
-(`pi --continue`, `codex exec resume --last`, `claude --continue`). After each turn the session
-files are copied to the agent's harness home and synced to the bucket. A relaunched worker
+(`pi --continue`, `codex exec resume --last`, `claude --continue`, `agy --continue`). After each
+turn the session files are copied to the agent's harness home and synced to the bucket. A relaunched worker
 puts them back before the agent's next turn. Harbor writes each Trial's trajectory
 (`trajectory.json`) when the Trial ends.
 
-Token usage comes from each call's own output: Pi's events, Codex's `turn.completed` and
-Claude Code's `result`. A turn without usage is reported with `usage_missing`, so its cost is
+Token usage comes from each call's own output: Pi's events, Codex's `turn.completed`,
+Claude Code's `result` and Antigravity's `result` (`--output-format stream-json`). A turn without usage is reported with `usage_missing`, so its cost is
 unknown. Budgets price tokens with the role's `pricing`.
 
 `limits.agent_max_turns` caps the model calls of a Pi or Claude Code turn; reaching it ends the
-turn normally. Codex has no such limit, so a Codex turn runs until it ends or hits the role's
-`turn_timeout`.
+turn normally. Codex and Antigravity have no such limit, so their turns run until they end or
+hit the role's `turn_timeout`.
 
 Legion tools stay shell commands, so every harness calls them the same way.
 
@@ -141,7 +151,26 @@ Board rules are enforced only through the socket proxy or the gateway (`transpor
 roles on hf-jobs), so in a mixed run over HTTP they are not enforced (nor on sandbox backends
 without the gateway). `legion launch` warns when that happens.
 
+## Antigravity
+
+Harbor's own Antigravity agent (`antigravity-cli`, which drives `agy`) has no native resume, so
+legion's turn server adds it: every turn after the first runs `agy --continue`. agy keeps its
+conversations under `$HOME/.gemini/antigravity-cli/conversations` (SQLite files); after each
+turn they are copied to the agent's session dir and synced like the other harnesses' sessions,
+and a relaunched worker puts them back before the next turn. The `--continue` relies on how
+Harbor 0.25.0 starts agy; `tests/harbor/test_adapter.py` checks it, so a Harbor upgrade that
+changes it fails there.
+
+Antigravity speaks only Google's `generateContent` API, so it runs Gemini models, not open
+models on your own servers. The gateway does not relay that API yet, so an Antigravity role
+cannot run behind `resources.gateway` (launch refuses it).
+
 ## Known gaps
+
+- Antigravity is untested against the real `agy` and Gemini API: whether `--continue` works in
+  print mode, and whether its `stream-json` counts cache reads inside `input_tokens` (legion
+  follows Harbor: they are separate).
+- Antigravity roles cannot run behind `resources.gateway`.
 
 - Harness versions are Harbor's defaults for Codex and Claude Code; only Pi's is pinned.
 - No LiteLLM or OpenRouter connections; without `resources.gateway`, Codex and Claude Code call

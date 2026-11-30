@@ -48,8 +48,13 @@ HARNESSES = {
                                "ANTHROPIC_AUTH_TOKEN": "", "CLAUDE_CODE_OAUTH_TOKEN": "",
                                "CLAUDE_FORCE_OAUTH": "0", "CLAUDE_CODE_USE_BEDROCK": "0",
                                "AWS_BEARER_TOKEN_BEDROCK": ""}),
+    # Gemini models only (Google's generateContent API). An explicit "false" (Harbor drops an
+    # empty one) keeps a worker's AGY_ADC_AUTH=true from switching to its ADC login; the key is
+    # always the role's GEMINI_API_KEY, never a GOOGLE_API_KEY of the worker's
+    "antigravity": Harness("legion.harbor.agent:LegionAntigravity", "GEMINI_API_KEY",
+                           "generativelanguage.googleapis.com", {"AGY_ADC_AUTH": "false"}),
 }
-HarnessName = Literal["pi", "codex", "claude-code"]
+HarnessName = Literal["pi", "codex", "claude-code", "antigravity"]
 
 
 def api_format(harness, inference, where="inference"):
