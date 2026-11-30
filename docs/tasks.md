@@ -133,7 +133,7 @@ scorer per experiment.
 [h-rewardkit]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/docs-mintlify/rewardkit/judge-criteria.mdx
 [h-mean]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/src/harbor/metrics/base.py#L14-L35
 [h-mean-default]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/src/harbor/job.py#L842-L844
-[h-pass-at-k]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/src/harbor/utils/pass_at_k.py#L32-L59
+[h-pass-at-k]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/src/harbor/utils/pass_at_k.py#L32-L84
 
 ## Check it runs without Legion
 
@@ -242,11 +242,12 @@ has no spec field for a verifier-only secret such as a judge's `JUDGE_API_KEY` y
 - `compute: local`: export it in the shell that launches the run; local workers inherit it.
 - `compute: slurm`: add `JUDGE_API_KEY=...` to `run.env` by hand. `legion init --secrets` copies
   only the names the spec uses. Give the judge its own name: the worker unsets the inference key
-  and the other secrets the spec names before Trials run, so a verifier that reads
-  `${HF_INFERENCE_TOKEN}` gets it empty.
+  and the other secrets the spec names before Trials run. A verifier that reads
+  `${HF_INFERENCE_TOKEN}` then makes Harbor raise `ValueError` while resolving `[verifier.env]`,
+  before `tests/test.sh` runs (`harness_error`); `${HF_INFERENCE_TOKEN:-}` resolves to empty.
 - `compute: hf-jobs`: not possible. A worker job receives only the inference key and the
-  resources' and backend's tokens, so a keyed verifier there (and so on `e2b`, which Slurm
-  refuses) fails to grade.
+  resources' and backend's tokens, so a verifier that needs its own key there fails to grade,
+  remote `e2b` runs included (Slurm refuses `e2b`).
 
 ## Choose a compatible environment
 
