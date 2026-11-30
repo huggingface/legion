@@ -51,7 +51,8 @@ uv run legion launch experiments/aops-math/spec.yaml
 ```
 
 `uv run legion status` shows progress. The run bundle, with each agent's answer and grade, is written under
-`.legion/` when the run ends. `uv run legion results --vote run .legion/<run>` gives the team's majority vote.
+`.legion/` when the run ends. `uv run legion results --vote run --k 4 .legion/<run>` gives the team's majority
+vote.
 
 `legion launch` has no flag that overrides spec fields, so the one-agent arm (spec.yaml with 1 agent, no board, no
 `team.md` and no tools) exists only as the `solo-s*` arms of `sweep.yaml`.
@@ -74,16 +75,19 @@ uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --sec
 Score it with `legion results --vote` from each agent's latest Trial. This needs
 [huggingface/legion#197](https://github.com/huggingface/legion/pull/197) to land with its `--k` flag (both open).
 `--vote task --k 4` pools the 4 solo seeds of each problem: its `accuracy` is the card's "one agent" row and its
-`maj_at_k` the "4 independent agents (maj@4)" row. A problem with fewer than 4 completed seeds is unscored, not
-scored as maj@3, and the summary counts the votes per k. `--vote run` scores each team: its `maj_at_k` is the "team
-of 4" row. These are integer and exact answers, so the exact grader is the official score.
+`maj_at_k` the "4 independent agents (maj@4)" row. `--vote run --k 4` scores each team: its `maj_at_k` is the "team
+of 4" row. With `--k 4`, a vote with fewer or more than 4 voters (a failed seed, a lost agent) is unscored rather
+than scored as maj@3: it counts in the summary's `unscored`, and the vote's `reason` says why. The summary's `k` is
+then 4 and `k_counts` counts the scored votes per k (`{"4": <scored>}`). Without `--k`, `k_counts` shows a mix such
+as `{"4": 190, "3": 2}` and `k` is `null`. These are integer and exact answers, so the exact grader is the official
+score.
 
 ```sh
 root=runs/aops-math
 attempts() { jq -r --arg arm "$1" 'select(.status == "completed" and (.axes.arm | startswith($arm)))
   | .selected_attempt' "$root/rows.jsonl" | sed "s|^|$root/|"; }
 uv run legion results --vote task --k 4 $(attempts solo-)
-uv run legion results --vote run $(attempts team4)
+uv run legion results --vote run --k 4 $(attempts team4)
 ```
 
 **Parity with the card**
