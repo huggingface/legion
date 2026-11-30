@@ -240,8 +240,10 @@ def test_url_space_gate_uses_hf_token(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "hf-secret")
     runtime = BoardResource({"url": "https://owner-board.hf.space"},
                             state_dir=tmp_path, agents=[], secrets=[])
+    monkeypatch.delenv("HF_TOKEN")  # a Slurm worker's secrets file is closed again after
     assert runtime._gate() == {"headers": {"Authorization": "Bearer hf-secret"},
                                "token_header": "X-Msgboard-Token"}
+    assert "hf-secret" in runtime.secrets
 
 
 async def test_agents_get_no_hub_token_so_a_private_url_space_is_refused(
@@ -258,10 +260,14 @@ async def test_agents_get_no_hub_token_so_a_private_url_space_is_refused(
     monkeypatch.delenv("MSGBOARD_SOCKET", raising=False)
     real_client = httpx.Client
     forward = real_client()
-    seen, public = [], False
+    seen, public, waking = [], False, [503, 502]  # the first probes, while the Space wakes
+    monkeypatch.setitem(BoardResource._gated.__globals__, "GATE_WAIT", 0)  # its module's
 
     def gate(request):
         seen.append((request.headers.get("authorization"), request.headers.get("x-msgboard-token")))
+        if waking and request.url.path.endswith("/v1/health") and not request.headers.get(
+                "authorization"):
+            return httpx.Response(waking.pop(0), request=request)
         if not public and request.headers.get("authorization") != "Bearer hf-gate-secret":
             return httpx.Response(401, request=request)
         headers = dict(request.headers)

@@ -21,11 +21,12 @@ workers a run may have:
 |---|---|---|
 | (no `space_id` or `url`) | a local msgboard on the worker, its agents on a mounted socket | the agents on one worker share it; another worker has its own. Not on hf-sandbox or e2b (no mounts) |
 | `space_id: name` or `ns/name`, `private: false` | the upstream Space board: the worker deploys it (`msgboard.space.deploy`, a new operator token each time), waits up to `startup_timeout_seconds` (900 s) for it, prints a single-use admin invite, and at the end revokes its agents' tokens; the Space keeps running | one: every worker that starts deploys it again and rotates the operator token, so `legion launch` refuses a run of more than one worker (count the roles and `agents_per_worker`). The worker needs `HF_TOKEN` (write access to the Space and its bucket). Agents never get a Hub token: on docker and podman they reach a private Space through the worker's socket proxy, which adds the gate token (and checks `rules` if set); sandbox agents (no socket) need a public Space, else the board is refused at start |
-| `url: https://...`, `token_env: NAME` | a board that is up, e.g. a Space deployed once; every worker joins its agents with the operator token in `NAME`. A private Space is refused at start, as above | any number |
+| `url: https://...`, `token_env: NAME` | a board that is up, e.g. a Space deployed once; every worker joins its agents with the operator token in `NAME`. A private Space works as above: through the worker's proxy on docker and podman, refused at start for sandbox agents | any number |
 
 experiments/mini-swarm is a Space board on one local worker; experiments/pybot a
 `url` board shared by one HF Jobs worker per lane. Agents reach a Space or `url` board over HTTPS: on
-docker and podman a board with `rules` still goes through each agent's proxy (below).
+docker and podman a board with `rules`, or behind a private Space's gate, goes through each agent's
+proxy instead (below), which adds the gate token on the worker.
 
 The swarm-level `comms:` block is the controller's side: it resolves a channel and posts a
 kickoff once, and `board: space` gives a run its own board Space. A Harbor spec has no `comms:`

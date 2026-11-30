@@ -144,6 +144,9 @@ def on(d, answers, safety):
         (lambda d: d.update(environment={"backend": "docker"}) or d.update(compute="slurm"),
          "compute slurm runs rootless"),
         (lambda d: d["loop"].update(on=["slack.mention"]), "expected message_board.<name>"),
+        # one sandbox backend: the board over the network all the same (no socket to mount)
+        (lambda d: d["resources"]["message_board"].update(transport="unix"),
+         "resources.message_board.transport: roles on a sandbox or on different backends"),
         # harness: the run's, or every role's (as agents.count vs agents.roles)
         (lambda d: d["agents"]["roles"]["safety"].update(harness="pi"),
          "set harness in every role of agents.roles, or only at the top level"),
@@ -170,10 +173,10 @@ def on(d, answers, safety):
         (lambda d: on(d, "docker", "podman")["resources"]["message_board"].pop("url"),
          "the roles use different backends: agents reach the board over the network"),
         (lambda d: on(d, "docker", "hf-sandbox")["resources"]["message_board"].update(
-            transport="unix"), "resources.message_board.transport: roles on different backends"),
+            transport="unix"), "resources.message_board.transport: roles on a sandbox or on different backends"),
         (lambda d: on(d, "docker", "hf-sandbox")["resources"].update(
             world={"url": "http://world.example", "transport": "unix"}),
-         "resources.world.transport: roles on different backends"),
+         "resources.world.transport: roles on a sandbox or on different backends"),
         (lambda d: on(d, "docker", "podman")["resources"].update(
             world={"url": "http://127.0.0.1:8770"}), "resources.world.url: roles on different"),
     ],
@@ -421,7 +424,8 @@ def test_servers_on_this_machine_need_agents_on_it(tmp_path, edit, error):
 
 def test_a_space_board_is_public_and_on_one_worker(tmp_path):
     """A worker deploys a space_id board (and rotates its operator token): one worker per run,
-    and a private Space's gate would need the workers' Hub token in every container."""
+    and a private Space only where agents mount the worker's proxy socket (no Hub token in any
+    container)."""
     data = load_spec_yaml(COMPILE)
     data["resources"]["message_board"] = {"space_id": "ns/board", "channels": ["general"]}
     for name in ("team.md", "answers.md", "round.md"):
@@ -442,6 +446,13 @@ def test_a_space_board_is_public_and_on_one_worker(tmp_path):
     data["agents"]["roles"]["answers"].pop("ramp", None)
     h = compiled().types["answers"]
     assert "HF_TOKEN" in h.secrets  # the worker deploys the Space with it
+    # podman on Slurm: agents go through the worker's proxy, so the Space may be private
+    data["resources"]["message_board"].pop("private")
+    data.update(environment={"backend": "podman"}, compute="slurm", bucket_id="ns/b")
+    compiled()
+    data["resources"]["message_board"]["transport"] = "http"  # no socket: refused again
+    with pytest.raises(ValueError, match="private: set it to false: agents never get a Hub token"):
+        compiled()
 
 
 def test_roles_sharing_the_run_loop_split_its_reserve(tmp_path):
@@ -725,6 +736,10 @@ def test_each_role_runs_its_own_harness(tmp_path):
     assert {n: (ts.inference, ts.resolved_model.provider_name) for n, ts in swarm.types.items()} == {
         "answers": (None, "inference"), "safety": (None, "inference")}
     assert reasoning_effort("codex", swarm.inference) == "none"  # Codex's word for Pi's "off"
+    # its dump (run.json) compiles again: api_format stays unset, so Harbor's still applies
+    spec = Spec.load(tmp_path / "spec.yaml", env={})
+    again = compile_spec(Spec.model_validate(spec.model_dump(mode="json")), TASK)
+    assert again.inference.api_format == "openai_responses"
 
 
 def test_each_role_runs_on_its_own_backend(tmp_path):
