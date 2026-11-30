@@ -15,7 +15,7 @@ A block with `preflight: false` is not checked: its window is `inference.context
 Pi's default without one.
 The window is the smallest over the servers or providers a request may reach, each one's own,
 or `inference.context_window` for one that reports none; without either, the apply is refused.
-A block's `max_output_tokens` must fit that window (minus OUTPUT_MARGIN_TOKENS for the input).
+A block's `max_tokens` must fit that window (minus OUTPUT_MARGIN_TOKENS for the input).
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from urllib.parse import quote
 
 import httpx
 
-from legion.models import HF_ROUTER_URL, HFRouter, Inference, SwarmSpec, max_output_error
+from legion.models import HF_ROUTER_URL, HFRouter, Inference, SwarmSpec, max_tokens_error
 
 TIMEOUT_S = 15.0
 # The `check` transport when its caller passes none (None: the network). Tests and their tiny
@@ -53,7 +53,7 @@ def context_window(inference: Inference, model: str, listings: Mapping[str, Any]
     each endpoint's `GET /models` reply (`listings`, by URL): the smallest over the servers or
     router providers a request may reach, `inference.context_window` for one that reports none.
     Raises InferenceError, naming what is served when the model is not, the server or
-    provider that reports no window when there is no fallback, or a `max_output_tokens` the
+    provider that reports no window when there is no fallback, or a `max_tokens` the
     window cannot hold."""
     windows = []
     for where, window in served_windows(inference, model, listings):
@@ -63,7 +63,7 @@ def context_window(inference: Inference, model: str, listings: Mapping[str, Any]
                                  f"{block}.context_window")
         windows.append(window)
     # the block's own context_window was checked by the spec; the served one may be smaller
-    if error := max_output_error(inference.max_output_tokens, min(windows)):
+    if error := max_tokens_error(inference.max_tokens, min(windows)):
         raise InferenceError(f"{block}.{error}")
     return min(windows)
 
@@ -190,9 +190,9 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
                 # Codex and Claude Code call their provider's API: no keyless or logged-in default
                 raise InferenceError(f"{where}: {harness} needs the secret "
                                      f"{r.inference.key_env}, which is not set on the controller")
-            if harness not in (None, "pi") and r.inference.max_output_tokens is not None:
+            if harness not in (None, "pi") and r.inference.max_tokens is not None:
                 # compile refuses it too; a swarm spec put to the API directly comes here
-                raise InferenceError(f"{where}: {r.provider_name}.max_output_tokens is Pi's "
+                raise InferenceError(f"{where}: {r.provider_name}.max_tokens is Pi's "
                                      f"maxTokens; harness {harness} does not take it")
             old = previous.types[name].resolved_model if previous and name in previous.types else None
             if (old is not None and old.context_window and (old.inference.held(), old.model_id)

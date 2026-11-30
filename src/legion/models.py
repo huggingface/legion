@@ -239,26 +239,25 @@ class HFJobs(BaseModel):
         return v
 
 
-# Tokens of the context window that `inference.max_output_tokens` must leave for the input: Pi's
+# Tokens of the context window that `inference.max_tokens` must leave for the input: Pi's
 # own safety margin (pi-ai's CONTEXT_SAFETY_TOKENS), which it also keeps per request
 OUTPUT_MARGIN_TOKENS = 4096
 
 
-def max_output_error(max_output_tokens: int | None, window: int | None) -> str | None:
-    """Why `max_output_tokens` does not fit a `window`-token context, or None when it does
+def max_tokens_error(max_tokens: int | None, window: int | None) -> str | None:
+    """Why `max_tokens` does not fit a `window`-token context, or None when it does
     (or either is unset)."""
-    if max_output_tokens is None or window is None:
+    if max_tokens is None or window is None:
         return None
     room = window - OUTPUT_MARGIN_TOKENS
-    if max_output_tokens <= room:
+    if max_tokens <= room:
         return None
     if room < 1:
-        return (f"max_output_tokens: the {window}-token context window leaves no room for output "
+        return (f"max_tokens: the {window}-token context window leaves no room for output "
                 f"after {OUTPUT_MARGIN_TOKENS} tokens for the input: use a model with a larger "
-                "window, or leave max_output_tokens unset")
-    return (f"max_output_tokens {max_output_tokens} does not fit the {window}-token context "
-            f"window: keep it at most {room} (the window minus {OUTPUT_MARGIN_TOKENS} tokens "
-            "for the input)")
+                "window, or leave max_tokens unset")
+    return (f"max_tokens {max_tokens} does not fit the {window}-token context window: keep "
+            f"it at most {room} (the window minus {OUTPUT_MARGIN_TOKENS} tokens for the input)")
 
 
 # Pi's wire APIs (Harbor's ModelApiFormat), as `inference.api_format` names them
@@ -289,9 +288,10 @@ class Inference(BaseModel):
     # admission by the controller (LEGION_MAX_WORKING_ENFORCE=0: report only).
     max_working: int | None = Field(default=None, ge=1)
     context_window: int | None = Field(default=None, ge=1)  # tokens, when the server reports none
-    # Pi's `maxTokens` (the most output tokens per model call); None: Pi's default, 16384.
-    # Pi harness only; at most the context window minus OUTPUT_MARGIN_TOKENS
-    max_output_tokens: int | None = Field(default=None, ge=1, strict=True)  # `true` is no 1
+    # None: Pi's default, 16384. Pi harness only; at most the window minus OUTPUT_MARGIN_TOKENS
+    max_tokens: int | None = Field(default=None, ge=1, strict=True)  # strict: `true` is no 1
+    """Per-request output cap, passed to Pi as `maxTokens`; distinct from
+    `loop.while.agent_output_tokens` (a cumulative per-agent budget across turns)."""
     # urls only: scrape each server's vLLM `/metrics` into the health snapshots (docs/health.md)
     metrics: bool = False
     # Pi's `--thinking` level; None: Pi's default
@@ -353,7 +353,7 @@ class Inference(BaseModel):
             raise ValueError("hf_router requires api_format: openai_chat_completions")
         if self.metrics and self.urls is None:
             raise ValueError("metrics scrapes your servers' vLLM metrics: it needs urls")
-        if error := max_output_error(self.max_output_tokens, self.context_window):
+        if error := max_tokens_error(self.max_tokens, self.context_window):
             raise ValueError(error)
         if self.metrics and not self.preflight:
             raise ValueError("metrics is scraped by the controller, which preflight: false "

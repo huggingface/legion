@@ -503,9 +503,9 @@ async def test_pi_gets_the_router_provider_bill_to_and_context_window(fakes, tmp
     await a.close()
 
 
-async def test_pi_gets_max_output_tokens_as_max_tokens(fakes, tmp_path):
-    """`inference.max_output_tokens` is Pi's `maxTokens` (unset above: Pi's default)."""
-    ts = endpoint_spec({"hf_router": {}, "max_output_tokens": 81920}, window=262144)
+async def test_pi_gets_inference_max_tokens(fakes, tmp_path):
+    """`inference.max_tokens` is Pi's `maxTokens` (unset above: Pi's default)."""
+    ts = endpoint_spec({"hf_router": {}, "max_tokens": 81920}, window=262144)
     a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
     _, events = await start(a)
     await a.send("go")
