@@ -102,7 +102,8 @@ def api_usage(api, data, last=None):
     if not isinstance(data, dict):
         return None
     if api == "openai_responses":  # input_tokens holds the cached ones
-        answer = data.get("response") if data.get("type") == "response.completed" else data
+        # any terminal event (completed, incomplete, failed) is billed; the others carry null
+        answer = data.get("response", data)
         u = answer.get("usage") if isinstance(answer, dict) else None
         if not isinstance(u, dict):
             return None
@@ -117,10 +118,14 @@ def api_usage(api, data, last=None):
         if not isinstance(u, dict):
             return None
         last = last or TokenUsage()
-        return TokenUsage(input=u.get("input_tokens", last.input) or 0,
-                          cache_read=u.get("cache_read_input_tokens", last.cache_read) or 0,
-                          cache_write=u.get("cache_creation_input_tokens", last.cache_write) or 0,
-                          output=u.get("output_tokens", last.output) or 0)
+
+        def kept(key, before):  # a missing or null field keeps what came before
+            return before if u.get(key) is None else u[key]
+
+        return TokenUsage(input=kept("input_tokens", last.input),
+                          cache_read=kept("cache_read_input_tokens", last.cache_read),
+                          cache_write=kept("cache_creation_input_tokens", last.cache_write),
+                          output=kept("output_tokens", last.output))
     u = _chunk_usage(data)
     return usage(u) if u else None
 
@@ -291,7 +296,7 @@ class Resource:
                 self.inflight[name] -= 1
 
     async def _inference(self, name, request, body, started):
-        path = request.scope["path"]  # the query (Claude Code's `?beta=true`) goes on as sent
+        path = request.scope["path"]  # without the query (Claude Code's `?beta=true`)
         query = request.scope.get("query_string", b"").decode("latin-1")
         up = self.upstreams.get(name)
         if up is None:
@@ -319,7 +324,9 @@ class Resource:
                         "anthropic-version": headers.get("anthropic-version", ANTHROPIC_VERSION)}
         else:
             headers["Authorization"] = f"Bearer {up.key}"
-        url = f"{up.url}{APIS[up.api]}" + (f"?{query}" if query else "")
+        # only Claude Code's Messages calls need their query (`?beta=true`)
+        url = f"{up.url}{APIS[up.api]}" + (
+            f"?{query}" if query and up.api == "anthropic_messages" else "")
         try:
             r = await self.client.send(self.client.build_request(
                 "POST", url, json=payload, headers=headers), stream=True)

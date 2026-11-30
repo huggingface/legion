@@ -385,6 +385,10 @@ resources:
   calls and tokens.
 - Sandboxes keep the open web. No board route: the board stays on `transport: http`, so a
   private Space board still doesn't work for sandbox roles until the gateway relays the board.
+- The gateway counts tokens only, and only what a call reports. A stream cut mid-way is
+  under-counted: Messages counts only its input, Responses nothing if cut before its terminal
+  event. Costs outside the token counts are not tracked: server tools such as web search,
+  Claude betas such as 1M context or fast mode, and Responses' background mode.
 
 ### Env worlds
 

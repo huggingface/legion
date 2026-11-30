@@ -148,3 +148,6 @@ enforced (nor, as before, on sandbox backends). `legion launch` warns when that 
   enforces them.
 - Sandbox roles cannot spawn agents: that needs the controller reachable from remote
   sandboxes.
+- Behind the gateway, a Codex or Claude Code call cut mid-stream is under-counted, and costs
+  outside the token counts (web search, Claude betas such as 1M context or fast mode, Responses'
+  background mode) are not tracked ([gateway](world.md#gateway-e2b-hf-sandbox)).

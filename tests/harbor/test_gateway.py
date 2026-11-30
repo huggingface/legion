@@ -306,8 +306,9 @@ async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
                                                       "cache_read": 500, "cache_write": 0,
                                                       "reasoning": 40})]
 
-            r = await client.post("/chat/completions", json={**ask, "stream": False})
+            r = await client.post("/chat/completions?stray=1", json={**ask, "stream": False})
             answers.append(r.content)
+            assert Model.seen[-1]["path"] == "/v1/chat/completions"  # the query stays here
             assert r.json()["usage"]["prompt_tokens"] == 10
             assert events[1] == ("agent-001", "usage", {"input": 10, "output": 2, "cache_read": 0,
                                                         "cache_write": 0, "reasoning": 0})
@@ -333,7 +334,7 @@ async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
 
 
 @pytest.mark.parametrize("harness, api, key_env, upstream, path", [
-    ("codex", "openai_responses", "OPENAI_API_KEY", "/v1", "/responses"),
+    ("codex", "openai_responses", "OPENAI_API_KEY", "/v1", "/responses?stray=1"),
     ("claude-code", "anthropic_messages", "ANTHROPIC_API_KEY", "", "/v1/messages?beta=true"),
 ])
 async def test_codex_and_claude_code_go_through_the_gateway(
@@ -370,7 +371,8 @@ async def test_codex_and_claude_code_go_through_the_gateway(
             assert built._resolve_auth_env()["ANTHROPIC_BASE_URL"] == agent.base_url
             assert agent.env["ANTHROPIC_CUSTOM_HEADERS"] == f"{TOKEN_HEADER}: {token}"
         ask = {"model": MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]}
-        sent = "/v1" + path.removeprefix("/v1")  # the upstream's path, its query too
+        # the upstream's path: only Claude Code's query goes on (Codex's, as Pi's, is dropped)
+        sent = "/v1" + path.removeprefix("/v1") if harness == "claude-code" else "/v1/responses"
         async with httpx.AsyncClient(base_url=agent.base_url,
                                      headers={TOKEN_HEADER: token}) as client:
             r = await client.post(path, json=ask)
@@ -388,6 +390,15 @@ async def test_codex_and_claude_code_go_through_the_gateway(
                 "input": 1000, "output": 100, "cache_read": 500,
                 "cache_write": 20 if harness == "claude-code" else 0,
                 "reasoning": 40 if harness == "codex" else 0})]
+            if harness == "codex":  # a call cut short (incomplete) or failed is billed too
+                for kind in ("response.incomplete", "response.failed"):
+                    assert gateway_module.api_usage(api, {"type": kind, "response": {"usage": {
+                        "input_tokens": 9, "output_tokens": 2}}}) == TokenUsage(input=9, output=2)
+            else:  # a null field in message_delta keeps the value that came before
+                assert gateway_module.api_usage(api, {"type": "message_delta", "usage": {
+                    "input_tokens": None, "output_tokens": 7}}, TokenUsage(
+                        input=1000, cache_read=500)) == TokenUsage(input=1000, cache_read=500,
+                                                                   output=7)
             assert (await client.post(path, json={**ask, "model": "other"})).status_code == 403
             assert (await client.post("/chat/completions", json=ask)).status_code == 404
             assert (await client.post(path, json=ask, headers={TOKEN_HEADER: "x"})).status_code == 401
