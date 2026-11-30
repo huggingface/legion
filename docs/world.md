@@ -6,7 +6,7 @@ secret. legion never reads or stores the world's state.
 
 Harbor agents reach a world through the `world` resource and its `world.*` tools: the run's
 `resources: {world: {url, token_env}}` and `tools: [world.*]`
-(experiments/pybot/spec.yaml; `legion.harbor.builtin.resources.world`). The resource
+(`legion.harbor.builtin.resources.world`). The resource
 adds the secret and the agent's name on the worker, so no world credential enters a Trial's
 container (on hf-sandbox each agent gets its own agent token instead; with a gateway, see "Gateway").
 
@@ -403,7 +403,9 @@ resources:
 An upstream HTTP API that gives each player its own credential (a game, a simulator) can be the
 world without code: the world resource's `env` block, in place of `url`, turns each route it
 names into a tool, and the gateway forwards an agent's call with that agent's own credential.
-There is no world server; agents keep the `world.*` tools.
+There is no world server; agents keep the `world.*` tools. A task may bring its own client
+instead: each sandbox also gets `WORLD_URL` (`<gateway>/world`) and `WORLD_TOKEN`, and the spec
+lists no `world.*` tool (experiments/pybot, whose task serves the pybot tools over MCP).
 
 ```yaml
 naming: consecutive-id                     # agent-001 has seat 0, agent-002 seat 1, ...
