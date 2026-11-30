@@ -70,13 +70,6 @@ export RUN_NAME="smallmath-team"
 uv run legion launch experiments/smallmath/spec.yaml
 ```
 
-## Scoring
+## Grading and results
 
-Pass the launch directory holding `.legion/`, individual `.legion/<swarm>-<time>/` bundles, Slurm `RUN_DIR`s, or a `legion sweep --root` directory to `score.py`. Legion runs are discovered recursively and loaded through [`legion.results`](../../docs/results.md): runs whose outcome is not `completed` (`preempted`, `worker_replaced`, `worker_lost`, `timeout`, `harness_error`, `unknown`) are excluded from metrics and listed in `excluded_runs` with their `outcome` and `reasons`, while completed teams also report `run_id`, `attempt`, `outcome`, and exported `board_posts`. Raw exported trial trees (`<swarm>/<agent>/trials/<trial>/result.json`) without `_workers/` incarnation records are also accepted; raw trees containing `_workers/` are refused so worker failures are never silently bypassed.
-
-```sh
-# Downloads the pinned SmallMath manifest automatically (pass --manifest for offline checkouts):
-uv run python experiments/smallmath/score.py .legion/smallmath-solo-* .legion/smallmath-team-* > scores.json
-```
-
-Headline solo-vs-team metrics are in `comparison.paired` (and `comparison.paired_levels` for levels 1–6), which restrict macro averages to tasks that have both at least `k` solos and at least one `N=k` team (`--k` defaults to 4 and must be `>= 2`). `comparison.overall` and `comparison.levels` average each arm over all tasks where it is present; any team whose size is neither 1 nor `k` is counted in `comparison.skipped_team_sizes`. Top-level `overall` and `levels` report `individual` accuracy (all agents across all team sizes) and `maj_at_n` (overall and by team size in `by_n`). Plain signed integer spellings such as `+001` and `1` vote together regardless of correctness up to 1,000 characters; longer or non-integer submissions retain their spelling. Missing answers abstain and ties score zero. Output-token means use `agent_result.n_output_tokens` from each selected Trial.
+Grading runs natively inside each task's Harbor verifier (`tests/test.sh`): it validates `/app/answer.txt` offline against the task's exact integer reference and writes the binary reward (`0` or `1`) to Harbor's `verifier_result.rewards` (and `verifier/` artifacts). Load finished `.legion/` bundles, Slurm `RUN_DIR`s, or `legion sweep` directories through [`legion.results`](../../docs/results.md) to read per-agent rewards, outcomes, token counts, and exported board posts.

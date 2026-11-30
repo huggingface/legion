@@ -14,7 +14,7 @@ inference:
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench
   selector: ${TASK_ID}
-  revision: 10d6c29485d5fb117daa9db2b24f1497ea5ae6fc
+  revision: 706935f0f3421427ede77f9bc47dc2d2b706f7de
 agents:
   count: 4
 team_file: team.md

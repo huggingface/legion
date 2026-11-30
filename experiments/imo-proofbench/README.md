@@ -1,22 +1,26 @@
 # IMO-ProofBench
 
-60 proof tasks. Each agent writes `/app/proof.md`. The Harbor verifier checks submission structure and exports the proof and reference; its binary reward is **not** mathematical correctness. [Dataset](https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench), pinned at [`10d6c29485d5fb117daa9db2b24f1497ea5ae6fc`](https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench/tree/10d6c29485d5fb117daa9db2b24f1497ea5ae6fc).
+60 proof tasks. Each agent writes `/app/proof.md`; the Harbor verifier runs in a separate container and grades the proof against the task's reference solution and grading guidelines using QED-Nano's rubric LLM judge (`points ∈ {0, 1, 6, 7}`, `reward = round(points / 7, 6)`). [Dataset](https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench), pinned at [`706935f0f3421427ede77f9bc47dc2d2b706f7de`](https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench/tree/706935f0f3421427ede77f9bc47dc2d2b706f7de).
 
 Adapted from Google DeepMind and IMO-Bench authors’ IMO-ProofBench v2. Software is Apache-2.0 and problem material is CC-BY-4.0; see the [upstream license](https://github.com/google-deepmind/superhuman/blob/main/imobench/README.md#license-and-disclaimer).
 
 ## Network backend
 
-The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent and verifier. Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `spec.yaml` and `solo.yaml` with `podman` (default) or local `ENV_BACKEND=docker`, pointing `SERVER_URL` at a reachable model server. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
+The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent (no allowed hosts) and verifier (`allowed_hosts = ["router.huggingface.co"]`, `environment_mode = "separate"`). Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `spec.yaml` and `solo.yaml` with `podman` (default) or local `ENV_BACKEND=docker`, pointing `SERVER_URL` at a reachable model server. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
 
 ## Prerequisites and cost
 
-Install Legion with `uv sync --all-extras`. Set `HF_TOKEN` to a token able to read the dataset (and run HF Jobs when using `legion serve`); set `HF_INFERENCE_TOKEN` to a separate token that can access the model endpoint and HF Router judge. Never use the infrastructure token as the agents' inference key. See [mini-swarm's token setup](../mini-swarm/README.md#tokens) and [billing](../../docs/billing.md).
+Install Legion with `uv sync --all-extras`. Set `HF_TOKEN` to a token able to read the dataset (and run HF Jobs when using `legion serve`); set `HF_INFERENCE_TOKEN` to a separate token that can access the model endpoint and the HF Router judge (or set `JUDGE_API_KEY` on the worker environment to use a dedicated key for the verifier). Never use the infrastructure token as the agents' inference key. See [mini-swarm's token setup](../mini-swarm/README.md#tokens) and [billing](../../docs/billing.md).
 
 Each team run uses four task containers and a local board; each solo run uses one container and no board. A shared `h200` server started with `legion serve` remains billed until stopped (check current pricing before launching). Team runs stop once every agent has been idle with nothing pending for `90s` (`while.quiet: 90s`), or `30m` after the first turn (`while.until: 30m`, `while.until_from: first_turn`), plus up to `2 × turn_timeout` for an in-flight turn and the final submission round (maximum team phase: `42m` at 6m turns, `90m` at 30m thinking turns).
 
 ## Judge and thinking notes
 
-The default open-weight judge is `moonshotai/Kimi-K3.1-Pro` on the HF Router (`https://router.huggingface.co/v1`, `HF_INFERENCE_TOKEN`). For a Gemini reference judge, use `--provider gemini` (default model `gemini-3.1-pro-preview`) with `GEMINI_API_KEY` or, if unset/empty, `GOOGLE_API_KEY`.
+The task verifier (`tests/test.sh` + `tests/grade_task.py`) runs in a dedicated verifier container (`environment_mode = "separate"`) so agents cannot inspect or tamper with verifier credentials, and reads these host/worker environment variables via Harbor's `[verifier.env]`:
+
+- `HF_INFERENCE_TOKEN` or `JUDGE_API_KEY` (**required** for non-empty proofs; `JUDGE_API_KEY` takes precedence when both are set).
+- `JUDGE_MODEL` (default: `moonshotai/Kimi-K3.1-Pro`).
+- `JUDGE_BASE_URL` (default: `https://router.huggingface.co/v1`; must match `allowed_hosts` when allowlisted).
 
 Pi's default `max_tokens=16384` can truncate long thinking turns; override the limit at the model proxy or server where supported. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, and optionally raise `AGENT_OUTPUT_TOKENS` (default `32768` in `spec.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
 
@@ -72,18 +76,11 @@ export RUN_NAME="imo-proofbench-team"
 uv run legion launch experiments/imo-proofbench/spec.yaml
 ```
 
-## Scoring
+## Grading and results
 
-Pass the launch directory holding `.legion/`, individual `.legion/<swarm>-<time>/` bundles, Slurm `RUN_DIR`s, or a `legion sweep --root` directory to `score.py`. Legion runs are discovered recursively and loaded through [`legion.results`](../../docs/results.md): runs whose outcome is not `completed` (`preempted`, `worker_replaced`, `worker_lost`, `timeout`, `harness_error`, `unknown`) are excluded from grading and aggregates and emitted as `{"type": "excluded", ...}` JSONL records with their `outcome` and `reasons`, while completed teams also report `run_id`, `attempt`, `outcome`, and exported `board_posts`. Raw exported trial trees (`<swarm>/<agent>/trials/<trial>/result.json`) without `_workers/` incarnation records are also accepted; raw trees containing `_workers/` are refused so worker failures are never silently bypassed.
+Grading runs natively inside each task's separate Harbor verifier (`tests/test.sh`):
 
-```sh
-uv run python experiments/imo-proofbench/score.py .legion/imo-proofbench-solo-* .legion/imo-proofbench-team-* \
-  --selected-agent agent-001 --output grades.jsonl
-# To compare with Gemini, set GEMINI_API_KEY or GOOGLE_API_KEY and use:
-uv run python experiments/imo-proofbench/score.py .legion/imo-proofbench-solo-* .legion/imo-proofbench-team-* \
-  --provider gemini --judge-model gemini-3.1-pro-preview --output grades-gemini.jsonl
-```
-
-JSONL output emits `proof`, `team`, `excluded`, `comparison`, and `comparison_summary` records. Headline solo-vs-team metrics live in `comparison_summary.paired` (tasks with both at least `k` solos and at least one `N=k` team; `--k` defaults to 4 and must be `>= 2`), alongside macro averages over all present tasks and `skipped_team_sizes`. For solos, `pass@1` is mean percent of 7, `pass@k` uses threshold `>= 6/7`, and `expected_max_at_k_percent_of_7` averages over all `k`-sample subsets (null below `k`); teams report mean, max, and identical-proof consensus percent of 7 plus optional preselected agent (`--selected-agent`). Output-token means use `agent_result.n_output_tokens`.
-
-The judge uses the verbatim [QED-Nano ProofBench prompt](https://github.com/CMU-AIRe/QED-Nano/blob/02a4699ed380f8e980a8d44c755b8bfd4e310718/eval/configs/prompts/proofbench.txt), removes self-evaluation sections before grading, accepts only `{0, 1, 6, 7}` in the first `<points>N out of 7</points>` tag, caches verdicts incrementally on disk (`--judge-cache`, disable with `--no-judge-cache`) under `sha256(provider, model, base_url, prompt)`, and honours `Retry-After` on rate limits. A missing or structurally invalid submission scores 0 without calling the judge. LLM grades are estimates and may vary by model and run.
+- Missing, invalid, or empty proofs (`< 20` non-whitespace chars) write `reward.json = {"reward": 0.0, "points": 0}` and `judgment.json` without calling the judge API.
+- Structurally valid proofs are stripped of self-evaluation headings and graded with the verbatim [QED-Nano ProofBench prompt](https://github.com/CMU-AIRe/QED-Nano/blob/02a4699ed380f8e980a8d44c755b8bfd4e310718/eval/configs/prompts/proofbench.txt) against `tests/reference.json`. The verifier parses the first `<points>N out of 7</points>` tag (`N ∈ {0, 1, 6, 7}`) and writes `reward.json = {"reward": round(points / 7, 6), "points": points}` alongside `judgment.json` (model, base URL, parsed points, raw judge output, structural checks).
+- If the judge API key is missing, HTTP calls fail after bounded retries, or `<points>` parsing fails, the verifier writes error diagnostics to `judgment.json`, omits `reward.json`, and exits non-zero so Harbor records a verifier error instead of a false `0`.
+- Because `environment_mode = "separate"` collects `/app/proof.md` as an artifact, finished trials can also be re-scored with a different judge via `harbor jobs regrade`. Load finished `.legion/` bundles, Slurm `RUN_DIR`s, or `legion sweep` directories through [`legion.results`](../../docs/results.md) to read `verifier_result.rewards` (`reward` and `points`), outcomes, token counts, and exported board posts. LLM grades are estimates and may vary by model and run.

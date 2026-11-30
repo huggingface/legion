@@ -10,13 +10,11 @@ The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent 
 
 ## Prerequisites and cost
 
-Install Legion with `uv sync --all-extras`. Set `HF_TOKEN` to a token able to read the dataset (and run HF Jobs when using `legion serve`); set `HF_INFERENCE_TOKEN` to a separate token that can access the model endpoint and HF Router judge. Never use the infrastructure token as the agents' inference key. See [mini-swarm's token setup](../mini-swarm/README.md#tokens) and [billing](../../docs/billing.md).
+Install Legion with `uv sync --all-extras`. Set `HF_TOKEN` to a token able to read the dataset (and run HF Jobs when using `legion serve`); set `HF_INFERENCE_TOKEN` to a separate token that can access the model endpoint. Never use the infrastructure token as the agents' inference key. See [mini-swarm's token setup](../mini-swarm/README.md#tokens) and [billing](../../docs/billing.md).
 
 Each team run uses four task containers and a local board; each solo run uses one container and no board. A shared `h200` server started with `legion serve` remains billed until stopped (check current pricing before launching). Team runs stop once every agent has been idle with nothing pending for `90s` (`while.quiet: 90s`), or `30m` after the first turn (`while.until: 30m`, `while.until_from: first_turn`), plus up to `2 × turn_timeout` for an in-flight turn and the final submission round (maximum team phase: `42m` at 6m turns, `90m` at 30m thinking turns).
 
-## Judge and thinking notes
-
-For optional Stage-2 adjudication (`--judge`), the default open-weight judge is `moonshotai/Kimi-K3.1-Pro` on the HF Router (`https://router.huggingface.co/v1`, `HF_INFERENCE_TOKEN`). For a Gemini reference judge, use `--provider gemini` (default model `gemini-3.1-pro-preview`) with `GEMINI_API_KEY` or, if unset/empty, `GOOGLE_API_KEY`.
+## Cluster and thinking notes
 
 Pi's default `max_tokens=16384` can truncate long thinking turns; override the limit at the model proxy or server where supported. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, and optionally raise `AGENT_OUTPUT_TOKENS` (default `32768` in `spec.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
 
@@ -72,19 +70,8 @@ export RUN_NAME="imo-answerbench-team"
 uv run legion launch experiments/imo-answerbench/spec.yaml
 ```
 
-## Scoring
+## Grading and results
 
-Pass the launch directory holding `.legion/`, individual `.legion/<swarm>-<time>/` bundles, Slurm `RUN_DIR`s, or a `legion sweep --root` directory to `score.py`. Legion runs are discovered recursively and loaded through [`legion.results`](../../docs/results.md): runs whose outcome is not `completed` (`preempted`, `worker_replaced`, `worker_lost`, `timeout`, `harness_error`, `unknown`) are excluded from metrics and listed in `excluded_runs` with their `outcome` and `reasons`, while completed teams also report `run_id`, `attempt`, `outcome`, and exported `board_posts`. Raw exported trial trees (`<swarm>/<agent>/trials/<trial>/result.json`) without `_workers/` incarnation records are also accepted; raw trees containing `_workers/` are refused so worker failures are never silently bypassed.
+Grading runs natively inside each task's Harbor verifier (`tests/test.sh`): it validates `/app/answer.txt` offline with bundled SymPy/mpmath wheels against the hidden reference answer (numbers, sets, tuples, intervals, and symbolic expressions) and writes the binary reward (`0` or `1`) to Harbor's `verifier_result.rewards` (and `verifier/grade.json`). Load finished `.legion/` bundles, Slurm `RUN_DIR`s, or `legion sweep` directories through [`legion.results`](../../docs/results.md) to read per-agent rewards, outcomes, token counts, and exported board posts.
 
-```sh
-uv run python experiments/imo-answerbench/score.py .legion/imo-answerbench-solo-* .legion/imo-answerbench-team-* > scores.json
-# Optional Stage 2: single-pass QED-Nano judge for rejected structured/literal answers (verdicts cached on disk):
-uv run python experiments/imo-answerbench/score.py .legion/imo-answerbench-solo-* .legion/imo-answerbench-team-* --judge > scores-judged.json
-# To compare with Gemini, set GEMINI_API_KEY or GOOGLE_API_KEY and use:
-uv run python experiments/imo-answerbench/score.py .legion/imo-answerbench-solo-* .legion/imo-answerbench-team-* --judge \
-  --provider gemini --judge-model gemini-3.1-pro-preview > scores-gemini.json
-```
-
-Headline solo-vs-team metrics are in `comparison.paired` (tasks with both at least `k` solos and at least one `N=k` team; `--k` defaults to 4 and must be `>= 2`), alongside `comparison.overall` and `comparison.skipped_team_sizes`. Top-level `individual` averages every agent across all team sizes; `maj_at_n` and `best_of_n` also break down by team size in `by_n`. Output-token means use `agent_result.n_output_tokens` from each selected Trial.
-
-Stage 2 uses the verbatim [QED-Nano AnswerBench prompt](https://github.com/CMU-AIRe/QED-Nano/blob/02a4699ed380f8e980a8d44c755b8bfd4e310718/eval/configs/prompts/answerbench.txt) in a single pass, stripping Harbor's `# Problem` header and trailing answer-formatting instructions from `instruction.md` so only the problem statement reaches the judge. It parses the final brace-matched `\boxed{Correct}` or `\boxed{Incorrect}` verdict, caches verdicts incrementally on disk (`--judge-cache`, disable with `--no-judge-cache`) under `sha256(provider, model, base_url, prompt)`, and honours `Retry-After` on rate limits. Grader errors (`grade.json` `"why": "grader error..."`) are flagged and counted uniformly across offline and `--judge` runs without aborting unrelated tasks. Number answers stay with the offline verifier. Voting keeps the submitted text (ignoring terminal line breaks; whitespace-only answers abstain), while the judge receives a separate copy with self-evaluation removed once. Any remaining grade conflict on a team's majority answer sets `grade_conflict: true` and `maj_at_n: null` on that team instead of aborting the run.
+Keeping `IMO-AnswerBench` zero-network and SymPy-only preserves fast offline grading without verifier API keys; optional Stage-2 LLM adjudication for non-numeric expressions may be added as a separate dataset revision or regrade workflow in the future.

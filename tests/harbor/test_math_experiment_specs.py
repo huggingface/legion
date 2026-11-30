@@ -12,7 +12,7 @@ from legion.worker.agents import VERIFY_WAIT
 ROOT = Path(__file__).resolve().parents[2] / "experiments"
 BENCHMARKS = {
     "imo-answerbench": "40d9d407c8b5e4b62c6b2047e21c807214f2a068",
-    "imo-proofbench": "10d6c29485d5fb117daa9db2b24f1497ea5ae6fc",
+    "imo-proofbench": "706935f0f3421427ede77f9bc47dc2d2b706f7de",
     "smallmath": "57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc",
 }
 
@@ -145,16 +145,15 @@ def test_shared_team_turn_timeout(name, revision, override, expected):
     assert swarm.types["agent"].turn_timeout == expected
 
 
-@pytest.mark.parametrize("name,revision", BENCHMARKS.items())
-def test_agent_output_tokens_override_and_scorer_revision_match(name, revision):
+@pytest.mark.parametrize("name", BENCHMARKS)
+def test_agent_output_tokens_override_and_no_custom_scorers(name):
     env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1",
            "AGENT_OUTPUT_TOKENS": "131072"}
     spec = Spec.load(ROOT / name / "spec.yaml", env=env)
     assert spec.loop.while_.agent_output_tokens == 131072
-    if name in ("smallmath", "imo-answerbench"):
-        import importlib.util
-
-        mod_spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / name / "score.py")
-        mod = importlib.util.module_from_spec(mod_spec)
-        mod_spec.loader.exec_module(mod)
-        assert mod.REVISION == revision
+    assert not (ROOT / name / "score.py").exists()
+    assert not (ROOT / "math_eval_common.py").exists()
+    assert not (ROOT / "qed-nano-prompts").exists()
+    readme = (ROOT / name / "README.md").read_text(encoding="utf-8")
+    assert "score.py" not in readme
+    assert "math_eval_common.py" not in readme
