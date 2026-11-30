@@ -115,7 +115,8 @@ These files rerun its two arms on today's legion:
 - `parity-team-4.yaml` with `parity-team.md`: 4 agents on one `#general` board (the card's `team_4.yaml` and
   `team.md`): the majority vote of its 4 agents is the "team of 4" row.
 - `parity-sweep.yaml`: both arms over the 200 numeric tasks, 4 solo seeds (`solo-s1` to `solo-s4`) and one team per
-  task, 1000 runs. Each arm is the matching spec plus the Slurm overrides and `until_from: first_turn`.
+  task, 1000 runs. Each arm is the matching spec plus the Slurm overrides and `until_from: first_turn` (the card
+  counted its 30 minutes from the loop's start, so its container startup ate a little of them).
 
 What they keep from the card: the model and its serving (the vLLM command above: thinking off, temperature 1.0, top_p
 1.0, top_k 40, presence penalty 0), the loop and final prompts, `until: 30m`, a cap of 32,768 output tokens per agent,
@@ -133,10 +134,15 @@ What differs, and can move scores:
   `pip install` sympy or numpy; these can't.
 - Sampling must come from the server. Flock `9a82a24` also sent it in every request (`inference.extra_body`), which
   legion doesn't have, so a server started without the `--override-generation-config` above samples differently.
+  Thinking off came from the server in both (`--default-chat-template-kwargs`); the specs set no `reasoning_effort`.
 - The board tools are legion's built-in ones. `post` takes `text` or `path` and has no `/tmp/msg.txt` default, does
   not retry a `min_post_gap` refusal, and returns the full message; `wait` waits at most 25 s (the card's tool: 30 s
   by default, up to 60) and returns the agent's own new posts; called with `{}`, `read` and `wait` return the whole
   board as JSON.
+- The pacer could stop the loop while a wake was still held back by the 20 s gap; `while.quiet` waits for that wake,
+  so a team can get a few more late turns.
+- A solo agent's instructions no longer have the line "This run's ID is ... Shared resources such as the message
+  board may hold messages from earlier runs." (legion now adds it only to runs with `resources:`).
 - The card's maj@4 for independents averages every 4-subset of 8 solo runs per problem; 4 seeds give one subset, so
   expect the same mean with more noise. The card's numeric results use 198 of the 200 tasks.
 
