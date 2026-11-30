@@ -212,7 +212,7 @@ matrix:
     3b16d5fa93f4a746:  # sometimes
       task:
         selector: math-3b16d5fa93f4a746
-    3bbd14f98b8fcfcf:  # sometimes
+    3bbd14f98b8fcfcf:  # sometimes, added after the card's runs: not in its 198
       task:
         selector: math-3bbd14f98b8fcfcf
     3bded964eb87f8b4:  # hard
@@ -326,7 +326,7 @@ matrix:
     80a05b5d4ddbd597:  # hard
       task:
         selector: math-80a05b5d4ddbd597
-    80f14807b799272a:  # hard
+    80f14807b799272a:  # hard, added after the card's runs: not in its 198
       task:
         selector: math-80f14807b799272a
     81b7f7f3d657fedc:  # sometimes

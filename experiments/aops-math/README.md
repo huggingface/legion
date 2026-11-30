@@ -25,11 +25,14 @@ The task revision pinned in the spec blocks the agents' network, except the mode
 - podman or docker (`environment.backend` in the spec). On the HF cluster: a CPU node with
   `scripts/slurm/podman-node.sh` (see docs/open-models.md, "On the HF cluster").
 - An OpenAI-compatible server for `MODEL` with tool calling on. Sampling and thinking are set on the server, as the
-  card did. For Qwen3.5-9B, on a GPU node (keep presence penalty at 0: higher values break tool calls):
+  card did. For Qwen3.5-9B, on a GPU node, with the card's flags (`VLLM_PARSER_ARGS` drops the script's default
+  `--reasoning-parser qwen3`, which the card did not pass; keep presence penalty at 0: higher values break tool
+  calls):
 
   ```sh
   GPU_PARTITION=hopper-b300   # any GPU partition
-  sbatch -p "$GPU_PARTITION" --time=8:00:00 scripts/slurm/serve-vllm.sbatch Qwen/Qwen3.5-9B --language-model-only \
+  VLLM_PARSER_ARGS="--enable-auto-tool-choice --tool-call-parser qwen3_coder" \
+    sbatch -p "$GPU_PARTITION" --time=8:00:00 scripts/slurm/serve-vllm.sbatch Qwen/Qwen3.5-9B --language-model-only \
     --default-chat-template-kwargs '{"enable_thinking": false}' \
     --override-generation-config '{"temperature": 1.0, "top_p": 1.0, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}'
   ```
@@ -68,16 +71,18 @@ uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --pla
 uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --secrets secrets.env --root runs/aops-math
 ```
 
-Score it with `legion results --vote` ([huggingface/legion#197](https://github.com/huggingface/legion/pull/197),
-open), from each agent's latest Trial. `--vote task` pools the 4 solo seeds of each problem: its `accuracy` is the
-card's "one agent" row and its `maj_at_k` the "4 independent agents (maj@4)" row. `--vote run` scores each team: its
-`maj_at_k` is the "team of 4" row. These are integer and exact answers, so the exact grader is the official score.
+Score it with `legion results --vote` from each agent's latest Trial. This needs
+[huggingface/legion#197](https://github.com/huggingface/legion/pull/197) to land with its `--k` flag (both open).
+`--vote task --k 4` pools the 4 solo seeds of each problem: its `accuracy` is the card's "one agent" row and its
+`maj_at_k` the "4 independent agents (maj@4)" row. A problem with fewer than 4 completed seeds is unscored, not
+scored as maj@3, and the summary counts the votes per k. `--vote run` scores each team: its `maj_at_k` is the "team
+of 4" row. These are integer and exact answers, so the exact grader is the official score.
 
 ```sh
 root=runs/aops-math
 attempts() { jq -r --arg arm "$1" 'select(.status == "completed" and (.axes.arm | startswith($arm)))
   | .selected_attempt' "$root/rows.jsonl" | sed "s|^|$root/|"; }
-uv run legion results --vote task $(attempts solo-)
+uv run legion results --vote task --k 4 $(attempts solo-)
 uv run legion results --vote run $(attempts team4)
 ```
 
@@ -109,16 +114,27 @@ What differs, and can move scores:
 - Sampling must come from the server. Flock `9a82a24` also sent it in every request (`inference.extra_body`), which
   legion doesn't have, so a server started without `--override-generation-config` samples differently. Thinking off
   came from the server in both.
-- The board tools are legion's built-in ones:
-  - `post` takes `text` or `path` and has no `/tmp/msg.txt` default. It does not retry a `min_post_gap` refusal and
-    returns the full message.
-  - `wait` waits at most 25 s (the card's tool: 30 s by default, up to 60) and returns the agent's own new posts.
-  - Called with `{}`, `read` and `wait` return the whole board as JSON. `team.md` asks for `unread` and `compact`,
-    but the tool examples agents see still show `{}`.
-- The pacer could stop the loop while a wake was still held back by the 20 s gap. `while.quiet` waits for that wake,
-  so a team can get a few more late turns.
+- The board tools are legion's built-in ones, not the card's `tools/board.py`:
+  - `post` needs exactly one of `text` or `path` and refuses any other key: no `/tmp/msg.txt` default and no
+    `file`/`content`/`message`/`body` aliases. A path given as `text` is posted as that text. It doesn't refuse posts
+    under 15 characters or placeholders like "test", and it doesn't retry a `min_post_gap` refusal. It returns the
+    full message, not `#N`. Its example in the agents' Tools section is `{"text": "..."}`.
+  - `read` and `wait` called with `{}`: `read` returns up to 50 messages from the start as JSON, and `wait` returns
+    recent activity at once without waiting. `team.md` asks for `unread` and `compact`, which give the card's
+    compact unseen-only lines (pages of 50 rather than 100), but the examples agents see show `{}`.
+  - `wait` with `unread` waits at most 25 s (the card's tool: 30 s by default, up to 60). It returns as soon as
+    anything new arrives, the agent's own posts included, where the card's tool waited again when only its own
+    posts had arrived.
+- The pacer counted a stuck agent (its turn cut at `turn_timeout`) and a dead one as idle, so it could stop the loop
+  45 s after a turn timed out. `while.quiet` waits until every agent is idle: a stuck agent first gets legion's
+  resume prompt (60 s after it got stuck) and another turn, and a dead agent keeps the loop going until `until`.
+  Wakes in their 2 s debounce and board notices not yet sent also hold `while.quiet` off.
 - A solo agent's instructions no longer have the line "This run's ID is ... Shared resources such as the message
   board may hold messages from earlier runs." (legion now adds it only to runs with `resources:`).
 - The card counted its 30 minutes from the loop's start, so its container startup ate a little of them.
 - The card's maj@4 for independents averages every 4-subset of 8 solo runs per problem. 4 seeds give one subset:
-  expect the same mean with more noise. The card's numeric results use 198 of the 200 tasks.
+  expect the same mean with more noise.
+- The card's numeric results use 198 tasks: the numeric set as it was then, minus 2 tasks it did not score
+  (`3d63b5af1b39c038`, an estimation problem with a rounded-decimal reference, and `1ccb7cbb374338fe`, whose team-of-8
+  runs never completed). The dataset then replaced those 2 with `3bbd14f98b8fcfcf` and `80f14807b799272a`, which the
+  card never ran. For the card's 198-task set, leave these 2 out of the votes (marked in `sweep.yaml`).
