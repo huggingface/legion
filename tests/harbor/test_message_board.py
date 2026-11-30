@@ -244,7 +244,10 @@ def test_url_space_gate_uses_hf_token(tmp_path, monkeypatch):
                                "token_header": "X-Msgboard-Token"}
 
 
-async def test_space_url_http_binding_authenticates_agent_request(board, tmp_path, monkeypatch):
+async def test_agents_get_no_hub_token_so_a_private_url_space_is_refused(
+        board, tmp_path, monkeypatch):
+    """A private Space's gate takes a Hub token, which agents never get: the board is refused at
+    start. Made public, agents post with their board token alone; the worker keeps its own."""
     import httpx
 
     url = "https://private-board.hf.space"
@@ -253,17 +256,17 @@ async def test_space_url_http_binding_authenticates_agent_request(board, tmp_pat
     monkeypatch.delenv("MSGBOARD_SOCKET", raising=False)
     real_client = httpx.Client
     forward = real_client()
-    seen = []
+    seen, public = [], False
 
     def gate(request):
         seen.append((request.headers.get("authorization"), request.headers.get("x-msgboard-token")))
-        if request.headers.get("authorization") != "Bearer hf-gate-secret":
+        if not public and request.headers.get("authorization") != "Bearer hf-gate-secret":
             return httpx.Response(401, request=request)
         headers = dict(request.headers)
         board_token = headers.pop("x-msgboard-token", None)
         if board_token:
             headers["authorization"] = f"Bearer {board_token}"
-        else:
+        elif not public:  # a public Space passes the board's own bearer on
             headers.pop("authorization", None)
         headers.pop("host", None)
         response = forward.request(request.method, board.url + request.url.raw_path.decode(),
@@ -280,14 +283,19 @@ async def test_space_url_http_binding_authenticates_agent_request(board, tmp_pat
     resource = BoardResource({"url": url, "transport": "http"},
                              state_dir=tmp_path / "external", agents=["agent-001"], secrets=[])
     try:
+        with pytest.raises(RuntimeError, match="private Space, whose gate takes a Hub token"):
+            await resource.start()
+        public = True
         await resource.start()
         binding = resource.bind("agent-001")
+        assert "MSGBOARD_HF_TOKEN" not in binding["env"]
+        assert "hf-gate-secret" not in json.dumps(binding)
         for key, value in binding["env"].items():
             monkeypatch.setenv(key, value)
-        board_tools.post("private space message")
-        assert seen[-1] == ("Bearer hf-gate-secret", binding["env"]["MSGBOARD_TOKEN"])
+        board_tools.post("public space message")
+        assert seen[-1][0] == f"Bearer {binding['env']['MSGBOARD_TOKEN']}"  # no Hub token
         with Client(board.url, board.operator_token) as client:
-            assert client.read(client.channel_id("general"))["messages"][-1]["body"] == "private space message"
+            assert client.read(client.channel_id("general"))["messages"][-1]["body"] == "public space message"
     finally:
         await resource.stop()
         forward.close()
