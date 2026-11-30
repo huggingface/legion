@@ -310,6 +310,36 @@ async def test_raising_until_reopens_a_loop_that_ended_on_it(sim):
     assert (await sim.c.get("/swarms/demo/loop")).json()[0]["state"] == "done"  # a hand stop stays
 
 
+@pytest.mark.parametrize("cap", [{"budget_usd": 0.5}, {"agent_usd": 0.5},
+                                 {"agent_output_tokens": 25_000}, None])
+async def test_raising_until_leaves_a_loop_no_agent_can_go_on_with_done(sim, cap):
+    # a reopen would only send a second final round; None: stopped by hand in the final round
+    loop = {"prompt": "p", "every": "10s", "while": {"until": "60s", **(cap or {})},
+            "final": {"prompt": "fin"}}
+    await sim.apply(loop)
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    for a in (A0, A1):
+        await sim.turn(a, got[a])
+    sim.tick(61)
+    fin = prompts(await sim.commands())
+    if cap is None:
+        r = await sim.c.post("/swarms/demo/loop", json={"type": "researcher", "action": "stop"})
+        assert r.status_code == 200, r.text
+    sim.cost.update({A0: 25_000, A1: 25_000})  # the final round's spend: $0.50 each
+    for a in (A0, A1):
+        await sim.turn(a, fin[a])
+    await sim.heartbeat()
+    sim.tick()
+    assert (await sim.c.get("/swarms/demo/loop")).json()[0]["state"] == "done"
+    await sim.apply({**loop, "while": {"until": "600s", **(cap or {})}})
+    sim.tick()
+    sim.tick(10)
+    assert await sim.commands() == []
+    assert (await sim.c.get("/swarms/demo/loop")).json()[0]["state"] == "done"
+
+
 async def test_while_quiet_stops_once_every_agent_was_idle_that_long(sim):
     await sim.apply({"prompt": "p", "every": "24h", "on": ["message_board.mention"],
                      "wake": {"min_gap": "0s"}, "while": {"until": "1h", "quiet": "45s"},

@@ -125,7 +125,8 @@ ends the loop when `now >= until` whatever the start time, so the final round ca
 for a wall-clock moment. `{wall}` is then the minutes from the loop start to that time.
 A re-apply that moves `until` past now reopens a loop that ended on it (same run: start time
 and rounds kept; a new final round at the new deadline), unless it was stopped by hand, is
-under the budget stop, or no agent can loop again (all at `max_rounds` or out).
+under the budget stop, or no agent can loop again (the type at its `budget_usd`, or every agent
+at `max_rounds`, `agent_usd`, `agent_output_tokens` or out).
 
 `until_from: first_turn` counts a duration `until` from the type's first turn instead of the
 loop's start, so a worker that waits in a queue (Slurm, a busy machine) does not eat the team's

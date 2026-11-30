@@ -761,6 +761,7 @@ async def test_unmounted_sessions_reach_home_at_rollover_and_close(fakes, tmp_pa
     ("Error: Unterminated string in JSON at position 12", False),
     ("API Error: 504 Gateway Timeout", True),  # Claude Code's words
     ("API Error: 400 tool output: Connection refused", False),
+    ("unexpected status 400 Bad Request: tool output: request timed out", False),
 ])
 def test_model_server_failures_are_transient(message, transient):
     assert transient_error(message) is transient

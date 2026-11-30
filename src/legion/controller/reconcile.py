@@ -752,13 +752,16 @@ def _job_ended(p: _Pass, spec: SwarmSpec, w: Row, ts: TypeSpec | None, st: JobSt
         lived = p.now - (w["started_at"] or w["launched_at"] or p.now)
         # a preemption is the scheduler's doing: relaunched at once to restore
         fast = w["fast_ends"] + 1 if lived < FAST_END and not (released or st.preempted) else 0
-        backoff = min(p.lv.crash_backoff * 2 ** (fast - 1), BACKOFF_CAP) if fast else 0.0
+        # the first is free (a drain the controller asks for: inference update, memory rotation);
+        # exponent capped: fast_ends never trips crashlooping, so it keeps growing
+        backoff = (min(p.lv.crash_backoff * 2 ** min(fast - 2, 10), BACKOFF_CAP) if fast > 1
+                   else 0.0)
         store.update_worker(wid, **common, consecutive_crashes=0, fast_ends=fast,
                             next_launch_at=p.now + backoff)
         # released (`stop --release`): it ends for good, nothing relaunches it until a launch
         why = f"{st.stage}: {st.message}" if st.message else st.stage
         p.act("end" if released else "planned_restart", wid,
-              f"{why}; ended {lived:.0f}s after start, backoff {backoff:.0f}s" if fast else why)
+              f"{why}; ended {lived:.0f}s after start, backoff {backoff:.0f}s" if backoff else why)
         if st.preempted:  # turns cut by the reclaim resume after the restore
             _interrupt_turns(p, w, st)
         return

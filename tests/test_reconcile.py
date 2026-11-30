@@ -10,6 +10,7 @@ from pydantic import TypeAdapter
 from legion import status as fs
 from legion.controller.jobs import JobState
 from legion.controller.reconcile import (
+    BACKOFF_CAP,
     FAST_END,
     LAUNCH_TIMEOUT,
     NUDGE_EVERY,
@@ -197,8 +198,12 @@ def test_job_timeout_is_planned_restart(store, jobs, clock, tick):
 def test_drained_completed_is_planned_restart(store, jobs, clock, tick):
     store.put_swarm(make_spec(researcher={"replicas": 1}), 0)
     tick()
+    clock.advance(5)  # a drain seconds after the start (one the controller asked for, say)
+    heartbeat(store, clock, W0, [("researcher-0000", "idle", None)], draining=True)
+    jobs.set_stage(jobs.job_for(W0), "COMPLETED")
+    assert kinds(tick())[:2] == ["planned_restart", "launch"]  # the first is free
     waits = []
-    for _ in range(2):  # drains seconds after each start: backs off instead of a restart storm
+    for _ in range(2):  # and again, seconds after each start: backs off, no restart storm
         clock.advance(5)
         heartbeat(store, clock, W0, [("researcher-0000", "idle", None)], draining=True)
         jobs.set_stage(jobs.job_for(W0), "COMPLETED")
@@ -208,6 +213,14 @@ def test_drained_completed_is_planned_restart(store, jobs, clock, tick):
         clock.advance(waits[-1])
         assert "launch" in kinds(tick())
     assert waits == [30, 60] and w["consecutive_crashes"] == 0  # not a crash, not a crashloop
+    store.update_worker(W0, fast_ends=5000)  # the exponent is capped: no OverflowError
+    clock.advance(5)
+    heartbeat(store, clock, W0, [("researcher-0000", "idle", None)], draining=True)
+    jobs.set_stage(jobs.job_for(W0), "COMPLETED")
+    assert kinds(tick()) == ["planned_restart"]
+    assert store.get_worker(W0)["next_launch_at"] - clock().timestamp() == BACKOFF_CAP
+    clock.advance(BACKOFF_CAP)
+    assert "launch" in kinds(tick())
     clock.advance(FAST_END)  # a run of normal length
     heartbeat(store, clock, W0, [("researcher-0000", "idle", None)], draining=True)
     jobs.set_stage(jobs.job_for(W0), "COMPLETED")

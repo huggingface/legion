@@ -41,22 +41,23 @@ class AdapterEvent:
     raw: Any = None
 
 
-# `API Error: 429 ...`: Claude Code's words
+# where a message names its HTTP status (`API Error: 429 ...`: Claude Code's words)
+STATUS = r"(?:^\s*|\bhttp\s+|\bapi error:\s*|\bstatus(?: code)?\s*[:=]?\s*)"
 TRANSIENT = re.compile(
-    r"(?:^\s*|\bhttp\s+|\bapi error:\s*|\bstatus(?: code)?\s*[:=]?\s*)(?:429|502|503|504)\b"
+    STATUS + r"(?:429|502|503|504)\b"
     r"|connection.?(?:error|reset|refused|closed|lost)|network.?error|fetch failed|socket"
     r"|other side closed|\bterminated\b|timeout|timed out|abort"
     r"|econnreset|econnrefused|ehostunreach|enetunreach|enotfound|eai_again|etimedout",
     re.IGNORECASE)  # the status alternatives need a prefix: not "429 tokens"
 # A 4xx other than 408/429 is the request's fault, whatever agent text its message quotes.
-CLIENT_ERROR = re.compile(r"\s*(?:api error:\s*)?4(?!08|29)\d\d\b", re.IGNORECASE)
+CLIENT_ERROR = re.compile(STATUS + r"4(?!08|29)\d\d\b", re.IGNORECASE)
 
 
 def transient_error(message: str) -> bool:
     """A model transport failure (HTTP 429/502/503/504, a timeout, a dropped or refused
     connection): a turn that ends on one is `reason: model_transport`, which loops retry with
     backoff instead of counting it as a failed turn. Any other 4xx counts."""
-    return bool(TRANSIENT.search(message)) and not CLIENT_ERROR.match(message)
+    return bool(TRANSIENT.search(message)) and not CLIENT_ERROR.search(message)
 
 
 class ResumeError(RuntimeError):
