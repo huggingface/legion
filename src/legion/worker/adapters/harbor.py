@@ -361,6 +361,9 @@ class HarborAdapter:
             tc.environment.kwargs.update(  # fixed: Harbor 0.27 renews it unless the interval is 0
                 sandbox_timeout_sec=math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S,
                 renew_interval_sec=0)
+        elif config.environment.backend == "boxd":  # the machine deletes itself after the Trial and setup
+            tc.environment.kwargs["auto_destroy_timeout_sec"] = (
+                math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S)
         # legion's subclasses: no secret in an argv (docker, podman); hf-sandbox's name, token
         tc.environment.import_path = ENVIRONMENTS[config.environment.backend]
         gateway = self.resources.providers.get("gateway") if self.resources is not None else None

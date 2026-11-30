@@ -170,14 +170,14 @@ class AgentSettings(Settings):
 
 
 # Backends whose Trials run in a remote VM: no mounts, no local network, no private URLs.
-SANDBOXES = ("hf-sandbox", "e2b")
+SANDBOXES = ("hf-sandbox", "e2b", "boxd")
 # An e2b sandbox's lifetime is fixed at creation: it also covers the Trial's setup (Pi's install,
 # the session's restore), which runs before LegionPi's trial_hours clock starts.
 E2B_SETUP_S = 600
 
 
 class EnvironmentSettings(Settings):
-    backend: Literal["docker", "podman", "hf-sandbox", "e2b"] = "podman"
+    backend: Literal["docker", "podman", "hf-sandbox", "e2b", "boxd"] = "podman"
     # Hugging Face Jobs hardware for hf-sandbox, e.g. cpu-basic or cpu-upgrade.
     flavor: str | None = Field(default=None, min_length=1)
 

@@ -161,4 +161,5 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
 ENVIRONMENTS = {"docker": "legion.harbor.envs:Docker", "podman": "legion.harbor.envs:Podman",
                 "hf-sandbox": "legion.harbor.envs:HFSandbox",
                 # Harbor's own: since 0.27 one process's Trials of a template build it once
-                "e2b": "harbor.environments.e2b:E2BEnvironment"}  # backend -> import_path
+                "e2b": "harbor.environments.e2b:E2BEnvironment",
+                "boxd": "harbor.environments.boxd:BoxdEnvironment"}  # backend -> import_path
