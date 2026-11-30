@@ -1,8 +1,8 @@
 # Live changes: `legion update`
 
 Everything an experiment customises lives in its folder, next to the spec: `spec.yaml`, the
-prompt files it names, `tools/`, the comms protocol files. legion reads them at runtime, and
-they can change while the swarm runs. `legion update` does this:
+prompt files it names, `tools/` (when the spec sets `tools_dir`), the comms protocol files.
+legion reads them at runtime, and they can change while the swarm runs. `legion update` does this:
 
 - `legion update` applies an edited folder to the running swarm.
 

@@ -1,8 +1,9 @@
 # Adding tools
 
-Tools are Python functions packaged for the agents' task environments. Start with
-a module in `src/legion/harbor/builtin/tools/`, or use an experiment-specific
-`tools_dir`. Adding a tool does not require changing the controller or CLI.
+Tools are Python functions packaged for the agents' task environments. Add them as
+modules in `src/legion/harbor/builtin/tools/`; that is where tools for an experiment in
+`experiments/` go too ([experiments/README.md](../experiments/README.md#what-goes-in-a-folder)).
+Adding a tool does not require changing the controller or CLI.
 
 ## Define and select a tool
 
@@ -45,9 +46,11 @@ legion-tool calculator.add --json '{"x": 2, "y": 3}'
 This command uses the tool bundle installed for that agent; it is not a separate
 operator command to run from the repository checkout.
 
-## Experiment-specific tools
+## A spec's own tools (`tools_dir`)
 
-Set `tools_dir: tools` to load modules from a `tools/` folder next to your spec.
+The experiments in this repo use the built-in tools. `tools_dir` is for a spec kept elsewhere,
+or for trying a tool out before it moves into the built-in directory. Set `tools_dir: tools` to
+load modules from a `tools/` folder next to your spec.
 It replaces the built-in directory rather than adding to it. Copy any built-in
 modules you still select, such as `message_board.py`, into that folder too.
 The launcher packages the folders for workers; the selected modules and their

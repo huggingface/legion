@@ -46,8 +46,9 @@ casually: controller, worker and CLI all import it.
   scripts. See docs/tasks.md ("Grade in the verifier", "Check it runs without Legion").
 - Everything legion-specific for an env lives in `experiments/<exp>/`: specs (`spec.yaml`,
   variants, `sweep.yaml`), `team.md` or prompts, and a README. No `score.py`, `metrics.py` or
-  `tools/`: stats across runs come from Harbor's job metrics and `legion.results`. Pin the
-  dataset with `task.revision`; never point `tools_dir` or another path into a dataset download.
+  `tools/`: stats across runs come from Harbor's job metrics and `legion.results`, and agent
+  tools go in `src/legion/harbor/builtin/tools/`. Pin the dataset with `task.revision`; never
+  point `tools_dir` or another path into a dataset download.
 - The entry point is a spec that `Spec.load` accepts, launched with `legion launch` (always
   through a controller). No foreign config formats or dataset CLIs. `legion.harbor.launch.run_experiment`
   is an internal one-shot path with no CLI; don't build on it.

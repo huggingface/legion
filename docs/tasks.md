@@ -74,14 +74,15 @@ artifacts = ["/app/answer.md"]  # what the judge grades; top level, before any s
 environment_mode = "separate"
 network_mode = "allowlist"
 allowed_hosts = ["router.huggingface.co"]  # the judge's host, nothing else
-timeout_sec = 600
+timeout_sec = 240  # within Legion's 300 s verify cap, below
 
 [verifier.env]
 JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
 ```
 
 - Pass the key through `[verifier.env]`, never `[environment.env]` or the task files, so it
-  reaches only the verifier.
+  reaches only the verifier. Under Legion, whether the worker has it depends on `compute`
+  ([Pass values to a task](#pass-values-to-a-task-workersenv)).
 - `environment_mode = "separate"` runs the verifier in a fresh container the agent never
   touched. It doesn't see the agent's files, so list what it grades in `artifacts`.
 - `network_mode = "allowlist"` lets the verifier reach the judge's host and nothing else.
@@ -91,6 +92,10 @@ JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
   writing a reward file: Harbor then records a verifier error, which
   [`legion.results`](results.md#outcomes) reports as `harness_error`, not a graded 0. Score 0
   only when the judge actually ruled the answer wrong.
+- Fit the verifier in 300 s. Once an agent is done, Legion gives its Trial's verifier at most
+  300 s (`VERIFY_WAIT`), starting the separate container and copying artifacts included, then
+  cancels it unverified (`harness_error`). Keep `timeout_sec` and the judge's retries inside
+  that.
 
 Upstream judge adapters mostly use shared mode and a public network ([omnimath][h-omnimath]):
 the verifier then runs in the agent's container with open egress. We recommend separate and
@@ -98,31 +103,37 @@ allowlist instead, so nothing the agent left behind can reach the judge key. Har
 Legion's pin, enforces `allowlist` on the `podman`, `docker` and `e2b` backends; `hf-sandbox`
 rejects it.
 
-References, pinned to one Harbor commit:
+References, pinned to Harbor 0.25.0 (`fdba28f`), the version Legion runs:
 
-- [Verifier contract][h-verifier] and the [verifier config schema][h-config].
+- [Verifier contract][h-verifier] (it calls `artifacts` a section; in `task.toml` it is a
+  top-level list) and the [verifier config schema][h-config].
 - A minimal LLM-judge task: [llm-judge-example][h-llm-judge].
-- Judge adapters: [omnimath][h-omnimath], and [hle][h-hle], which writes `judgment.json` and
-  fails loudly when the judge errors.
+- Judge adapters: [omnimath][h-omnimath], and [hle's verifier][h-hle], which writes
+  `judgment.json` and fails loudly when the judge errors.
 - Rubric judges, if you want them: [RewardKit judge criteria][h-rewardkit].
 - In-house: [IMO-ProofBench](https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench/tree/706935f0f3421427ede77f9bc47dc2d2b706f7de)
   runs a Kimi judge in a separate, allowlisted verifier and writes `reward.json` and
   `judgment.json`.
 
-A Trial's reward is the score. Across Trials, `harbor run` reports Harbor's job metrics: the
-[mean of each reward key][h-mean], and [pass@k][h-pass-at-k] only when every reward is a single
-0 or 1. For a legion run, [`legion.results`](results.md) gives each Trial's `rewards` and
-outcome; it doesn't aggregate them, so average completed Trials the way Harbor does rather
-than writing a scorer per experiment.
+A Trial's reward is the score. Across Trials, `harbor run` reports Harbor's job metrics. The
+[default metric][h-mean-default] is a [mean][h-mean]: a single reward key is averaged as `mean`,
+several keys are each averaged, and a missing key counts as 0. [pass@k][h-pass-at-k] is
+reported only when every reward is a single 0 or 1, for k = 2, 4, 5, 8, 10, … up to the fewest
+attempts any task has, so it needs `-k 2` or more. In Harbor 0.25.0 a Trial with no reward,
+such as a verifier error, counts as 0 in both. For a legion run, [`legion.results`](results.md)
+gives each Trial's `rewards` and outcome, with verifier errors kept apart as `harness_error`; it
+doesn't aggregate them, so average completed Trials the way Harbor does rather than writing a
+scorer per experiment.
 
-[h-verifier]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/docs-mintlify/tasks/verifier.mdx
-[h-config]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/src/harbor/models/task/config.py#L580
-[h-llm-judge]: https://github.com/harbor-framework/harbor/tree/cf4bd0043f4e3a91847edf1b799343caf74cf182/examples/tasks/llm-judge-example
-[h-omnimath]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/adapters/omnimath/src/omnimath/task-template/task.toml#L37-L43
-[h-hle]: https://github.com/harbor-framework/harbor/tree/cf4bd0043f4e3a91847edf1b799343caf74cf182/adapters/hle/src/hle
-[h-rewardkit]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/docs-mintlify/rewardkit/judge-criteria.mdx
-[h-mean]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/src/harbor/job.py#L783-L799
-[h-pass-at-k]: https://github.com/harbor-framework/harbor/blob/cf4bd0043f4e3a91847edf1b799343caf74cf182/src/harbor/utils/pass_at_k.py#L44-L51
+[h-verifier]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/docs-mintlify/tasks/verifier.mdx
+[h-config]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/src/harbor/models/task/config.py#L580
+[h-llm-judge]: https://github.com/harbor-framework/harbor/tree/fdba28fc411e47e8765420a1a063b4918fce3def/examples/tasks/llm-judge-example
+[h-omnimath]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/adapters/omnimath/src/omnimath/task-template/task.toml#L37-L43
+[h-hle]: https://github.com/harbor-framework/harbor/tree/fdba28fc411e47e8765420a1a063b4918fce3def/adapters/hle/src/hle/task-template/tests
+[h-rewardkit]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/docs-mintlify/rewardkit/judge-criteria.mdx
+[h-mean]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/src/harbor/metrics/base.py#L14-L35
+[h-mean-default]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/src/harbor/job.py#L842-L844
+[h-pass-at-k]: https://github.com/harbor-framework/harbor/blob/fdba28fc411e47e8765420a1a063b4918fce3def/src/harbor/utils/pass_at_k.py#L32-L59
 
 ## Check it runs without Legion
 
@@ -133,13 +144,19 @@ A dataset is ready for Legion when it doesn't need Legion:
 uv venv /tmp/harbor-only && uv pip install -p /tmp/harbor-only 'harbor==0.25.0'
 /tmp/harbor-only/bin/harbor run -p tasks/my-task -a oracle  # the reference solution scores full reward
 /tmp/harbor-only/bin/harbor run -p tasks/my-task -a nop     # doing nothing scores 0
-grep -rniI legion tasks/                                    # prints nothing
+! grep -rniI legion tasks/                                  # succeeds when nothing matches
 ```
 
-`harbor run` uses Docker by default; add `-e podman` where there is no Docker.
-
 The `grep` covers `legion`, `LEGION_*` and `.legion/`: a task that names them depends on
-Legion, and that part belongs in `experiments/<exp>/`.
+Legion, and that part belongs in `experiments/<exp>/`. Run it over any generators, graders or
+scripts outside `tasks/` too.
+
+`harbor run` uses Docker by default; add `-e podman` where there is no Docker. For a verifier
+with `network_mode = "allowlist"`, plain Harbor 0.25.0 on podman needs a Compose V2 provider
+behind `podman compose` (docker-compose over `podman.socket`): it applies the allowlist with
+`compose exec --no-TTY`, which podman-compose 1.x, as on the HF cluster, rejects. Legion's
+`podman` backend works around this ([envs.py](../src/legion/harbor/envs.py)), so the same task
+runs under Legion either way.
 
 ## Where things live
 
@@ -217,6 +234,19 @@ Harbor treats as sensitive are refused: those containing `KEY`, `TOKEN` (but not
 secret goes in the worker host's environment instead: on Slurm add `NAME=value` to `run.env`,
 which every worker job sources ([Slurm](slurm.md)). The
 [pybot spec](../experiments/pybot/spec.yaml) is a working example.
+
+`[verifier.env]` reads the worker's environment the same way, when the verifier runs. Legion
+has no spec field for a verifier-only secret such as a judge's `JUDGE_API_KEY` yet
+([#196](https://github.com/huggingface/legion/issues/196)), so today:
+
+- `compute: local`: export it in the shell that launches the run; local workers inherit it.
+- `compute: slurm`: add `JUDGE_API_KEY=...` to `run.env` by hand. `legion init --secrets` copies
+  only the names the spec uses. Give the judge its own name: the worker unsets the inference key
+  and the other secrets the spec names before Trials run, so a verifier that reads
+  `${HF_INFERENCE_TOKEN}` gets it empty.
+- `compute: hf-jobs`: not possible. A worker job receives only the inference key and the
+  resources' and backend's tokens, so a keyed verifier there (and so on `e2b`, which Slurm
+  refuses) fails to grade.
 
 ## Choose a compatible environment
 
