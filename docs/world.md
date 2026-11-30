@@ -383,7 +383,8 @@ resources:
 - Any other path is 404, a call without a live token 401, a ninth call in flight 429. One log
   line per call (refusals at WARNING); the export `resources/gateway/usage.json` has each agent's
   calls and tokens.
-- Sandboxes keep the open web. No board route: the board stays on `transport: http`.
+- Sandboxes keep the open web. No board route: the board stays on `transport: http`, so a
+  private Space board still doesn't work for sandbox roles until the gateway relays the board.
 
 ### Env worlds
 
