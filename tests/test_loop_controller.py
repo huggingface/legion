@@ -282,7 +282,8 @@ async def test_transport_stalls_count_after_the_transient_window(sim, monkeypatc
 
 
 async def test_raising_until_reopens_a_loop_that_ended_on_it(sim):
-    loop = {"prompt": "p", "every": "10s", "while": {"until": "60s"}, "final": {"prompt": "fin"}}
+    loop = {"prompt": "p", "every": "10s", "while": {"until": "60s", "agent_usd": 0.5},
+            "final": {"prompt": "fin"}}
     await sim.apply(loop)
     await sim.heartbeat()
     sim.tick()
@@ -291,21 +292,28 @@ async def test_raising_until_reopens_a_loop_that_ended_on_it(sim):
         await sim.turn(a, got[a])
     sim.tick(61)
     fin = prompts(await sim.commands())
+    sim.cost[A0] = 25_000  # A0's final round reaches its agent_usd ($0.50)
     for a in (A0, A1):
         await sim.turn(a, fin[a])
     await sim.heartbeat()
     sim.tick()
     (lp,) = (await sim.c.get("/swarms/demo/loop")).json()
     assert (lp["state"], lp["reason"]) == ("done", "until")
-    await sim.apply({**loop, "while": {"until": "600s"}})  # `legion update` with a later until
+    await sim.apply({**loop, "while": {"until": "600s", "agent_usd": 0.5}})  # a later until
     sim.tick()
     got = prompts(await sim.commands())
-    assert {(p["loop"]["kind"], p["loop"]["round"]) for p in got.values()} == {("loop", 2)}
+    assert {n: (p["loop"]["kind"], p["loop"]["round"]) for n, p in got.items()} == {A1: ("loop", 2)}
     (again,) = (await sim.c.get("/swarms/demo/loop")).json()
     assert (again["state"], again["started_at"]) == ("running", lp["started_at"])
-    r = await sim.c.post("/swarms/demo/loop", json={"type": "researcher", "action": "stop",
-                                                    "final": False})
+    assert again["per_agent"][A0]["done_reason"] == "agent_usd"
+    await sim.turn(A1, got[A1])
+    r = await sim.c.post("/swarms/demo/loop", json={"type": "researcher", "action": "stop"})
     assert r.status_code == 200, r.text
+    sim.tick()
+    fin = prompts(await sim.commands())
+    assert list(fin) == [A1]  # A0, out on its cap, gets no second final round
+    await sim.turn(A1, fin[A1])
+    await sim.heartbeat()
     sim.tick(10)
     assert (await sim.c.get("/swarms/demo/loop")).json()[0]["state"] == "done"  # a hand stop stays
 

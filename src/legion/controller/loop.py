@@ -714,8 +714,8 @@ class LoopEngine:
             until, start = ts.loop.while_.until, _clock_start(ts.loop, L)
             if (L["state"] == "done" and L.get("reason") == "until" and phase is None and until
                     and start is not None and now < until_deadline(until, start)
-                    and self._can_loop(spec.swarm, type_name, ts)):
-                self._reopen(spec.swarm, type_name, L)  # a re-apply moved `until` past now
+                    and (loopers := self._loopers(spec.swarm, type_name, ts)) is not None):
+                self._reopen(spec.swarm, type_name, L, loopers)  # a re-apply moved `until` past now
             if L["state"] == "running":
                 self._run(spec, type_name, ts, L, now, budget=phase)
             if L["state"] == "final":
@@ -893,16 +893,16 @@ class LoopEngine:
                     self._loop_start(spec, type_name, ts, L, a, st, now)
                     self.store.put_loop_agent(a["name"], spec.swarm, type_name, st)
 
-    def _can_loop(self, swarm: str, type_name: str, ts: TypeSpec) -> bool:
-        """Some agent of the type would loop again after a reopen: the type below its
-        `budget_usd`, and the agent not done (a worker loop's own `deadline` end aside) and below
-        `max_rounds`, `agent_usd` and `agent_output_tokens`. Otherwise a reopen only sends a
-        second final round."""
+    def _loopers(self, swarm: str, type_name: str, ts: TypeSpec) -> set[str] | None:
+        """The agents that would loop again after a reopen: the type below its `budget_usd`, and
+        the agent not done (a worker loop's own `deadline` end aside) and below `max_rounds`,
+        `agent_usd` and `agent_output_tokens`. None when the type has agents but none can: a
+        reopen would only send a second final round."""
         assert ts.loop is not None
         w, cap = ts.loop.while_, agent_cap(ts)
         agents = self.store.list_agents(swarm, type_name)
         if w.budget_usd is not None and sum(a["cost"] for a in agents) >= w.budget_usd:
-            return False
+            return None
         states = self.store.loop_agents(swarm, type_name)
 
         def can(a: Row) -> bool:
@@ -912,16 +912,19 @@ class LoopEngine:
                     and (cap is None or a["cost"] < cap)
                     and (w.agent_output_tokens is None or sum(
                         u.output for u in agent_tokens(a).values()) < w.agent_output_tokens))
-        return not agents or any(can(a) for a in agents if not a["removing"])
+        loopers = {a["name"] for a in agents if not a["removing"] and can(a)}
+        return loopers if loopers or not agents else None
 
-    def _reopen(self, swarm: str, type_name: str, L: dict) -> None:
+    def _reopen(self, swarm: str, type_name: str, L: dict, loopers: set[str]) -> None:
         """A re-applied `while.until` moved past now: the loop that ended on it runs on, same run
         (started_at and rounds kept), and gets a new final round at the new deadline. Worker
-        loops get `loop_start` from `_run` once idle."""
+        loops get `loop_start` from `_run` once idle. Only `loopers` get the new final round."""
         L["state"], L["stopped_at"], L["reason"], L["final_at"] = "running", None, None, None
         L["quiet_since"] = None  # `while.quiet` gets a fresh window
         self.store.put_loop(swarm, type_name, L)
         for name, st in self.store.loop_agents(swarm, type_name).items():
+            if name not in loopers:  # out on a cap: it had its final round
+                continue
             if st["phase"] == "done" and st["done_reason"] == "deadline":  # the worker-side end
                 st["phase"], st["done_reason"] = "looping", None
             st["final"], st["final_sent"] = None, None
