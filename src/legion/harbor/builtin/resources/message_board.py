@@ -23,8 +23,10 @@ legion's additions (lines marked `legion:`; unused options keep the upstream beh
 - `kickoff`: posted once to the first channel at start (every worker posts it under one key).
 - `private: false` with a reused Space that is private: start fails (a private Space's gate
   would need the HF token in every agent's container).
-- Agents never get a Hub token: a board behind a private Space's gate that they would reach
-  directly (no rule proxy, which adds it on the worker) is refused at start.
+- Agents never get a Hub token: behind a private Space's gate, agents that mount a socket
+  (transport unix) go through the rule proxy, which adds it on the worker (and checks rules
+  only if set); agents that reach the board directly (transport http, sandboxes) are refused
+  at start.
 - A worker restarted on the same state dir (local compute shares it) renames the earlier
   `operator.token` to `operator.token.<ns>` instead of failing to create it.
 """
@@ -190,6 +192,7 @@ class Resource:
         self.proxy_client = self.proxy_directory = None
         self.adding = asyncio.Lock()
         self.warning = None
+        self.gated = False  # legion: a private Space's gate (start): agents go through a proxy
         if self.options.rules is not None and self.options.transport == "http":
             self.warning = "board rules are not enforced: transport http has no rule proxy"
         if self.options.url:  # legion: a board that is already up
@@ -214,8 +217,8 @@ class Resource:
                 )
             self.secrets.append(self.hf_token)
 
-    def _ruled(self):  # legion:
-        return self.options.rules is not None and self.options.transport == "unix"
+    def _ruled(self):  # legion: agents go through a proxy here: for the rules or the gate
+        return self.options.transport == "unix" and (self.options.rules is not None or self.gated)
 
     def _gated(self):  # legion:
         """The board is a private Space: its gate refuses a call without a Hub token."""
@@ -258,11 +261,12 @@ class Resource:
                         f"Board Space {self.space.space_id} is private (message_board.private: "
                         "false): make it public or use another Space"
                     )
-            if not self._ruled() and await asyncio.to_thread(self._gated):  # legion:
+            self.gated = await asyncio.to_thread(self._gated)  # legion:
+            if self.gated and self.options.transport != "unix":
                 raise RuntimeError(
                     f"Board {self.url} is a private Space, whose gate takes a Hub token, and "
-                    "agents never get one: make the Space public, or set rules (transport unix) "
-                    "so agents reach it through this worker's proxy"
+                    "agents never get one: agents that cannot mount this worker's proxy socket "
+                    "(sandboxes, transport http) need a public Space"
                 )
             # Retries outlast a restart that follows wait_ready().
             self.client = Client(
@@ -877,7 +881,7 @@ class Resource:
                 headers[gate.get("token_header", "Authorization")] = (
                     token if gate else f"Bearer {token}")
                 kind = None
-                if self.command == "POST":
+                if self.command == "POST" and rules is not None:  # a gate-only proxy checks none
                     kind = "post" if target.path.endswith("/messages") else (
                         "channel" if target.path.endswith("/v1/channels") else None)
                 with lock if kind else contextlib.nullcontext():
