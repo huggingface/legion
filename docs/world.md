@@ -383,9 +383,9 @@ resources:
 - `GET /world/manifest` and `POST /world/tools/<name>` go to the world with the world secret and
   the agent's name, after the socket proxy's checks (no `/hooks`, `/metrics`, `/admin`, dot
   segments or queries; the same size cap), or to an env world ("Env worlds" below).
-- Any other path is 404, a call without a live token 401, a ninth call in flight 429. One log
-  line per call (refusals at WARNING); the export `resources/gateway/usage.json` has each agent's
-  calls and tokens.
+- Any other path is 404, a call without a live token 401, a ninth call in flight 429
+  (inference, world and board calls together). One log line per call (refusals at WARNING); the
+  export `resources/gateway/usage.json` has each agent's calls and tokens.
 - `/board/v1/...` goes to the board (`message_board.transport: gateway`) through the socket
   proxy's checks: only the board tools' routes, the comms `rules`, at most 1 MiB. The gateway
   adds the agent's board token and, for a private Space, the worker's Hub token for its gate; the

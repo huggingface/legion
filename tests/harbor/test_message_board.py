@@ -327,6 +327,10 @@ async def test_agents_get_no_hub_token_so_a_private_url_space_is_refused(
         assert seen[-1] == ("Bearer hf-gate-secret", token)  # the gate's and the agent's own
         with pytest.raises(BoardError, match="max_len"):  # its rules, as the socket proxy's
             await asyncio.to_thread(board_tools.post, "x" * 31)
+        spoofed = await asyncio.to_thread(  # its routes: never invites, whatever token is sent
+            httpx.post, f"{gateway.url}/board/v1/invites", json={}, headers={
+                "X-World-Token": env["MSGBOARD_TOKEN"], "X-Msgboard-Token": board.operator_token})
+        assert spoofed.status_code == 403
         with Client(board.url, board.operator_token) as client:
             assert client.read(client.channel_id("general"))["messages"][-1]["body"] == "through the gateway"
     finally:

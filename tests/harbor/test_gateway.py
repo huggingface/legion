@@ -167,6 +167,46 @@ async def test_world_calls_act_only_as_the_tokens_agent(served, tmp_path, monkey
         await world.stop()
 
 
+async def test_board_long_polls_never_starve_other_agents_calls(tmp_path):
+    """A board call blocks (an activity long-poll: 25 s). The gateway runs it on threads of its
+    own, so agents waiting on the board never hold the worker's pool (small on a cpu-basic
+    worker) and another agent's post goes through at once."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    release = threading.Event()
+
+    class Board:
+        options, upload_max = SimpleNamespace(transport="gateway"), 1 << 20
+
+        def forward(self, name, method, path, headers, body):
+            if path.startswith("/v1/activity"):
+                release.wait(10)
+            return 201, {}, b"{}"
+
+    pool = ThreadPoolExecutor(2)  # the worker's default pool, smaller than the waiting agents
+    asyncio.get_running_loop().set_default_executor(pool)
+    agents = [f"agent-00{i}" for i in range(1, 5)]
+    gw = Gateway({"port": 0}, state_dir=tmp_path, agents=agents, secrets=[])
+    gw.board = Board()
+    await gw.start()
+    tokens = {a: gw.bind(a)["env"]["MSGBOARD_TOKEN"] for a in agents}
+    try:
+        async with httpx.AsyncClient(base_url=gw.url, timeout=5) as client:
+            polls = [asyncio.create_task(client.get("/board/v1/activity?wait=25",
+                                                    headers={"X-World-Token": tokens[a]}))
+                     for a in agents[:3]]
+            await until(lambda: sum(gw.inflight.values()) == 3)
+            posted = await client.post("/board/v1/channels/1/messages", content=b"{}",
+                                       headers={"X-World-Token": tokens["agent-004"]})
+            assert posted.status_code == 201 and not any(p.done() for p in polls)
+            release.set()
+            assert [r.status_code for r in await asyncio.gather(*polls)] == [201] * 3
+    finally:
+        release.set()
+        await gw.stop()
+        pool.shutdown()
+
+
 ENV_SECRET = "env-secret-0123456789"
 CREDS = [env_world.credential(ENV_SECRET, f"agent-00{i}") for i in (1, 2)]  # seat order
 

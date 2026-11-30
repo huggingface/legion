@@ -33,6 +33,7 @@ import logging
 import os
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from secrets import token_urlsafe
 from urllib.parse import urlsplit
@@ -178,6 +179,11 @@ class Resource:
         self.totals = {}  # name -> {"calls", "tokens"}
         self.metadata, self.url = {}, None
         self.client = self.server = self.task = None
+        # The board's calls block (a long-poll: 25 s), so they get their own threads, never the
+        # worker's default pool that sandbox calls share. Enough for every agent of the type
+        # (`agents`) to hold CALLS_MAX at once; threads start only when used.
+        self.board_pool = ThreadPoolExecutor(CALLS_MAX * max(len(agents), 1),
+                                             thread_name_prefix="gateway-board")
 
     async def start(self):
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(1800, connect=10))
@@ -248,6 +254,7 @@ class Resource:
             await asyncio.gather(self.task, return_exceptions=True)
         if self.client is not None:
             await self.client.aclose()
+        self.board_pool.shutdown(wait=False, cancel_futures=True)
 
     # ------------------------------------------------------------------ calls
     async def app(self, scope, receive, send):
@@ -296,8 +303,9 @@ class Resource:
                     f"?{query}" if query else "")
                 status, headers, content = await (
                     self.world.call(name, request.method, route, request.headers, body) if world
-                    else asyncio.to_thread(self.board.forward, name, request.method, route,
-                                           request.headers, body))
+                    else asyncio.get_running_loop().run_in_executor(
+                        self.board_pool, self.board.forward, name, request.method, route,
+                        request.headers, body))
                 error = _tool_error(content) if status == 200 else None
                 (log.info if status < 400 and not error else log.warning)(
                     "gateway %s %s: %d%s, %.0f ms", name, path, status,
