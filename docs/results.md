@@ -247,7 +247,9 @@ replaced by `[redacted]`:
 
 Each secret is replaced as written, JSON-escaped (ASCII or not, and twice), as `repr()` and a
 URL write it, and as Harbor masks it (`"abcd****xyz"`). In `config.json` and the result's
-`config`, every secret env value that is not a `${NAME}` template is `[redacted]`. The agent's
+`config`, every secret env value that is not a `${NAME}` template is `[redacted]`. A file larger
+than `LEGION_REDACT_MAX_BYTES` (default 1 GiB) is dropped, never kept unscrubbed. One module,
+`legion.redact`, does this for every path that writes run output for others to read. The agent's
 `harness/sessions/` (its raw sessions, which a restore needs) are synced as written, not redacted.
 
 The folders have Harbor's layout: `harbor view --jobs <folder>` shows them once each run's

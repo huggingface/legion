@@ -27,16 +27,13 @@ cost reached its cap; its `usage` events are the agent's usage (worker/main.py).
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
 import shutil
 import socket
-import stat
 import tempfile
 import time
-import urllib.parse
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -44,11 +41,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from harbor.utils.env import is_sensitive_env_key, redact_sensitive_value
+from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub import get_token
 
 from legion.harbor.results import write_json
 from legion.models import TypeSpec
+from legion.redact import (
+    MIN_SECRET,
+    REDACTED,
+    TooLarge,
+    copy_scrubbed,
+    safe_file,
+    secret_forms,
+    write_scrubbed,
+)
 from legion.secrets_file import exposed, file_secrets, secret_env
 
 log = logging.getLogger(__name__)
@@ -60,14 +66,7 @@ TRIAL_RESULTS = ("result.json", "config.json", "agent/trajectory.json", "verifie
                  "steps/*/agent/trajectory.json", "steps/*/verifier")
 # what `harbor view` shows of a Trial, kept in the agent's synced harness home (the bucket)
 TRIAL_VIEW = (*TRIAL_RESULTS, "artifacts", "steps/*/artifacts")
-REDACTED = "[redacted]"
-MIN_SECRET = 8  # shorter values are not replaced: they would match ordinary text
 EXPORT_PUSH_TIMEOUT = 120.0  # s the resources' exports may take to reach the bucket at exit
-CHUNK = 1 << 20  # bytes a file is scrubbed in at a time
-TMP_SUFFIX = ".legion-tmp"  # a file being written; never synced (adapters/harbor.py)
-# Harbor's mask of a secret env value it cannot template (`redact_sensitive_value`: the first 4
-# and last 3 characters around ****), as a JSON string
-MASKED = re.compile(rb'"[^"\\\s]{0,4}\*{4}[^"\\\s]{0,3}"')
 TEMPLATE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 # attributes of a resource provider (or of Resources) that hold credentials, and nested keys of
 # theirs that do; names of ids, envs and names are not credentials
@@ -165,135 +164,11 @@ def provider_secrets(*objects: Any) -> set[str]:
     return {v for v in found if len(v) >= MIN_SECRET}
 
 
-def secret_forms(secrets: Iterable[str]) -> list[bytes]:
-    """Each secret as it can appear in a file: as written; JSON-escaped (ASCII or not, and
-    twice, inside a JSON string in JSON); as repr() writes it; URL-encoded; and as Harbor masks
-    it. Longest first."""
-    forms: set[str] = set()
-    for s in secrets:
-        once = json.dumps(s)[1:-1]
-        forms |= {s, once, json.dumps(s, ensure_ascii=False)[1:-1], json.dumps(once)[1:-1],
-                  repr(s)[1:-1], urllib.parse.quote(s, safe=""), redact_sensitive_value(s)}
-    return sorted((f.encode() for f in forms if len(f) >= MIN_SECRET and f != "****"),
-                  key=len, reverse=True)
-
-
-def as_forms(secrets: Iterable[str] | list[bytes]) -> list[bytes]:
-    """secret_forms(secrets), unless `secrets` is such a list already."""
-    secrets = list(secrets)
-    return secrets if all(isinstance(f, bytes) for f in secrets) else secret_forms(secrets)
-
-
-def matcher(forms: list[bytes]) -> re.Pattern[bytes]:
-    """One pattern for every form (longest first, so a secret that is a prefix of another never
-    cuts the longer one) and any Harbor mask."""
-    return re.compile(b"|".join([*(re.escape(f) for f in forms), MASKED.pattern]))
-
-
-def _replace(match: re.Match[bytes]) -> bytes:
-    return f'"{REDACTED}"'.encode() if match.group().startswith(b'"') and \
-        MASKED.fullmatch(match.group()) else REDACTED.encode()
-
-
-def scrub(data: bytes, secrets: Iterable[str] | list[bytes]) -> bytes:
-    """`data` with every form of every secret (secret_forms) and any Harbor mask replaced by
-    REDACTED. `secrets` may be secret_forms() already."""
-    return matcher(as_forms(secrets)).sub(_replace, data)
-
-
-def _scrub_stream(src: Path, out: Any, forms: list[bytes]) -> None:
-    """scrub() of a regular file (opened without following a link) in CHUNK pieces. Before the
-    end, only matches starting more than the longest form from the end of what was read are
-    replaced; the rest waits, unreplaced, for the next piece, so no secret across a boundary is
-    cut, whatever prefix another secret is of it."""
-    pattern = matcher(forms)
-    keep = max([len(f) for f in forms] + [16])
-    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise OSError(f"{src} is not a regular file")
-        buf = b""
-        while chunk := f.read(CHUNK):
-            buf += chunk
-            limit, done, parts = len(buf) - keep, 0, []
-            for m in pattern.finditer(buf):
-                if m.start() >= limit:
-                    break
-                parts += [buf[done:m.start()], _replace(m)]
-                done = m.end()
-            cut = max(done, limit)
-            parts.append(buf[done:cut])
-            out.write(b"".join(parts))
-            buf = buf[cut:]
-        out.write(pattern.sub(_replace, buf))
-
-
-def write_scrubbed(path: Path, data: bytes | Path, secrets: Iterable[str] | list[bytes]) -> None:
-    """`data` (bytes, or a file read in pieces) scrubbed into `path`, through a TMP_SUFFIX file
-    that is removed if the write fails."""
-    forms = as_forms(secrets)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + TMP_SUFFIX)
-    try:
-        with temporary.open("wb") as out:
-            if isinstance(data, Path):
-                _scrub_stream(data, out, forms)
-            else:
-                out.write(scrub(data, forms))
-        os.replace(temporary, path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def safe_file(root: Path, rel: str | Path) -> Path | None:
-    """`root / rel` when it is a regular file inside `root`: no absolute path, no `..`, no
-    symlink at any level; else None."""
-    rel = Path(rel)
-    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
-        return None
-    path = root
-    for part in rel.parts:
-        path = path / part
-        if path.is_symlink():
-            return None
-    base = root.resolve()
-    return path if path.is_file() and path.resolve().is_relative_to(base) else None
-
-
-def safe_files(src: Path, names: Iterable[str]) -> list[Path]:
-    """The regular files `names` select under `src` (a `*` part matches one level; a folder
-    gives every file in it), never through a symlink at any level and never outside `src`."""
-    base = src.resolve()
-    out: list[Path] = []
-    for name in names:
-        level = [src]
-        for part in Path(name).parts:
-            matches = []
-            for folder in level:
-                if folder.is_symlink() or not folder.is_dir():
-                    continue
-                found = sorted(folder.glob(part)) if "*" in part else [folder / part]
-                matches += [p for p in found if not p.is_symlink() and p.exists()]
-            level = matches
-        for path in level:
-            if path.is_file():
-                out.append(path)
-                continue
-            for top, dirs, files in os.walk(path, followlinks=False):
-                dirs[:] = sorted(d for d in dirs if not (Path(top) / d).is_symlink())
-                out += [Path(top) / f for f in sorted(files)
-                        if not (Path(top) / f).is_symlink() and (Path(top) / f).is_file()]
-    return [p for p in dict.fromkeys(out) if p.resolve().is_relative_to(base)]
-
-
 def keep_redacted(src: Path, dest: Path, names: Iterable[str],
                   secrets: Iterable[str] | list[bytes]) -> None:
-    """keep_results() for files that leave the machine: safe_files() only, each one written
-    through scrub() in pieces."""
-    forms = as_forms(secrets)
-    for file in safe_files(src, names):
-        write_scrubbed(dest / file.relative_to(src), file, forms)
+    """keep_results() for files that leave the machine: legion.redact.copy_scrubbed (no links,
+    every file scrubbed, one too large to scrub dropped)."""
+    copy_scrubbed(src, dest, names, secrets)
 
 
 def redact_env(config: dict) -> dict:
@@ -513,7 +388,11 @@ class HarborHost:
         with tempfile.TemporaryDirectory() as tmp:
             staged = []
             for rel, file in found:
-                write_scrubbed(Path(tmp) / rel, file, forms)
+                try:
+                    write_scrubbed(Path(tmp) / rel, file, forms)
+                except TooLarge as e:  # dropped, never pushed unscrubbed
+                    log.warning("export not pushed: %s", e)
+                    continue
                 base_key = prefix.strip("/")
                 staged.append((Path(tmp) / rel, f"{base_key}/{rel.as_posix()}"
                                if base_key else rel.as_posix()))
