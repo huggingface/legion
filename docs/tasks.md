@@ -4,6 +4,9 @@ Legion runs tasks from Hugging Face dataset repositories through Harbor. Each ag
 gets its own task environment. A shared board or world is configured separately in
 the Legion spec.
 
+When configuring an agent to run the task, follow the
+[model sampling guidance](open-models.md#sampling-defaults).
+
 ## Format references
 
 Use the upstream documentation for the format and Hub conventions:
@@ -74,7 +77,7 @@ artifacts = ["/app/answer.md"]  # what the judge grades; top level, before any s
 environment_mode = "separate"
 network_mode = "allowlist"
 allowed_hosts = ["router.huggingface.co"]  # the judge's host, nothing else
-timeout_sec = 240  # within Legion's 300 s verify cap, below
+timeout_sec = 240  # the judge's whole run, retries included
 
 [verifier.env]
 JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
@@ -92,10 +95,13 @@ JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
   writing a reward file: Harbor then records a verifier error, which
   [`legion.results`](results.md#outcomes) reports as `harness_error`, not a graded 0. Score 0
   only when the judge actually ruled the answer wrong.
-- Fit the verifier in 300 s. Once an agent is done, Legion gives its Trial's verifier at most
-  300 s (`VERIFY_WAIT`), starting the separate container and copying artifacts included, then
-  cancels it unverified (`harness_error`). Keep `timeout_sec` and the judge's retries inside
-  that.
+- Size `timeout_sec` for the judge's retries. Legion waits as long as Harbor would: once an
+  agent is done, its Trial gets the verifier's `timeout_sec`, plus `[environment]
+  build_timeout_sec` to start the separate container, plus the `[[verifier.collect]]` hooks'
+  timeouts and a minute to move artifacts. `legion launch` reads these from the pinned
+  `task.toml`, and drains, stops and worker deadlines leave room for them. A verifier that runs
+  past its own `timeout_sec` ends in Harbor's `VerifierTimeoutError`, which
+  [`legion.results`](results.md#outcomes) reports as `timeout`, as under `harbor run`.
 
 Upstream judge adapters mostly use shared mode and a public network ([omnimath][h-omnimath]):
 the verifier then runs in the agent's container with open egress. We recommend separate and
@@ -211,7 +217,8 @@ selection still reads the repository with Git. A snapshot keeps no Git file mode
 needs a `chmod +x` (in its Dockerfile, say) or an explicit interpreter (`bash script.sh`).
 
 For a private dataset, the process resolving the task needs Git credentials with read
-access, and the worker downloading it needs `HF_TOKEN` (or a saved `hf auth login`).
+access, and both it (`legion launch` reads the task's `task.toml`) and the worker downloading
+the task need `HF_TOKEN` (or a saved `hf auth login`).
 Configure your existing HF login for Git, for example with
 `hf auth login --add-to-git-credential`. Do not put tokens in the URL or commit them in
 the spec.
@@ -245,7 +252,7 @@ lists in `task.secrets`:
   bare `${NAME}` fails as below. So a task never reads the worker's own tokens (`LEGION_TOKEN`,
   `HF_TOKEN`, a sandbox key) or the inference key unless the spec lists them.
 - List only secrets (keys, tokens). Legion treats every listed value as a secret and replaces
-  it with `[REDACTED]` in all of the Trial's output, so a listed `JUDGE_MODEL` would hide the
+  it with `[redacted]` in all of the Trial's output, so a listed `JUDGE_MODEL` would hide the
   model name in `judgment.json`, and a value shorter than 8 characters (`gpt`, `1`) is refused
   before `tests/test.sh` runs (`harness_error`). Set a verifier setting such as `JUDGE_MODEL`
   through the task's own `${JUDGE_MODEL:-default}`, or publish a dataset revision with a new
@@ -268,8 +275,9 @@ task:
   resolves `${JUDGE_API_KEY}` for the verifier's command only, so the agent phase and the
   worker's other Trials never see it.
 - The value goes on the container engine's command line by name only, and Legion replaces it
-  with `[REDACTED]` in the Trial's files (`verifier/`, `trial.log`, `exception.txt`,
-  `result.json`) and in the errors it reports.
+  with `[redacted]` in the Trial's files (`verifier/`, `trial.log`, `exception.txt`,
+  `result.json`) and in the errors it reports, in every escaped form, through the same scrubber
+  as the worker's kept Trials (`legion.redact`). A file too large to scrub is deleted.
 - A verifier that should use a secret the spec already names, such as the inference key
   (`${HF_INFERENCE_TOKEN}`), needs it listed too.
 - `task.secrets` refuses Legion's own names (`LEGION_*`), and `HF_TOKEN` (and `E2B_API_KEY` with

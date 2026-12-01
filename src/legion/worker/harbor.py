@@ -6,9 +6,12 @@ the next one. The worker stops the resources when it exits.
 
 With LEGION_RESULTS_DIR set (a Slurm worker: `<run dir>/results`, on the shared disk), what a run
 is graded on outlives the worker's WORK_ROOT (node-local): each ended Trial's `result.json`,
-`config.json` and `verifier/` (a multi-step Trial's `steps/<name>/verifier/`) go to
-`<dir>/<swarm>/<agent>/trials/<trial>/` (adapters/harbor.py) and the resources' exports, at exit,
-to `<dir>/<swarm>/<worker id>/resources/`. Each worker launch also keeps an `IncarnationRecord`
+`config.json`, `agent/trajectory.json` and `verifier/` (a multi-step Trial's under
+`steps/<name>/`) go to `<dir>/<swarm>/<agent>/trials/<trial>/` (adapters/harbor.py) and the
+resources' exports, at exit, to `<dir>/<swarm>/<worker id>/resources/`. Whatever leaves the
+machine (a closed Trial in the agent's synced harness home, the exports pushed to
+`<swarm>/_workers/<worker id>/resources/` in the bucket after a drain) is read without following
+links and written with every secret the worker holds replaced (secret_values, scrub). Each worker launch also keeps an `IncarnationRecord`
 there (and in a local run's `agents/_harbor/`), which legion.results reads.
 
 Each agent is added to the resources as its Trial starts and removed when it leaves (another
@@ -26,23 +29,180 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import socket
-from collections.abc import Awaitable, Callable, Iterable
+import tempfile
+import time
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from harbor.utils.env import is_sensitive_env_key
+from huggingface_hub import get_token
+
 from legion.harbor.results import write_json
 from legion.models import TypeSpec
-from legion.secrets_file import exposed, secret_env
+from legion.redact import (
+    MIN_SECRET,
+    REDACTED,
+    TooLarge,
+    copy_scrubbed,
+    safe_file,
+    secret_forms,
+    write_scrubbed,
+)
+from legion.secrets_file import exposed, file_secrets, secret_env
 
 log = logging.getLogger(__name__)
 
 RESULTS_ENV = "LEGION_RESULTS_DIR"
-# what a Trial is graded on; Harbor 0.25.0 moves a multi-step Trial's verifier files under steps/
-TRIAL_RESULTS = ("result.json", "config.json", "verifier", "steps/*/verifier")
+# what a Trial is graded on and its ATIF trajectory (Harbor writes agent/trajectory.json when the
+# agent phase ends); Harbor 0.25.0 moves a multi-step Trial's files under steps/<name>/
+TRIAL_RESULTS = ("result.json", "config.json", "agent/trajectory.json", "verifier",
+                 "steps/*/agent/trajectory.json", "steps/*/verifier")
+# what `harbor view` shows of a Trial, kept in the agent's synced harness home (the bucket)
+TRIAL_VIEW = (*TRIAL_RESULTS, "artifacts", "steps/*/artifacts")
+EXPORT_PUSH_TIMEOUT = 120.0  # s the resources' exports may take to reach the bucket at exit
+TEMPLATE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+# attributes of a resource provider (or of Resources) that hold credentials, and nested keys of
+# theirs that do; names of ids, envs and names are not credentials
+SECRET_ATTR = re.compile(r"token|secret|key|invite|credential|password", re.IGNORECASE)
+NOT_SECRET_ATTR = re.compile(r"(_ids?|_env|_names?|_url)$", re.IGNORECASE)
+
+
+def _templated(value: str, env: Mapping[str, str]) -> set[str]:
+    """The values `${NAME}` and `${NAME:-default}` in `value` stand for: NAME's in `env`, and the
+    default written there."""
+    out = set()
+    for name, default in TEMPLATE.findall(value or ""):
+        out |= {env.get(name, ""), default}
+    return out
+
+
+def secret_values(*envs: Mapping[str, str], names: Iterable[str] = (),
+                  values: Iterable[str] = ()) -> set[str]:
+    """What a file that leaves the machine must not contain: in `envs` and the worker's own env,
+    the value of every secret-looking name (Harbor's `is_sensitive_env_key`: KEY, SECRET, TOKEN,
+    PASSWORD, CREDENTIAL, AUTH) or name in `names`, and what a `${NAME}` (or its `:-default`) in
+    such a value stands for; every value of the worker's secrets file, whatever its name
+    (BOARD_INVITE); the Hub token huggingface_hub would use; and `values`. A value under a
+    non-secret name is not one, even when it names a variable (`http://${CTL_HOST}:7860`)."""
+    keep, env = set(names), secret_env()
+    found = set(file_secrets().values()) | set(values)
+    with suppress(Exception):  # no token configured, or an unreadable token file
+        found.add(get_token() or "")
+    for source in (*envs, env):
+        for k, v in source.items():
+            if not isinstance(v, str) or not v:
+                continue
+            if k in keep or is_sensitive_env_key(k):
+                found.add(v)
+                found |= _templated(v, env)
+            else:  # under a plain name, only what a secret-named `${NAME:-default}` stands for
+                for name, default in TEMPLATE.findall(v):
+                    if name in keep or is_sensitive_env_key(name):
+                        found |= {env.get(name, ""), default}
+    return {v for v in found if isinstance(v, str) and len(v) >= MIN_SECRET
+            and not TEMPLATE.fullmatch(v)}
+
+
+def _envs(*objects: Any) -> list[Mapping[str, str]]:
+    """The `env` of each object (an agent, verifier or environment config) that has one."""
+    return [e for o in objects if isinstance(e := getattr(o, "env", None), Mapping)]
+
+
+def trial_secrets(trial: Any, values: Iterable[str] = ()) -> set[str]:
+    """secret_values() of a Harbor Trial, from the sources Harbor's own Trial._scrub_jobs_dir
+    reads and more: the env of its config's agent and user agent (their model keys under
+    whatever name), verifier and environment; the task's verifier env and its verifier
+    environment's, also those of each step; the agent's extra env and its MCP header secrets
+    (resolved with the worker's secrets file exposed). `trial` may be a TrialConfig."""
+    config = getattr(trial, "config", trial)
+    agents = [a for a in (config.agent, getattr(config, "user_agent", None)) if a is not None]
+    envs = _envs(*agents, config.verifier, config.environment)
+    task = getattr(getattr(trial, "task", None), "config", None)
+    for verifier in [getattr(task, "verifier", None),
+                     *(getattr(step, "verifier", None) for step in getattr(task, "steps", None)
+                       or [])]:
+        envs += _envs(verifier, getattr(verifier, "environment", None))
+    envs += _envs(getattr(task, "environment", None))
+    extra = set(values)
+    for runner in (getattr(trial, "agent", None), getattr(trial, "user_agent", None)):
+        if runner is None:
+            continue
+        if isinstance(extra_env := getattr(runner, "extra_env", None), Mapping):
+            envs.append(extra_env)
+        with exposed(), suppress(Exception):  # a Trial (or a fake) without MCP headers
+            extra |= set(runner.mcp_header_env.secrets)
+    with suppress(Exception):  # a simulated user's bridge, when the Trial has one
+        if isinstance(bridge_env := trial.bridge.env(), Mapping):
+            envs.append(bridge_env)
+    keys = [a.model_api_key_name for a in agents if a.model_api_key_name]
+    return secret_values(*envs, names=keys, values=extra)
+
+
+def resource_secrets(resources: Any) -> set[str]:
+    """A worker's Resources' own secrets and its providers' credentials (provider_secrets)."""
+    if resources is None:
+        return set()
+    objects = [resources, *getattr(resources, "providers", {}).values()]
+    return set(getattr(resources, "secrets", None) or ()) | provider_secrets(*objects)
+
+
+def provider_secrets(*objects: Any) -> set[str]:
+    """The credentials resource providers hold: under each credential-named attribute (a board's
+    operator token and agents' `credentials`, a world's and the gateway's `tokens`), a string,
+    the strings in a list or set, a mapping's string values (never its keys: they are agent
+    names), and in a nested mapping only what sits under a credential-named key (a credential's
+    `token`, not its `identity`)."""
+    found: set[str] = set()
+
+    def take(value: Any, depth: int = 0) -> None:
+        if isinstance(value, str):
+            found.add(value)
+        elif isinstance(value, list | tuple | set | frozenset):
+            found.update(v for v in value if isinstance(v, str))
+        elif isinstance(value, Mapping) and depth < 3:
+            for v in value.values():
+                if isinstance(v, str):
+                    found.add(v)
+                elif isinstance(v, Mapping):  # {agent: {"identity": ..., "token": ...}}
+                    for kk, vv in v.items():
+                        if isinstance(kk, str) and SECRET_ATTR.search(kk) and \
+                                not NOT_SECRET_ATTR.search(kk):
+                            take(vv, depth + 1)
+
+    for obj in objects:
+        for name, value in (vars(obj) if hasattr(obj, "__dict__") else {}).items():
+            if SECRET_ATTR.search(name) and not NOT_SECRET_ATTR.search(name):
+                take(value)
+    return {v for v in found if len(v) >= MIN_SECRET}
+
+
+def keep_redacted(src: Path, dest: Path, names: Iterable[str],
+                  secrets: Iterable[str] | list[bytes]) -> None:
+    """keep_results() for files that leave the machine: legion.redact.copy_scrubbed (no links,
+    every file scrubbed, one too large to scrub dropped)."""
+    copy_scrubbed(src, dest, names, secrets)
+
+
+def redact_env(config: dict) -> dict:
+    """A dumped TrialConfig with every secret env value (secret-looking name, or an agent's
+    model key) replaced by REDACTED, unless it is a bare `${NAME}` template; so Harbor's
+    masks, and a `${NAME:-default}`'s literal, never leave."""
+    keys = {(config.get(a) or {}).get("model_api_key_name") for a in ("agent", "user_agent")}
+    for part in ("agent", "verifier", "environment", "user_agent"):
+        env = (config.get(part) or {}).get("env")
+        if isinstance(env, dict):
+            for k, v in env.items():
+                bare = isinstance(v, str) and (m := TEMPLATE.fullmatch(v)) and not m.group(2)
+                if v and (k in keys or is_sensitive_env_key(k)) and not bare:
+                    env[k] = REDACTED
+    return config
 
 
 def results_dir() -> Path | None:
@@ -112,6 +272,9 @@ class HarborHost:
         self.resources: Any = None  # legion.harbor Resources, started; None until prepared
         self.bundle: Any = None  # the vendored ToolBundle; None: the run has no tools
         self.task_path: Path | None = None  # the pinned task, downloaded for every agent here
+        # every secret a Trial on this worker held (agents' resource tokens, rotated gateway
+        # tokens): a kept file of one agent must not hold another's (secrets())
+        self.held: set[str] = set()
         self.task_paths: dict[str, Path] = {}  # or one task per agent (sources.pin_tasks)
         self._prepared: asyncio.Task | None = None
 
@@ -190,9 +353,10 @@ class HarborHost:
                 w.add_done_callback(lambda t: t.cancelled() or log.error("%s", t.exception()))
             self.resources = resources
 
-    async def close(self) -> None:
+    async def close(self, store: Any = None, prefix: str = "") -> None:
         """Export and stop the resources (the worker exits); the exports go to the results
-        dir too, when there is one."""
+        dir too, when there is one, and with a bucket `store` to `<prefix>/resources/...`
+        (the worker's `<swarm>/_workers/<worker id>`), every secret value replaced."""
         if self._prepared is not None:
             self._prepared.cancel()
             await asyncio.gather(self._prepared, return_exceptions=True)
@@ -202,3 +366,55 @@ class HarborHost:
                 worker = os.environ.get("WORKER_ID", "worker")
                 await asyncio.to_thread(keep_results, self.root, results / worker,
                                         ["resources"])
+            if store is not None:
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(self._push_exports, store, prefix),
+                                           EXPORT_PUSH_TIMEOUT)
+                except Exception as e:  # noqa: BLE001 - the worker must still exit
+                    log.warning("resource exports not pushed to the bucket: %s",
+                                type(e).__name__)
+
+    def remember(self, secrets: Iterable[str]) -> None:
+        """Add a Trial's secrets (trial_secrets, as it starts) to what secrets() returns."""
+        self.held |= set(secrets)
+
+    def secrets(self) -> set[str]:
+        """Every secret this worker holds: the Trials' (remember), the resources'
+        (resource_secrets), and the worker's (secret_values)."""
+        return secret_values(values=self.held | resource_secrets(self.resources))
+
+    def _push_exports(self, store: Any, prefix: str) -> None:
+        """Each file a resource's export recorded (Resources.finish: the board's board.jsonl and
+        channels.json), if it is a regular file under `<root>/resources` (safe_file), scrubbed of
+        secrets(); one retry when the upload fails."""
+        files = sorted({path for record in self.resources.records.values()
+                        for path in (record.get("artifacts") or {}).values()})
+        base, found = self.root / "resources", []
+        if base.is_symlink():
+            return
+        for name in files:
+            rel = Path(name)
+            if rel.parts[:1] == ("resources",) and len(rel.parts) > 1 and (
+                    file := safe_file(base, Path(*rel.parts[1:]))):
+                found.append((rel, file))
+        if not found:
+            return
+        forms = secret_forms(self.secrets())
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = []
+            for rel, file in found:
+                try:
+                    write_scrubbed(Path(tmp) / rel, file, forms)
+                except TooLarge as e:  # dropped, never pushed unscrubbed
+                    log.warning("export not pushed: %s", e)
+                    continue
+                base_key = prefix.strip("/")
+                staged.append((Path(tmp) / rel, f"{base_key}/{rel.as_posix()}"
+                               if base_key else rel.as_posix()))
+            if not staged:  # every export was too large to scrub
+                return
+            try:
+                store.upload(staged)
+            except Exception:  # noqa: BLE001 - one retry, then the caller logs it
+                time.sleep(2)
+                store.upload(staged)

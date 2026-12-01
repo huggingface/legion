@@ -6,7 +6,7 @@ import pytest
 
 from legion.controller.hf_jobs_servers import vllm_command
 from legion.harbor.spec import Spec, compile_spec
-from legion.models import parse_duration
+from legion.models import max_tokens_error, parse_duration
 from legion.worker.agents import VERIFY_WAIT
 
 ROOT = Path(__file__).resolve().parents[2] / "experiments"
@@ -46,11 +46,13 @@ def test_math_spec(name, revision, filename):
     assert spec.loop.while_.until == "30m" and spec.loop.while_.max_rounds == 100
     expected_until_from = "first_turn" if filename == "spec.yaml" else "launch"
     expected_tokens = 65536 if filename == "hf-jobs-thinking.yaml" else 32768
+    assert spec.inference.max_tokens == expected_tokens
     assert spec.loop.while_.until_from == expected_until_from and spec.loop.while_.quiet == "90s"
     assert spec.loop.while_.agent_output_tokens == expected_tokens
     artifact = "/app/proof.md" if name == "imo-proofbench" else "/app/answer.txt"
     assert artifact in spec.loop.final.prompt
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
+    assert compiled.inference.max_tokens == expected_tokens
     assert "LEGION_RESULTS_DIR" not in compiled.types["agent"].env
     assert compiled.types["agent"].loop.every == "24h"
     assert compiled.types["agent"].loop.on == spec.loop.on
@@ -78,6 +80,7 @@ def test_math_spec(name, revision, filename):
                  "--max-model-len", "131072"]
     if filename == "hf-jobs-nothink.yaml":
         expected += ["--default-chat-template-kwargs", '{"enable_thinking": false}']
+    assert max_tokens_error(spec.inference.max_tokens, 131072) is None
     assert command == expected
 
 
@@ -107,7 +110,9 @@ def test_solo_math_spec(name, revision, filename):
     assert spec.team_file is None and "message_board" not in spec.resources
     assert spec.loop is None
     assert spec.environment.backend == ("podman" if filename == "solo.yaml" else "hf-sandbox")
+    assert spec.inference.max_tokens == 32768
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
+    assert compiled.inference.max_tokens == 32768
     assert "LEGION_RESULTS_DIR" not in compiled.types["agent"].env
     assert compiled.types["agent"].replicas == 1
     assert compiled.types["agent"].turn_timeout == "30m"
@@ -123,6 +128,7 @@ def test_solo_math_spec(name, revision, filename):
         turn_timeout = parse_duration(spec.workers.turn_timeout).total_seconds()
         assert job_timeout == 85 * 60
         assert job_timeout >= startup + turn_timeout + VERIFY_WAIT
+        assert max_tokens_error(spec.inference.max_tokens, 131072) is None
         assert vllm_command(spec.model, spec.inference.hf_jobs, 1, 1) == [
             "vllm", "serve", "Qwen/Qwen3.8-27B", "--host", "0.0.0.0", "--port", "8000",
             "--served-model-name", "Qwen/Qwen3.8-27B", "--enable-auto-tool-choice",
@@ -148,9 +154,13 @@ def test_shared_team_turn_timeout(name, revision, override, expected):
 @pytest.mark.parametrize("name", BENCHMARKS)
 def test_agent_output_tokens_override_and_no_custom_scorers(name):
     env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1",
-           "AGENT_OUTPUT_TOKENS": "131072"}
+           "BOARD_SPACE": "test-board", "AGENT_OUTPUT_TOKENS": "131072", "MAX_TOKENS": "65536"}
     spec = Spec.load(ROOT / name / "spec.yaml", env=env)
     assert spec.loop.while_.agent_output_tokens == 131072
+    assert spec.inference.max_tokens == 65536
+    assert Spec.load(ROOT / name / "solo.yaml", env=env).inference.max_tokens == 65536
+    assert Spec.load(ROOT / name / "hf-jobs-thinking.yaml", env={
+        **env, "MAX_TOKENS": "81920"}).inference.max_tokens == 81920
     assert not (ROOT / name / "score.py").exists()
     assert not (ROOT / "math_eval_common.py").exists()
     assert not (ROOT / "qed-nano-prompts").exists()

@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from legion.harbor.spec import Agents, substitute
 from legion.models import load_spec_yaml
 from legion.world import ToolError
-from legion.world.protocol import WORLD_API, WorldManifest, base_url
+from legion.world.protocol import WORLD_API, WorkspaceUpload, WorldManifest, base_url
 from legion.world.server import redact
 
 ENV_NAME = r"^[A-Za-z_][A-Za-z0-9_]*$"
@@ -49,6 +49,8 @@ class Route(BaseModel):
     parameters: dict[str, Any] = Field(
         default_factory=lambda: {"type": "object", "properties": {}})
     read_only: bool = False
+    timeout_s: float | None = Field(default=None, gt=0)  # upstream read timeout; None: the client's
+    workspace: WorkspaceUpload | None = None  # the clone to upload, as x-legion-workspace
 
     @field_validator("path")
     @classmethod
@@ -64,6 +66,10 @@ class Route(BaseModel):
             raise ValueError(f"query names arguments not in parameters: {sorted(unknown)}")
         if self.method == "GET" and (body := props - set(self.query)):
             raise ValueError(f"a GET has no body: list {sorted(body)} in query")
+        if self.workspace and (self.method == "GET" or self.workspace.arg not in props):
+            raise ValueError("workspace needs a body and its arg in parameters")
+        if self.workspace and "workspace" in props:  # legion fills it, never the agent
+            raise ValueError("a route with workspace must not list a workspace parameter")
         return self
 
 
@@ -98,12 +104,19 @@ class Config(BaseModel):
 
     def manifest(self) -> dict[str, Any]:
         tools = [{"name": name, "description": r.description, "parameters": r.parameters,
-                  **({"annotations": {"readOnlyHint": True}} if r.read_only else {})}
+                  **({"annotations": {"readOnlyHint": True}} if r.read_only else {}),
+                  # the in-container tool reads for this long: after the gateway's own timeout
+                  **({"x-legion-timeout_s": r.timeout_s + 30} if r.timeout_s else {}),
+                  **({"x-legion-workspace": r.workspace.model_dump(exclude_none=True)}
+                     if r.workspace else {})}
                  for name, r in self.tools.items()]
+        # patch uploads only: the gateway caps an env world's call at 1 MiB
+        caps = (["workspace-upload-v1", "workspace-upload-v2"]
+                if any(r.workspace for r in self.tools.values()) else [])
         # the version changes whenever the tools do
         version = hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()[:12]
         return {"world_api": WORLD_API, "name": self.name, "version": version,
-                "description": self.description, "tools": tools, "capabilities": [], "hooks": []}
+                "description": self.description, "tools": tools, "capabilities": caps, "hooks": []}
 
 
 def credential(secret: str, agent: str) -> str:
@@ -129,16 +142,21 @@ def load(path: Path, env=None) -> tuple[Config, list[str]]:
 
 
 async def call(config: Config, client: httpx.AsyncClient, tool: str, args: dict[str, Any],
-               credential: str, secrets: list[str]) -> Any:
-    """`tool` with checked `args`, sent upstream with `credential`; the result, or a ToolError.
-    Both are redacted with `secrets` (longest first)."""
+               credential: str, secrets: list[str], workspace: dict | None = None) -> Any:
+    """`tool` with checked `args` (and the agent's `workspace` upload, for a route that takes
+    one), sent upstream with `credential`; the result, or a ToolError. Both are redacted with
+    `secrets` (longest first)."""
     route = config.tools[tool]
     headers = {k: v.replace(CREDENTIAL, credential) for k, v in config.headers.items()}
     query = {k: v for k, v in args.items() if k in route.query}
     body = {k: v for k, v in args.items() if k not in route.query}
+    if route.workspace and isinstance(workspace, dict):
+        body["workspace"] = workspace
     try:
+        timeout = (httpx.Timeout(route.timeout_s, connect=10) if route.timeout_s
+                   else httpx.USE_CLIENT_DEFAULT)
         r = await client.request(route.method, route.path, params=query, headers=headers,
-                                 json=None if route.method == "GET" else body)
+                                 timeout=timeout, json=None if route.method == "GET" else body)
     except httpx.HTTPError as e:  # its text may quote a header: the type only
         raise ToolError(f"upstream unreachable ({type(e).__name__})", "upstream_unreachable",
                         retry_after_s=5) from None

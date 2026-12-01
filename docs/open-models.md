@@ -44,7 +44,7 @@ inference:
 inference:
   max_working: 3                   # agents of the swarm in a turn at once on these endpoints
   context_window: 131072           # used only when the servers report none
-  max_tokens: 32768                # output cap per model call, Pi's maxTokens (default 16384)
+  max_tokens: 65536                # output cap per model call, Pi's maxTokens (default 32768)
   reasoning_effort: low            # Pi's --thinking level
   metrics: true                    # urls only: scrape each server's vLLM /metrics (docs/health.md)
   api_format: openai_chat_completions  # Pi's wire API (default)
@@ -66,7 +66,7 @@ inference:
 | `api_key_env` | The env var that holds the key (never the key itself). Default: `HF_TOKEN` for `hf_router` and `hf_jobs`, none for `urls`. Empty is unset, so `${KEY_ENV:-}` makes it optional. |
 | `max_working` | See [`max_working`](#max_working). |
 | `context_window` | The model's context window in tokens, for servers that do not report one. |
-| `max_tokens` | The output cap per model call (request), passed to Pi as `maxTokens`. Unset: Pi's default, 16384. Pi harness only ([below](#output-tokens)). Not `loop.while.agent_output_tokens`, the agent's budget across turns. |
+| `max_tokens` | The output cap per model call (request), passed to Pi as `maxTokens`. Unset: 32768, clamped to `context_window - 4096` when a smaller context window is known. Pi harness only ([below](#output-tokens)). Not `loop.while.agent_output_tokens`, the agent's budget across turns. |
 | `reasoning_effort` | Pi's `--thinking` level (`off` ... `max`). |
 | `metrics` | `urls` only: scrape each server's vLLM `/metrics` into the health snapshots. |
 | `api_format` | The API Pi speaks to the endpoints: `openai_chat_completions` (the default), `openai_responses` or `anthropic_messages` ([below](#api-format)). |
@@ -429,6 +429,25 @@ How the key travels: `Authorization: Bearer <key>` (`x-api-key: <key>` with
 jobs. A Trial's environment is the task's plus the inference key, the
 tools and the resources; `LEGION_TOKEN` and the workers' `HF_TOKEN` stay in the worker.
 
+## Sampling defaults
+
+Harbor uses the settings of the selected agent and inference backend. Any sampling values
+the agent sends can override the corresponding endpoint defaults.
+
+- **Open models you serve.** Use the settings published for the exact model revision, starting
+  with its `generation_config.json`. In vLLM, `--generation-config auto` is the default and
+  loads the file if it exists. Check which fields your backend version honours and leave
+  those fields unset in the agent request to inherit them. [vLLM generation config][vllm-generation]
+- **Hosted APIs.** Leave sampling fields unset to use the provider's defaults, unless the
+  evaluation calls for an explicit setting.
+- **Open models without published settings.** If the evaluation leaves decoding up to you,
+  choose and record pure sampling from the model's next-token probabilities. Enable sampling
+  if your backend requires it. Set `temperature=1` and `top_p=1`. Disable `top_k` using the
+  backend's setting and use `min_p=0` where supported. Use neutral penalties (presence and
+  frequency at 0, repetition at 1) and keep end-of-sequence handling and the output token cap.
+
+[vllm-generation]: https://docs.vllm.ai/en/latest/configuration/engine_args/
+
 ## Reasoning
 
 `inference.reasoning_effort` is Pi's `--thinking` level. Whether a server honours it is up to
@@ -437,9 +456,11 @@ such defaults on the server (vLLM can set default chat-template arguments at sta
 
 ## Output tokens
 
-Pi caps each model call at `maxTokens` output tokens, 16384 unless `inference.max_tokens`
-sets it. A thinking model can spend that much on reasoning alone, and the reply is cut off at
-the cap. Set it for such models, in the run's block or a role's or type's own:
+Legion sets Pi's `maxTokens` per model call to `inference.max_tokens`, or `32768` by default
+(clamped to `context_window - 4096` when the model's context window is smaller, and left to Pi
+if the window is `<= 4096`). A thinking model can spend more than that on reasoning alone, and
+the reply is cut off at the cap. Raise it for such models, in the run's block or a role's or
+type's own:
 
 ```yaml
 model: Qwen/Qwen3.6-27B
@@ -449,11 +470,11 @@ inference:
   max_tokens: 81920
 ```
 
-It must leave 4096 tokens of the context window for the input: the spec checks it against its
-own `context_window`, the apply and preflight against the window the model is served with
-(pinned as above), and a value that does not fit is refused before any probe call. Pi also
-lowers each request to the room the conversation leaves. Only Pi takes it: a Codex or Claude
-Code role or type that sets it is refused at launch and at apply.
+An explicit `max_tokens` must leave 4096 tokens of the context window for the input: the spec
+checks it against its own `context_window`, the apply and preflight against the window the
+model is served with (pinned as above), and a value that does not fit is refused before any
+probe call. Pi also lowers each request to the room the conversation leaves. Only Pi takes it:
+a Codex or Claude Code role or type that sets it is refused at launch and at apply.
 Preflight keeps its small probe (1024 tokens), so it does not check that a provider accepts the
 larger value.
 

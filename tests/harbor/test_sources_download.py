@@ -43,12 +43,19 @@ class Hub:
         self.cache, self.revisions = cache, revisions
         self.calls, self.returned = [], []
         self.gate: threading.Event | None = None
+        # one call at a time lays out the cache, as huggingface_hub's file locks do: each
+        # makes it writable, then read-only again
+        self.lock = threading.Lock()
 
     def __call__(self, repo_id, *, repo_type, revision, allow_patterns, token):
         self.calls.append({"repo_id": repo_id, "repo_type": repo_type, "revision": revision,
                            "allow_patterns": allow_patterns, "token": token})
         if self.gate is not None:
             self.gate.wait()
+        with self.lock:
+            return self._lay_out(repo_id, revision, allow_patterns)
+
+    def _lay_out(self, repo_id, revision, allow_patterns):
         repo = self.revisions[(repo_id, revision)]
         storage = self.cache / f"datasets--{repo_id.replace('/', '--')}"
         snapshot = storage / "snapshots" / (revision or "0" * 40)
@@ -313,10 +320,10 @@ async def test_a_cancelled_download_places_nothing_after_it_lets_go(hub, tmp_pat
     assert tree(await sources.download_task(task(), tmp_path / "sources")) == SHARING
 
 
-def git_repo(root: Path) -> str:
+def git_repo(root: Path, toml: str = "[local]\n") -> str:
     """A local Git repository with tasks/local: its commit."""
     (root / "tasks" / "local").mkdir(parents=True)
-    (root / "tasks" / "local" / "task.toml").write_text("[local]\n")
+    (root / "tasks" / "local" / "task.toml").write_text(toml)
     commit = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
               "commit", "-qm", "t"]
     for args in (["init", "-q", "-b", "main"], ["add", "-A"], commit):
@@ -338,3 +345,51 @@ async def test_other_repositories_go_through_harbor(hub, tmp_path, monkeypatch):
     assert tree(paths[0]) == {"task.toml": b"[local]\n"}
     assert tree(paths[1]) == SHARING
     assert [c["revision"] for c in hub.calls] == [FIRST]
+
+
+JUDGE = b'[verifier]\nenvironment_mode = "separate"\ntimeout_sec = 900\n'
+
+
+def pinned(path, commit=FIRST, url=URL) -> dict:
+    return task(path, commit, url).task_id.model_dump(mode="json")
+
+
+async def test_verify_waits_read_each_tasks_task_toml_one_snapshot_per_revision(hub):
+    """`legion launch` reads how long each pinned task's grading may take: only the task.toml
+    files, one snapshot per revision; one task per agent takes the longest, and the part in
+    the agent's own environment leaves out a separate verifier."""
+    hub.revisions = {
+        (REPO, FIRST): {**files("tasks/judge", {"task.toml": JUDGE, "tests/big.bin": ARCHIVE}),
+                        **files("tasks/quick", {"task.toml": b"[verifier]\ntimeout_sec = 60\n"})},
+        (REPO, SECOND): files("tasks/quick", {"task.toml": b"[verifier]\ntimeout_sec = 120\n"})}
+    manifest = {"task": pinned("tasks/quick"), "tasks": {
+        "agent-001": pinned("tasks/quick"), "agent-002": pinned("tasks/judge"),
+        "agent-003": pinned("tasks/quick", SECOND)}}
+    assert await sources.verify_waits(manifest) == {
+        "verify_wait": 900 + 600 + 60,  # judge: its timeout, its container's start, the margin
+        "agent_env_wait": 120 + 60}  # quick@SECOND, shared
+    assert sorted((c["revision"], sorted(c["allow_patterns"])) for c in hub.calls) == [
+        (FIRST, ["tasks/judge/task.toml", "tasks/quick/task.toml"]),
+        (SECOND, ["tasks/quick/task.toml"])]
+
+
+async def test_a_task_without_task_toml_is_refused(hub):
+    hub.revisions[(REPO, FIRST)] = files("tasks/bare", {"instruction.md": b"Do it.\n"})
+    with pytest.raises(FileNotFoundError, match="No task.toml at tasks/bare"):
+        await sources.verify_waits({"task": pinned("tasks/bare")})
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="needs git")
+async def test_a_git_tasks_task_toml_comes_through_harbor(hub, tmp_path, monkeypatch):
+    """A non-Hub task's task.toml comes from one Harbor download; results keep their order."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    hub.revisions[(REPO, FIRST)] = files("tasks/judge", {"task.toml": JUDGE})
+    commit = git_repo(tmp_path / "repo", "[verifier]\ntimeout_sec = 30\n")
+    local = pinned("tasks/local", commit, (tmp_path / "repo").as_uri())
+    configs = await sources.task_configs(
+        [GitTaskId.model_validate(t) for t in (local, pinned("tasks/judge"))])
+    assert [c.verifier.timeout_sec for c in configs] == [30, 900]
+    assert await sources.verify_waits({"task": local}) == {"verify_wait": 90, "agent_env_wait": 90}

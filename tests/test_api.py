@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 
-from legion.models import AgentHeartbeat, Event, TokenUsage, WorkerHeartbeat
+from legion.controller.reconcile import RETIRE_GRACE
+from legion.models import VERIFY_WAIT, AgentHeartbeat, Event, TokenUsage, WorkerHeartbeat
 
 from .conftest import make_spec
 
@@ -219,7 +220,7 @@ async def test_delete_swarm(client, store, clock, tick):
     tick()
     assert (await client.delete("/swarms/demo")).status_code == 202
     tick()
-    clock.advance(121)
+    clock.advance(VERIFY_WAIT + RETIRE_GRACE + 1)  # the emptied workers' verifiers, then cancel
     tick()
     assert (await client.get("/swarms/demo")).status_code == 404
     assert (await client.delete("/swarms/demo")).status_code == 404

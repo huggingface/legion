@@ -159,7 +159,7 @@ types:
 ```
 
 A Harbor spec sets it per role (`agents.roles.<role>.name_prefix`, words only), e.g.
-`steward: {name_prefix: steward-, ...}` in experiments/pybot. Changing it with `legion update`
+`steward: {name_prefix: steward-, ...}`. Changing it with `legion update`
 affects only new names: running agents and reserved names keep theirs.
 
 - **Words.** About 190 adjectives (colors, simple qualities) and 340 nouns (animals, fruits,

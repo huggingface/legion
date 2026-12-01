@@ -23,9 +23,12 @@ def safe_error(exc: BaseException, secrets=()):
         if len(value) >= 8 and any(name in key.upper() for name in ("TOKEN", "SECRET", "API_KEY"))
     }
     values = env_secrets | {s for s in secrets if s}
-    redactions = values | {repr(s)[1:-1] for s in values} | {
-        json.dumps(s, ensure_ascii=False)[1:-1] for s in values
-    }
+    # as written, as repr() writes it, JSON-escaped (ASCII or not), and repr() in JSON (an
+    # error quoting a value, read from result.json); legion.redact's forms, without importing it
+    # (this module runs inside Trials' tool bundles, without Harbor)
+    quoted = {repr(s)[1:-1] for s in values}
+    redactions = values | quoted | {json.dumps(s, ensure_ascii=a)[1:-1]
+                                    for s in values | quoted for a in (True, False)}
     message = str(exc)
     for secret in sorted(redactions, key=len, reverse=True):
         message = message.replace(secret, "[redacted]")

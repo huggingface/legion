@@ -40,7 +40,7 @@ from harbor.agents.installed.codex import Codex
 from harbor.agents.installed.pi import Pi
 from harbor.models.agent.context import AgentContext
 
-from legion.models import TokenUsage
+from legion.models import DEFAULT_PI_MAX_TOKENS, OUTPUT_MARGIN_TOKENS, TokenUsage
 from legion.worker.adapters.base import AdapterEvent, pi_tokens, transient_error
 from legion.world.protocol import TOKEN_HEADER
 
@@ -94,7 +94,7 @@ class Channel:
     # bill-to)
     base_url: str | None = None
     context_window: int | None = None
-    max_tokens: int | None = None  # Pi's maxTokens (inference.max_tokens)
+    max_tokens: int | None = None  # Pi's maxTokens (inference.max_tokens; None -> DEFAULT_PI_MAX_TOKENS)
     headers: dict[str, str] = field(default_factory=dict)
     metered: bool = False  # the gateway counts each call (resources.gateway): no turn usage
 
@@ -220,6 +220,10 @@ class TurnServer:
     def populate_context_post_run(self, context):
         """Harbor's conversion of the sessions (trajectory.json), then the Trial's totals: the
         context run() leaves empty, so Harbor calls this when it ends."""
+        if (start := getattr(self, "_trial_usage_start", None)) is not None:
+            # Harbor's Pi resets this on every resumed turn, which would mark every turn but
+            # the last as copied context: the Trial's own turns start where it started
+            self._session_usage_start = start
         with suppress(Exception):  # a trajectory that fails to convert never fails the Trial
             super().populate_context_post_run(AgentContext())
         for name, value in (self._totals or AgentContext()).model_dump(exclude_none=True).items():
@@ -243,6 +247,12 @@ class TurnServer:
             except Exception as exc:
                 ch.restore_error = safe_error(exc)[:500]
                 raise
+        if hasattr(self, "_session_positions"):  # Pi: the restored history is copied context
+            # None when it cannot be read: the first call's own baseline is latched then (_turn)
+            self._trial_usage_start = {} if not ch.restore else None
+            if ch.restore:
+                with suppress(Exception):
+                    self._trial_usage_start = await self._session_positions(environment)
         ch.ready.set()
         errors = 0
         check = ch.restore  # until a turn runs on the restored sessions
@@ -323,6 +333,11 @@ class TurnServer:
                     await super().run(text, environment, AgentContext())
                 else:
                     await self.resume(text, environment, AgentContext())
+                if hasattr(self, "_session_usage_start") and getattr(
+                        self, "_trial_usage_start", {}) is None:
+                    # the restored baseline could not be read: the first call's (Harbor's,
+                    # taken before it ran) stands for it, not the last call's
+                    self._trial_usage_start = dict(self._session_usage_start)
             except Exception as exc:
                 error = safe_error(exc)  # Harbor's: the command (with the prompt), then output
                 error = error if len(error) <= 500 else f"{error[:60]} ... {error[-400:]}"
@@ -429,6 +444,16 @@ class TurnServer:
             await asyncio.wait_for(self.idle.wait(), STOP_GRACE)
 
 
+def _default_pi_max_tokens(window: object) -> int | None:
+    """Default Pi `maxTokens` when `inference.max_tokens` is unset: `DEFAULT_PI_MAX_TOKENS`,
+    clamped to `window - OUTPUT_MARGIN_TOKENS` when a positive context window is known.
+    Returns None if that leaves no room (< 1) so Pi's existing value is left untouched."""
+    if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+        return DEFAULT_PI_MAX_TOKENS
+    room = window - OUTPUT_MARGIN_TOKENS
+    return None if room < 1 else min(DEFAULT_PI_MAX_TOKENS, room)
+
+
 class LegionPi(TurnServer, Pi):
     SESSIONS = Pi._SESSIONS_DIRECTORY
     OUTPUT = Pi._OUTPUT_FILENAME
@@ -448,10 +473,11 @@ class LegionPi(TurnServer, Pi):
     def _build_custom_models_json(self, access, model_id):
         """Harbor's models.json with the channel's endpoint: its base URL, the model's
         `contextWindow` (Pi's default is 128000, more than many servers take), `maxTokens`
-        (`inference.max_tokens`; Pi clamps each request to the room left) and the
-        provider's `headers` (behind a gateway also X-World-Token, `$NAME` like the key: Pi
-        resolves header values as it does apiKey). A copy (no secret: the key is a `$NAME` reference) goes to the
-        Trial's agent dir, for the operator."""
+        (`inference.max_tokens`, else `DEFAULT_PI_MAX_TOKENS` clamped to the known context
+        window minus `OUTPUT_MARGIN_TOKENS`; Pi also clamps each request to the room left) and
+        the provider's `headers` (behind a gateway also X-World-Token, `$NAME` like the key: Pi
+        resolves header values as it does apiKey). A copy (no secret: the key is a `$NAME`
+        reference) goes to the Trial's agent dir, for the operator."""
         models = super()._build_custom_models_json(access, model_id)
         ch = getattr(self, "channel", None)
         if models is None or ch is None:
@@ -464,12 +490,15 @@ class LegionPi(TurnServer, Pi):
             if ch.metered:  # the jobs proxy drops `Authorization`: the gateway token goes here too
                 provider["headers"] = {**provider.get("headers", {}),
                                        TOKEN_HEADER: provider["apiKey"]}
-            if ch.context_window:
-                for model in provider["models"]:
+            for model in provider["models"]:
+                if ch.context_window:
                     model["contextWindow"] = ch.context_window
-            if ch.max_tokens:  # unset: Pi's default (16384)
-                for model in provider["models"]:
+                if ch.max_tokens is not None:
                     model["maxTokens"] = ch.max_tokens
+                else:
+                    max_tokens = _default_pi_max_tokens(model.get("contextWindow"))
+                    if max_tokens is not None:
+                        model["maxTokens"] = max_tokens
         with suppress(OSError):
             (self.logs_dir / "models.json").write_text(json.dumps(models, indent=2) + "\n")
         return models

@@ -91,8 +91,15 @@ infrastructure outcome.
   - `attempt_id`: this execution, the run directory's name.
   - `swarm`, `compute` (`local` or `slurm`), `root` (absolute where it was loaded), `outcome`
     and `reasons`.
+  - `run_reasons`: those of `reasons` that are the run's own rather than one agent's: a local
+    run didn't end or stopped on a failure (`stop_reason` `error`, `apply_failed` or
+    `prompt_failed`), its spec doesn't load, a worker whose agents are unknown failed, its
+    receipt records a failure, or planned agents are missing (or there are none). A receipt's
+    `run_timeout` counts too: the sweep's drain still verifies the Trials it cut short, so they
+    can read as completed.
   - `started_at`, `ended_at`, `duration_s`, and a local run's `stop_reason`.
-  - `limits`: the spec's limits, `task` (repo, revision, selector) and `planned_agents`.
+  - `limits`: the spec's limits, `task` (repo, dataset, revision, selector) and
+    `planned_agents`.
   - `agents`, `workers` and `exports`.
 - `AgentResult`: `name`, `workers` (every worker it was placed on), `outcome`, `reward` and
   `trials`, oldest first.
@@ -140,28 +147,45 @@ solo.maj_at_k, solo.accuracy                     # means over the scored votes
 - **Grouping.** `by="run"` votes over each run's agents, per task (a team's maj@N).
   `by="task"` pools every agent of the given runs that ran the same Harbor task (`task_name` in
   its `result.json`), so k runs of one agent give maj@k over k independent seeds. Pass the
-  runs to pool, for example the selected attempts of a sweep's seed cells.
+  runs to pool, for example the selected attempts of a sweep's seed cells. An agent whose latest
+  Trial names no task (it failed before Harbor wrote its `result.json`) takes an earlier Trial's,
+  else its run's one task (when every agent of the run ran the same one), or the one task that
+  the given runs of the same task repo, dataset and revision ran and that its selector matches. So a failed seed still
+  votes in its task, which is then unscored instead of a silent maj@k-1. With a list selector,
+  `agent-00N` ran the N-th one. Runs of one task name from a different task repo, dataset or
+  revision (or one without a task source) are not compared: their vote is unscored. A run given twice is an error.
 - **Correct.** An agent's answer is correct when its reward is at least `threshold` (default 1, so
-  fractional rewards count only at the threshold).
+  fractional rewards count only at the threshold). `threshold` must be a finite number and `k`
+  an int of at least 1; anything else is a `ValueError` (`legion results` exits 1).
 - **Answer.** The first of the `answer` sources present in the Trial directory: `PATH` is a
   file's text, `PATH:KEY` a JSON file's field (`a.b` for a nested one). The default,
   `verifier/grade.json:submission` then `artifacts/app/answer.txt`, reads what the
   HuggingFaceSwarms math verifiers record and else the task's `/app/answer.txt` artifact. A Slurm
-  run keeps only each Trial's `result.json`, `config.json` and `verifier/`, so there the answer
-  has to come from the verifier's files; a local run also keeps Harbor's `artifacts/`.
-- **Vote.** Every correct answer is one group. A wrong one is grouped by its text with whitespace
-  removed. An empty or missing answer casts no vote. The vote is right (1) when the correct group
-  is the largest. On a tie, it scores the chance that a random pick among the tied groups is the
+  run dir keeps only each Trial's `result.json`, `config.json`, `agent/trajectory.json` and
+  `verifier/`, so there the answer has to come from the verifier's files; a local run, and the
+  bucket ([in the bucket](#in-the-bucket)), also keep Harbor's `artifacts/`. Only a regular file
+  inside the Trial directory is read, after following links: an agent can leave a link to any
+  host file among its artifacts, and that is never read into the result.
+- **Vote.** Every correct answer is one group, `<correct>`. A wrong one is grouped by its text
+  with whitespace removed; a wrong answer that reads `<correct>` is the group
+  `<correct> (a wrong answer)`. An empty or missing wrong answer casts no vote. The vote is
+  right (1) when the correct group is the largest. On a tie, it scores the chance that a random pick among the tied groups is the
   correct one, such as 0.5 for two groups of 2. No vote cast scores 0. These are the semantics of
   the `aops-math-bench` grader the team-size study used.
-- **Scored.** A vote is scored only when every voter completed with a reward; otherwise its
-  `score` and `accuracy` are `None`, `reason` says why and it counts in `unscored`. Its
-  `outcome` is the voting runs' (`completed` when every run is), so a run that timed out after
-  its agents were graded is scored but shows `timeout`.
+- **Scored.** A vote is scored only when every voter completed with a scalar reward, every
+  correct voter has an answer (one without means the answer sources miss this Trial layout),
+  no voting run has `run_reasons` (such as `2 of the 4 planned agents found`, a worker relaunch
+  no agent shows, or a receipt's failure, a `run_timeout` included) and the runs share one
+  task repo, dataset and revision. A `RunResult` saved before `run_reasons` existed, or built
+  by hand, is judged on its other fields: its reasons not about one agent, missing planned
+  agents, and a run outcome that is not `completed` though every agent is.
+  Otherwise its `score` and `accuracy` are `None`, `reason` says why (a run's problems start
+  with its `attempt_id`) and it counts in `unscored`. So several broken runs never add up to k
+  voters. Its `outcome` is the voting runs' (`completed` when every run is).
 - **k.** A vote's `k` is its voters, so a task with only 3 of its 4 seeds, or a run with fewer
   agents, is maj@3 and still averages into `maj_at_k`. Pass `k` (`--k`) to score only votes with
   exactly k voters: a shorter one is unscored ("3 voters, fewer than k=4"). A longer one is
-  unscored too ("more than k"): it is usually a run given twice or a task that two runs share,
+  unscored too ("more than k"): it is usually a task that more runs share or a larger team,
   and scoring a subset would mean choosing which voters to drop. Without `k`, the summary's
   `k_counts` counts the scored votes per k (`{"4": 20, "3": 2}`) and its `k` is `null` when they
   differ, so a mixed set shows.
@@ -212,6 +236,47 @@ Records are trusted per worker:
 
 Spec errors are reported by field and kind only (`spec: inference.api_key_env: value_error`),
 never with the resolved value.
+
+## In the bucket
+
+A Harbor agent's Trials are also kept in the run's bucket, so a run can be read and viewed from
+the bucket alone, without the Slurm run directory:
+
+```
+<bucket>/<swarm>/<type>/<agent>/harness/results/<trial>/
+  result.json, config.json         Harbor's TrialResult and TrialConfig
+  agent/trajectory.json            the ATIF trajectory Harbor writes when the agent phase ends
+  verifier/, artifacts/            the verifier's files (reward, grade, judgment, stdout) and the
+                                   collected artifacts, such as app/answer.txt; a multi-step
+                                   Trial's are under steps/<name>/
+  success.json                     the success check's last answer, if any
+<bucket>/<swarm>/_workers/<worker>/resources/<name>/  the resources' exports (board.jsonl, channels.json)
+```
+
+The worker writes a Trial's folder when it closes the Trial after its verifier ran (drain,
+unassign). A preempted or cancelled Trial, and an agent's earlier Trials that rolled over
+(`trial_hours`) or failed, are not kept here: only in the Slurm run dir. The worker pushes the
+exports once it has drained (a preempted, abandoned or terminated worker pushes none).
+
+What is kept leaves the machine, so every file is read without following a symlink at any level
+and only inside its Trial or resource folder, and is written with every secret the worker holds
+replaced by `[redacted]`:
+
+- the env values with a secret-looking name (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`,
+  `CREDENTIAL`, `AUTH`) and the model key of every Trial on the worker (rotated gateway tokens
+  too), the task's verifier env and the agent's MCP header secrets;
+- every value of the worker's secrets file, whatever its name (`BOARD_INVITE`);
+- the resources' credentials (the board's operator token and invites, agents' tokens).
+
+Each secret is replaced as written, JSON-escaped (ASCII or not, and twice), as `repr()` and a
+URL write it, and as Harbor masks it (`"abcd****xyz"`). In `config.json` and the result's
+`config`, every secret env value that is not a `${NAME}` template is `[redacted]`. A file larger
+than `LEGION_REDACT_MAX_BYTES` (default 1 GiB) is dropped, never kept unscrubbed. One module,
+`legion.redact`, does this for every path that writes run output for others to read. The agent's
+`harness/sessions/` (its raw sessions, which a restore needs) are synced as written, not redacted.
+
+The folders have Harbor's layout: `harbor view --jobs <folder>` shows them once each run's
+Trial folders sit under one job folder.
 
 Keeping Trial results across a relaunch is still open
 ([#121](https://github.com/huggingface/legion/issues/121)). Until it lands, the affected agents

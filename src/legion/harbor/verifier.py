@@ -18,21 +18,18 @@ verifier runs and for its own exec only, by one rule:
   mangle the Trial's output, and no key or token is that short.
 
 Nothing goes into os.environ, so the agent phase and the worker's other Trials never see the
-values. Each secret goes on the exec's command line by name only (envs._EnvOffArgv), and is
-replaced by `[REDACTED]` in the verifier's files when it returns; `scrub_trial` does the same for
-the whole Trial dir once the Trial has ended (its log, exception and result), and
-`secret_values` gives the values for redacting error messages. Harbor's own scrub reads
-os.environ only."""
+values. Each secret goes on the exec's command line by name only (envs._EnvOffArgv), and every
+form of it is scrubbed by legion.redact (legion's one scrubber) from the verifier's files when it
+returns; `scrub_trial` does the same for the whole Trial dir once the Trial has ended (its log,
+exception and result), and `secret_values` gives the values for redacting error messages
+(`redact`). Harbor's own scrub reads os.environ only."""
 
 import asyncio
-import codecs
 import contextvars
 import inspect
-import json
 import logging
 import os
 import shutil
-import stat
 import tempfile
 from pathlib import Path
 
@@ -42,18 +39,13 @@ from harbor.utils.env import get_required_host_vars
 from harbor.verifier import verifier
 
 from legion import secrets_file
+from legion.redact import MIN_SECRET, TMP_SUFFIX, Scrubber, TooLarge, scrub_file, secret_forms
+from legion.redact import scrub as redact_bytes
 
 log = logging.getLogger(__name__)
 
 VERIFIER = "legion.harbor.verifier:Verifier"
 OWN_PREFIX = "LEGION_"  # legion's own variables (its tokens, the worker's settings): never a task's
-REDACTED = "[REDACTED]"
-# a value from task.secrets is redacted everywhere in the Trial's output: a shorter one (a flag,
-# a short model name) would mangle it, so it is refused
-MIN_SECRET = 8
-CHUNK = 1 << 20  # scrub reads files in pieces of this many bytes
-MAX_SCRUB_BYTES = 1 << 30  # larger files are left, with a warning
-TMP_PREFIX = ".legion-scrub."
 
 # Inside Verifier.verify the env is already resolved: Harbor's second pass would expand a
 # default that looks like `${OTHER}` from os.environ (past the redaction) or raise on it
@@ -88,11 +80,14 @@ def resolve(env, source, names=()):
         if allowed and name in source:
             resolved[key] = value = source[name]
             secret.add(key)
-            if 0 < len(value) < MIN_SECRET:
-                raise ValueError(f"task.secrets: {name}'s value has {len(value)} characters; legion "
-                                 f"redacts every listed value in all of the Trial's output, so "
-                                 f"one shorter than {MIN_SECRET} is refused: list only secrets "
-                                 "(keys, tokens) and leave settings to the task's defaults")
+            # redacted everywhere in the Trial's output: a short value (a flag, a model name,
+            # spaces) would mangle it, and legion.redact leaves one under MIN_SECRET alone
+            if value and len(value.strip()) < MIN_SECRET:
+                raise ValueError(f"task.secrets: {name}'s value has {len(value.strip())} "
+                                 "non-blank characters; legion redacts every listed value in all "
+                                 f"of the Trial's output, so one shorter than {MIN_SECRET} is "
+                                 "refused: list only secrets (keys, tokens) and leave settings to "
+                                 "the task's defaults")
         elif default is not None:
             resolved[key] = default
         else:
@@ -101,116 +96,71 @@ def resolve(env, source, names=()):
     return resolved, secret
 
 
-def _forms(values):
-    """Each value as it can appear in a file: as written, JSON-escaped (ASCII or not) and as
-    repr() writes it; as bytes, longest first."""
-    forms = set()
-    for v in values:
-        forms |= {v, json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1], repr(v)[1:-1]}
-    return sorted((f.encode() for f in forms if f), key=len, reverse=True)
-
-
-def _replace_all(data, forms):
-    for form in forms:
-        data = data.replace(form, REDACTED.encode())
-    return data
-
-
-def _chunks(path, forms):
-    """`path`'s bytes with `forms` redacted, in CHUNK pieces: the last (longest form - 1) bytes
-    wait for the next piece, so a value across a boundary is still found."""
-    keep = max(len(f) for f in forms) - 1
-    carry = b""
-    with path.open("rb") as f:
-        while chunk := f.read(CHUNK):
-            buf = _replace_all(carry + chunk, forms)
-            cut = max(len(buf) - keep, 0)
-            yield buf[:cut]
-            carry = buf[cut:]
-    yield _replace_all(carry, forms)
-
-
-def _text(path):
-    """Whether `path` looks like text, as Harbor's Trial._scrub_jobs_dir decides from its first
-    8 KiB: no NUL, valid UTF-8 (a character cut at the end of the sample allowed)."""
-    with path.open("rb") as f:
-        sample = f.read(8192)
-    if b"\0" in sample:
-        return False
-    try:
-        codecs.getincrementaldecoder("utf-8")().decode(sample, final=False)
-    except UnicodeDecodeError:
-        return False
-    return True
-
-
-def _holds(path, forms):
-    """Whether any of `forms` is in `path`, read in CHUNK pieces."""
-    keep = max(len(f) for f in forms) - 1
-    carry = b""
-    with path.open("rb") as f:
-        while chunk := f.read(CHUNK):
-            buf = carry + chunk
-            if any(form in buf for form in forms):
-                return True
-            carry = buf[-keep:] if keep else b""
-    return False
-
-
 def scrub(root, values):
-    """Replace `values` with `[REDACTED]` in every text file under `root` (a file with a NUL in
-    its first 8 KiB, or not UTF-8, is left alone, as Harbor does), reading each in CHUNK pieces.
-    A file over MAX_SCRUB_BYTES is left, with a warning. A changed file is replaced through a
-    copy in its folder (a read-only or a container's root-owned file too), else rewritten in
-    place; one the worker can do neither for is left, with a warning. Never raises for a file.
-    Blocking: async callers run it in a thread."""
-    forms = _forms({v for v in values if v})
+    """Every regular file under `root` that holds a form of `values` (legion.redact.secret_forms:
+    as written, escaped, as repr() writes it) scrubbed in place by legion.redact, read in pieces;
+    one over legion.redact.max_bytes() is deleted, never kept unscrubbed. A file whose folder the
+    worker cannot write (a container's root-owned output) is rewritten in place, or emptied when
+    too large; one it cannot write at all is left, with a warning. Links are never followed.
+    Never raises for a file. Blocking: async callers run it through `shielded`."""
+    forms = secret_forms(values)
     if not forms:
         return
-    for path in Path(root).rglob("*"):
-        if not path.is_file() or path.is_symlink() or path.name.startswith(TMP_PREFIX):
-            continue
-        try:
-            if path.stat().st_size > MAX_SCRUB_BYTES:
-                log.warning("%s not scrubbed of the verifier's secrets: over %d bytes", path,
-                            MAX_SCRUB_BYTES)
+    scrubber = Scrubber(forms)
+    for top, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = [d for d in dirs if not (Path(top) / d).is_symlink()]
+        for name in files:
+            path = Path(top) / name
+            if path.is_symlink() or name.endswith(TMP_SUFFIX):
                 continue
-            if not _text(path) or not _holds(path, forms):
-                continue
-        except OSError:  # unreadable: left alone, as Harbor does
-            continue
-        try:
             try:
-                _replace(path, forms)
-            except PermissionError:  # its folder is not the worker's: the file may still be
-                _rewrite(path, forms)
-        except OSError as e:
-            log.warning("%s keeps a verifier secret: not rewritable (%s)", path,
-                        e.strerror or type(e).__name__)
+                if not scrubber.found(path):
+                    continue
+            except OSError:  # unreadable, or not a regular file: left alone, as Harbor does
+                continue
+            try:
+                try:
+                    scrub_file(path, scrubber)
+                except TooLarge:
+                    log.warning("%s deleted: too large to scrub of the verifier's secrets", path)
+                except OSError:  # its folder is not the worker's (or the name is too long)
+                    _rewrite(path, scrubber)
+            except OSError as e:
+                log.warning("%s keeps a verifier secret: not rewritable (%s)", path,
+                            e.strerror or type(e).__name__)
 
 
-def _replace(path, forms):
-    """`path` replaced by its redacted copy, with its mode (needs its folder writable)."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f"{TMP_PREFIX}{path.name}.")
-    try:
-        with os.fdopen(fd, "wb") as out:
-            for piece in _chunks(path, forms):
-                out.write(piece)
-        os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-
-
-def _rewrite(path, forms):
-    """`path` rewritten in place with its redacted copy, staged in a private temporary file."""
+def _rewrite(path, scrubber):
+    """`path` rewritten in place with its scrubbed copy, staged in a private temporary file;
+    emptied when too large to scrub."""
     with tempfile.TemporaryFile() as staged:
-        for piece in _chunks(path, forms):
-            staged.write(piece)
+        try:
+            scrubber.stream(path, staged)
+        except TooLarge:
+            log.warning("%s emptied: too large to scrub of the verifier's secrets", path)
+            staged.seek(0)
+            staged.truncate()
         staged.seek(0)
         with path.open("wb") as out:
             shutil.copyfileobj(staged, out)
+
+
+async def shielded(fn, *args):
+    """fn(*args) in a thread, run to its end even if the caller is cancelled meanwhile (the
+    cancellation is raised once it is done): a scrub is never cut short."""
+    task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            if task.done():
+                raise
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 def _key(trial_dir):
@@ -224,19 +174,17 @@ def secret_values(trial_dir) -> list[str]:
 
 def scrub_trial(trial_dir) -> list[str]:
     """After the Trial's run() (its environments stopped, its log, exception and result
-    written): its verifier's secret values replaced with `[REDACTED]` in every file of the Trial
-    dir (`scrub`: blocking, so async callers run it in a thread). Returns them
-    (`secret_values`) for the caller's error messages."""
+    written): its verifier's secret values scrubbed from every file of the Trial dir (`scrub`:
+    blocking, so async callers run it through `shielded`). Returns them (`secret_values`) for
+    the caller's error messages."""
     values = secret_values(trial_dir)
     scrub(trial_dir, values)
     return values
 
 
 def redact(text, values):
-    """`text` with each of `values` replaced by `[REDACTED]`."""
-    for value in sorted(values, key=len, reverse=True):
-        text = text.replace(value, REDACTED)
-    return text
+    """`text` with every form of each of `values` replaced (legion.redact)."""
+    return redact_bytes(text.encode(), values).decode(errors="replace") if values else text
 
 
 def _bundled_tests(task, step_name):
@@ -276,4 +224,4 @@ class Verifier(verifier.Verifier):
             return await super().verify()
         finally:
             _RESOLVED.reset(token)
-            await asyncio.to_thread(scrub, self.trial_paths.verifier_dir, values)
+            await shielded(scrub, self.trial_paths.verifier_dir, values)

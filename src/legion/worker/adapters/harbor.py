@@ -38,17 +38,31 @@ import os
 import random
 import shlex
 import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from legion.models import DEAD_AFTER, HEARTBEAT_INTERVAL, TypeSpec, parse_duration
+from legion.redact import TMP_SUFFIX, secret_forms, write_scrubbed
 from legion.secrets_file import exposed
 from legion.worker.adapters.base import AdapterEvent, EventQueue, ResumeError
-from legion.worker.harbor import TRIAL_RESULTS, keep_results, results_dir
+from legion.worker.harbor import (
+    TRIAL_RESULTS,
+    TRIAL_VIEW,
+    keep_redacted,
+    keep_results,
+    redact_env,
+    resource_secrets,
+    results_dir,
+    secret_values,
+    trial_secrets,
+)
+from legion.worker.sync import PART_SUFFIX
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +91,7 @@ class HarborAdapter:
         self.attempt = 0  # Trials started for this agent here
         self.trial: Any = None
         self._success: dict[str, Any] | None = None
+        self._held: set[str] = set()  # every Trial's secrets (secrets())
         self._success_error: str | None = None
         self._success_watcher: asyncio.Task | None = None
         self._pinger: asyncio.Task | None = None  # the latest Trial's sandbox heartbeat
@@ -92,7 +107,7 @@ class HarborAdapter:
         self._resume_failed: str | None = None  # the last Trial's --continue failed: why
         self._closes = 0  # close() calls: after one, no Trial starts (the adapter is done)
         self._network: Any = None  # the latest Trial's TrialNetworks (docker, podman)
-        self._keeping: set[asyncio.Task] = set()  # ended Trials' files being scrubbed and kept
+        self._finishing: dict[int, asyncio.Task] = {}  # id(Trial) -> its _keep_trial (_finish)
         self._network_id = uuid.uuid4().hex[:8]  # names and labels this adapter's networks
 
     def session_files(self, session_id: str | None) -> list[Path]:
@@ -101,43 +116,107 @@ class HarborAdapter:
         return sorted((self.home / "sessions").rglob("*.jsonl"))
 
     def artifact_files(self) -> list[Path]:
-        return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()]
+        """The kept Trials' files, without those still being written (write_scrubbed's
+        TMP_SUFFIX, a restore's PART_SUFFIX)."""
+        return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()
+                and not p.name.endswith((TMP_SUFFIX, PART_SUFFIX))]
 
-    def _keep_trial(self, trial: Any) -> None:
+    def secrets(self) -> set[str]:
+        """Every secret to keep out of this agent's kept files: its current Trial's, those of
+        every earlier Trial here (rotated gateway tokens), and the worker's (HarborHost.secrets:
+        other agents' and the resources' credentials; without a host, its resources' own)."""
+        from legion.harbor.verifier import secret_values as verifier_values  # Harbor: lazily
+
+        own = set()
+        if self.trial is not None:  # its verifier's task.secrets values (legion.harbor.verifier)
+            own = trial_secrets(self.trial) | set(verifier_values(
+                self.trial.config.trials_dir / self.trial.config.trial_name))
+        if hasattr(self.host, "secrets"):
+            return own | self._held | self.host.secrets()
+        return own | self._held | secret_values(values=resource_secrets(self.resources))
+
+    def _finish(self, trial: Any) -> asyncio.Task:
+        """The ended `trial`'s _keep_trial, started once: _ended and close() both wait for it,
+        so its files are scrubbed before any copy of them is kept, uploaded or returned."""
+        if (task := self._finishing.get(id(trial))) is None:
+            task = self._finishing[id(trial)] = asyncio.create_task(self._keep_trial(trial))
+        return task
+
+    async def _keep_trial(self, trial: Any) -> None:
         """An ended Trial's files without the values its verifier resolved (its log, exception,
-        result: legion.harbor.verifier), then kept in the results dir when there is one."""
-        from legion.harbor.verifier import scrub_trial  # Harbor loads with the first Trial
+        result: legion.harbor.verifier, through legion.redact), run to the end even if cancelled;
+        then, only once scrubbed, kept in the results dir when there is one. The values join
+        the secrets every kept file is scrubbed of (secrets(), HarborHost.remember)."""
+        from legion.harbor.verifier import scrub_trial, shielded  # Harbor: lazily
 
         trial_dir = trial.config.trials_dir / trial.config.trial_name
-        scrub_trial(trial_dir)
+        values = await shielded(scrub_trial, trial_dir)
+        self._held |= set(values)
+        if values and hasattr(self.host, "remember"):
+            self.host.remember(values)
         if (results := results_dir()) is not None:
-            keep_results(trial_dir, results / self.agent / "trials" / trial.config.trial_name,
-                         TRIAL_RESULTS)
+            await shielded(keep_results, trial_dir,
+                           results / self.agent / "trials" / trial.config.trial_name, TRIAL_RESULTS)
 
     def _keep_result(self) -> None:
-        """Keep grading evidence in the synced harness home, without credential-bearing config."""
-        from legion.harbor.results import write_json
-
+        """Keep the Trial as Harbor wrote it, in the synced harness home (`results/<trial>/`, so
+        `harbor view` reads it from the bucket): result.json and config.json, the ATIF
+        agent/trajectory.json, verifier/ and artifacts/ (a multi-step Trial's under steps/), with
+        every form of every secret this worker holds replaced (secrets(), scrub). Harbor's own
+        result.json and config.json are kept, or the in-memory ones when Harbor wrote none or an
+        unreadable one; their secret env values become REDACTED, never Harbor's partial masks.
+        The folder is built outside `results/` (a sync running meanwhile never sees it half
+        written) and then renamed into place."""
         trial = self.trial
-        destination = self.home / "results" / trial.config.trial_name
-        destination.mkdir(parents=True, exist_ok=True)
-        if self.result is not None:
-            summary = self.result.model_dump(mode="json", include={
-                "trial_name", "task_name", "task_id", "task_checksum", "verifier_result",
-                "verifier_environment_mode", "started_at", "finished_at"})
-            summary["exception_type"] = (self.result.exception_info.exception_type
-                                         if self.result.exception_info else None)
-            write_json(destination / "result.json", summary)
-        write_json(destination / "success.json", self._success)
-        source = trial.config.trials_dir / trial.config.trial_name / "artifacts"
-        for path in source.rglob("*"):
-            if path.is_file() and not path.is_symlink():
-                target = destination / "artifacts" / path.relative_to(source)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, target)
+        results = self.home / "results"
+        destination = results / trial.config.trial_name
+        results.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".legion-keep-", dir=self.home))
+        old = None
+        try:
+            forms = secret_forms(self.secrets())
+            keep_redacted(trial.config.trials_dir / trial.config.trial_name, staging,
+                          TRIAL_VIEW, forms)
+            for name, model in (("config.json", trial.config), ("result.json", self.result)):
+                path, data = staging / name, None
+                if path.is_file():
+                    with suppress(ValueError):  # unreadable: the in-memory model instead
+                        data = json.loads(path.read_text())
+                    data = data if isinstance(data, dict) else None
+                if data is None and model is not None:
+                    data = json.loads(model.model_dump_json())
+                if data is None:
+                    continue
+                redact_env(data.get("config") or {} if name == "result.json" else data)
+                if name == "result.json":  # what readers of the earlier summary look up
+                    data.setdefault("exception_type", (data.get("exception_info") or {}).get(
+                        "exception_type"))
+                write_scrubbed(path, json.dumps(data, indent=2).encode(), forms)
+            write_scrubbed(staging / "success.json",
+                           json.dumps(self._success, indent=2).encode(), forms)
+            if destination.exists() or destination.is_symlink():  # a relaunch reuses t1
+                old = Path(tempfile.mkdtemp(prefix=".legion-old-", dir=self.home))  # (#121)
+                destination.rename(old / "trial")
+            staging.rename(destination)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+            if old is not None:
+                shutil.rmtree(old, ignore_errors=True)
 
     def alive(self) -> bool:
         return self._run is not None and not self._run.done()
+
+    def verify_wait(self) -> float:
+        """s Harbor may take to grade the agent's Trial once it is closed: from that Trial's
+        task config and its own overrides (legion.harbor.verify), else the type's
+        (`HarborSpec.verify_wait`, read at launch)."""
+        # as this module's other legion.harbor imports: Harbor loads on the Trial path only
+        from legion.harbor.verify import verify_seconds
+
+        task = getattr(self.trial, "task", None)
+        if task is None:
+            return self.spec.harbor.verify_wait
+        return verify_seconds(task.config, self.trial.config)
 
     def trial_status(self) -> dict[str, Any] | None:
         """The heartbeat's `trial`: the agent's latest Trial here, if any."""
@@ -229,9 +308,16 @@ class HarborAdapter:
                 finally:
                     self._closing = False
                     self._prompts = asyncio.Queue()
-        if self._keeping:  # the ended Trials' files, scrubbed before any copy of them
-            await asyncio.gather(*self._keeping, return_exceptions=True)
         if run is not None and run.done():
+            # its files scrubbed before anything is kept or returned: _ended (a done callback)
+            # may not have run yet, and a cancel of close() does not cut the scrub short
+            self.result = _result(run)
+            self._finish(self.trial)
+        for name, done in await asyncio.shield(_settled(list(self._finishing.values()))):
+            log.warning("%s: an ended Trial's files not scrubbed or kept: %s", self.agent, done)
+        # a cancelled Trial (close(0): a preemption, an abandoned worker) is not verified: no
+        # kept copy, and no time spent from the preemption budget
+        if run is not None and run.done() and not run.cancelled() and timeout != 0:
             try:
                 await asyncio.to_thread(self._keep_result)
             except Exception as exc:  # noqa: BLE001 - cleanup must still stop the environment
@@ -317,7 +403,13 @@ class HarborAdapter:
 
         from legion.harbor import launch
         from legion.harbor.agent import Channel
-        from legion.harbor.config import E2B_SETUP_S, HARNESSES, SANDBOXES, inference_key
+        from legion.harbor.config import (
+            E2B_SETUP_S,
+            HARNESSES,
+            SANDBOX_MAX_S,
+            SANDBOXES,
+            inference_key,
+        )
         from legion.harbor.envs import ENVIRONMENTS
         from legion.harbor.sources import ResolvedTask
         from legion.harbor.spec import Spec
@@ -365,16 +457,34 @@ class HarborAdapter:
         # the turn server serves turns for trial_hours; its last turn may take a turn_timeout more
         tc.agent.override_timeout_sec = (
             trial_seconds + parse_duration(self.spec.turn_timeout).total_seconds())
+        # the task's grading after the agent: this agent's own task.toml when it is here (the
+        # host downloaded it), else the type's, read at launch
+        verify, in_agent_env = h.verify_wait, h.agent_env_wait
+        if path is not None and (toml := Path(path) / "task.toml").is_file():
+            from harbor.models.task.config import TaskConfig  # as below: the Trial path only
+
+            from legion.harbor.verify import verify_seconds
+
+            task_config = TaskConfig.model_validate_toml(toml.read_text(encoding="utf-8"))
+            verify = verify_seconds(task_config, tc)
+            in_agent_env = verify_seconds(task_config, tc, agent_env=True)
         if config.environment.backend == "hf-sandbox":
             # job_timeout is the sandbox's idle timeout, and a running command is no activity:
             # the upstream launcher's outlasts its one Pi command (the run) by 60 s, legion's one
-            # turn (the turn server probes between turns). Billed to the spec's namespace (unset: the token's owner).
-            tc.environment.kwargs.update(
-                job_timeout=math.ceil(parse_duration(self.spec.turn_timeout).total_seconds()) + 60,
-                namespace=config.namespace or None)
-        elif config.environment.backend == "e2b":  # the sandbox's lifetime: the Trial's and setup
-            tc.environment.kwargs["sandbox_timeout_secs"] = (
-                math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S)
+            # turn (the turn server probes between turns) or the verifier, whichever is longer
+            # (a separate verifier's sandbox gets these kwargs too). Billed to the spec's
+            # namespace (unset: the token's owner).
+            longest = max(parse_duration(self.spec.turn_timeout).total_seconds(), verify)
+            tc.environment.kwargs.update(job_timeout=math.ceil(longest) + 60,
+                                         namespace=config.namespace or None)
+        elif config.environment.backend == "e2b":
+            # the sandbox's lifetime: the Trial's, setup, and the grading in it; Harbor gives a
+            # separate verifier's sandbox these kwargs too, so they cover its whole verify wait.
+            # Within E2B's cap (compile_spec checks it)
+            agent_life = (math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S
+                          + math.ceil(in_agent_env))
+            tc.environment.kwargs["sandbox_timeout_secs"] = min(
+                SANDBOX_MAX_S, max(agent_life, math.ceil(verify)))
         # legion's subclasses: no secret in an argv (docker, podman); hf-sandbox's namespace
         tc.environment.import_path = ENVIRONMENTS[config.environment.backend]
         gateway = self.resources.providers.get("gateway") if self.resources is not None else None
@@ -410,6 +520,10 @@ class HarborAdapter:
         self._creating = True
         try:
             trial = await launch.Trial.create(tc)
+            held = trial_secrets(trial, values=[key] if key else [])  # the key behind a gateway
+            self._held |= held
+            if hasattr(self.host, "remember"):
+                self.host.remember(held)
             if self._closes:  # closed while this Trial was being created
                 await self._drop_network(networks)  # a close may have taken self._network
                 raise RuntimeError("agent closed")
@@ -550,10 +664,9 @@ class HarborAdapter:
         if self.resources is not None and (gw := self.resources.providers.get("gateway")):
             agent = trial.config.agent
             gw.end(agent.env.get(agent.model_api_key_name))  # its gateway token (gateway.route)
-        # its files scrubbed, then kept, in a thread: a Trial dir may be large (close() waits)
-        keeping = asyncio.create_task(asyncio.to_thread(self._keep_trial, trial))
-        self._keeping.add(keeping)
-        keeping.add_done_callback(self._keeping.discard)
+        # its files scrubbed of its verifier's values, then kept, off the event loop (close()
+        # waits for it)
+        self._finish(trial)
         if trial is self.trial:
             self._verify_success(self.result)
         if trial is not self.trial or not trial.agent.channel.ready.is_set():
@@ -578,9 +691,16 @@ def _result(task: asyncio.Task) -> Any:
     return None if task.cancelled() or task.exception() else task.result()
 
 
+async def _settled(tasks: list[asyncio.Task]) -> list[tuple[int, str]]:
+    """Wait for every task; (its position, what it raised) for those that failed."""
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    return [(i, f"{type(r).__name__}: {r}") for i, r in enumerate(results)
+            if isinstance(r, BaseException)]
+
+
 def _why(trial: Any, task: asyncio.Task) -> str:
-    """Why a Trial's run() ended: the turn server's reason, else Harbor's error (without the
-    values its verifier resolved from the worker's secrets)."""
+    """Why a Trial's run() ended: the turn server's reason, else Harbor's error (without any
+    form of the values its verifier resolved from the worker's secrets)."""
     from legion.harbor.verifier import redact, secret_values  # Harbor loads with the first Trial
 
     if task.cancelled():  # the heartbeat says why when it cancelled the Trial

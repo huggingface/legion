@@ -37,7 +37,7 @@ from .results import now, safe_error, write_json
 from .sources import download_task, resolve_task
 from .tools.bundle import build_tool_bundle
 from .tools.setup import TOOLS_MANIFEST, attach_tool_setup
-from .verifier import VERIFIER, scrub_trial, secret_values
+from .verifier import VERIFIER, scrub_trial, secret_values, shielded
 
 
 def environment_config(config):
@@ -279,7 +279,7 @@ async def _run_experiment(config: Config):
         finally:
             # the verifier's secrets, out of the Trial's files (its log, exception, result) and
             # out of the errors below
-            secrets_now = secrets + await asyncio.to_thread(scrub_trial, trial_dir)
+            secrets_now = secrets + await shielded(scrub_trial, trial_dir)
             if result is None and trial is not None:
                 try:
                     result = trial.result

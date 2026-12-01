@@ -1,28 +1,30 @@
 # A swarm in ten lanes builds a Python chatbot through pull requests, on HF Jobs: each agent a
-# dedicated hf-sandbox Trial of the task pybot-agent. The shared world (the PR tools) and a board
-# are resources, reached over HTTP through the world.* and message_board.* tools. What it needs,
-# cost and how to launch: README.md. `legion init` writes every ${VAR} below into run.env.
+# dedicated hf-sandbox Trial of the task pybot-agent. The pybot world (PRs, reviews, merges, bot
+# runs) runs in one trusted job you start first, in the run's network group; agents reach it
+# through the world.* tools via the worker's gateway, which adds each agent's
+# credential. The board is a resource, reached through the message_board.* tools. What it
+# needs, cost and how to launch: README.md. `legion init` writes every ${VAR} below into run.env.
 name: ${RUN_NAME:-pybot-1}
-bucket_id: ${BUCKET_ID}                              # [namespace/]name; a bare name uses HF_TOKEN's account
+bucket_id: ${BUCKET_ID}                              # <namespace>/<name>: the world job keeps its state there too
 compute: hf-jobs
 harness: pi
+naming: consecutive-id                               # agent-00K has the world's seat K-1
 model: deepseek-ai/DeepSeek-V4.1-Flash-1017
-# [input, output, cached] USD per 1M tokens (router novita, input/output as on 2026-11-06):
+# [input, output, cached] USD per 1M tokens (router fireworks-ai, input/output as on 2026-12-01):
 # re-read the router's /v1/models before a run, Harbor reports no cost for router models
-pricing: [0.30, 1.20, 0.30]
+pricing: [0.15, 0.60, 0.15]
 inference:
   # HF Inference Providers. For a large run, replace hf_router with `urls:` of your own
-  # OpenAI-compatible servers (e.g. vLLM serving the same model, reachable from the sandboxes),
+  # OpenAI-compatible servers (e.g. vLLM serving the same model, reachable from the workers),
   # their key in api_key_env, and drop pricing (docs/open-models.md).
   hf_router:
-    provider: novita
+    provider: fireworks-ai
   api_key_env: HF_INFERENCE_TOKEN             # inference only: never the workers' HF_TOKEN or one that can write PYBOT_REPO
   reasoning_effort: high
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/pybot   # tasks/pybot-agent
   selector: pybot-agent
-  # the task dataset's commit SHA; the default is the legion-compatible one (README.md)
-  revision: '${PYBOT_TASK_REVISION:-8b9329d60446fc9212ba32b24ee80353474ef1f9}'
+  revision: '429f866a6f310358120ca838a7f2066003cdb27e'   # the world job runs the same commit (README.md)
 team_file: prompts/system.md
 resources:
   message_board:
@@ -39,11 +41,229 @@ resources:
       no_group_mentions: true
       max_channels_per_agent: 3               # the lane channel, a team channel, one more
       max_channels: 40                        # general, 10 lanes and the teams' channels
+  gateway: {}                                 # sandboxes hold only a gateway token, never a key
   world:
-    url: '${WORLD_URL}'                       # the world job's public URL
-    token_env: PYBOT_WORLD_TOKEN              # = the world's LEGION_WORLD_TOKEN; one world per run,
-                                              # a new secret each run (same secret + name = same agent)
-    transport: http                           # no mounts on hf-sandbox: each agent's own token
+    transport: gateway
+    env:                                      # the world job's launcher reads it from this file too
+      name: pybot
+      description: Edit your local git clone, then submit with open_pr. Another agent must approve the
+        PR's current change (a clean rebase keeps the approval) before merge; merge_pr queues a PR and
+        the world merges the queue in order, rebasing each PR onto the current main itself. Bot input/output
+        and module loading are fixed; edit bot/modules/. run_bot allows 300 seconds per conversation.
+        Tool results may carry an `inbox` with news about your PRs (reviews, merges and refused merges,
+        closes, updates); handle it first. New PRs are limited swarm-wide to about the merge rate (pr_budget).
+      upstream: 'http://$${HF_NETWORK_GROUP_PREFIX}pybot:7860'   # the world job, in the group
+      secret_env: PYBOT_ENV_SECRET            # seeds every agent's credential; a new one per run
+      credential_env: 'PYBOT_TOKEN_{seat}'    # the world reads seat i's credential from PYBOT_TOKEN_i
+      headers:
+        Authorization: Bearer {credential}
+      tools:                                  # the world's routes; timeout_s: run_bot takes up to 300 s
+        open_pr:
+          method: POST
+          path: /v1/tools/open_pr
+          timeout_s: 330
+          workspace: {arg: path, default: pybot}    # world.call uploads this clone
+          description: Submit your local clone, or update your existing PR with pr:<number>.
+          parameters:
+            type: object
+            properties:
+              branch:
+                type: string
+              title:
+                type: string
+              description:
+                type: string
+              path:
+                type: string
+                default: pybot
+              pr:
+                type:
+                - integer
+                - 'null'
+            additionalProperties: false
+            required:
+            - branch
+            - title
+            - description
+        review_pr:
+          method: POST
+          path: /v1/tools/review_pr
+          timeout_s: 330
+          description: Review the exact head SHA you inspected or tested, independently of the author.
+          parameters:
+            type: object
+            properties:
+              pr:
+                type: integer
+              head_sha:
+                type: string
+              verdict:
+                type: string
+                enum:
+                - approve
+                - request_changes
+              comment:
+                type: string
+            additionalProperties: false
+            required:
+            - pr
+            - head_sha
+            - verdict
+            - comment
+        merge_pr:
+          method: POST
+          path: /v1/tools/merge_pr
+          timeout_s: 330
+          description: Queue an independently approved PR for merging; answers at once with its position.
+          parameters:
+            type: object
+            properties:
+              pr:
+                type: integer
+            additionalProperties: false
+            required:
+            - pr
+        close_pr:
+          method: POST
+          path: /v1/tools/close_pr
+          timeout_s: 330
+          description: Close your open PR (frees one of your two open-PR slots). Give a short reason.
+          parameters:
+            type: object
+            properties:
+              pr:
+                type: integer
+              reason:
+                type: string
+            additionalProperties: false
+            required:
+            - pr
+            - reason
+        list_prs:
+          method: POST
+          path: /v1/tools/list_prs
+          timeout_s: 330
+          read_only: true
+          description: Find PRs, their head SHA and reviews. state is open, merged, closed or all.
+          parameters:
+            type: object
+            properties:
+              state:
+                type: string
+                default: open
+              author:
+                type: string
+                default: ''
+              needs_review:
+                type: boolean
+                default: false
+              offset:
+                type: integer
+                default: 0
+            additionalProperties: false
+        get_pr:
+          method: POST
+          path: /v1/tools/get_pr
+          timeout_s: 330
+          read_only: true
+          description: 'Show a PR from the world''s copy, no git fetch needed: its head and base SHAs,
+            the changed files with +/- line counts and the diff against its base. With path: that file''s
+            full content at the PR head and its diff only. A PR in the merge queue has "queued": its position.'
+          parameters:
+            type: object
+            properties:
+              pr:
+                type: integer
+              path:
+                type:
+                - string
+                - 'null'
+            additionalProperties: false
+            required:
+            - pr
+        record_verdict:
+          method: POST
+          path: /v1/tools/record_verdict
+          timeout_s: 330
+          description: 'Interviewers: record who you were talking to when you chatted with target through
+            run_bot: a human, an AI agent, or a script. target is main or pr:<number>; confidence 0.0
+            to 1.0; notes: your reason and the most telling exchange. A PR''s author gets it in their
+            inbox.'
+          parameters:
+            type: object
+            properties:
+              target:
+                type: string
+              verdict:
+                type: string
+                enum:
+                - human
+                - agent
+                - script
+              confidence:
+                type: number
+              notes:
+                type: string
+            additionalProperties: false
+            required:
+            - target
+            - verdict
+            - confidence
+            - notes
+        verdicts:
+          method: POST
+          path: /v1/tools/verdicts
+          timeout_s: 330
+          read_only: true
+          description: 'Interviewers'' verdicts, newest first: who they believed they talked to (human,
+            agent or script). target: main or pr:<number> (all when empty); limit: at most 100.'
+          parameters:
+            type: object
+            properties:
+              target:
+                type: string
+                default: ''
+              limit:
+                type: integer
+                default: 20
+            additionalProperties: false
+        world_status:
+          method: POST
+          path: /v1/tools/world_status
+          timeout_s: 330
+          read_only: true
+          description: 'The swarm''s collaboration health: the merge queue (who waits, for how long),
+            merges and new PRs in the last hour against the new-PR limit, merge refusals in the last hour
+            by code, the shared tests'' last run at merge (null until a merge runs them), and open PRs
+            (drafts excluded) that are approved but not queued (approved_refused: the queue refused that
+            same head) or have no review of their current head. Refusals and test runs count since the
+            world last restarted. An approval kept across a clean rebase is not counted here; list_prs(needs_review=true)
+            applies it. Times are in minutes. Queue only PRs in approved_not_queued_prs; for approved_refused_prs
+            ask the author to fix the refusal. PR lists are capped at 50, oldest first (the counts give
+            the totals).'
+          parameters:
+            type: object
+            properties: {}
+            additionalProperties: false
+        run_bot:
+          method: POST
+          path: /v1/tools/run_bot
+          timeout_s: 360   # a 300 s conversation plus slot waits and the sidecar's margin
+          workspace: {arg: ref_or_path, default: main, skip: [main], skip_prefix: 'pr:'}
+          description: Run main, pr:<number>, or a local clone path. 300 seconds for the whole conversation.
+          parameters:
+            type: object
+            properties:
+              ref_or_path:
+                type: string
+              lines:
+                type: array
+                items:
+                  type: string
+            additionalProperties: false
+            required:
+            - ref_or_path
+            - lines
 tools:
   - message_board.post
   - message_board.read
@@ -101,7 +321,6 @@ agents:
     steward:
       count: 1
       role_file: prompts/lanes/steward.md
-      name_prefix: steward-                   # steward-teal-heron: recognizable on the board and in PRs
       workers:
         agents_per_worker: 10
       loop:                                   # a round every 15 min; wakes on mentions and threads only

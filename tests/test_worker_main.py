@@ -190,7 +190,48 @@ async def test_live_worker_knobs_beat_env_and_bump_knobs_rev(tmp_path, monkeypat
     await worker.client.aclose()
 
 
-async def test_drain_sequence_at_deadline(tmp_path):
+class GradedAdapter(ScriptedAdapter):
+    """A harness whose session is graded when it closes (a harbor Trial): `verify` s."""
+
+    def __init__(self, home, verify, **kw):
+        super().__init__(home, **kw)
+        self.verify, self.closed = verify, []
+
+    def verify_wait(self):
+        return self.verify
+
+    async def close(self, timeout=None):
+        self.closed.append(timeout)
+
+
+async def test_a_deadline_drain_cuts_a_turn_so_its_verifier_fits(tmp_path, monkeypatch):
+    """At the deadline, an in-flight turn gets only what is left once the Trial's verify wait
+    and the final sync are kept back (Worker.turn_cutoff); it is interrupted, then graded."""
+    monkeypatch.setattr(wmain, "STOP_SLACK_S", 0.0)
+    ctrl = FakeController()
+    s = spec(drain_window="2s", idle_grace="10s")
+    ctrl.batches = [[AssignCommand(agent="researcher-0001", type="researcher", spec=s,
+                                   restore=False)],
+                    [PromptCommand(agent="researcher-0001", prompt_id="p1", text="long turn")]]
+    adapters: dict = {}
+    worker, _ = make_worker(tmp_path, ctrl, deadline_in=2.5, adapters=adapters)
+
+    def factory(name, sp):  # a turn of 10 s, a verify wait of 1.5 s: 0.5 s of turn left
+        adapters[name] = GradedAdapter(tmp_path / "home" / name, 1.5, turn_time=10)
+        return adapters[name]
+
+    worker.adapter_factory = factory
+    run = asyncio.create_task(worker.run())
+    await until(lambda: worker.draining, timeout=5)
+    assert 0 < worker.turn_cutoff() < 1
+    assert await asyncio.wait_for(run, 5) == 0
+    ev = [e.type for e in ctrl.events if e.agent == "researcher-0001"]
+    assert "turn_interrupted" in ev and "turn_ended" not in ev
+    assert adapters["researcher-0001"].closed[-1] == 1.5  # then graded for its verify wait
+
+
+async def test_drain_sequence_at_deadline(tmp_path, monkeypatch):
+    monkeypatch.setattr(wmain, "STOP_SLACK_S", 0.0)  # the turn has the second before DEADLINE
     ctrl = FakeController()
     sync = RecordingSync(MemoryStore())
     s = spec(drain_window="1s", idle_grace="10s")

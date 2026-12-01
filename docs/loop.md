@@ -436,7 +436,8 @@ cannot be resumed; launch a new run to repeat the experiment. Default: disabled.
 
 Status includes `success` (winner, trial, observation and acceptance times, evidence,
 and verification). Environment success is distinct from native verification: trials close,
-collect artifacts and run Harbor's verifier within the existing five-minute cleanup budget.
+collect artifacts and run Harbor's verifier within the task's own verifier timeout
+([tasks.md](tasks.md#grade-in-the-verifier)).
 The winner passes verification only with native `reward == 1` and no trial exception.
 Failures or missing verification are shown explicitly; release reports failed artifact syncs.
 Actual usage includes detection delay and cleanup; interrupted requests can lack returned usage.

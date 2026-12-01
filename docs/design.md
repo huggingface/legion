@@ -112,8 +112,9 @@ every file. Details: `legion.worker.sync`.
 ### Worker lifetime
 
 Workers live `worker_lifetime` (24 h) plus up to `lifetime_jitter` (4 h), so expiries spread
-out; `drain_window` (10 min) before the deadline a worker drains, and the controller relaunches
-the slot at once with its agents restored. Launches are spaced to stay inside the backend's rate
+out; `drain_window` (10 min, and at least the task's verify wait plus 5 min) before the
+deadline a worker drains, and the controller relaunches the slot at once with its agents
+restored. Launches are spaced to stay inside the backend's rate
 limits.
 
 ### Interrupted turns
