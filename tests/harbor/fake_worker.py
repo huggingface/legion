@@ -11,7 +11,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # `tests` importable
 
-from harbor.models.task.config import TaskConfig
 from harbor.models.task.id import GitTaskId
 
 from legion.harbor import sources
@@ -33,6 +32,10 @@ async def resolve(settings):
 
 async def task_config(task_id):
     """The pinned task's task.toml without the Hub: one that sets nothing (Harbor's defaults)."""
+    # here, not at the top: sitecustomize imports this module while the interpreter starts,
+    # and building TaskConfig's validator then panics in pydantic_core
+    from harbor.models.task.config import TaskConfig
+
     return TaskConfig()
 
 
