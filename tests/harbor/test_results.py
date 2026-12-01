@@ -40,3 +40,10 @@ def test_safe_error_redacts_escaped_forms_of_a_secret():
                  json.dumps(repr(secret)[1:-1], ensure_ascii=False)[1:-1]):
         assert safe_error(ValueError(f"bad {form} here"), [secret]) == (
             "ValueError: bad [redacted] here"), form
+
+
+def test_safe_error_redacts_a_quote_escaped_inside_a_single_quoted_repr():
+    secret = "my's3cret123"
+    said = repr(f'say "{secret}"')  # 'say "my\\'s3cret123"'
+    for text in (said, json.dumps(said)):
+        assert "s3cret" not in safe_error(ValueError(text), [secret])

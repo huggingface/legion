@@ -4,8 +4,8 @@ a verifier's secrets).
 
 - `secret_forms(values)`: each secret as it can appear in a file: as written; JSON-escaped (ASCII
   or not), and escaped twice (a JSON string inside JSON); as `repr()` and `ascii()` write it
-  (backslashes, quotes, newlines, non-ASCII), also JSON-escaped (an exception's `{value!r}` in
-  Harbor's result.json); URL-encoded; and as Harbor masks it in a config
+  (backslashes, quotes, newlines, non-ASCII), also inside a single-quoted repr (a `'` escaped)
+  and JSON-escaped (an exception's `{value!r}` in Harbor's result.json); URL-encoded; and as Harbor masks it in a config
   (`redact_sensitive_value`: 4 characters, `****`, 3 characters). Values shorter than MIN_SECRET
   are left alone: they would match ordinary text.
 - `Scrubber(forms, extra)`: one compiled pattern, longest form first, so a secret that is a
@@ -69,7 +69,11 @@ def secret_forms(secrets: Iterable[str]) -> list[bytes]:
         once, raw = json.dumps(s)[1:-1], json.dumps(s, ensure_ascii=False)[1:-1]
         forms |= {s, once, raw, json.dumps(once)[1:-1], json.dumps(raw, ensure_ascii=False)[1:-1],
                   repr(s)[1:-1], ascii(s)[1:-1], urllib.parse.quote(s, safe="")}
-        for quoted in (repr(s)[1:-1], ascii(s)[1:-1]):  # an error's {value!r} in a JSON string
+        # as repr() writes it inside a single-quoted repr (a `'` escaped), as in an exception's
+        # repr; each also JSON-escaped (an error's {value!r} in a JSON string)
+        single = (repr('"' + s)[2:-1], ascii('"' + s)[2:-1])
+        forms |= set(single)
+        for quoted in (repr(s)[1:-1], ascii(s)[1:-1], *single):
             forms |= {json.dumps(quoted)[1:-1], json.dumps(quoted, ensure_ascii=False)[1:-1]}
         if (masked := redact_sensitive_value(s)) != "****":  # Harbor's mask, also JSON-escaped
             forms |= {masked, json.dumps(masked)[1:-1],
@@ -167,10 +171,16 @@ class Scrubber:
     def found(self, src: Path) -> bool:
         """Whether the file holds anything sub() would replace (read in pieces, each searched
         with the previous piece's end as overlap; its first LOOKBEHIND bytes, already
-        searched, serve only as lookbehind context)."""
+        searched, serve only as lookbehind context). TooLarge past max_bytes(), as stream():
+        such a file is never scanned to its end."""
         with open_regular(src) as f:
-            tail, pos = b"", 0
+            if os.fstat(f.fileno()).st_size > (limit_bytes := max_bytes()):
+                raise TooLarge(f"{src}: over {limit_bytes} bytes")
+            tail, pos, read = b"", 0, 0
             while chunk := f.read(CHUNK):
+                read += len(chunk)
+                if read > limit_bytes:  # it grew while being read
+                    raise TooLarge(f"{src}: over {limit_bytes} bytes")
                 buf = tail + chunk
                 if self.pattern.search(buf, pos):
                     return True

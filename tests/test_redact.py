@@ -78,6 +78,28 @@ def test_a_file_too_large_to_scrub_is_never_kept(tmp_path, monkeypatch):
     assert not big.exists() and not list(tmp_path.rglob("*.legion-tmp"))
 
 
+def test_found_never_scans_a_file_too_large_to_scrub(tmp_path, monkeypatch):
+    """Scrubber.found raises TooLarge past max_bytes(), as stream() does, before reading on:
+    such a file is dropped, never scanned to its end."""
+    monkeypatch.setenv("LEGION_REDACT_MAX_BYTES", "100")
+    big, small = tmp_path / "big.log", tmp_path / "small.log"
+    big.write_bytes(b"x" * 200)
+    small.write_bytes(b"x" * 50 + LONG.encode())
+    scrubber = redact.Scrubber.of({LONG})
+    with pytest.raises(TooLarge):
+        scrubber.found(big)
+    assert scrubber.found(small)
+
+
+def test_a_quote_escaped_inside_a_single_quoted_repr_is_replaced():
+    """A value with a `'` and no `"`, inside a repr that chose single quotes (`\\'`), also
+    JSON-escaped."""
+    secret = "my's3cret123"
+    said = repr(f'say "{secret}"')
+    for text in (said, json.dumps(said)):
+        assert b"s3cret" not in scrub(text.encode(), {secret}), text
+
+
 def test_scrub_file_rewrites_in_place(tmp_path):
     path = tmp_path / "result.json"
     path.write_text(json.dumps({"stdout": f"token={LONG}"}))

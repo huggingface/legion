@@ -30,6 +30,7 @@ import inspect
 import logging
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -99,7 +100,8 @@ def resolve(env, source, names=()):
 def scrub(root, values):
     """Every regular file under `root` that holds a form of `values` (legion.redact.secret_forms:
     as written, escaped, as repr() writes it) scrubbed in place by legion.redact, read in pieces;
-    one over legion.redact.max_bytes() is deleted, never kept unscrubbed. A file whose folder the
+    one over legion.redact.max_bytes() is deleted unread (whether or not it holds one), never
+    kept unscrubbed. A file whose folder the
     worker cannot write (a container's root-owned output) is rewritten in place, or emptied when
     too large; one it cannot write at all is left, with a warning. Links are never followed.
     Never raises for a file. Blocking: async callers run it through `shielded`."""
@@ -116,6 +118,8 @@ def scrub(root, values):
             try:
                 if not scrubber.found(path):
                     continue
+            except TooLarge:  # never scanned to its end: deleted (or emptied) below
+                pass
             except OSError:  # unreadable, or not a regular file: left alone, as Harbor does
                 continue
             try:
@@ -132,17 +136,29 @@ def scrub(root, values):
 
 def _rewrite(path, scrubber):
     """`path` rewritten in place with its scrubbed copy, staged in a private temporary file;
-    emptied when too large to scrub."""
+    emptied when too large to scrub. Never through a link, and only a regular file (as
+    legion.redact.open_regular)."""
     with tempfile.TemporaryFile() as staged:
         try:
             scrubber.stream(path, staged)
+            too_large = False
         except TooLarge:
-            log.warning("%s emptied: too large to scrub of the verifier's secrets", path)
-            staged.seek(0)
-            staged.truncate()
+            too_large = True
+            staged.truncate(0)
         staged.seek(0)
-        with path.open("wb") as out:
-            shutil.copyfileobj(staged, out)
+        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"{path} is not a regular file")
+            os.ftruncate(fd, 0)
+            with os.fdopen(fd, "wb") as out:
+                fd = None
+                shutil.copyfileobj(staged, out)
+        finally:
+            if fd is not None:
+                os.close(fd)
+    if too_large:
+        log.warning("%s emptied: too large to scrub of the verifier's secrets", path)
 
 
 async def shielded(fn, *args):

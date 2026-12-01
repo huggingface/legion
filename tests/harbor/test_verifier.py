@@ -231,31 +231,58 @@ async def test_a_setting_keeps_the_tasks_default_and_a_listed_one_is_a_secret(
         assert not [argv for argv, _ in runs if "PLAIN=x" in argv]
 
 
-@pytest.mark.parametrize("pad", [0, 1, 7, 13, 30])
+@pytest.mark.parametrize("pad", [0, 1, 7, 13, 30, 45, 50])
 def test_scrub_uses_legion_redact_across_pieces_and_forms(tmp_path, monkeypatch, caplog, pad):
     """scrub() is legion.redact's: a secret whose prefix is another secret, across the boundary
-    of the pieces a file is read in, is replaced whole; so are an error's `{value!r}` inside a
-    JSON string and a multi-byte character split across pieces. A file too large to scrub is
-    deleted (never kept unscrubbed), and one whose name leaves no room for a temporary file's
-    is still scrubbed."""
+    of the pieces a file is read in (pad 45, 50: the prefix before it, the tail after), is
+    replaced whole; so are an error's `{value!r}` inside a JSON string, a value with a `'`
+    inside a single-quoted repr, and a multi-byte character split across pieces. A file whose
+    name leaves no room for a temporary file's is still scrubbed. A file too large to scrub is
+    deleted without being read to its end, never kept unscrubbed."""
     monkeypatch.setattr(redact, "CHUNK", 64)
     short, long = "s3cret_prefix", "s3cret_prefix_EXTRA_TAIL_999"
-    quoted = "k3y'with\"quotes\\ü"
+    quoted, single = "k3y'with\"quotes\\ü", "my's3cret123"
+    said = repr(f'say "{single}"')  # 'say "my\'s3cret123"'
     body = (b"x" * pad + long.encode() + b" " + short.encode() + "é".encode() * 40
-            + json.dumps({"exception_message": f"bad {quoted!r}"}).encode() + b"\n")
+            + json.dumps({"exception_message": f"bad {quoted!r}"}).encode() + b"\n"
+            + said.encode() + json.dumps(said).encode() + b"\n")
     (tmp_path / "big.log").write_bytes(body)
     (tmp_path / ("n" * 250)).write_text(f"key {long}")
-    scrub(tmp_path, [short, long, quoted])
+    scrub(tmp_path, [short, long, quoted, single])
+    redacted = repr('say "[redacted]"')
     assert (tmp_path / "big.log").read_bytes() == (
         b"x" * pad + b"[redacted] [redacted]" + "é".encode() * 40
-        + json.dumps({"exception_message": "bad '[redacted]'"}).encode() + b"\n")
+        + json.dumps({"exception_message": "bad '[redacted]'"}).encode() + b"\n"
+        + redacted.encode() + json.dumps(redacted).encode() + b"\n")
     assert (tmp_path / ("n" * 250)).read_text() == "key [redacted]"
-    (tmp_path / "huge.log").write_bytes(b"x" * 64 + long.encode())
+    huge = tmp_path / "huge" / "huge.log"  # its own folder: only it is over the limit
+    huge.parent.mkdir()
+    huge.write_bytes(b"x" * 64 + long.encode())
     monkeypatch.setenv("LEGION_REDACT_MAX_BYTES", "32")
-    scrub(tmp_path, [long])
-    assert not (tmp_path / "huge.log").exists()
+    scrub(huge.parent, [long])
+    assert not huge.exists() and list(huge.parent.iterdir()) == []
     assert "too large" in caplog.text and long not in caplog.text
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["big.log", "n" * 250]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes any file")
+def test_a_file_too_large_in_a_folder_not_the_workers_is_emptied(tmp_path, monkeypatch, caplog):
+    """A file too large to scrub whose folder the worker can't write is emptied in place (and
+    said so once done); one it can't write either is left, said so, and never called emptied."""
+    folder = tmp_path / "root"
+    folder.mkdir()
+    for name in ("mine.log", "theirs.log"):
+        (folder / name).write_bytes(b"x" * 64 + b"s3cret_prefix_EXTRA")
+    (folder / "theirs.log").chmod(0o444)
+    folder.chmod(0o555)
+    monkeypatch.setenv("LEGION_REDACT_MAX_BYTES", "32")
+    try:
+        scrub(folder, ["s3cret_prefix_EXTRA"])
+    finally:
+        folder.chmod(0o755)
+    assert (folder / "mine.log").read_bytes() == b""
+    assert b"s3cret" in (folder / "theirs.log").read_bytes()
+    assert "mine.log emptied" in caplog.text and "theirs.log emptied" not in caplog.text
+    assert "theirs.log keeps a verifier secret" in caplog.text
 
 
 async def test_a_cancelled_verify_still_finishes_its_scrub(worker, monkeypatch, tmp_path):

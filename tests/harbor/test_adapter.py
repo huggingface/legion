@@ -1564,13 +1564,44 @@ async def judged(fakes, tmp_path, monkeypatch):
     return a
 
 
-def assert_scrubbed(a, tmp_path, kept_home=True):
-    trial_dir = a.trial.config.trials_dir / a.trial.config.trial_name
-    kept = tmp_path / "results" / "swarm" / a.agent / "trials" / a.trial.config.trial_name
+def assert_scrubbed(a, tmp_path, kept_home=True, trial=None):
+    config = (trial or a.trial).config
+    trial_dir = config.trials_dir / config.trial_name
+    kept = tmp_path / "results" / "swarm" / a.agent / "trials" / config.trial_name
     assert "[redacted]" in (kept / "result.json").read_text()
     for folder in (trial_dir, kept, *([a.home / "results"] if kept_home else [])):
         files = [p for p in folder.rglob("*") if p.is_file()]
         assert files and not [p for p in files if "s3cret" in p.read_bytes().decode()]
+
+
+async def test_every_rolled_over_trial_is_scrubbed_and_kept_whatever_its_id(
+        fakes, tmp_path, clock, monkeypatch):
+    """Five Trials in a row (trial_hours), each verified with an error quoting a `task.secrets`
+    value: each one's files are scrubbed and kept in the results dir, even when every Trial has
+    the same id() (a freed Trial's id is often a later one's)."""
+    monkeypatch.setattr(harbor_adapter, "id", lambda obj: 0, raising=False)
+    for name, value in VALUES.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
+
+    async def verify(trial_dir):
+        v, _ = verifier(monkeypatch, tmp_path / "judged" / trial_dir.name, secrets=SECRETS,
+                        script=bad_reward, trial_dir=trial_dir)
+        return await v.verify()
+
+    fakes.verify = verify
+    a = adapter(tmp_path, trial_hours=1)
+    _, events = await start(a)
+    for prompt in "abcd":
+        clock[0] += 3600  # the Trial's time is up: it is verified, and the prompt starts the next
+        await asyncio.wait_for(asyncio.shield(a._run), 5)
+        await a.send(prompt)
+        await read(events, "turn_ended")
+    await a.close()
+    assert [t.config.trial_name for t in fakes.trials] == [
+        f"agent-0000-t{n}" for n in range(1, 6)]
+    for trial in fakes.trials:
+        assert_scrubbed(a, tmp_path, kept_home=False, trial=trial)
 
 
 async def test_a_verifier_error_quoting_a_secret_is_kept_scrubbed(fakes, tmp_path, monkeypatch):

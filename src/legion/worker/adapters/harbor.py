@@ -107,7 +107,9 @@ class HarborAdapter:
         self._resume_failed: str | None = None  # the last Trial's --continue failed: why
         self._closes = 0  # close() calls: after one, no Trial starts (the adapter is done)
         self._network: Any = None  # the latest Trial's TrialNetworks (docker, podman)
-        self._finishing: dict[int, asyncio.Task] = {}  # id(Trial) -> its _keep_trial (_finish)
+        # trial name (unique here: self.attempt) -> its _keep_trial (_finish); never id(): a
+        # freed Trial's id may be a later one's
+        self._finishing: dict[str, asyncio.Task] = {}
         self._network_id = uuid.uuid4().hex[:8]  # names and labels this adapter's networks
 
     def session_files(self, session_id: str | None) -> list[Path]:
@@ -138,8 +140,9 @@ class HarborAdapter:
     def _finish(self, trial: Any) -> asyncio.Task:
         """The ended `trial`'s _keep_trial, started once: _ended and close() both wait for it,
         so its files are scrubbed before any copy of them is kept, uploaded or returned."""
-        if (task := self._finishing.get(id(trial))) is None:
-            task = self._finishing[id(trial)] = asyncio.create_task(self._keep_trial(trial))
+        name = trial.config.trial_name
+        if (task := self._finishing.get(name)) is None:
+            task = self._finishing[name] = asyncio.create_task(self._keep_trial(trial))
         return task
 
     async def _keep_trial(self, trial: Any) -> None:
@@ -313,8 +316,8 @@ class HarborAdapter:
             # may not have run yet, and a cancel of close() does not cut the scrub short
             self.result = _result(run)
             self._finish(self.trial)
-        for name, done in await asyncio.shield(_settled(list(self._finishing.values()))):
-            log.warning("%s: an ended Trial's files not scrubbed or kept: %s", self.agent, done)
+        for name, error in await asyncio.shield(_settled(dict(self._finishing))):
+            log.warning("%s: Trial %s's files not scrubbed or kept: %s", self.agent, name, error)
         # a cancelled Trial (close(0): a preemption, an abandoned worker) is not verified: no
         # kept copy, and no time spent from the preemption budget
         if run is not None and run.done() and not run.cancelled() and timeout != 0:
@@ -691,10 +694,10 @@ def _result(task: asyncio.Task) -> Any:
     return None if task.cancelled() or task.exception() else task.result()
 
 
-async def _settled(tasks: list[asyncio.Task]) -> list[tuple[int, str]]:
-    """Wait for every task; (its position, what it raised) for those that failed."""
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    return [(i, f"{type(r).__name__}: {r}") for i, r in enumerate(results)
+async def _settled(tasks: dict[str, asyncio.Task]) -> list[tuple[str, str]]:
+    """Wait for every task; (its name, what it raised) for those that failed."""
+    results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+    return [(name, f"{type(r).__name__}: {r}") for name, r in zip(tasks, results)
             if isinstance(r, BaseException)]
 
 
