@@ -551,8 +551,6 @@ class HarborAdapter:
                 launch.attach_pi_setup(trial, inference)
             if self.bundle is not None:
                 launch.attach_tool_setup(trial, self.bundle)
-            if self.resources is not None:
-                self.resources.attach_trial_hooks(trial)
             channel = Channel(emit=self._emit, prompts=self._prompts, home=self.home,
                               model=self.spec.harness_model, trial_seconds=trial_seconds,
                               max_turns=config.limits.agent_max_turns, restore=restore,

@@ -27,7 +27,7 @@ such a variable's value everywhere in exported Trial files, so GIT_AUTHOR_* and 
 not used.
 
 Requires the `podman` or `docker` backend (bind mounts; HF Sandboxes and E2B have none) and Python
-3.9+ in the task image for the transport. `prepare_agent` installs `git` when the image lacks it.
+3.9+ in the task image for the transport. Tool setup installs `git` when the image lacks it.
 Export: `repository.bundle` (all refs) and `repository.json` (refs, the recorded initial commit, push log),
 taken in one cut under the push lock.
 """
@@ -215,8 +215,8 @@ class Resource:
             raise
 
     def _init_repository(self):
-        # Initialized means initial.json exists: it is written before main points anywhere, so a first start
-        # that stopped half-way (no socket served yet, nothing pushed) is simply rebuilt.
+        # The marker is written after main points at the initial commit. An interrupted first
+        # start without it is rebuilt safely: no socket has been served and nothing was pushed.
         initial = self.state_dir / "initial.json"
         reused = initial.is_file()
         if not reused:
@@ -226,10 +226,10 @@ class Resource:
             tree = git(self.repository, "mktree", input=f"100644 blob {blob}\tREADME.md\n", text=True).stdout.strip()
             commit = git(self.repository, "commit-tree", tree, "-m", "Start the team code exchange",
                          env=INITIAL_ENV, text=True).stdout.strip()
+            git(self.repository, "update-ref", "refs/heads/main", commit)
             temporary = initial.with_suffix(".tmp")
             temporary.write_text(json.dumps({"initial_commit": commit}) + "\n")
             temporary.replace(initial)
-            git(self.repository, "update-ref", "refs/heads/main", commit)
         for key, value in (("receive.denyNonFastForwards", "true"), ("receive.denyDeletes", "true"),
                            ("receive.fsckObjects", "true")):
             git(self.repository, "config", key, value)
@@ -286,15 +286,6 @@ class Resource:
             ],
             "metadata": {**self.metadata, "agent": name},
         }
-
-    async def prepare_agent(self, trial):
-        """Before the agent's first model call: make sure `git` exists, and check `python3` for the transport.
-        It changes no Git configuration: the original task's VCS settings stay as they are."""
-        agent, environment = trial.agent, trial.agent_environment
-        await agent.ensure_system_dependencies(environment, ("git",))
-        check = await environment.exec(command="command -v python3 >/dev/null 2>&1", user="root")
-        if check.return_code != 0:
-            raise RuntimeError("local_repo needs python3 in the task image for its Git transport")
 
     async def wait(self):
         while all(thread.is_alive() for thread in self.threads.values()):

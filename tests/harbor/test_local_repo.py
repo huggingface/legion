@@ -102,6 +102,7 @@ async def test_portable_tools_exchange_code_and_preserve_a_stale_publisher(tmp_p
         assert len(policy["pushes"]) == len(metadata["pushes"]) + 3
         assert all(not push["changed"] for push in policy["pushes"][-3:])
         assert bundle.manifest["dependencies"] == {}
+        assert bundle.manifest["system_dependencies"] == ["git"]
         assert not any(is_sensitive_env_key(k) for k in ea)
         assert not {"GIT_DIR", "GIT_WORK_TREE"} & ea.keys()
         await resource.remove(["agent-002"])

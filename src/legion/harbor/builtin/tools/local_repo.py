@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 REQUIRES = ["local_repo"]
+SYSTEM_DEPENDENCIES = ["git"]
 DEFAULT_PATH = "/tmp/team-code"
 LIMIT = 24000
 

@@ -12,10 +12,13 @@ resources:
 tools: [local_repo.*, message_board.*]
 ```
 
+## Local runs
+
 Use Docker or Podman, with Python 3 in the task image for the transport.
 All agents sharing a repository must run on the same worker;
 set `workers.agents_per_worker` to the team's size. Git runs on the worker and in
-the task containers; Legion prepares the client before the first model call.
+the task containers. Enable `local_repo.*` tools to have Legion install Git before
+the first model call.
 The remote is reached through a mounted Unix socket, with no network access,
 repository credential, or Hub deployment.
 

@@ -18,7 +18,8 @@ def attach_tool_setup(trial, bundle):
         async with asyncio.timeout(180):
             environment = trial.agent_environment
             agent = trial.agent
-            await agent.ensure_system_dependencies(environment, ("python3",))
+            dependencies = ("python3", *bundle.manifest.get("system_dependencies", ()))
+            await agent.ensure_system_dependencies(environment, dependencies)
             await environment.upload_file(bundle.archive, "/opt/legion-tools.tar.gz")
             await agent.exec_as_root(
                 environment,
