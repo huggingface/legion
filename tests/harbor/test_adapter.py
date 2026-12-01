@@ -1347,7 +1347,9 @@ async def test_close_keeps_the_trial_as_harbor_wrote_it_without_secrets(fakes, t
     await read(events, "turn_ended")
     trial = a.trial.config.trials_dir / a.trial.config.trial_name
     secret = "test-inference-secret"
-    leak = json.dumps({"steps": [{"source": "agent", "message": f"env: HF_TOKEN={secret}"}]})
+    masked = "test****ret"  # Harbor's mask of it in a config, when it is not os.environ's
+    leak = json.dumps({"steps": [{"source": "agent", "message": f"env: HF_TOKEN={secret}"},
+                                 {"source": "agent", "message": masked}]})
     for name, text in [("agent/trajectory.json", leak), ("verifier/test-stdout.txt", secret),
                        ("artifacts/app/answer.txt", "42")]:
         (trial / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1359,7 +1361,8 @@ async def test_close_keeps_the_trial_as_harbor_wrote_it_without_secrets(fakes, t
     assert files == {"result.json", "config.json", "success.json", "agent/trajectory.json",
                      "verifier/reward.txt", "verifier/test-stdout.txt",
                      "artifacts/app/answer.txt"}
-    assert not any(secret in (kept / f).read_text() for f in files)
+    assert not any(secret in (kept / f).read_text() or masked in (kept / f).read_text()
+                   for f in files)
     result = TrialResult.model_validate_json((kept / "result.json").read_text())
     assert result.verifier_result.rewards == {"reward": 1.0}
     assert result.config.agent.env == TrialConfig.model_validate_json(

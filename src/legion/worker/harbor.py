@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from harbor.utils.env import is_sensitive_env_key
+from harbor.utils.env import is_sensitive_env_key, redact_sensitive_value
 
 from legion.harbor.results import write_json
 from legion.models import TypeSpec
@@ -77,8 +77,12 @@ def trial_secrets(config: Any, values: Iterable[str] = ()) -> set[str]:
 
 
 def scrub(data: bytes, secrets: Iterable[str]) -> bytes:
-    """`data` with every secret value, as written and JSON-escaped, replaced by REDACTED."""
-    forms = {f for s in secrets for f in (s, json.dumps(s, ensure_ascii=False)[1:-1]) if f}
+    """`data` with every secret value, as written, JSON-escaped and as Harbor masks it in a
+    config (`redact_sensitive_value`: its first 4 and last 3 characters around `****`, for an
+    env value that is not the process's own), replaced by REDACTED."""
+    forms = {f for s in secrets
+             for f in (s, json.dumps(s, ensure_ascii=False)[1:-1], redact_sensitive_value(s))
+             if f and f != "****"}
     for form in sorted(forms, key=len, reverse=True):
         data = data.replace(form.encode(), REDACTED.encode())
     return data

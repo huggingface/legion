@@ -233,7 +233,8 @@ The worker writes these as the Trial closes, and pushes the exports as it drains
 worker exports nothing). Every file is written with the secret values the Trial and the
 worker hold replaced by `[redacted]`: the agent's, verifier's and environment's env values whose
 name looks secret (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `CREDENTIAL`, `AUTH`), the model key,
-and the worker's own secrets. Harbor itself writes secret-named env in `config.json` as `${NAME}`.
+and the worker's own secrets, also as Harbor masks them (`abcd****xyz`). Harbor itself writes
+secret-named env in `config.json` as `${NAME}` when the value is the process's own, else masked.
 A Trial folder has Harbor's layout, so `harbor view` shows it once it sits under a job folder.
 
 Keeping Trial results across a relaunch is still open
