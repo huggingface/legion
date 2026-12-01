@@ -68,6 +68,8 @@ class Route(BaseModel):
             raise ValueError(f"a GET has no body: list {sorted(body)} in query")
         if self.workspace and (self.method == "GET" or self.workspace.arg not in props):
             raise ValueError("workspace needs a body and its arg in parameters")
+        if self.workspace and "workspace" in props:  # legion fills it, never the agent
+            raise ValueError("a route with workspace must not list a workspace parameter")
         return self
 
 

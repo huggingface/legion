@@ -302,12 +302,24 @@ async def test_an_env_world_acts_as_each_agent_with_its_own_credential(
         assert s["body"]["path"] == str(clone) and set(s["body"]["workspace"]) == {"base_sha", "patch"}
         s = await asyncio.to_thread(call, "agent-001", "submit", {"path": "main"})
         assert s["body"] == {"path": "main"}  # skipped: no upload
-        sent = []
+        sent, bodies = [], []
         client = httpx.AsyncClient(base_url="http://up", timeout=30, transport=httpx.MockTransport(
-            lambda r: sent.append(r.extensions["timeout"]) or httpx.Response(200, json={})))
-        for tool in ("act", "observe"):
-            await env_world.call(world.env, client, tool, {}, "c", [])
+            lambda r: sent.append(r.extensions["timeout"]) or bodies.append(r.content)
+            or httpx.Response(200, json={})))
+        for tool in ("act", "observe"):  # a workspace sent to a route without one is dropped
+            await env_world.call(world.env, client, tool, {}, "c", [], {"base_sha": "x", "patch": "y"})
         assert [(t["connect"], t["read"]) for t in sent] == [(10, 300), (30, 30)]
+        assert b"workspace" not in bodies[0] and bodies[1] == b""
+        status, _, body = await world.call("agent-001", "POST", "/tools/act", {}, b"[]")
+        assert status == 200 and json.loads(body)["ok"]  # not an object: no arguments, no crash
+        for bad in ({"method": "GET", "path": "/x", "workspace": {"arg": "path"}, "query": ["path"],
+                     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                    {"method": "POST", "path": "/x", "workspace": {"arg": "path"}},
+                    {"method": "POST", "path": "/x", "workspace": {"arg": "path"},
+                     "parameters": {"type": "object", "properties": {
+                         "path": {"type": "string"}, "workspace": {"type": "object"}}}}):
+            with pytest.raises(ValueError, match="workspace"):
+                env_world.Route.model_validate(bad)
         for secret in [ENV_SECRET, *CREDS]:
             assert secret not in str(refused.value) and secret not in caplog.text
             assert secret in world.secrets  # the worker redacts its logs with them

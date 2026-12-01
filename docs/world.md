@@ -443,6 +443,8 @@ take to answer; the tool's manifest advertises it plus 30 s as `x-legion-timeout
 optional `workspace` (`{arg, default, skip, skip_prefix}`, as `x-legion-workspace` in "Local clone
 uploads"; `arg` must be a parameter) has `world.call` upload the agent's clone as a patch: the
 upstream gets it as `workspace: {base_sha, patch}` in the JSON body, next to the arguments.
+The gateway does not check that object (an agent can send any JSON object there, within the
+1 MiB body cap): the upstream must validate it. A larger upload gets a plain 413.
 
 You run the env process (the upstream) yourself, through legion's launcher:
 
@@ -461,7 +463,8 @@ ANTBENCH_ENV_SECRET=... python -m legion.harbor.env spec.yaml -- python ant_serv
   `upstream` at `http://$${HF_NETWORK_GROUP_PREFIX}<alias>:<port>`: `$${` keeps the `${...}`
   through `legion launch`, and the worker fills it from its own environment.
 - Each header value may hold `{credential}`; one must. Paths are fixed: agents choose only the
-  arguments their schema lists, never the route, a header or the seat. Routes the block does not
+  arguments their schema lists (and, on a route with `workspace`, that object), never the
+  route, a header or the seat. Routes the block does not
   name (for example a control route) are not reachable. Arguments are checked against the
   schema (`bad_args`), other tools are `unknown_tool`, and a body is at most 1 MiB.
 - A 2xx answer is the tool's result as the upstream sent it (JSON, else text). Any other status

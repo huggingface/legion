@@ -56,9 +56,9 @@ The board's rules (post gap, length, threads, channel limits) are not enforced o
 nothing sits between an agent and the board, and `run.json` warns. Every lane can call the
 read-only `world_status`; the steward prompt is the one that uses it.
 
-**Cost**: ten agents on DeepSeek-V4.1-Flash through HF Inference Providers cost about $60 an
-hour, nearly all of it tokens (sandboxes and workers are `cpu-basic`). `limits.budget_usd` (80)
-therefore ends a run after about 1.3 hours, long before the 48-hour loop; raise it for a longer
+**Cost**: ten agents on DeepSeek-V4.1-Flash through HF Inference Providers cost about $30 an
+hour at the spec's fireworks-ai prices, nearly all of it tokens (sandboxes and workers are `cpu-basic`). `limits.budget_usd` (80)
+therefore ends a run after about 2.5 hours, long before the 48-hour loop; raise it for a longer
 run. The world and its sidecar are two `cpu-upgrade` jobs for as long as they run. A
 1,000-agent run needs your own GPU inference, about 108 `cpu-basic` workers (the
 `agents_per_worker` column) and 1,000 sandboxes.
@@ -114,6 +114,7 @@ saves its state to `PYBOT_BUCKET` every 5 minutes and when it stops.
 **Stop**
 
 ```sh
-uv run legion stop pybot-1 --delete --yes   # ends it early and writes the bundle
-hf jobs cancel <world job id>               # then the sidecar's
+export LEGION_NETWORK_GROUP=pybot-1          # else release finds no controller (it ends it)
+uv run legion stop pybot-1 --interrupt --release
+hf jobs cancel <world job id>                # it pushes its state on SIGTERM; then the sidecar's
 ```

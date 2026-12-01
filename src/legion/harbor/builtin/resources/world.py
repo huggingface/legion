@@ -310,7 +310,8 @@ class Resource:
             payload = json.loads(body)
         except ValueError:
             return _error("bad_request", 'the body must be JSON: {"args": {...}}', 400)
-        args = payload.get("args") if isinstance(payload, dict) else None
+        payload = payload if isinstance(payload, dict) else {}  # e.g. [] or null: no arguments
+        args = payload.get("args")
         args = {} if args is None else args
         if tool not in self.env.tools:
             return _error("unknown_tool", f"no tool {tool!r}; tools: {', '.join(self.env.tools)}",

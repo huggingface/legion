@@ -248,7 +248,7 @@ resources:
         run_bot:
           method: POST
           path: /v1/tools/run_bot
-          timeout_s: 330
+          timeout_s: 360   # a 300 s conversation plus slot waits and the sidecar's margin
           workspace: {arg: ref_or_path, default: main, skip: [main], skip_prefix: 'pr:'}
           description: Run main, pr:<number>, or a local clone path. 300 seconds for the whole conversation.
           parameters:
