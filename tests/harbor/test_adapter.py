@@ -2,7 +2,8 @@
 against a FakeEnv (after harbor-core's test_agent.py) whose `pi --print` writes a canned pi.txt
 (and `codex exec`, `claude --verbose` their own outputs and session files, for LegionCodex and
 LegionClaudeCode).
-Container networks are faked at their command boundary (legion.harbor.networking.command)."""
+Container networks are faked at their command boundary (legion.harbor.networking.command), and
+so is the worker's pull of Harbor's egress probe image (legion.harbor.envs._engine)."""
 
 import asyncio
 import json
@@ -27,7 +28,7 @@ from harbor.models.verifier.result import VerifierResult
 
 from legion import secrets_file
 from legion.harbor import agent as legion_agent
-from legion.harbor import launch, networking
+from legion.harbor import envs, launch, networking
 from legion.harbor.agent import LegionPi
 from legion.harbor.spec import Spec, compile_spec
 from legion.models import VERIFY_WAIT, Inference
@@ -36,7 +37,7 @@ from legion.worker.adapters.base import ResumeError, transient_error
 from legion.worker.adapters.harbor import HarborAdapter, make_adapter
 from legion.worker.harbor import HarborHost
 
-from .test_envs import compose
+from .test_envs import compose, fake_engine
 from .test_launch import FakeTrial
 from .test_verifier import SECRETS, VALUES, bad_reward, verifier
 
@@ -78,6 +79,7 @@ class Fakes:
         self.compose = True  # the environment's Harbor docker_compose capability (sidecars)
         self.verify = None  # set: verify(trial_dir) is the verifier (a real one: test_verifier)
         self.task = None  # set: the Trials' Harbor Task (its task.toml: how long they grade)
+        self.engine = []  # each container engine call of the probe image's pull (envs._engine)
 
     def gate(self, n):
         return self.gates.setdefault(n, asyncio.Event())
@@ -315,8 +317,13 @@ def install(setattr) -> Fakes:
             return 0, json.dumps([{"Labels": {"io.legion.run": args[3].split("-")[1]}}]), ""
         return 0, "", ""
 
+    async def engine(cls, *args, timeout):  # docker or podman: the egress probe image's pull
+        shared.engine.append(args)
+        return int(args[:2] == ("image", "inspect")), ""  # not there yet: pulled
+
     setattr(launch.Trial, "create", create)
     setattr(networking, "command", command)
+    setattr(envs, "_engine", engine)
     return shared
 
 
@@ -829,6 +836,91 @@ async def test_the_worker_runtime_drives_one_trial_across_bursts(fakes, tmp_path
     assert len(fakes.trials) == 1 and a.alive() and "--continue" in fakes.pi[1]
     assert rt.state.tokens["moonshotai/Kimi-K2.5"].input == 2000
     assert rt.state.last_summary == "reply-2"
+
+
+@pytest.fixture
+def egress(fakes, monkeypatch, tmp_path):
+    """`egress(probe_fails)`: each Trial is created as Harbor creates one for a task with a
+    non-public network policy, its environment running Harbor's egress probe first, on a fake
+    `docker` (test_envs.fake_engine) whose probe fails `probe_fails` times (-1: always). Returns
+    the probe runs so far."""
+    create = launch.Trial.create
+
+    async def probed(config):  # DockerEnvironment.__init__, for an allowlist task
+        env = getattr(envs, config.environment.import_path.split(":")[1])  # legion's Docker
+        env._egress_control_kernel_support()
+        return await create(config)
+
+    def install(probe_fails):
+        calls = fake_engine(monkeypatch, tmp_path, "docker", probe_fails=probe_fails)
+        monkeypatch.setattr(launch.Trial, "create", probed)
+        return lambda: [c for c in calls() if c.startswith("container run")]
+
+    yield install
+    from harbor.environments.docker.docker import DockerEnvironment
+
+    DockerEnvironment._egress_control_kernel_support.cache_clear()
+
+
+async def test_a_trial_starts_once_a_failed_egress_probe_passes_again(fakes, egress, tmp_path):
+    """The worker's first egress probe fails (a pull timeout under load, which Harbor caches
+    for the process): the adapter clears it and probes again, and the Trial starts and runs."""
+    probes = egress(probe_fails=1)
+    a = adapter(tmp_path)
+    _, events = await start(a)
+    await a.send("Go.")
+    assert (await read(events, "turn_ended"))[-1].status == "completed"
+    assert len(probes()) == 2 and len(fakes.trials) == 1
+    await a.stop()
+
+
+async def test_a_probe_that_keeps_failing_takes_the_agent_out_of_its_loop(fakes, egress, tmp_path):
+    """The probe fails on every retry: each start fails with EgressProbeFailed (no Trial, no
+    turn), and the START_FAILURE_LIMIT-th in a row ends the agent's loop as
+    `egress_probe_failed` (the sweep's infrastructure failure), not at run_timeout."""
+    from legion.worker.agents import START_FAILURE_LIMIT, AgentRuntime
+    from legion.worker.events import Outbox
+
+    from ..worker_fakes import until
+
+    probes = egress(probe_fails=-1)
+    a = adapter(tmp_path)
+    rt = AgentRuntime("agent-0000", "agent", a.spec, swarm="sw", work_root=a.workdir.parent,
+                      adapter=a, outbox=Outbox())
+    await rt.setup(restore=False)
+    kinds = lambda kind: [e.data["data"] for e in list(rt.outbox._q) if e.type == kind]
+    for n in range(1, START_FAILURE_LIMIT + 1):
+        assert not kinds("loop_stopped")
+        await rt.prompt("go")  # the controller sends the deferred prompt again
+        await until(lambda n=n: len(kinds("error")) == n and rt.phase == "none")
+    assert all(e["error"].startswith("EgressProbeFailed: Docker: Harbor's egress kernel probe")
+               for e in kinds("error"))
+    assert [d["reason"] for d in kinds("prompt_deferred")] == ["start_failed"] * START_FAILURE_LIMIT
+    assert kinds("loop_stopped") == [{"reason": "egress_probe_failed", "round": 0,
+                                      "active": False, "start_failures": START_FAILURE_LIMIT}]
+    assert fakes.trials == [] and "turn_started" not in [e.type for e in rt.outbox._q]
+    assert len(probes()) == 1 + START_FAILURE_LIMIT * envs.PROBE_RETRIES
+
+
+async def test_the_workers_harbor_setup_pulls_the_probe_image_once(fakes, tmp_path, monkeypatch):
+    """Two agents' first Trials on one docker worker: its Harbor setup pulls Harbor's probe
+    image once, before either Trial is created."""
+    from harbor.environments.docker.docker import DockerEnvironment
+
+    from legion.harbor import sources
+
+    from .fake_worker import download
+
+    monkeypatch.setattr(sources, "download_task", download)
+    host = HarborHost(tmp_path / "work" / "_harbor" / "_worker")
+    agents = [make_adapter(tmp_path / "work" / n, n, type_spec(), host=host)
+              for n in ("agent-0000", "agent-0001")]
+    await asyncio.gather(*(start(a) for a in agents))
+    image = DockerEnvironment._EGRESS_CONTROL_KERNEL_PROBE_IMAGE
+    assert fakes.engine == [("image", "inspect", image), ("pull", image)]
+    for a in agents:
+        await a.close()
+    await host.close()
 
 
 def lines(a):

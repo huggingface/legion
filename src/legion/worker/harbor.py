@@ -2,7 +2,8 @@
 board's and world's sockets and proxies run on this host, each agent's Trial is bound to them),
 the vendored tool bundle, the task downloaded once, and on hf-sandbox a thread pool sized for
 every sandbox call. Prepared at the worker's first Trial start; a failed attempt is retried by
-the next one. The worker stops the resources when it exits.
+the next one. The worker stops the resources when it exits. On docker and podman the setup also
+pulls Harbor's egress probe image, once (legion.harbor.envs.pull_probe_image).
 
 With LEGION_RESULTS_DIR set (a Slurm worker: `<run dir>/results`, on the shared disk), what a run
 is graded on outlives the worker's WORK_ROOT (node-local): each ended Trial's `result.json`,
@@ -277,6 +278,7 @@ class HarborHost:
         self.held: set[str] = set()
         self.task_paths: dict[str, Path] = {}  # or one task per agent (sources.pin_tasks)
         self._prepared: asyncio.Task | None = None
+        self._probe_pull: asyncio.Task | None = None  # pull_probe_image, once per worker
 
     async def prepare(self, spec: TypeSpec) -> None:
         """Once per worker; concurrent Trial starts wait for the same attempt."""
@@ -289,6 +291,7 @@ class HarborHost:
         from harbor.models.task.id import GitTaskId
 
         from legion.harbor import sources
+        from legion.harbor.envs import pull_probe_image
         from legion.harbor.resources import Resources, for_backend
         from legion.harbor.spec import Spec
         from legion.harbor.tools.bundle import build_tool_bundle
@@ -298,6 +301,9 @@ class HarborHost:
         if h.folders and self.folders is not None:  # shipped by `legion launch`, not the paths
             d = await self.folders(h.folders)
             config.tools_dir, config.resources_dir = d / "tools", d / "resources"
+        if self._probe_pull is None:  # alongside the downloads below; never raises
+            self._probe_pull = asyncio.create_task(
+                pull_probe_image(config.environment.backend), name="egress-probe-pull")
         if config.environment.backend == "hf-sandbox":
             # every sandbox call runs in a thread (asyncio.to_thread); the default pool has
             # about 6 on 2 vCPUs, so N agents' commands would queue behind each other
@@ -352,14 +358,16 @@ class HarborHost:
             for w in resources.watchers:  # a resource that dies is logged; its binds stay
                 w.add_done_callback(lambda t: t.cancelled() or log.error("%s", t.exception()))
             self.resources = resources
+        await asyncio.shield(self._probe_pull)  # the image is there for the first Trial's probe
 
     async def close(self, store: Any = None, prefix: str = "") -> None:
         """Export and stop the resources (the worker exits); the exports go to the results
         dir too, when there is one, and with a bucket `store` to `<prefix>/resources/...`
         (the worker's `<swarm>/_workers/<worker id>`), every secret value replaced."""
-        if self._prepared is not None:
-            self._prepared.cancel()
-            await asyncio.gather(self._prepared, return_exceptions=True)
+        for task in (self._prepared, self._probe_pull):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         if self.resources is not None:
             await self.resources.finish()
             if (results := results_dir()) is not None:

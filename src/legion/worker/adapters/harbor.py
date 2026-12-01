@@ -21,7 +21,9 @@ and `exited`, after a failed turn for any prompt queued for it; the next prompt 
 one. During a turn (LegionPi probes between turns) the sandbox is pinged every
 HEARTBEAT_INTERVAL; after DEAD_AFTER without an answer the Trial ends in the same way. When
 its first turn on restored sessions failed, the next `start` of that session raises
-ResumeError (the runtime then starts a fresh session).
+ResumeError (the runtime then starts a fresh session). A Trial whose environment found Harbor's
+egress probe failed (legion.harbor.envs.EgressProbeFailed) is created again once the probe,
+run again with backoff, passes; otherwise its start raises EgressProbeFailed, an InfraError.
 
 The session files live in `home/sessions` (the turn server copies them there after each turn and the
 adapter again when a Trial ends), where BucketSync pushes and restores them. Files in the
@@ -419,7 +421,7 @@ class HarborAdapter:
             SANDBOXES,
             inference_key,
         )
-        from legion.harbor.envs import ENVIRONMENTS
+        from legion.harbor.envs import ENGINES, ENVIRONMENTS, EgressProbeFailed, recheck_egress
         from legion.harbor.sources import ResolvedTask
         from legion.harbor.spec import Spec
 
@@ -528,7 +530,12 @@ class HarborAdapter:
                 tc.trial_name, self.root / f"{tc.trial_name}-network.json")]
         self._creating = True
         try:
-            trial = await launch.Trial.create(tc)
+            try:
+                trial = await launch.Trial.create(tc)
+            except EgressProbeFailed:  # Harbor's cached False: probe again before failing
+                if not await recheck_egress(ENGINES[config.environment.backend]):
+                    raise
+                trial = await launch.Trial.create(tc)
             held = trial_secrets(trial, values=[key] if key else [])  # the key behind a gateway
             self._held |= held
             if hasattr(self.host, "remember"):
