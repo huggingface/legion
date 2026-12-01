@@ -37,6 +37,7 @@ import math
 import os
 import random
 import shlex
+import shutil
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -48,14 +49,19 @@ from legion.models import DEAD_AFTER, HEARTBEAT_INTERVAL, TypeSpec, parse_durati
 from legion.secrets_file import exposed
 from legion.worker.adapters.base import AdapterEvent, EventQueue, ResumeError
 from legion.worker.harbor import (
+    TMP_SUFFIX,
     TRIAL_RESULTS,
     TRIAL_VIEW,
     keep_redacted,
     keep_results,
+    redact_env,
     results_dir,
+    secret_forms,
+    secret_values,
     trial_secrets,
     write_scrubbed,
 )
+from legion.worker.sync import PART_SUFFIX
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +90,7 @@ class HarborAdapter:
         self.attempt = 0  # Trials started for this agent here
         self.trial: Any = None
         self._success: dict[str, Any] | None = None
+        self._held: set[str] = set()  # every Trial's secrets (secrets())
         self._success_error: str | None = None
         self._success_watcher: asyncio.Task | None = None
         self._pinger: asyncio.Task | None = None  # the latest Trial's sandbox heartbeat
@@ -107,30 +114,48 @@ class HarborAdapter:
         return sorted((self.home / "sessions").rglob("*.jsonl"))
 
     def artifact_files(self) -> list[Path]:
-        return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()]
+        """The kept Trials' files, without those still being written (write_scrubbed's
+        TMP_SUFFIX, a restore's PART_SUFFIX)."""
+        return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()
+                and not p.name.endswith((TMP_SUFFIX, PART_SUFFIX))]
+
+    def secrets(self) -> set[str]:
+        """Every secret to keep out of this agent's kept files: its current Trial's, those of
+        every earlier Trial here (rotated gateway tokens), and the worker's (HarborHost.secrets:
+        other agents' and the resources' credentials)."""
+        own = trial_secrets(self.trial) if self.trial is not None else set()
+        host = self.host.secrets() if hasattr(self.host, "secrets") else secret_values()
+        return own | self._held | host
 
     def _keep_result(self) -> None:
         """Keep the Trial as Harbor wrote it, in the synced harness home (`results/<trial>/`, so
         `harbor view` reads it from the bucket): result.json and config.json, the ATIF
-        agent/trajectory.json, verifier/ and artifacts/, with every secret value the Trial or this
-        worker holds replaced (trial_secrets; Harbor itself writes secret-named env as
-        `${NAME}`)."""
+        agent/trajectory.json, verifier/ and artifacts/ (a multi-step Trial's under steps/), with
+        every form of every secret this worker holds replaced (secrets(), scrub). Harbor's own
+        result.json and config.json are kept, or the in-memory ones when Harbor wrote none; their
+        secret env values become REDACTED, never Harbor's partial masks."""
         trial = self.trial
         destination = self.home / "results" / trial.config.trial_name
+        shutil.rmtree(destination, ignore_errors=True)  # a relaunch reuses t1 (#121)
         destination.mkdir(parents=True, exist_ok=True)
-        secrets = trial_secrets(trial.config)
+        forms = secret_forms(self.secrets())
         keep_redacted(trial.config.trials_dir / trial.config.trial_name, destination,
-                      TRIAL_VIEW, secrets)
-        write_scrubbed(destination / "config.json", trial.config.model_dump_json(indent=2).encode(),
-                       secrets)
-        if self.result is not None:
-            result = json.loads(self.result.model_dump_json())
-            result["exception_type"] = (self.result.exception_info.exception_type
-                                        if self.result.exception_info else None)
-            write_scrubbed(destination / "result.json", json.dumps(result, indent=2).encode(),
-                           secrets)
+                      TRIAL_VIEW, forms)
+        for name, model in (("config.json", trial.config), ("result.json", self.result)):
+            path = destination / name
+            if path.is_file():
+                data = json.loads(path.read_text())
+            elif model is not None:
+                data = json.loads(model.model_dump_json())
+            else:
+                continue
+            redact_env(data.get("config") or {} if name == "result.json" else data)
+            if name == "result.json":  # what readers of the earlier summary look up
+                data.setdefault("exception_type", (data.get("exception_info") or {}).get(
+                    "exception_type"))
+            write_scrubbed(path, json.dumps(data, indent=2).encode(), forms)
         write_scrubbed(destination / "success.json", json.dumps(self._success, indent=2).encode(),
-                       secrets)
+                       forms)
 
     def alive(self) -> bool:
         return self._run is not None and not self._run.done()
@@ -225,7 +250,9 @@ class HarborAdapter:
                 finally:
                     self._closing = False
                     self._prompts = asyncio.Queue()
-        if run is not None and run.done():
+        # a cancelled Trial (close(0): a preemption, an abandoned worker) is not verified: no
+        # kept copy, and no time spent from the preemption budget
+        if run is not None and run.done() and not run.cancelled() and timeout != 0:
             try:
                 await asyncio.to_thread(self._keep_result)
             except Exception as exc:  # noqa: BLE001 - cleanup must still stop the environment
@@ -404,6 +431,10 @@ class HarborAdapter:
         self._creating = True
         try:
             trial = await launch.Trial.create(tc)
+            held = trial_secrets(trial, values=[key] if key else [])  # the key behind a gateway
+            self._held |= held
+            if hasattr(self.host, "remember"):
+                self.host.remember(held)
             if self._closes:  # closed while this Trial was being created
                 await self._drop_network(networks)  # a close may have taken self._network
                 raise RuntimeError("agent closed")

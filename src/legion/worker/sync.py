@@ -1094,7 +1094,8 @@ class BucketSync:
                     work.append((r, rt.workdir / sub))
             elif area == "sessions":
                 plan.append((r, rt.sessions_dir / sub))
-            elif area == "harness":
+            elif area == "harness" and not sub.startswith("results/"):
+                # kept Trials (adapters/harbor.py) are only pushed: nothing here reads them back
                 plan.append((r, home / sub))
         prog = self.restore_progress.get(pre)
         if prog is not None:

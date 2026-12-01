@@ -93,6 +93,11 @@ def secret_env() -> Mapping[str, str]:
     return ChainMap(_secrets, os.environ)  # type: ignore[arg-type]
 
 
+def file_secrets() -> Mapping[str, str]:
+    """The secrets file's own values only: every one is a secret, whatever its name."""
+    return dict(_secrets)
+
+
 @contextmanager
 def exposed() -> Iterator[None]:
     """The file's secrets in `os.environ` for the code inside, which reads them there (the upstream

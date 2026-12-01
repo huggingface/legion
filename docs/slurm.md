@@ -252,7 +252,8 @@ lands on the shared disk: each Trial's `result.json`, `config.json`, `agent/traj
 A Trial is verified when its worker drains (`legion stop --release`, or the end of its lifetime):
 stop a run that way before reading its rewards.
 The same Trial files and exports, with secret values replaced, also go to the bucket
-([run results](results.md#in-the-bucket)). Each worker launch also leaves a record in
+([run results](results.md#in-the-bucket)), except for Trials that rolled over or failed before
+the drain: those are only here. Each worker launch also leaves a record in
 `results/<swarm>/_workers/<worker id>/`. Read
 the run with `legion.results.load(RUN_DIR)` or `legion results RUN_DIR`
 ([run results](results.md)): it gives each Trial's and agent's outcome and reward, and reports

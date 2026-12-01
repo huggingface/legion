@@ -22,6 +22,7 @@ from harbor.models.trial.config import TrialConfig
 from harbor.models.trial.result import ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
+from legion import secrets_file
 from legion.harbor import agent as legion_agent
 from legion.harbor import launch, networking
 from legion.harbor.agent import LegionPi
@@ -30,6 +31,7 @@ from legion.models import Inference
 from legion.worker.adapters import harbor as harbor_adapter
 from legion.worker.adapters.base import ResumeError, transient_error
 from legion.worker.adapters.harbor import HarborAdapter, make_adapter
+from legion.worker.harbor import HarborHost
 
 from .test_envs import compose
 from .test_launch import FakeTrial
@@ -1337,38 +1339,67 @@ async def test_a_sandbox_that_stops_answering_mid_turn_ends_its_trial(fakes, tmp
     await a.close(0)
 
 
-async def test_close_keeps_the_trial_as_harbor_wrote_it_without_secrets(fakes, tmp_path):
-    """The synced harness home gets the Trial's files that `harbor view` reads: a valid result
-    and config, the ATIF trajectory, verifier/ and artifacts/, with no secret value in any of
-    them (the inference key, here also echoed into the trajectory and the verifier's output)."""
+async def test_close_keeps_the_trial_as_harbor_wrote_it_without_secrets(fakes, tmp_path,
+                                                                          monkeypatch):
+    """The synced harness home gets the Trial's files that `harbor view` reads: Harbor's result
+    and config, the ATIF trajectory, verifier/ and artifacts/ (a multi-step Trial's under steps/),
+    with no form of any secret the worker holds in any of them: the inference key (as written,
+    masked by Harbor), a secrets-file value whatever its name (JSON-escaped, twice), another
+    agent's token on this worker. Nothing is read through a symlink."""
+    monkeypatch.setitem(secrets_file._secrets, "BOARD_INVITE", "invité-code-0042")
     a = adapter(tmp_path)
     _, events = await start(a)
     await a.send("a")
     await read(events, "turn_ended")
+    host = HarborHost(tmp_path / "host")  # the worker's: another agent's token is held there
+    host.remember({"peer-agent-token-123"})
+    a.host = host
     trial = a.trial.config.trials_dir / a.trial.config.trial_name
-    secret = "test-inference-secret"
-    masked = "test****ret"  # Harbor's mask of it in a config, when it is not os.environ's
+    secret, masked = "test-inference-secret", "test****ret"
+    invite = json.dumps(json.dumps({"code": "invité-code-0042"}))  # escaped twice, ASCII
     leak = json.dumps({"steps": [{"source": "agent", "message": f"env: HF_TOKEN={secret}"},
-                                 {"source": "agent", "message": masked}]})
-    for name, text in [("agent/trajectory.json", leak), ("verifier/test-stdout.txt", secret),
-                       ("artifacts/app/answer.txt", "42")]:
+                                 {"source": "agent", "message": masked},
+                                 {"source": "agent", "message": "peer-agent-token-123"}]})
+    outside = tmp_path / "outside"
+    (outside / "verifier").mkdir(parents=True)
+    (outside / "verifier" / "host.txt").write_text("not the Trial's")
+    config = json.loads(a.trial.config.model_dump_json())  # as Harbor writes it at start
+    config["agent"]["env"]["MSGBOARD_TOKEN"] = "abcd****xyz"
+    for name, text in [("agent/trajectory.json", leak),
+                       ("verifier/test-stdout.txt", f"{secret}\n{invite}\nshe said invité-code-0042"),
+                       ("artifacts/app/answer.txt", "42"), ("steps/check/artifacts/out.txt", "ok"),
+                       ("config.json", json.dumps(config))]:
         (trial / name).parent.mkdir(parents=True, exist_ok=True)
         (trial / name).write_text(text)
     (trial / "artifacts" / "link").symlink_to(trial / "verifier" / "test-stdout.txt")
+    (trial / "steps" / "evil").symlink_to(outside)  # a symlinked parent: never followed
     await a.close()
     kept = a.home / "results" / a.trial.config.trial_name
     files = {p.relative_to(kept).as_posix() for p in kept.rglob("*") if p.is_file()}
     assert files == {"result.json", "config.json", "success.json", "agent/trajectory.json",
                      "verifier/reward.txt", "verifier/test-stdout.txt",
-                     "artifacts/app/answer.txt"}
-    assert not any(secret in (kept / f).read_text() or masked in (kept / f).read_text()
-                   for f in files)
+                     "artifacts/app/answer.txt", "steps/check/artifacts/out.txt"}
+    for f in files:
+        text = (kept / f).read_text()
+        for value in (secret, masked, "abcd****xyz", "invit", "peer-agent-token-123"):
+            assert value not in text, (f, value)
     result = TrialResult.model_validate_json((kept / "result.json").read_text())
     assert result.verifier_result.rewards == {"reward": 1.0}
-    assert result.config.agent.env == TrialConfig.model_validate_json(
-        (kept / "config.json").read_text()).agent.env
+    kept_config = TrialConfig.model_validate_json((kept / "config.json").read_text())
+    assert kept_config.agent.env["MSGBOARD_TOKEN"] == "[redacted]"
     assert json.loads((kept / "agent/trajectory.json").read_text())["steps"][0]["message"] == (
         "env: HF_TOKEN=[redacted]")
+
+
+async def test_a_cancelled_trial_is_not_kept(fakes, tmp_path):
+    """close(0) (a preemption, an abandoned worker) cancels the Trial unverified: nothing is
+    kept, and no time goes to it."""
+    a = adapter(tmp_path)
+    _, events = await start(a)
+    await a.send("a")
+    await read(events, "turn_ended")
+    await a.close(0)
+    assert fakes.trials[0].cancelled and not (a.home / "results").exists()
 
 
 async def test_unmounted_failed_turn_does_not_replay_previous_output(fakes, tmp_path):

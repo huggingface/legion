@@ -27,11 +27,15 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import tempfile
+import time
+import urllib.parse
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -40,7 +44,7 @@ from harbor.utils.env import is_sensitive_env_key, redact_sensitive_value
 
 from legion.harbor.results import write_json
 from legion.models import TypeSpec
-from legion.secrets_file import exposed, secret_env
+from legion.secrets_file import exposed, file_secrets, secret_env
 
 log = logging.getLogger(__name__)
 
@@ -50,63 +54,203 @@ RESULTS_ENV = "LEGION_RESULTS_DIR"
 TRIAL_RESULTS = ("result.json", "config.json", "agent/trajectory.json", "verifier",
                  "steps/*/agent/trajectory.json", "steps/*/verifier")
 # what `harbor view` shows of a Trial, kept in the agent's synced harness home (the bucket)
-TRIAL_VIEW = (*TRIAL_RESULTS, "artifacts")
+TRIAL_VIEW = (*TRIAL_RESULTS, "artifacts", "steps/*/artifacts")
 REDACTED = "[redacted]"
 MIN_SECRET = 8  # shorter values are not replaced: they would match ordinary text
 EXPORT_PUSH_TIMEOUT = 120.0  # s the resources' exports may take to reach the bucket at exit
+CHUNK = 1 << 20  # bytes a file is scrubbed in at a time
+TMP_SUFFIX = ".legion-tmp"  # a file being written; never synced (adapters/harbor.py)
+# Harbor's mask of a secret env value it cannot template (`redact_sensitive_value`: the first 4
+# and last 3 characters around ****), as a JSON string
+MASKED = re.compile(rb'"[^"\\\s]{0,4}\*{4}[^"\\\s]{0,3}"')
+TEMPLATE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}")
+# attributes of a resource provider (or of Resources) that hold credentials
+SECRET_ATTR = re.compile(r"token|secret|key|invite|credential|password", re.IGNORECASE)
 
 
 def secret_values(*envs: Mapping[str, str], names: Iterable[str] = (),
                   values: Iterable[str] = ()) -> set[str]:
-    """What a file that leaves the machine must not contain: the value of every secret-looking
-    name (Harbor's `is_sensitive_env_key`: KEY, SECRET, TOKEN, PASSWORD, CREDENTIAL, AUTH) or
-    name in `names`, in `envs` and in the worker's own secrets (`secret_env()`), plus `values`."""
-    keep = set(names)
-    found = {v for env in (*envs, secret_env()) for k, v in env.items()
-             if v and (k in keep or is_sensitive_env_key(k))}
-    return {v for v in found | set(values) if v and len(v) >= MIN_SECRET}
+    """What a file that leaves the machine must not contain: in `envs` and the worker's own env,
+    the value of every secret-looking name (Harbor's `is_sensitive_env_key`: KEY, SECRET, TOKEN,
+    PASSWORD, CREDENTIAL, AUTH) or name in `names`; every value of the worker's secrets file,
+    whatever its name (BOARD_INVITE); and `values`. A `${NAME}` value counts as NAME's value."""
+    keep, env = set(names), secret_env()
+    found = set(file_secrets().values()) | set(values)
+    for source in (*envs, env):
+        for k, v in source.items():
+            if v and (k in keep or is_sensitive_env_key(k)):
+                found.add(v)
+            for name in TEMPLATE.findall(v or ""):
+                found.add(env.get(name, ""))
+    return {v for v in found if isinstance(v, str) and len(v) >= MIN_SECRET}
 
 
-def trial_secrets(config: Any, values: Iterable[str] = ()) -> set[str]:
-    """secret_values() of a Harbor TrialConfig: its agent's env (the model key under whatever
-    name it has), its verifier's and its environment's."""
+def trial_secrets(trial: Any, values: Iterable[str] = ()) -> set[str]:
+    """secret_values() of a Harbor Trial, from the sources Harbor's own Trial._scrub_jobs_dir
+    reads and more: the agent's, verifier's and environment's env of its config (the model key
+    under whatever name it has), the task's verifier and environment env, the agent's extra env
+    and its MCP header secrets. `trial` may be a TrialConfig."""
+    config = getattr(trial, "config", trial)
     agent = config.agent
-    return secret_values(agent.env, config.verifier.env, config.environment.env,
+    envs = [agent.env, config.verifier.env, config.environment.env]
+    task = getattr(getattr(trial, "task", None), "config", None)
+    for part in ("verifier", "environment"):
+        envs.append(getattr(getattr(task, part, None), "env", None) or {})
+    runner = getattr(trial, "agent", None)
+    envs.append(getattr(runner, "extra_env", None) or {})
+    extra = set(values)
+    with suppress(Exception):  # a Trial (or a fake) without MCP headers, or unresolvable ones
+        extra |= set(runner.mcp_header_env.secrets)
+    return secret_values(*[e for e in envs if isinstance(e, Mapping)],
                          names=[agent.model_api_key_name] if agent.model_api_key_name else [],
-                         values=values)
+                         values=extra)
 
 
-def scrub(data: bytes, secrets: Iterable[str]) -> bytes:
-    """`data` with every secret value, as written, JSON-escaped and as Harbor masks it in a
-    config (`redact_sensitive_value`: its first 4 and last 3 characters around `****`, for an
-    env value that is not the process's own), replaced by REDACTED."""
-    forms = {f for s in secrets
-             for f in (s, json.dumps(s, ensure_ascii=False)[1:-1], redact_sensitive_value(s))
-             if f and f != "****"}
-    for form in sorted(forms, key=len, reverse=True):
-        data = data.replace(form.encode(), REDACTED.encode())
-    return data
+def provider_secrets(*objects: Any) -> set[str]:
+    """The string values under credential-named attributes of resource providers (a board's
+    operator token, invites and agents' credentials, a world's agent tokens, the gateway's
+    tokens), nested dicts, lists and sets included."""
+    found: set[str] = set()
+
+    def leaves(value: Any, depth: int = 0) -> None:
+        if isinstance(value, str):
+            found.add(value)
+        elif depth < 4 and isinstance(value, Mapping):
+            for k, v in value.items():
+                leaves(k, depth + 1)
+                leaves(v, depth + 1)
+        elif depth < 4 and isinstance(value, list | tuple | set | frozenset):
+            for v in value:
+                leaves(v, depth + 1)
+
+    for obj in objects:
+        for name, value in (vars(obj) if hasattr(obj, "__dict__") else {}).items():
+            if SECRET_ATTR.search(name):
+                leaves(value)
+    return {v for v in found if len(v) >= MIN_SECRET}
 
 
-def write_scrubbed(path: Path, data: bytes, secrets: Iterable[str]) -> None:
+def secret_forms(secrets: Iterable[str]) -> list[bytes]:
+    """Each secret as it can appear in a file: as written; JSON-escaped (ASCII or not, and
+    twice, inside a JSON string in JSON); as repr() writes it; URL-encoded; and as Harbor masks
+    it. Longest first."""
+    forms: set[str] = set()
+    for s in secrets:
+        once = json.dumps(s)[1:-1]
+        forms |= {s, once, json.dumps(s, ensure_ascii=False)[1:-1], json.dumps(once)[1:-1],
+                  repr(s)[1:-1], urllib.parse.quote(s, safe=""), redact_sensitive_value(s)}
+    return sorted((f.encode() for f in forms if len(f) >= MIN_SECRET and f != "****"),
+                  key=len, reverse=True)
+
+
+def as_forms(secrets: Iterable[str] | list[bytes]) -> list[bytes]:
+    """secret_forms(secrets), unless `secrets` is such a list already."""
+    secrets = list(secrets)
+    return secrets if all(isinstance(f, bytes) for f in secrets) else secret_forms(secrets)
+
+
+def scrub(data: bytes, secrets: Iterable[str] | list[bytes]) -> bytes:
+    """`data` with every form of every secret (secret_forms) and any Harbor mask replaced by
+    REDACTED. `secrets` may be secret_forms() already."""
+    forms = as_forms(secrets)
+    for form in forms:
+        data = data.replace(form, REDACTED.encode())
+    return MASKED.sub(f'"{REDACTED}"'.encode(), data)
+
+
+def _scrub_stream(src: Path, out: Any, forms: list[bytes]) -> None:
+    """scrub() of a file in CHUNK pieces: the last (longest form - 1) bytes wait for the next
+    piece, so a secret across a boundary is still found."""
+    keep = max([len(f) for f in forms] + [16]) - 1
+    carry = b""
+    with src.open("rb") as f:
+        while chunk := f.read(CHUNK):
+            buf = scrub(carry + chunk, forms)
+            out.write(buf[:-keep] if len(buf) > keep else b"")
+            carry = buf[-keep:] if len(buf) > keep else buf
+    out.write(scrub(carry, forms))
+
+
+def write_scrubbed(path: Path, data: bytes | Path, secrets: Iterable[str] | list[bytes]) -> None:
+    """`data` (bytes, or a file read in pieces) scrubbed into `path`, through a TMP_SUFFIX file
+    that is removed if the write fails."""
+    forms = as_forms(secrets)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_bytes(scrub(data, secrets))
-    os.replace(temporary, path)
+    temporary = path.with_name(path.name + TMP_SUFFIX)
+    try:
+        with temporary.open("wb") as out:
+            if isinstance(data, Path):
+                _scrub_stream(data, out, forms)
+            else:
+                out.write(scrub(data, forms))
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
-def keep_redacted(src: Path, dest: Path, names: Iterable[str], secrets: Iterable[str]) -> None:
-    """keep_results() for files that leave the machine: regular files only (links are skipped),
-    each one written through scrub()."""
-    secrets = set(secrets)
+def safe_file(root: Path, rel: str | Path) -> Path | None:
+    """`root / rel` when it is a regular file inside `root`: no absolute path, no `..`, no
+    symlink at any level; else None."""
+    rel = Path(rel)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        return None
+    path = root
+    for part in rel.parts:
+        path = path / part
+        if path.is_symlink():
+            return None
+    base = root.resolve()
+    return path if path.is_file() and path.resolve().is_relative_to(base) else None
+
+
+def safe_files(src: Path, names: Iterable[str]) -> list[Path]:
+    """The regular files `names` select under `src` (a `*` part matches one level; a folder
+    gives every file in it), never through a symlink at any level and never outside `src`."""
+    base = src.resolve()
+    out: list[Path] = []
     for name in names:
-        for path in sorted(src.glob(name)) if "*" in name else [src / name]:
-            if path.is_symlink():
+        level = [src]
+        for part in Path(name).parts:
+            matches = []
+            for folder in level:
+                if folder.is_symlink() or not folder.is_dir():
+                    continue
+                found = sorted(folder.glob(part)) if "*" in part else [folder / part]
+                matches += [p for p in found if not p.is_symlink() and p.exists()]
+            level = matches
+        for path in level:
+            if path.is_file():
+                out.append(path)
                 continue
-            files = (sorted(p for p in path.rglob("*") if p.is_file() and not p.is_symlink())
-                     if path.is_dir() else [path] if path.is_file() else [])
-            for file in files:
-                write_scrubbed(dest / file.relative_to(src), file.read_bytes(), secrets)
+            for top, dirs, files in os.walk(path, followlinks=False):
+                dirs[:] = sorted(d for d in dirs if not (Path(top) / d).is_symlink())
+                out += [Path(top) / f for f in sorted(files)
+                        if not (Path(top) / f).is_symlink() and (Path(top) / f).is_file()]
+    return [p for p in dict.fromkeys(out) if p.resolve().is_relative_to(base)]
+
+
+def keep_redacted(src: Path, dest: Path, names: Iterable[str],
+                  secrets: Iterable[str] | list[bytes]) -> None:
+    """keep_results() for files that leave the machine: safe_files() only, each one written
+    through scrub() in pieces."""
+    forms = as_forms(secrets)
+    for file in safe_files(src, names):
+        write_scrubbed(dest / file.relative_to(src), file, forms)
+
+
+def redact_env(config: dict) -> dict:
+    """A dumped TrialConfig with every secret env value (secret-looking name, or the model key)
+    that is not a `${NAME}` template replaced by REDACTED, so Harbor's masks never leave."""
+    agent = config.get("agent") or {}
+    keys = {agent.get("model_api_key_name")} - {None}
+    for part in ("agent", "verifier", "environment", "user_agent"):
+        env = (config.get(part) or {}).get("env")
+        if isinstance(env, dict):
+            for k, v in env.items():
+                if v and (k in keys or is_sensitive_env_key(k)) and not TEMPLATE.fullmatch(v):
+                    env[k] = REDACTED
+    return config
 
 
 def results_dir() -> Path | None:
@@ -176,6 +320,9 @@ class HarborHost:
         self.resources: Any = None  # legion.harbor Resources, started; None until prepared
         self.bundle: Any = None  # the vendored ToolBundle; None: the run has no tools
         self.task_path: Path | None = None  # the pinned task, downloaded for every agent here
+        # every secret a Trial on this worker held (agents' resource tokens, rotated gateway
+        # tokens): a kept file of one agent must not hold another's (secrets())
+        self.held: set[str] = set()
         self.task_paths: dict[str, Path] = {}  # or one task per agent (sources.pin_tasks)
         self._prepared: asyncio.Task | None = None
 
@@ -275,18 +422,44 @@ class HarborHost:
                     log.warning("resource exports not pushed to the bucket: %s",
                                 type(e).__name__)
 
+    def remember(self, secrets: Iterable[str]) -> None:
+        """Add a Trial's secrets (trial_secrets, as it starts) to what secrets() returns."""
+        self.held |= set(secrets)
+
+    def secrets(self) -> set[str]:
+        """Every secret this worker holds: the Trials' (remember), the resources' own and their
+        providers' credentials (provider_secrets), and the worker's (secret_values)."""
+        objects = []
+        if self.resources is not None:
+            objects = [self.resources, *getattr(self.resources, "providers", {}).values()]
+        values = set(getattr(self.resources, "secrets", None) or ())
+        return secret_values(values=self.held | values | provider_secrets(*objects))
+
     def _push_exports(self, store: Any, prefix: str) -> None:
         """Each file a resource's export recorded (Resources.finish: the board's board.jsonl and
-        channels.json), scrubbed of secret_values() and the resources' own secrets."""
+        channels.json), if it is a regular file under `<root>/resources` (safe_file), scrubbed of
+        secrets(); one retry when the upload fails."""
         files = sorted({path for record in self.resources.records.values()
-                        for path in (record.get("artifacts") or {}).values()
-                        if (self.root / path).is_file()})
-        if not files:
+                        for path in (record.get("artifacts") or {}).values()})
+        base, found = self.root / "resources", []
+        if base.is_symlink():
             return
-        secrets = secret_values(values=self.resources.secrets)
+        for name in files:
+            rel = Path(name)
+            if rel.parts[:1] == ("resources",) and len(rel.parts) > 1 and (
+                    file := safe_file(base, Path(*rel.parts[1:]))):
+                found.append((rel, file))
+        if not found:
+            return
+        forms = secret_forms(self.secrets())
         with tempfile.TemporaryDirectory() as tmp:
             staged = []
-            for rel in files:
-                write_scrubbed(Path(tmp) / rel, (self.root / rel).read_bytes(), secrets)
-                staged.append((Path(tmp) / rel, f"{prefix}/{rel}"))
-            store.upload(staged)
+            for rel, file in found:
+                write_scrubbed(Path(tmp) / rel, file, forms)
+                staged.append((Path(tmp) / rel, f"{prefix.rstrip('/')}/{rel.as_posix()}"
+                               if prefix else rel.as_posix()))
+            try:
+                store.upload(staged)
+            except Exception:  # noqa: BLE001 - one retry, then the caller logs it
+                time.sleep(2)
+                store.upload(staged)
