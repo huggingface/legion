@@ -32,6 +32,8 @@ def build_output_budget_extension(budget: int) -> str:
     return f"""export default function (pi) {{
   const budget = {int(budget)};
   let spent = 0;
+  let pendingCompactionCap = 0;
+  let cancelledByBudget = false;
 
   const addUsage = (usage) => {{
     const out = Number(usage?.output ?? 0);
@@ -69,9 +71,12 @@ def build_output_budget_extension(budget: int) -> str:
 
   // Automatic and manual compaction call streamFn without onPayload/before_provider_request,
   // sizing their output cap from model.maxTokens. Enforce the remaining budget before each
-  // compaction and account for its usage when it finishes.
+  // compaction and account for its usage when it finishes (or conservatively charge its capped
+  // reservation if compaction fails and the SDK drops response.usage).
   pi.on("session_before_compact", (event, ctx) => {{
     if (spent >= budget) {{
+      cancelledByBudget = true;
+      pendingCompactionCap = 0;
       ctx?.abort?.();
       return {{ cancel: true }};
     }}
@@ -84,20 +89,37 @@ def build_output_budget_extension(budget: int) -> str:
     ) ? 2 : 1;
     const perCall = Math.floor(left / calls);
     if (perCall < 1) {{
+      cancelledByBudget = true;
+      pendingCompactionCap = 0;
       ctx?.abort?.();
       return {{ cancel: true }};
     }}
     clampModel(ctx, perCall);
+    const effective = (ctx?.model && typeof ctx.model.maxTokens === "number")
+      ? ctx.model.maxTokens
+      : perCall;
+    cancelledByBudget = false;
+    pendingCompactionCap = Math.min(left, effective * calls);
   }});
 
   pi.on("session_compact", (event, ctx) => {{
+    pendingCompactionCap = 0;
+    cancelledByBudget = false;
     addUsage(event?.compactionEntry?.usage);
     clampModel(ctx, budget - spent);
     if (spent >= budget) ctx?.abort?.();
   }});
 
   pi.on("session_compact_failed", (event, ctx) => {{
+    const reserved = pendingCompactionCap;
+    const selfCancelled = cancelledByBudget;
+    pendingCompactionCap = 0;
+    cancelledByBudget = false;
     const msg = typeof event?.errorMessage === "string" ? event.errorMessage : "";
+    if (!selfCancelled && reserved > 0 && (msg.includes("hit the token cap") || !event?.aborted)) {{
+      spent += reserved;
+      clampModel(ctx, budget - spent);
+    }}
     if (spent >= budget || msg.includes("hit the token cap")) ctx?.abort?.();
   }});
 
@@ -156,7 +178,15 @@ def terminal_pi_error(
                 completed_turns += 1
             elif kind == "compaction_end":
                 usage = (event.get("result") or {}).get("usage") or {}
-                output_tokens += int(usage.get("output") or 0)
+                compaction_out = int(usage.get("output") or 0)
+                if compaction_out:
+                    output_tokens += compaction_out
+                elif (
+                    max_output_tokens is not None
+                    and not event.get("aborted")
+                    and "hit the token cap" in str(event.get("errorMessage") or "")
+                ):
+                    output_tokens = max(output_tokens, max_output_tokens)
                 if last is not None:
                     compaction_after_last = True
             if kind != "message_end":

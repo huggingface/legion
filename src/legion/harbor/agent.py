@@ -123,12 +123,24 @@ def _events(path):
             yield event
 
 
-def read_turn(path):
+def read_turn(path, max_output_tokens: int | None = None):
     """(messages, usage) of one turn's pi.txt."""
     messages, usage = [], TokenUsage()
     for event in _events(path):
         if event.get("type") == "compaction_end":  # Pi's summary call counts too
-            usage += pi_tokens((event.get("result") or {}).get("usage"))
+            result_usage = (event.get("result") or {}).get("usage")
+            if result_usage:
+                usage += pi_tokens(result_usage)
+            elif (
+                max_output_tokens is not None
+                and not event.get("aborted")
+                and "hit the token cap" in str(event.get("errorMessage") or "")
+            ):
+                # Pi drops response.usage when compaction stops at length; conservatively charge
+                # the remaining turn budget so subsequent turns cannot exceed the hard cap.
+                remainder = max(0, max_output_tokens - usage.output)
+                if remainder:
+                    usage += TokenUsage(output=remainder)
             continue
         if event.get("type") != "message_end":
             continue
@@ -508,7 +520,7 @@ class LegionPi(TurnServer, Pi):
 
     def read_turn(self, path):
         return (
-            *read_turn(path),
+            *read_turn(path, max_output_tokens=self._turn_output_budget),
             terminal_pi_error(path, self.channel.max_turns,
                               max_output_tokens=self._turn_output_budget),
             False,

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from harbor.trial.hooks import TrialEvent
 
+from legion.harbor.agent import read_turn as read_pi_turn
 from legion.harbor.harnesses.pi import (
     HF_CHAT_EXTENSION,
     PI_CONFIG_DIR,
@@ -160,6 +161,32 @@ def test_output_budget_extension_and_terminal_pi_error(tmp_path):
     assert terminal_pi_error(path, max_output_tokens=1001) == "This operation was aborted"
     assert pi_output_capped(path, max_output_tokens=1001) is False
 
+    # Failed compaction at length limit drops result.usage; read_turn charges the remaining budget.
+    cap_path = tmp_path / "pi_compact_len.txt"
+    cap_events = [
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "step 1"}],
+                "usage": {"input": 50, "output": 400},
+            },
+        },
+        {
+            "type": "compaction_end",
+            "reason": "threshold",
+            "aborted": False,
+            "errorMessage": (
+                "Auto-compaction failed: Summarization failed: generation hit the token cap "
+                "and the summary is incomplete"
+            ),
+        },
+    ]
+    cap_path.write_text("\n".join(map(json.dumps, cap_events)))
+    _, cap_usage = read_pi_turn(cap_path, max_output_tokens=500)
+    assert cap_usage.output == 500
+    assert terminal_pi_error(cap_path, max_output_tokens=500) is None
+
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")
 def test_output_budget_extension_enforces_compaction_hooks_with_node(tmp_path):
@@ -193,6 +220,24 @@ const resExhausted = handlers.session_before_compact({{ preparation: {{ isSplitT
 if (!resExhausted?.cancel || aborts !== 2) {{
   throw new Error(`expected cancelled compaction when exhausted, got ${{JSON.stringify(resExhausted)}} aborts=${{aborts}}`);
 }}
+
+// Separate instance: failed compaction at length limit charges reserved remainder and aborts.
+const h2 = {{}};
+init({{ on(name, fn) {{ h2[name] = fn; }} }});
+let aborts2 = 0;
+const model2 = {{ maxTokens: 500 }};
+const ctx2 = {{ model: model2, abort() {{ aborts2++; }} }};
+h2.message_end({{ message: {{ role: "assistant", usage: {{ output: 400 }} }} }}, ctx2);
+h2.session_before_compact({{ preparation: {{ isSplitTurn: false }} }}, ctx2);
+h2.session_compact_failed({{
+  aborted: false,
+  errorMessage: "Auto-compaction failed: Summarization failed: generation hit the token cap and the summary is incomplete",
+}}, ctx2);
+if (aborts2 !== 1) throw new Error(`expected abort after failed length-capped compaction, got ${{aborts2}}`);
+const resAfterFail = h2.session_before_compact({{ preparation: {{ isSplitTurn: false }} }}, ctx2);
+if (!resAfterFail?.cancel) {{
+  throw new Error(`expected subsequent compaction cancelled after failed compaction charged remainder`);
+}}
 console.log("OK");
 """
     )
@@ -218,7 +263,7 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
                 reqs.append(body)
                 n = len(reqs)
                 cap = body.get("max_completion_tokens") or body.get("max_tokens")
-                if scenario == "overflow" and n == 1:
+                if scenario in ("overflow", "overflow_length_limit") and n == 1:
                     chunks = [
                         {"id": "c1", "object": "chat.completion.chunk", "model": "test-model",
                          "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
@@ -229,7 +274,7 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
                          "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
                          "usage": {"prompt_tokens": 2000, "completion_tokens": 300, "total_tokens": 2300}},
                     ]
-                elif scenario == "overflow" and n == 2:
+                elif scenario in ("overflow", "overflow_length_limit") and n == 2:
                     self.send_response(400)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
@@ -238,7 +283,7 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
                     }}).encode())
                     return
                 elif n == 1:
-                    first_out = 400 if scenario == "threshold_room" else 500
+                    first_out = 400 if scenario in ("threshold_room", "threshold_length_limit") else 500
                     chunks = [
                         {"id": "c1", "object": "chat.completion.chunk", "model": "test-model",
                          "choices": [{"index": 0, "delta": {"role": "assistant", "content": "working on it " * 20}, "finish_reason": None}]},
@@ -248,11 +293,12 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
                     ]
                 else:
                     out_toks = min(cap or 9999, 9999)
+                    finish = "length" if scenario.endswith("_length_limit") else "stop"
                     chunks = [
                         {"id": f"c{n}", "object": "chat.completion.chunk", "model": "test-model",
                          "choices": [{"index": 0, "delta": {"role": "assistant", "content": "summary"}, "finish_reason": None}]},
                         {"id": f"c{n}", "object": "chat.completion.chunk", "model": "test-model",
-                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                          "usage": {"prompt_tokens": 200, "completion_tokens": out_toks, "total_tokens": 200 + out_toks}},
                     ]
                 self.send_response(200)
@@ -317,3 +363,23 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
     assert reqs_overflow[2]["max_completion_tokens"] == 200
     assert terminal_pi_error(out_overflow, max_output_tokens=500) is None
     assert pi_output_capped(out_overflow, max_output_tokens=500) is True
+
+    # 4. Threshold auto-compaction hitting length limit (finish_reason="length"): SDK drops
+    #    compaction usage, so Legion accounts the capped remainder and leaves 0 for the next turn.
+    reqs_len, out_len = run_pi_scenario(budget=500, scenario="threshold_length_limit")
+    assert len(reqs_len) == 2
+    assert reqs_len[1]["max_completion_tokens"] == 100
+    _, usage_len = read_pi_turn(out_len, max_output_tokens=500)
+    assert usage_len.output == 500
+    assert max(0, 500 - usage_len.output) == 0
+    assert terminal_pi_error(out_len, max_output_tokens=500) is None
+
+    # 5. Overflow auto-compaction hitting length limit: aborts retry, accounts all 500 output
+    #    tokens, and reports a clean output-budget cap rather than an error.
+    reqs_olen, out_olen = run_pi_scenario(budget=500, scenario="overflow_length_limit")
+    assert len(reqs_olen) == 3
+    assert reqs_olen[2]["max_completion_tokens"] == 200
+    _, usage_olen = read_pi_turn(out_olen, max_output_tokens=500)
+    assert usage_olen.output == 500
+    assert terminal_pi_error(out_olen, max_output_tokens=500) is None
+    assert pi_output_capped(out_olen, max_output_tokens=500) is True
