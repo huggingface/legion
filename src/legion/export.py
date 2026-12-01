@@ -17,8 +17,9 @@ bucket gets a TrialResult built from its summary and its trajectory converted fr
 sessions with Harbor's own converter.
 
 Every file is written through `scrub()`: the values of the run's run.env and the given secrets
-files under secret-looking names, the exporting shell's secrets, and anything shaped like a Hub,
-OpenAI, Anthropic, GitHub or Slack token are replaced by `[redacted]`. `push()` uploads the folder
+files under secret-looking names, the exporting shell's secrets, Harbor's masks of secret env
+values (`"abcd****xyz"`) and anything shaped like a Hub, OpenAI, Anthropic, GitHub or Slack token
+are replaced by `[redacted]`. `push()` uploads the folder
 to a private dataset and refuses a public one.
 """
 
@@ -56,6 +57,9 @@ from legion.worker.sync import HubBucketStore, parse_bucket
 TOKEN_SHAPES = re.compile(
     rb"\bhf_[A-Za-z0-9]{30,}|\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}"
     rb"|\bgithub_pat_[A-Za-z0-9_]{30,}|\bxox[abprs]-[A-Za-z0-9-]{10,}")
+# Harbor's mask of a secret env value in a config or result (`redact_sensitive_value`: its first
+# 4 and last 3 characters around ****), as a JSON string
+MASKED = re.compile(rb'"[^"\\\s]{0,4}\*{4}[^"\\\s]{0,3}"')
 # a bucket's top-level folders that are not runs
 NOT_RUNS = {"controller", "events", "snapshots"}
 # a run's bucket files the export never needs (an agent's workdir mirror can be large)
@@ -88,10 +92,12 @@ class Secrets:
                             if is_sensitive_env_key(k) and len(v) >= MIN_SECRET}
 
     def clean(self, data: bytes) -> bytes:
-        return TOKEN_SHAPES.sub(REDACTED.encode(), scrub(data, self.values))
+        data = MASKED.sub(f'"{REDACTED}"'.encode(), scrub(data, self.values))
+        return TOKEN_SHAPES.sub(REDACTED.encode(), data)
 
     def leaks(self, data: bytes) -> bool:
-        return any(v.encode() in data for v in self.values) or bool(TOKEN_SHAPES.search(data))
+        return (any(v.encode() in data for v in self.values) or bool(TOKEN_SHAPES.search(data))
+                or bool(MASKED.search(data)))
 
 
 def put(path: Path, data: bytes | str, secrets: Secrets) -> None:
