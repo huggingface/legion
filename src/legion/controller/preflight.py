@@ -54,7 +54,7 @@ TOOL_SCHEMA: dict[str, Any] = {
 
 def chat_request(r: ResolvedModel) -> dict[str, Any]:
     """Turn one: non-streamed, temperature 0."""
-    return {
+    body = {
         "model": r.request_model,
         "messages": [{"role": "user", "content": PROMPT}],
         "tools": [{"type": "function", "function": {"name": "get_time", "description": TOOL_DESCRIPTION,
@@ -63,6 +63,9 @@ def chat_request(r: ResolvedModel) -> dict[str, Any]:
         "temperature": 0,
         "max_tokens": MAX_OUTPUT_TOKENS,
     }
+    if (kwargs := r.inference.thinking_template_kwargs()) is not None:
+        body["chat_template_kwargs"] = kwargs
+    return body
 
 
 class ProbeError(Exception):

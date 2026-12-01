@@ -61,6 +61,40 @@ def test_max_tokens_must_leave_room_for_the_input(block, error):
     assert Inference(max_tokens=77824, context_window=81920).max_tokens == 77824
 
 
+@pytest.mark.parametrize("block, error", [
+    ({"hf_router": {}}, "requires vLLM-compatible Chat Completions"),
+    ({"urls": ["https://api.openai.com/v1"]}, "requires vLLM-compatible Chat Completions"),
+    ({"urls": ["https://openrouter.ai/api/v1"]}, "requires vLLM-compatible Chat Completions"),
+    ({**URLS, "api_format": "openai_responses"}, "requires vLLM-compatible Chat Completions"),
+    ({**URLS, "reasoning_effort": "low", "enable_thinking": False},
+     "enable_thinking and reasoning_effort disagree"),
+    ({**URLS, "reasoning_effort": "off"}, "enable_thinking and reasoning_effort disagree"),
+])
+def test_explicit_thinking_rejects_incompatible_settings(block, error):
+    with pytest.raises(ValidationError, match=error):
+        Inference(**({"enable_thinking": True} | block))
+
+
+def test_explicit_thinking_is_pinned_for_managed_servers():
+    s = spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B"}}, {
+        "hf_jobs": {"flavor": "a100-large", "tool_call_parser": "qwen3_coder"},
+        "enable_thinking": True, "reasoning_effort": "low",
+    })
+    r = s.types["a"].resolved_model
+    r.inference = r.inference.model_copy(update={"urls": URLS["urls"]})
+    stored = SwarmSpec.model_validate(s.model_dump(mode="json")).types["a"].resolved_model
+    assert stored.inference.urls == URLS["urls"]
+    assert stored.inference.enable_thinking is True and stored.inference.reasoning_effort == "low"
+
+
+def test_explicit_thinking_checks_the_swarm_type_harness():
+    worker = {**HB, "model": "example-model", "harbor": {**HB["harbor"], "config": {
+        **HB["harbor"]["config"], "harness": "codex",
+    }}}
+    with pytest.raises(ValidationError, match="inference.enable_thinking requires the Pi harness"):
+        spec({"worker": worker}, {**URLS, "enable_thinking": True})
+
+
 @pytest.mark.parametrize("namespace", [" ", "my org", "org\n", "org\r\nX-HF-Bill-To: other",
                                        "org/other", "ümlaut", "_org"])
 def test_both_spec_forms_reject_malformed_namespace(namespace):

@@ -273,6 +273,13 @@ def max_tokens_error(max_tokens: int | None, window: int | None) -> str | None:
 # Pi's wire APIs (Harbor's ModelApiFormat), as `inference.api_format` names them
 ApiFormat = Literal["openai_chat_completions", "openai_responses", "anthropic_messages"]
 
+# These hosted routes use their own reasoning controls. Other URLs opt in to
+# vLLM-compatible chat template kwargs by setting enable_thinking explicitly.
+_HOSTED_CHAT_ENDPOINTS = frozenset({
+    "api.openai.com", "api.anthropic.com", "router.huggingface.co", "openrouter.ai",
+    "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
+})
+
 
 class Inference(BaseModel):
     """Where a model runs (design.md 'Inference'): the HF router (`hf_router`, the default),
@@ -307,6 +314,8 @@ class Inference(BaseModel):
     metrics: bool = False
     # Pi's `--thinking` level; None: Pi's default
     reasoning_effort: Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
+    # Explicit chat template toggle for Pi on vLLM-compatible servers; None inherits.
+    enable_thinking: bool | None = Field(default=None, strict=True)
     # The wire API Pi speaks to the endpoints, which the model check and preflight use too.
     # anthropic_messages: each URL is the base without `/v1` (Pi calls `<url>/v1/messages`).
     api_format: ApiFormat = "openai_chat_completions"
@@ -362,6 +371,14 @@ class Inference(BaseModel):
             self.hf_router = HFRouter()
         if self.hf_router is not None and self.api_format != "openai_chat_completions":
             raise ValueError("hf_router requires api_format: openai_chat_completions")
+        if self.enable_thinking is not None:
+            if (self.hf_router is not None or self.api_format != "openai_chat_completions"
+                    or any(urlsplit(url).hostname in _HOSTED_CHAT_ENDPOINTS for url in self.urls or [])):
+                raise ValueError("enable_thinking requires vLLM-compatible Chat Completions "
+                                 "via urls or hf_jobs")
+            if (self.enable_thinking and self.reasoning_effort == "off"
+                    or not self.enable_thinking and self.reasoning_effort not in (None, "off")):
+                raise ValueError("enable_thinking and reasoning_effort disagree")
         if self.metrics and self.urls is None:
             raise ValueError("metrics scrapes your servers' vLLM metrics: it needs urls")
         if error := max_tokens_error(self.max_tokens, self.context_window):
@@ -370,6 +387,26 @@ class Inference(BaseModel):
             raise ValueError("metrics is scraped by the controller, which preflight: false "
                              "keeps off these endpoints")
         return self
+
+    def check_thinking(self, harness: str, model: str, where: str) -> None:
+        if self.enable_thinking is None:
+            return
+        if harness != "pi":
+            raise ValueError(f"{where}.enable_thinking requires the Pi harness")
+        if (self.enable_thinking
+                and model.lower().removesuffix("-fp8") == "qwen/qwen3.8-27b"
+                and self.reasoning_effort not in (None, "low", "medium", "xhigh")):
+            raise ValueError(f"{where}.reasoning_effort {self.reasoning_effort!r} is unsupported "
+                             f"by {model}; use low, medium or xhigh")
+
+    def thinking_template_kwargs(self) -> dict[str, bool | str] | None:
+        """Explicit thinking settings for a vLLM-compatible Chat Completions request."""
+        if self.enable_thinking is None:
+            return None
+        kwargs: dict[str, bool | str] = {"enable_thinking": self.enable_thinking}
+        if self.enable_thinking and self.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self.reasoning_effort
+        return kwargs
 
     def held(self) -> Inference:
         """The block as workers (its key) and Trials (endpoints, Pi's config) hold it: without
@@ -1423,16 +1460,17 @@ def resolve_model(spec: SwarmSpec, type_spec: TypeSpec, *, type_name: str = "?")
     (`pricing`, else $0). Raises ValueError for a model id the HF router cannot take."""
     inference = type_spec.inference or spec.inference
     model = type_spec.model
+    where = f"types.{type_name}.inference" if type_spec.inference else "inference"
     if inference.hf_jobs is not None and inference.urls is not None:
-        where = f"types.{type_name}.inference" if type_spec.inference else "inference"
         raise ValueError(f"{where}: set one of hf_router, urls or hf_jobs, not urls and hf_jobs "
                          "(legion pins the started servers' urls itself)")
     if inference.hf_router is not None and (model.startswith("huggingface/") or ":" in model):
         raise ValueError(f"types.{type_name}.model: {model!r}: the HF router takes a plain Hub id "
                          "(e.g. Qwen/Qwen3.8-27B); name the provider in "
                          "inference.hf_router.provider")
+    inference.check_thinking(type_spec.harbor.config.get("harness", "pi"), model, where)
     return ResolvedModel(
-        provider_name=f"types.{type_name}.inference" if type_spec.inference else "inference",
+        provider_name=where,
         inference=inference,
         headers={"X-HF-Bill-To": spec.namespace}
         if inference.hf_router is not None and spec.namespace else {},

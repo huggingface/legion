@@ -68,6 +68,7 @@ inference:
 | `context_window` | The model's context window in tokens, for servers that do not report one. |
 | `max_tokens` | The output cap per model call (request), passed to Pi as `maxTokens`. Unset: 32768, clamped to `context_window - 4096` when a smaller context window is known. Pi harness only ([below](#output-tokens)). Not `loop.while.agent_output_tokens`, the agent's budget across turns. |
 | `reasoning_effort` | Pi's `--thinking` level (`off` ... `max`). |
+| `enable_thinking` | Explicit chat-template toggle for Pi on vLLM-compatible Chat Completions. Unset inherits the usual request behaviour. See [Reasoning](#reasoning). |
 | `metrics` | `urls` only: scrape each server's vLLM `/metrics` into the health snapshots. |
 | `api_format` | The API Pi speaks to the endpoints: `openai_chat_completions` (the default), `openai_responses` or `anthropic_messages` ([below](#api-format)). |
 | `preflight` | `false`: the controller never calls the endpoints, for ones that exist only inside the Trial ([below](#endpoints-inside-the-trial)). Default `true`. |
@@ -450,9 +451,37 @@ the agent sends can override the corresponding endpoint defaults.
 
 ## Reasoning
 
-`inference.reasoning_effort` is Pi's `--thinking` level. Whether a server honours it is up to
-the server; Qwen3 on vLLM turns thinking off through the chat template, not the effort, so set
-such defaults on the server (vLLM can set default chat-template arguments at startup).
+`inference.reasoning_effort` is Pi's `--thinking` level. With the toggle unset, Pi sends the
+effort in the endpoint's usual format. On a custom Chat Completions endpoint, Pi sends no
+effort for an omitted value or `off`, so the server can still enable thinking by default.
+
+Use `inference.enable_thinking` with Pi on a vLLM-compatible Chat Completions endpoint
+configured through `urls` or `hf_jobs`. The endpoint and the model's template must accept
+`chat_template_kwargs`. Pi sends the explicit toggle there, along with an active effort if
+one is set. The controller uses the same fields for its Chat Completions preflight.
+
+| Desired behaviour | Settings in `inference` |
+|---|---|
+| Inherit the endpoint's default | Omit both fields |
+| Disable thinking | `enable_thinking: false` |
+| Enable thinking at the endpoint's default effort | `enable_thinking: true` |
+| Enable thinking at low effort | `enable_thinking: true` and `reasoning_effort: low` |
+
+For a Qwen3.8-27B SmallMath validation run on a shared vLLM server:
+
+```yaml
+model: Qwen/Qwen3.8-27B
+inference:
+  urls: [http://localhost:8000/v1]
+  enable_thinking: true
+  reasoning_effort: low
+  max_tokens: 65536
+```
+
+Qwen3.8-27B accepts `low`, `medium`, and `xhigh`. Legion rejects an active effort with the
+toggle set to `false` and rejects `reasoning_effort: off` with the toggle set to `true`.
+The existing role rule applies here too. A role with its own inference block supplies the
+whole block, including its thinking settings.
 
 ## Output tokens
 

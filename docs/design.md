@@ -210,6 +210,9 @@ rendezvous hashing on its swarm and name) or vLLM servers legion starts on HF Jo
 `api_format` is the wire API Pi speaks to them (Chat Completions by default, Responses or
 Anthropic Messages), and `preflight: false` keeps the controller's model check and preflight off
 endpoints only a Trial reaches (a task's own model gateway).
+On Pi with vLLM-compatible Chat Completions, the resolved inference block carries any explicit
+`enable_thinking` and `reasoning_effort`. The worker sets Pi's model compat for the chat template,
+and the controller uses the same explicit options in preflight.
 The swarm's block serves every type that does not set its own. For `hf_jobs` the controller
 starts one group of jobs per model before preflight (`POST /swarms/{swarm}/servers`,
 `controller/servers.py`), waits until each answers, pins their URLs into the resolved block as

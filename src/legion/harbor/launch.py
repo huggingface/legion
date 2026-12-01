@@ -151,6 +151,8 @@ def behind_gateway(agent, harness):
 
 async def run_experiment(config: Config):
     """Return (result directory, exit code); always finalize owned resources."""
+    if config.inference.enable_thinking is not None:
+        raise ValueError("inference.enable_thinking requires legion launch")
     loop = asyncio.get_running_loop()
     current = asyncio.current_task()
     # Embedded callers retain ownership of any existing signal handler.

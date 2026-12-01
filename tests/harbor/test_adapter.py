@@ -548,6 +548,25 @@ async def test_pi_gets_inference_max_tokens(fakes, tmp_path, max_tokens):
     await a.close()
 
 
+async def test_pi_gets_the_resolved_thinking_template_options(fakes, tmp_path):
+    ts = endpoint_spec({"urls": ["http://model:8000/v1"], "enable_thinking": True,
+                       "reasoning_effort": "low"})
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
+    try:
+        _, events = await start(a)
+        await a.send("go")
+        await read(events, "turn_ended")
+        [model] = pi_models(fakes)["models"]
+        assert model["reasoning"] is True
+        assert model["compat"] == {
+            "supportsDeveloperRole": False,
+            "thinkingFormat": "chat-template",
+            "chatTemplateKwargs": {"enable_thinking": True, "reasoning_effort": "low"},
+        }
+    finally:
+        await a.close()
+
+
 async def test_pi_reaches_this_machine_through_podman(fakes, tmp_path):
     """`localhost` is the host as podman containers reach it, allowlisted; a server you run takes
     no key (Pi gets a placeholder). A running Trial keeps its endpoint and allowlist: a changed
