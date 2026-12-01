@@ -54,6 +54,9 @@ casually: controller, worker and CLI all import it.
   is an internal one-shot path with no CLI; don't build on it.
 - Task instructions and `team.md` don't name tool commands (`legion-tool ...`): legion's own
   agent instructions describe the tools.
+- An experiment folder is a stand-alone, current example: its README, specs and prompts describe what
+  the experiment does now, not past runs, earlier versions, other frameworks or how it used to be done.
+  Comparisons with earlier results go in the PR description.
 - A change that removes or renames a spec field, CLI command, tool name or Python API needs a
   dated `docs/migrations.md` entry. Grep `experiments/` and the datasets pinned there for uses,
   and fix or flag them in the PR.

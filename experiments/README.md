@@ -42,6 +42,8 @@ experiments/<exp>/
   here; tools go in the built-in tools.
 - Task text and `team.md` don't name tool commands (`legion-tool ...`); legion's agent
   instructions describe the tools.
+- Each folder is a stand-alone, current example: describe what the experiment does now, not past
+  runs, earlier versions, other frameworks or how it used to be done.
 
 ## Where agents run
 
