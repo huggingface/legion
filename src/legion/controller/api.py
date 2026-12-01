@@ -264,13 +264,7 @@ def _event_total_tokens(evs: list[Event]) -> dict[str, TokenUsage]:
                 parsed = TokenUsage.model_validate(usage)
             except ValueError:
                 continue
-            old = totals.get(model, TokenUsage())
-            totals[model] = TokenUsage(
-                input=max(old.input, parsed.input),
-                output=max(old.output, parsed.output),
-                cache_read=max(old.cache_read, parsed.cache_read),
-                cache_write=max(old.cache_write, parsed.cache_write),
-            )
+            totals[model] = totals.get(model, TokenUsage()).max_with(parsed)
     return totals
 
 

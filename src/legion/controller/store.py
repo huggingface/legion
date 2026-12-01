@@ -727,13 +727,7 @@ class Store:
         if same_inc:
             merged = dict(last)
             for model, incoming in tokens.items():
-                old = merged.get(model, TokenUsage())
-                merged[model] = TokenUsage(
-                    input=max(old.input, incoming.input),
-                    output=max(old.output, incoming.output),
-                    cache_read=max(old.cache_read, incoming.cache_read),
-                    cache_write=max(old.cache_write, incoming.cache_write),
-                )
+                merged[model] = merged.get(model, TokenUsage()).max_with(incoming)
         else:
             if not first_inc:
                 for model, old in last.items():
@@ -804,13 +798,7 @@ class Store:
                 base, last = _tokens(row["tokens_base"]), _tokens(row["tokens_last"])
                 merged = dict(last)
                 for model, incoming in tokens.items():
-                    old = merged.get(model, TokenUsage())
-                    merged[model] = TokenUsage(
-                        input=max(old.input, incoming.input),
-                        output=max(old.output, incoming.output),
-                        cache_read=max(old.cache_read, incoming.cache_read),
-                        cache_write=max(old.cache_write, incoming.cache_write),
-                    )
+                    merged[model] = merged.get(model, TokenUsage()).max_with(incoming)
                 prev = dict(base)
                 for model, usage in last.items():
                     prev[model] = prev.get(model, TokenUsage()) + usage
@@ -925,16 +913,20 @@ class Store:
             self._x(f"DELETE FROM pending_prompts WHERE id IN ({marks})", ids)
 
     def drop_prompts(self, swarm: str, keep=None, type_name: str | None = None,
-                     dropped: list[tuple[str, str]] | None = None) -> int:
-        """Delete the swarm's pending prompts (of one type, if given), except those whose body
-        `keep(body)` says to keep. Returns how many were dropped; `dropped` collects their
-        (agent, body)."""
+                     dropped: list[tuple[str, str]] | None = None,
+                     agent: str | None = None) -> int:
+        """Delete the swarm's pending prompts (of one type or agent, if given), except those
+        whose body `keep(body)` says to keep. Returns how many were dropped; `dropped` collects
+        their (agent, body)."""
         sql = ("SELECT p.id, p.agent, p.body FROM pending_prompts p JOIN agents a ON a.name = p.agent "
                "WHERE a.swarm = ?")
         args: list[Any] = [swarm]
         if type_name is not None:
             sql += " AND a.type = ?"
             args.append(type_name)
+        if agent is not None:
+            sql += " AND p.agent = ?"
+            args.append(agent)
         rows = [r for r in self._q(sql, args) if keep is None or not keep(r["body"])]
         self.delete_prompts([r["id"] for r in rows])
         if dropped is not None:

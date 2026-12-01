@@ -1886,6 +1886,13 @@ class TokenUsage(BaseModel):
             reasoning=self.reasoning + other.reasoning,
         )
 
+    def max_with(self, other: TokenUsage) -> TokenUsage:
+        """Elementwise monotonic maximum across every TokenUsage field."""
+        return TokenUsage(**{
+            f: max(getattr(self, f), getattr(other, f))
+            for f in TokenUsage.model_fields
+        })
+
 
 def type_spec_rev(ts: TypeSpec) -> str:
     """A short content hash of a type spec: the heartbeat sends a type spec only when the

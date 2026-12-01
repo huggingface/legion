@@ -1607,3 +1607,93 @@ async def test_delayed_loop_turn_completion_does_not_settle_queued_final_prompt(
     assert st["state"] == "done"
     assert st["per_agent"][A0]["final"] == "done"
     assert st["per_agent"][A1]["final"] == "done"
+
+
+async def test_delayed_first_final_completion_after_retry_settles_round_and_drops_retry(sim):
+    """If the first final finishes and its event flush trails an idle heartbeat past STALL_AFTER
+    so the controller queues a retry with a new prompt_id, the delayed completion of the first
+    final still settles the final round and drops the queued retry."""
+    await sim.apply({
+        "prompt": "p", "every": "24h",
+        "while": {"until": "60s"},
+        "final": {"prompt": "fin"},
+    })
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    for a in (A0, A1):
+        await sim.turn(a, got[a])
+    await sim.heartbeat()
+    sim.tick(60)  # hits until -> queues first final for A0 and A1
+    first_finals = prompts(await sim.commands())
+    pid1 = first_finals[A0]["prompt_id"]
+    await sim.turn(A1, first_finals[A1])
+
+    # A0 ran pid1 and heartbeated idle, but its event flush trails by > STALL_AFTER (30s).
+    sim.tick(35)
+    await sim.heartbeat()
+    sim.tick()  # queues retry final with a new prompt_id in pending_prompts
+    assert sim.store.pending_counts("demo").get(A0, 0) == 1
+
+    # Delayed events from the actual first final (pid1) arrive now.
+    await sim.events(
+        A0,
+        ("loop_prompt", {"kind": "final", "round": 1, "why": "final: until"}),
+        ("turn_started", {"prompt_id": pid1}),
+        ("turn_ended", {"status": "completed", "tool_calls": 1, "prompt_id": pid1}),
+    )
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["per_agent"][A0]["final"] == "done"
+    # Pending retry final was dropped: no second exempt final is delivered to A0.
+    assert sim.store.pending_counts("demo").get(A0, 0) == 0
+    assert await sim.commands() == []
+    sim.tick()
+    assert (await sim.c.get("/swarms/demo/loop")).json()[0]["state"] == "done"
+
+
+async def test_repeated_heartbeats_and_turn_events_preserve_reasoning_tokens(sim):
+    """Same-incarnation heartbeat merges, event total_tokens aggregation, and direct monotonic
+    fallback preserve every TokenUsage field including `reasoning`."""
+    from legion.controller.store import agent_tokens
+
+    await sim.apply({"prompt": "p", "every": "24h", "while": {"until": "1h"}})
+    hb_usage = TokenUsage(input=50, output=100, cache_read=10, cache_write=5, reasoning=25)
+    body = hb_body(sim.clock, W0, [
+        AgentHeartbeat(name=A0, state="idle", tokens={"test/model": hb_usage}),
+        AgentHeartbeat(name=A1, state="idle"),
+    ])
+    for _ in range(2):
+        r = await sim.c.post(f"/workers/{W0}/heartbeat", json=body)
+        assert r.status_code == 200, r.text
+        tok = (await sim.c.get(f"/agents/{A0}")).json()["tokens"]["test/model"]
+        assert tok == {"input": 50, "output": 100, "cache_read": 10, "cache_write": 5, "reasoning": 25}
+
+    # Turn event advances reasoning to 60; delayed heartbeat (25) and older replay (40) keep 60.
+    ev_tokens = {"test/model": {"input": 80, "output": 150, "cache_read": 20,
+                                "cache_write": 5, "reasoning": 60}}
+    await sim.events(A0, ("turn_ended", {"status": "completed", "tool_calls": 1,
+                                         "tokens": ev_tokens, "total_tokens": ev_tokens}))
+    assert (await sim.c.get(f"/agents/{A0}")).json()["tokens"]["test/model"]["reasoning"] == 60
+    assert (await sim.c.post(f"/workers/{W0}/heartbeat", json=body)).status_code == 200
+    older_ev = {"test/model": {"input": 70, "output": 120, "cache_read": 15,
+                               "cache_write": 5, "reasoning": 40}}
+    await sim.events(A0, ("turn_ended", {"status": "completed", "tool_calls": 1,
+                                         "tokens": older_ev, "total_tokens": older_ev}))
+    tok = (await sim.c.get(f"/agents/{A0}")).json()["tokens"]["test/model"]
+    assert tok == {"input": 80, "output": 150, "cache_read": 20, "cache_write": 5, "reasoning": 60}
+
+    # Direct store fallback (incarnation=None) also preserves reasoning monotonically.
+    sim.store.insert_agent("direct-0000", "demo", "researcher", 99, 0.0)
+    sim.store.record_agent_tokens_monotonic(
+        "direct-0000",
+        {"test/model": TokenUsage(input=10, output=20, reasoning=15)},
+        lambda _: 0.0,
+    )
+    sim.store.record_agent_tokens_monotonic(
+        "direct-0000",
+        {"test/model": TokenUsage(input=10, output=25, reasoning=5)},
+        lambda _: 0.0,
+    )
+    assert agent_tokens(sim.store.get_agent("direct-0000"))["test/model"] == TokenUsage(
+        input=10, output=25, reasoning=15
+    )

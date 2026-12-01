@@ -210,7 +210,7 @@ def _new_agent() -> dict[str, Any]:
     return {"phase": "new", "rounds": 0, "last_sent": None,
             "wstarted": None, "stop_sent": None, "acked": False, "last_activity": None,
             "turn_done": False, "errors": 0, "transient_since": None, "done_reason": None,
-            "final": None, "final_sent": None, "final_prompt_id": None,
+            "final": None, "final_sent": None, "final_prompt_ids": [],
             "wakes": 0, "wake_last": None, "wake_times": [],  # wake prompts sent (`on:`)
             "inflight": None}  # {kind, round} of a loop prompt the worker took, until its turn starts
 
@@ -629,15 +629,27 @@ class LoopEngine:
                         self._event(a["swarm"], "loop_max_turns",
                                     {"type": a["type"], "kind": kind, "round": st["rounds"],
                                      "calls": d.get("num_turns")}, agent=a["name"])
-                    # Only completion of an actually delivered final prompt settles the final
-                    # round; a delayed completion from the preceding loop turn must not drop a
-                    # queued final prompt (st["final"] == "sent") or settle a different prompt_id.
-                    final_pid = st.get("final_prompt_id")
+                    # Only completion of an actual final-round prompt settles the final round:
+                    # ignore delayed completions from the preceding loop turn, while accepting
+                    # completion from any outstanding final prompt attempt (including one whose
+                    # event flush trailed a retry) and dropping queued final retries once done.
+                    known_final_pids = set(st.get("final_prompt_ids") or ())
+                    if legacy_pid := st.get("final_prompt_id"):
+                        known_final_pids.add(legacy_pid)
                     ev_pids = _prompt_ids(d)
-                    if st["final"] == "delivered" and (
-                        not final_pid or not ev_pids or final_pid in ev_pids
+                    matched_pid = bool(known_final_pids & ev_pids)
+                    if (
+                        (st["final"] == "delivered" and (not known_final_pids or not ev_pids or matched_pid))
+                        or (st["final"] == "sent" and matched_pid)
                     ):
                         st["final"] = "done"
+                        st["final_prompt_ids"] = []
+                        st.pop("final_prompt_id", None)
+                        self.store.drop_prompts(
+                            a["swarm"],
+                            keep=lambda body: not _is_loop_body(body, ("final",)),
+                            agent=a["name"],
+                        )
                         continue
                     if st["phase"] != "looping":
                         continue
@@ -720,7 +732,7 @@ class LoopEngine:
             _unwake(st)
         if kind == "final":
             if st["final"] in ("sent", "delivered"):
-                st["final"], st["final_sent"], st["final_prompt_id"] = None, None, None
+                st["final"], st["final_sent"] = None, None
         elif kind == "loop" and took.get("counted") is False:
             st["turn_done"] = True  # no turn runs; the cadence (`last_sent`) is left as it was
         elif kind == "loop" and isinstance(took.get("round"), int):
@@ -984,7 +996,8 @@ class LoopEngine:
                 continue
             if st["phase"] == "done" and st["done_reason"] == "deadline":  # the worker-side end
                 st["phase"], st["done_reason"] = "looping", None
-            st["final"], st["final_sent"] = None, None
+            st["final"], st["final_sent"], st["final_prompt_ids"] = None, None, []
+            st.pop("final_prompt_id", None)
             self.store.put_loop_agent(name, swarm, type_name, st)
         self._event(swarm, "loop_started", {"type": type_name, "mode": L["mode"], "every": L["every"],
                                             "restart": False, "reopened": True})
@@ -1400,7 +1413,10 @@ class LoopEngine:
         for name in sent:
             again = states[name]["final"] == "sent"
             states[name]["final"], states[name]["final_sent"] = "sent", now
-            states[name]["final_prompt_id"] = due[name].prompt_id
+            pids = list(states[name].get("final_prompt_ids") or ())
+            if due[name].prompt_id not in pids:
+                pids.append(due[name].prompt_id)
+            states[name]["final_prompt_ids"] = pids
             changed.add(name)
             if again:
                 continue
