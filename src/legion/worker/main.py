@@ -1064,8 +1064,8 @@ class Worker:
             except TimeoutError:
                 log.warning("preempt: events/heartbeat cut at the budget")
         else:
-            # before `drained`: that heartbeat lets the controller cancel the job at once.
-            # Not in a preemption's budget: the job ends anyway
+            # before `drained`: that heartbeat lets the controller end the slot (and cancel
+            # the job after its exit grace). Not in a preemption's budget: the job ends anyway
             await self.harbor.close()
             if self._drain_done:  # its Trials ended, verified and kept; terminate() and
                 self.record.write(exit="drained")  # abandon() cancel them: no exit recorded

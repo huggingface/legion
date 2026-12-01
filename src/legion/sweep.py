@@ -25,7 +25,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from legion import ops, rundir
+from legion import ops, results, rundir
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
@@ -456,6 +456,37 @@ def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
     ops.down(api, run.name)
 
 
+def _drained_job(run: Path, worker: str, job_id: str) -> bool:
+    """True when `worker`'s single incarnation record shows a clean drain for `job_id`."""
+    folder = run / "results" / run.name / results.WORKERS / worker
+    if not folder.is_dir():
+        return False
+    paths = sorted(folder.glob("*.json"))
+    if len(paths) != 1:
+        return False
+    try:
+        doc = json.loads(paths[0].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(doc, dict)
+            and doc.get("exit") == "drained"
+            and doc.get("job_id") == job_id
+            and doc.get("worker") in (None, worker))
+
+
+def _worker_accounted(run: Path, worker: str, job_id: str,
+                      jobs: dict[str, tuple[str, str]]) -> bool:
+    """A worker's Slurm accounting is clean when it ran one job (`job_id`) that ended
+    COMPLETED 0:0, or CANCELLED after its incarnation record recorded `exit: drained`."""
+    if set(jobs) != {job_id}:
+        return False
+    state, code = jobs[job_id]
+    if (state, code) == ("COMPLETED", "0:0"):
+        return True
+    word = state.split()[0].rstrip("+") if state else ""
+    return word == "CANCELLED" and _drained_job(run, worker, job_id)
+
+
 def _account_workers(run: Path, attempt: Attempt, stop: Event) -> bool:
     names = list(attempt.workers)
     deadline = time.monotonic() + 60
@@ -473,11 +504,15 @@ def _account_workers(run: Path, attempt: Attempt, stop: Event) -> bool:
                             "--name", ",".join(names), "--format", "JobName%128,JobIDRaw,State,ExitCode").stdout
         rows: dict[str, dict[str, tuple[str, str]]] = {name: {} for name in names}
         for line in output.splitlines():
-            name, job, state, code = line.split("|")[:4]
+            parts = [part.strip() for part in line.split("|")]
+            if len(parts) < 4:
+                continue
+            name, job, state, code = parts[:4]
             if name in rows:
                 rows[name][job] = (state, code)
         if all(job in rows[name] for name, job in attempt.workers.items()):
-            return all(jobs == {attempt.workers[name]: ("COMPLETED", "0:0")} for name, jobs in rows.items())
+            return all(_worker_accounted(run, name, attempt.workers[name], jobs)
+                       for name, jobs in rows.items())
         if time.monotonic() >= deadline:
             raise _Paused("worker accounting is incomplete; resume to reconcile the attempt")
         _check_stop(stop, _POLL)
