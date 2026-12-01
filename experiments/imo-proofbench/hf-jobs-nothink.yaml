@@ -11,6 +11,7 @@ inference:
     startup_timeout: 30m
   api_key_env: HF_INFERENCE_TOKEN
   max_working: 4
+  max_tokens: 32768
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench
   selector: ${TASK_ID}
