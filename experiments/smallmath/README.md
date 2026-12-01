@@ -16,7 +16,15 @@ Each team run uses four task containers and a local board; each solo run uses on
 
 ## Cluster and thinking notes
 
-Each spec sets `inference.max_tokens` explicitly: `32768` in the non-thinking specs (and by default in `spec.yaml` / `solo.yaml` via `MAX_TOKENS`), and `65536` by default in `hf-jobs-thinking.yaml`. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, `MAX_TOKENS=65536`, and optionally raise `AGENT_OUTPUT_TOKENS` (default `32768` in `spec.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens, so thinking teams wanting multi-round discussion should raise it).
+Pi's per-request cap defaults to 65,536 tokens in `spec.yaml`, `solo.yaml`, and
+`hf-jobs-thinking.yaml`. Set `MAX_TOKENS` to override it in those specs. The standalone
+non-thinking HF Jobs specs use a 32,768-token cap.
+
+Solo and thinking variants allow `30m` per turn. Thinking-off teams default to `6m`. For a
+shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or
+`low`) and `TURN_TIMEOUT=30m`. For multi-round thinking teams, consider raising
+`AGENT_OUTPUT_TOKENS`, which counts reasoning tokens and defaults to 32,768 in `spec.yaml`
+and 65,536 in `hf-jobs-thinking.yaml`.
 
 ## Launch (local)
 
@@ -33,7 +41,8 @@ uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --timeout 4h
 # uv run legion serve experiments/smallmath/hf-jobs-thinking.yaml --timeout 4h
 export SERVER_URL='https://<job-id>--8000.hf.jobs/v1'
 
-# Launch a 4-agent local team run (for thinking, also export REASONING_EFFORT=xhigh TURN_TIMEOUT=30m MAX_TOKENS=65536 AGENT_OUTPUT_TOKENS=65536):
+# Launch a 4-agent local team run. For thinking, set REASONING_EFFORT=xhigh
+# and export TURN_TIMEOUT=30m AGENT_OUTPUT_TOKENS=65536.
 export REASONING_EFFORT=off
 uv run legion launch experiments/smallmath/spec.yaml
 uv run legion status "$RUN_NAME"

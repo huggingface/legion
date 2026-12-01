@@ -5,7 +5,7 @@ inference:
   urls:
     - ${SERVER_URL}
   api_key_env: HF_INFERENCE_TOKEN
-  max_tokens: ${MAX_TOKENS:-32768}
+  max_tokens: ${MAX_TOKENS:-65536}
   # For Qwen3.8 thinking use xhigh (not high); its template accepts xhigh, medium, low.
   reasoning_effort: ${REASONING_EFFORT:-off}
 task:
