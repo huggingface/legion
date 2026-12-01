@@ -25,7 +25,7 @@ from legion.worker.adapters.harbor import make_adapter
 from legion.worker.harbor import HarborHost
 
 from .. import fake_msgboard
-from ..worker_fakes import until
+from ..worker_fakes import MemoryStore, until
 from . import test_gateway
 from .test_adapter import TASK, FakeEnv, Fakes, Trial, read
 
@@ -193,7 +193,7 @@ async def test_twenty_agents_share_the_host_and_their_sandbox_commands_overlap(w
 EXPORTING = '''
 class Resource:
     def __init__(self, options, *, state_dir, agents, secrets):
-        self.metadata = {}
+        self.metadata, self.secrets = {}, secrets
 
     async def start(self):
         pass
@@ -205,9 +205,11 @@ class Resource:
         import asyncio
         await asyncio.Event().wait()
 
-    async def export(self, directory):
-        (directory / "board.jsonl").write_text("{}\\n")
-        return {"board": "board.jsonl"}
+    async def export(self, directory):  # posts that leak the key it was given and a peer's
+        (directory / "board.jsonl").write_text(
+            "{\\"text\\": \\"%s peer-agent-token-123\\"}\\n" % self.secrets[0])
+        (directory / "link.jsonl").symlink_to(directory.parents[2] / "outside.txt")
+        return {"board": "board.jsonl", "link": "link.jsonl", "up": "../../../outside.txt"}
 
     async def stop(self):
         pass
@@ -220,7 +222,7 @@ async def test_a_trials_grading_and_the_exports_outlive_the_worker(world, tmp_pa
     """LEGION_RESULTS_DIR (a Slurm worker's <run dir>/results, on the shared disk): each ended
     Trial's result and verifier files (a multi-step Trial's under steps/<name>/) and, at exit,
     the resources' exports are copied there, so a run is scored after the node's WORK_ROOT is
-    gone."""
+    gone. The exports go to the bucket too, every secret value replaced."""
     world.steps = steps
     for key, value in (("LEGION_RESULTS_DIR", str(tmp_path / "results")), ("SWARM", "host"),
                        ("WORKER_ID", "host-agent-w0000")):
@@ -232,7 +234,10 @@ async def test_a_trials_grading_and_the_exports_outlive_the_worker(world, tmp_pa
     await a.send("go")
     await read(events, "turn_ended")
     await a.close()
-    await host.close()
+    (tmp_path / "outside.txt").write_text("not an export")
+    host.remember({"peer-agent-token-123"})  # another agent's Trial on this worker
+    store = MemoryStore()
+    await host.close(store, "host/_workers/host-agent-w0000")
     shutil.rmtree(tmp_path / "work")  # the node's WORK_ROOT
     trial = tmp_path / "results" / "host" / "agent-0000" / "trials" / "host-agent-0000-t1"
     assert json.loads((trial / "result.json").read_text())["verifier_result"] == {
@@ -240,7 +245,28 @@ async def test_a_trials_grading_and_the_exports_outlive_the_worker(world, tmp_pa
     verifier = trial / ("steps/check/verifier" if steps else "verifier")
     assert (verifier / "reward.txt").read_text() == "1"
     export = tmp_path / "results" / "host" / "host-agent-w0000" / "resources" / "exporting"
-    assert (export / "board.jsonl").read_text() == "{}\n"
+    assert (export / "board.jsonl").read_text() == (
+        '{"text": "test-inference-secret peer-agent-token-123"}\n')  # the shared disk: as is
+    assert store.files == {"host/_workers/host-agent-w0000/resources/exporting/board.jsonl":
+                           b'{"text": "[redacted] [redacted]"}\n'}  # no link, nothing outside
+
+
+async def test_a_failed_export_push_does_not_stop_the_worker(world, tmp_path):
+    """Two failed uploads (one retry) are logged; the host still closes."""
+    (tmp_path / "resources" / "exporting.py").write_text(EXPORTING)
+    (tmp_path / "outside.txt").write_text("not an export")
+    host, (a, *_) = agents(tmp_path, resources="\n  fake:\n    mount: false\n  exporting: {}")
+    await a.start(a.workdir, None, a.spec)
+    await a.close(0)
+
+    class Down(MemoryStore):
+        def upload(self, files):
+            self.uploads.append([r for _, r in files])
+            raise OSError("bucket down")
+
+    store = Down()
+    await asyncio.wait_for(host.close(store, "host/_workers/w"), 30)
+    assert len(store.uploads) == 2 and store.files == {}
 
 
 async def test_one_task_per_agent_gives_each_trial_only_its_own(world, tmp_path, monkeypatch):
@@ -549,3 +575,43 @@ async def test_a_gateway_keeps_the_key_and_counts_each_call_once(world, model, t
     assert r.status_code == 401
     await a.close()
     await host.close()
+
+
+def test_only_credentials_count_as_provider_secrets(tmp_path, monkeypatch):
+    """A board's credentials and a world's or gateway's tokens, as those resources hold them:
+    only the token strings are secrets, never agent names (dict keys) or a credential's identity
+    metadata, so scrubbing never touches a trial name or a board message's fields."""
+    from legion.redact import scrub
+    from legion.worker.harbor import provider_secrets
+
+    class Provider:  # the attributes the board and world resources keep
+        def __init__(self, **attrs):
+            self.__dict__.update(attrs)
+
+    board = Provider(operator_token="fbt_0123456789abcdef.operator-secret", invite_ids={"inv-123456789"},
+               credentials={"researcher-0001": {
+                   "identity": {"id": "u-123456789", "display_name": "researcher-0001",
+                                "identity_type": "agent", "created_at": "2026-12-01T09:00:00Z"},
+                   "token": "fbt_fedcba9876543210.agent-secret"}},
+               secrets=["fbt_fedcba9876543210.agent-secret"])
+    world = Provider(tokens={"researcher-0001": "world-token-abcdef"}, secret_env="WORLD_SECRET_NAME")
+    found = provider_secrets(board, world)
+    assert found == {"fbt_0123456789abcdef.operator-secret", "fbt_fedcba9876543210.agent-secret",
+                     "world-token-abcdef"}
+    text = b'{"trial_name": "sw-researcher-0001-t1", "identity_type": "agent", "created_at": 1}'
+    assert scrub(text, found) == text
+
+
+def test_secret_values_follow_templates_only_under_secret_names(monkeypatch):
+    """`${NAME}` and `${NAME:-default}` in a secret's value stand for secrets; in a URL under a
+    plain name (Slurm's LEGION_URL) they do not, so a host name is never scrubbed."""
+    from legion.worker.harbor import secret_values
+
+    monkeypatch.setenv("CTL_HOST", "compute-node-17")
+    monkeypatch.setenv("REAL_KEY_SOURCE", "the-real-key-value")
+    found = secret_values({"LEGION_URL": "http://${CTL_HOST}:7860",
+                           "JUDGE_API_KEY": "${REAL_KEY_SOURCE}",
+                           "OTHER_TOKEN": "${UNSET_NAME:-literal-default-123}",
+                           "ENDPOINT": "https://x/?k=${API_KEY:-plain-name-default}"})
+    assert "compute-node-17" not in found
+    assert {"the-real-key-value", "literal-default-123", "plain-name-default"} <= found

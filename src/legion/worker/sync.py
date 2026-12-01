@@ -4,7 +4,8 @@
     workdir.base.tar, workdir.base.json           (only with the type's workdir.base, below)
     meta.json                                     ({files, bytes, ts} of the mirrored workdir when it last changed)
     sessions/<agent>.jsonl, <agent>.state.json    (pi session log + worker state)
-    harness/<path relative to the harness home>   (a Trial's Pi sessions)
+    harness/<path relative to the harness home>   (a Trial's Pi sessions; results/<trial>/: the
+                                                   Trial as Harbor wrote it, docs/results.md)
 
 The workdir goes through `sync_bucket` (the Python form of `hf buckets sync`), upward with delete so the bucket mirrors the workdir. The handful of
 session and harness files go through `batch_bucket_files`, only those whose (mtime, size)
@@ -1093,7 +1094,8 @@ class BucketSync:
                     work.append((r, rt.workdir / sub))
             elif area == "sessions":
                 plan.append((r, rt.sessions_dir / sub))
-            elif area == "harness":
+            elif area == "harness" and not sub.startswith("results/"):
+                # kept Trials (adapters/harbor.py) are only pushed: nothing here reads them back
                 plan.append((r, home / sub))
         prog = self.restore_progress.get(pre)
         if prog is not None:

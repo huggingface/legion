@@ -19,7 +19,8 @@ and the other commands reach it from the same directory.
 
 Stops on SIGINT/SIGTERM (`legion stop --delete` sends it; a second one forces), `--until
 <duration>`, `--until idle`, or the spec's `limits.budget_usd`. Stopping halts the reconcile loop (so nothing relaunches), sends each worker
-a drain (in-flight turns finish within `grace` s, then the processes are killed), waits for the
+a drain (in-flight turns and Trial verifiers finish within `grace` s, by default the tasks' verify
+wait plus 30, then the processes are killed), waits for the
 final event flush, writes the bundle, cancels the run's `hf_jobs` servers and exits.
 """
 
@@ -65,7 +66,6 @@ from legion.controller.store import Store, agent_tokens
 from legion.current import CURRENT_FILE, clear_current, write_current
 from legion.models import DrainCommand, SwarmSpec, SwarmStatus, TokenUsage
 from legion.ops import SpecError, environment, prepare_bucket
-from legion.worker.agents import VERIFY_WAIT
 from legion.world.host import WorldHost
 
 log = logging.getLogger("legion.run")
@@ -84,7 +84,7 @@ class RunOptions:
     prompt: str | None = None  # sent once to every agent of every type at start
     preflight: bool = False
     strict: bool = False
-    grace: float = VERIFY_WAIT + 30  # s for in-flight turns at stop
+    grace: float | None = None  # s for in-flight turns at stop; None: the spec's `stop_grace`
     # s between view frames and stop-condition checks (LEGION_LOCAL_REFRESH; tests use less)
     refresh: float = field(default_factory=lambda: float(os.environ.get("LEGION_LOCAL_REFRESH", "2")))
     reconcile_interval: float = field(  # LEGION_RECONCILE_INTERVAL, as for legion-controller
@@ -647,10 +647,13 @@ async def run_local(opts: RunOptions) -> RunResult:
         else:
             if reason == "error":
                 reason = "interrupted"
+        spec = active_spec(store, spec)  # a PUT since the last frame counts
+        # the active spec's: its tasks' verifiers (SwarmSpec.stop_grace)
+        grace = opts.grace if opts.grace is not None else spec.stop_grace
         if jobs.alive():
-            say(f"stopping ({reason}): draining workers, up to {opts.grace:g} s for in-flight "
-                "turns (a second signal forces)")
-        await _stop_workers(store, jobs, spec, reconcile_task, opts.grace, force)
+            say(f"stopping ({reason}): draining workers, up to {grace:g} s for in-flight "
+                "turns and verifiers (a second signal forces)")
+        await _stop_workers(store, jobs, spec, reconcile_task, grace, force)
     except Exception as exc:  # always stop the workers and write the bundle
         log.exception("local run failed")
         say(f"local run failed: {type(exc).__name__}: {exc}")
@@ -730,8 +733,9 @@ def main(
         None, "--preflight/--skip-preflight",
         help="Probe provider-backed models first (default: on when the spec has any)."),
     strict: bool = typer.Option(False, "--strict", help="Unverified models count as failures."),
-    grace: float = typer.Option(VERIFY_WAIT + 30, "--grace",
-                                help="Seconds in-flight turns get to finish at stop."),
+    grace: float | None = typer.Option(
+        None, "--grace", help="Seconds in-flight turns and verifiers get to finish at stop "
+        "(default: the tasks' verify wait plus 30)."),
     apply: bool = typer.Option(True, "--apply/--no-apply",
                                help="--no-apply: only serve (`legion launch` creates the swarm)."),
     env_files: list[str] | None = ENV_OPT,

@@ -20,8 +20,10 @@ answers the exact grader rejects. The tasks are in
 
 The task revision pinned in the spec blocks the agents' network, except the model server. The numeric tasks'
 verifier is the exact grader alone, offline, so they need no key. A structured task's verifier calls its judge with
-`JUDGE_API_KEY`, which legion does not pass to verifiers yet
-([huggingface/legion#196](https://github.com/huggingface/legion/issues/196)), so run the numeric tasks.
+`JUDGE_API_KEY`: export it in the launching shell for `compute: local` (local workers inherit it), or add
+`JUDGE_API_KEY=...` to `run.env` by hand on `compute: slurm` (`legion init --secrets` does not copy verifier-only
+keys); `compute: hf-jobs` cannot pass it until [huggingface/legion#196](https://github.com/huggingface/legion/issues/196)
+lands ([Pass values to a task](../../docs/tasks.md#pass-values-to-a-task-workersenv)).
 
 **Needs**
 

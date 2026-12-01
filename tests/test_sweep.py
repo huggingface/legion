@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 import legion
-from legion import client, ops, results, rundir
+from legion import client, ops, results, rundir, sweep
 from legion.cli import app
 from legion.controller.preflight import PreflightReport
 from legion.harbor import sources
@@ -19,6 +19,7 @@ from legion.results import Outcome
 from legion.specrender import read_env_file
 from legion.sweep import Attempt, make_plan
 
+from .conftest import HARBOR, make_spec
 from .harbor import fake_worker
 from .test_rundir import FakeBucket
 
@@ -276,6 +277,7 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool) -> None:
     bucket check), the model probe, Slurm (each job up at once) and the run's controller, whose
     swarm runs one agent to a 0 reward at once. `crash`: r0's worker crashes."""
     monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
 
     async def preflight(s, secrets, client):
@@ -525,6 +527,7 @@ def test_lost_controller_retries_attempt_without_pausing_other_cells(matrix, tmp
     root = tmp_path / "runs"
     monkeypatch.setattr(sweep_mod, "_CONTROLLER_LOST_GRACE", 0.0)
     monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
 
     async def preflight(s, secrets, client):
@@ -693,3 +696,14 @@ def test_resume_draining_after_clean_down_completes_without_controller_lost(matr
     receipt = json.loads((run / "attempt.json").read_text())
     assert receipt["phase"] == "completed" and receipt["failure"] is None
     assert results.load(run).outcome is Outcome.COMPLETED
+
+
+@pytest.mark.parametrize(("verify_wait", "wait"), [
+    ("unreadable", 900.0),  # the run's spec unknown: 15 min
+    (None, 900.0),  # VERIFY_WAIT + 30 s + 5 min: inside the 15 min
+    (1560.0, 1560 + 30 + 300),  # a long verifier: its drain grace plus 5 min
+])
+def test_a_sweep_waits_out_the_runs_verifiers_before_pausing(verify_wait, wait):
+    harbor = {**HARBOR, "task": {**HARBOR["task"], "verify_wait": verify_wait}}
+    spec = None if verify_wait == "unreadable" else make_spec(r={"harbor": harbor})
+    assert sweep.drain_wait(spec) == wait

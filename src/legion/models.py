@@ -69,6 +69,13 @@ def parse_duration(value: str | int | float | timedelta) -> timedelta:
     return timedelta(seconds=int(m.group(1)) * _UNIT_SECONDS[m.group(2)])
 
 
+# A Trial's grading once its agent is done (a harbor type's `HarborSpec.verify_wait`): the drain
+# and unassign wait that long before cancelling it unverified, and the outer timers cover it.
+VERIFY_WAIT = 300.0  # s, when the task's own verifier timeout is not known
+STOP_SLACK_S = 30.0  # s a stop's drain grace leaves past the verify wait (the final sync)
+DRAIN_HEADROOM_S = 300.0  # s a deadline drain leaves past the verify wait (the turn, the sync)
+
+
 def until_deadline(until: str, started_at: float) -> float:
     """Epoch deadline of `while.until`: started_at + duration, or the ISO-8601 time (naive = UTC)."""
     try:
@@ -920,6 +927,19 @@ class HarborSpec(BaseModel):
         """This type's replica names by slot, with `naming: consecutive-id` (its roster's)."""
         return [a for a, r in self.roster.items() if r == self.role]
 
+    @property
+    def verify_wait(self) -> float:
+        """s Harbor may take to grade one of this type's Trials once its agent is done: the
+        task's verifier timeout and what surrounds it, as `legion launch` read them from its
+        task.toml (`task["verify_wait"]`, legion.harbor.verify); VERIFY_WAIT if not known."""
+        return float(self.task.get("verify_wait") or VERIFY_WAIT)
+
+    @property
+    def agent_env_wait(self) -> float:
+        """The part of `verify_wait` in the agent's own environment (a separate verifier gets a
+        container of its own): what the agent's sandbox must outlive its run by."""
+        return float(self.task.get("agent_env_wait") or self.verify_wait)
+
 
 class TypeSpec(BaseModel):
     """One agent type inside a swarm. See design.md 'Spec'."""
@@ -1033,6 +1053,15 @@ class TypeSpec(BaseModel):
             return self.resolved_model.reasoning
         return self.reasoning
 
+    @property
+    def drain_seconds(self) -> float:
+        """How long before its deadline a worker of this type drains: `drain_window`, and at
+        least its Trials' verify wait plus DRAIN_HEADROOM_S when `legion launch` read it from
+        the task (`HarborSpec.verify_wait`), so a long verifier still grades."""
+        window = parse_duration(self.drain_window).total_seconds()
+        known = self.harbor.task.get("verify_wait") if self.harbor is not None else None
+        return max(window, known + DRAIN_HEADROOM_S) if known else window
+
     @field_validator(
         "worker_lifetime", "lifetime_jitter", "drain_window", "idle_grace", "turn_timeout"
     )
@@ -1063,6 +1092,15 @@ class TypeSpec(BaseModel):
         if self.harbor is None:
             raise ValueError("harness harbor needs the `harbor:` block (written by the compile "
                              "step of a legion.harbor spec)")
+        window = parse_duration(self.drain_window).total_seconds()
+        lifetime = parse_duration(self.worker_lifetime).total_seconds()
+        if self.drain_seconds > window and self.drain_seconds >= lifetime:
+            # a worker would drain as it starts, and relaunch as a planned restart forever
+            raise ValueError(
+                f"worker_lifetime ({self.worker_lifetime}) must be longer than the drain before "
+                f"it: drain_window ({self.drain_window}), here widened to the task's verify wait "
+                f"({self.harbor.verify_wait:.0f} s, from its task.toml) plus "
+                f"{DRAIN_HEADROOM_S:.0f} s")
         return self
 
     @field_validator("workers")
@@ -1225,6 +1263,13 @@ class SwarmSpec(BaseModel):
     # `consecutive-id` (Harbor types: their roster's names, consecutive `agent-001`, ...;
     # children as numeric).
     naming: Literal["numeric", "words", "consecutive-id"] = "numeric"
+
+    @property
+    def stop_grace(self) -> float:
+        """s a stop's drain gives in-flight turns and Trial verifiers: the types' longest
+        verify wait (`HarborSpec.verify_wait`) plus STOP_SLACK_S."""
+        return max((ts.harbor.verify_wait for ts in self.types.values() if ts.harbor),
+                   default=VERIFY_WAIT) + STOP_SLACK_S
 
     @field_validator("tools_version")
     @classmethod

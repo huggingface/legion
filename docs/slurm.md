@@ -246,12 +246,15 @@ start (it never falls back to HF Jobs); the first log line names the kind and th
 
 A Harbor worker's `WORK_ROOT` is node-local (`/tmp/legion/<worker id>/work`) and goes with its
 job, so `worker.sbatch` sets `LEGION_RESULTS_DIR=<run dir>/results` and what a run is graded on
-lands on the shared disk: each Trial's `result.json`, `config.json` and `verifier/` as the Trial
-ends, in `results/<swarm>/<agent>/trials/<trial>/`, and the resources' exports (the board's
+lands on the shared disk: each Trial's `result.json`, `config.json`, `agent/trajectory.json` and
+`verifier/` as the Trial ends, in `results/<swarm>/<agent>/trials/<trial>/`, and the resources' exports (the board's
 `board.jsonl` and `channels.json`) as the worker exits, in `results/<swarm>/<worker id>/resources/`.
 A Trial is verified when its worker drains (`legion stop --release`, or the end of its lifetime):
 stop a run that way before reading its rewards.
-Each worker launch also leaves a record in `results/<swarm>/_workers/<worker id>/`. Read
+The same Trial files and exports, with secret values replaced, also go to the bucket
+([run results](results.md#in-the-bucket)), except for Trials that rolled over or failed before
+the drain: those are only here. Each worker launch also leaves a record in
+`results/<swarm>/_workers/<worker id>/`. Read
 the run with `legion.results.load(RUN_DIR)` or `legion results RUN_DIR`
 ([run results](results.md)): it gives each Trial's and agent's outcome and reward, and reports
 an agent whose worker was preempted or relaunched as such, since a relaunch can overwrite its

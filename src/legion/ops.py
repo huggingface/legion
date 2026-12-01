@@ -29,9 +29,14 @@ from pydantic import ValidationError
 
 from legion.buckets import resolve_bucket_id
 from legion.client import Client, ClientError, local_run
-from legion.models import SwarmSpec, loop_refusals, parse_duration
+from legion.models import (
+    STOP_SLACK_S,
+    VERIFY_WAIT,
+    SwarmSpec,
+    loop_refusals,
+    parse_duration,
+)
 from legion.specrender import render, source_of
-from legion.worker.agents import VERIFY_WAIT
 
 
 class SpecError(Exception):
@@ -124,6 +129,11 @@ def harbor_spec(path: Path, env_files=()) -> SwarmSpec:
         task = asyncio.run(sources.pin_tasks(spec.task, names))
     except Exception as e:  # noqa: BLE001 - the Hub, git or the selector: the operator's to fix
         raise SpecError([(f"{path}: task: cannot pin {spec.task.repo} "
+                          f"({spec.task.selector}@{spec.task.revision}): {e}")]) from None
+    try:  # how long its verifier may take: the drain, unassign and stop timers follow it
+        task.update(asyncio.run(sources.verify_waits(task)))
+    except Exception as e:  # noqa: BLE001 - the Hub, git or a task.toml Harbor refuses
+        raise SpecError([(f"{path}: task: cannot read the pinned task's task.toml "
                           f"({spec.task.selector}@{spec.task.revision}): {e}")]) from None
     bundle = None
     if spec.tools:
@@ -460,7 +470,7 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
             raise SpecError([str(e)], done) from None
     except BaseException:  # also Ctrl-C during the preflight
         if "local" in done:  # nothing created: do not leave a controller behind (its end
-            end_local(done["local"], api.env)  # cancels the servers it started)
+            end_local(done["local"], api.env, spec)  # cancels the servers it started)
         elif "servers" in done:  # nor GPU jobs
             with contextlib.suppress(Exception):
                 api.stop_servers(spec.swarm)
@@ -631,8 +641,8 @@ def stop(api: Client, swarm: str, *, types: list[str] | None = None,
         if confirm is not None:
             confirm()
         if (run := local_run(api.env)) is not None and run.get("swarm") == swarm:
-            end_local(run, api.env)  # no DELETE first: the bundle is written from the rows it would drop
-            return {"ended": run}
+            end_local(run, api.env, live_spec(api, swarm))  # no DELETE first: the bundle is
+            return {"ended": run}  # written from the rows it would drop
         return {"deleted": api.delete(swarm)}
     if final:
         if release or interrupt or agents:
@@ -671,7 +681,7 @@ def release_wait(api: Client, swarm: str, *,
 
 
 LOCAL_START_S = 120.0  # s `start_local` waits for a local controller to come up
-LOCAL_STOP_S = VERIFY_WAIT + 30 + 120  # verifier grace plus bundle and shutdown cleanup
+LOCAL_STOP_S = 120.0  # s past its drain grace (SwarmSpec.stop_grace) for the bundle and cleanup
 LOCAL_DIR = Path(".legion")  # the local run's data dir and launch.log, in the working directory
 
 
@@ -697,8 +707,8 @@ def start_local(spec: SwarmSpec, spec_file: str, env_files=(),
     cmd = [sys.executable, "-m", "legion.controller.localrun", spec_file, "--no-apply",
            "--data-dir", str(LOCAL_DIR), *(a for f in env_files for a in ("--env", f))]
     if all(ts.loop for ts in spec.types.values()):  # self-driven: end when every loop is over
-        # the drain waits up to VERIFY_WAIT for each Trial's verifier; a shorter grace kills it unscored
-        cmd += ["--until", "idle", "--grace", str(VERIFY_WAIT + 30)]
+        # its stop's drain grace covers the tasks' verifiers (SwarmSpec.stop_grace)
+        cmd += ["--until", "idle"]
     with (LOCAL_DIR / "launch.log").open("w") as out:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                                 start_new_session=True, env=dict(env))
@@ -715,15 +725,26 @@ def start_local(spec: SwarmSpec, spec_file: str, env_files=(),
     raise SpecError([*log, "the local controller did not start"])
 
 
-def end_local(run: dict, env: Mapping[str, str] = os.environ) -> None:
-    """SIGTERM a background local run and wait (up to LOCAL_STOP_S) until it is gone: it
-    drains what is left, writes the run bundle (<run_dir>/run.json) and exits (docs/local.md)."""
+def live_spec(api: Client, swarm: str) -> SwarmSpec | None:
+    """The swarm's spec as its controller holds it; None when it can't be read."""
+    try:
+        return SwarmSpec.model_validate(api.swarm(swarm)["spec"])
+    except Exception:  # noqa: BLE001 - end_local then waits the fallback grace
+        return None
+
+
+def end_local(run: dict, env: Mapping[str, str] = os.environ,
+              spec: SwarmSpec | None = None) -> None:
+    """SIGTERM a background local run and wait until it is gone: it drains what is left (its
+    `spec`'s stop_grace, the tasks' verifiers; unknown: VERIFY_WAIT's), writes the run bundle
+    (<run_dir>/run.json) and exits (docs/local.md). Waits up to that grace plus LOCAL_STOP_S."""
     with contextlib.suppress(ProcessLookupError):
         os.kill(run["pid"], signal.SIGTERM)
-    end = time.monotonic() + LOCAL_STOP_S
+    wait = (spec.stop_grace if spec is not None else VERIFY_WAIT + STOP_SLACK_S) + LOCAL_STOP_S
+    end = time.monotonic() + wait
     while (current := local_run(env)) is not None and current.get("pid") == run["pid"]:
         if time.monotonic() >= end:
-            raise SpecError([(f"local run shutdown is still in progress after {LOCAL_STOP_S:g} s; "
+            raise SpecError([(f"local run shutdown is still in progress after {wait:g} s; "
                               f"check {run['run_dir']}")])
         _sleep(0.2)
 
