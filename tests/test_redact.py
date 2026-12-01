@@ -95,7 +95,19 @@ def test_an_unbounded_pattern_across_a_boundary_is_replaced_whole(tmp_path, monk
     monkeypatch.setattr(redact, "CHUNK", 64)
     token = b"tok_" + b"A" * 300
     src = tmp_path / "in.txt"
-    src.write_bytes(b"x" * pad + token + b" end")
+    src.write_bytes(b"x" * pad + token + b" end" + b"y" * 600)
     out = tmp_path / "out.txt"
     write_scrubbed(out, src, redact.Scrubber([], extra=[rb"tok_[A-Za-z]{20,}"]))
-    assert out.read_bytes() == b"x" * pad + b"[redacted] end"
+    assert out.read_bytes() == b"x" * pad + b"[redacted] end" + b"y" * 600
+
+
+@pytest.mark.parametrize("pad", range(250, 400))
+def test_a_lookbehind_across_a_boundary_still_sees_its_context(tmp_path, monkeypatch, pad):
+    """A pattern that looks back (a token right after a JSON `\\n`) matches whatever piece the
+    escape and the token fall in."""
+    monkeypatch.setattr(redact, "CHUNK", 64)
+    src = tmp_path / "in.txt"
+    src.write_bytes(b"x" * pad + b"\\ntok_" + b"A" * 40 + b" end" + b"y" * 600)
+    out = tmp_path / "out.txt"
+    write_scrubbed(out, src, redact.Scrubber([], extra=[rb"(?<=\\n)tok_[A-Za-z]{20,}"]))
+    assert out.read_bytes() == b"x" * pad + b"\\n[redacted] end" + b"y" * 600

@@ -41,6 +41,7 @@ MIN_SECRET = 8  # shorter values are not replaced: they would match ordinary tex
 CHUNK = 1 << 20  # bytes a file is scrubbed in at a time
 TMP_SUFFIX = ".legion-tmp"  # a file being written; never synced (adapters/harbor.py)
 MAX_BYTES = 1 << 30  # default LEGION_REDACT_MAX_BYTES
+LOOKBEHIND = 2  # bytes an extra pattern may look back (`(?<=\\n)`): kept across pieces
 # Harbor's mask of a secret env value it cannot template, as a JSON string
 MASKED = re.compile(rb'"[^"\\\s]{0,4}\*{4}[^"\\\s]{0,3}"')
 
@@ -133,7 +134,10 @@ class Scrubber:
                         break
                     parts += [buf[done:m.start()], _replace(m)]
                     done = m.end()
-                cut = held if held is not None else max(done, limit)
+                # what lies before the cut is written now: keep LOOKBEHIND bytes of it for the
+                # next piece, where a pattern may look back (a token after a JSON `\n`)
+                cut = held if held is not None else max(done, limit - LOOKBEHIND)
+                cut = max(done, min(cut, len(buf) - LOOKBEHIND)) if held is None else cut
                 parts.append(buf[done:cut])
                 out.write(b"".join(parts))
                 buf = buf[cut:]
