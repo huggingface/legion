@@ -143,7 +143,8 @@ def spec_keys(data: Any, cluster: Mapping[str, str] | None = None) -> dict[str, 
 
 def secret_names(data: Any) -> list[tuple[Any, str]]:
     """(name, where) of every secret the raw spec names: HF_TOKEN, the inference keys, the
-    resources' tokens, the types' secrets. A name may be None or not a string (not set)."""
+    resources' tokens, the types' secrets, a Harbor task's `secrets`. A name may be None or not
+    a string (not set)."""
     named = [("HF_TOKEN", "bucket sync and the Hub")]
     named.append(((data.get("comms") or {}).get("invite_env"), "comms.invite_env"))
     # the inference keys (a swarm's or a Harbor run's block, a type's or a role's own), and a
@@ -160,9 +161,19 @@ def secret_names(data: Any) -> list[tuple[Any, str]]:
     named += [(o["env"].get("secret_env"), f"resources.{n}.env.secret_env")  # an env world's
               for n, o in (data.get("resources") or {}).items()
               if isinstance(o, dict) and isinstance(o.get("env"), dict)]
+    # a list's names only: a scalar (`secrets: JUDGE_API_KEY`) is the spec's error, not one
+    # name per character; validation reports it
     named += [(s, f"types.{n}.secrets") for n, t in (data.get("types") or {}).items()
-              if isinstance(t, dict) for s in t.get("secrets") or []]
+              if isinstance(t, dict) for s in _names(t.get("secrets"))]
+    task = data.get("task")  # a Harbor spec's verifier secrets
+    named += [(s, "task.secrets") for s in _names(task.get("secrets") if isinstance(task, dict)
+                                                  else None)]
     return named
+
+
+def _names(value: Any) -> list[Any]:
+    """A raw spec's list of secret names: `value` if it is a list, else none."""
+    return value if isinstance(value, list) else []
 
 
 def token_names(data: Any) -> list[str]:

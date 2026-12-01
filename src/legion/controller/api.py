@@ -34,6 +34,7 @@ from legion.controller.inference import InferenceError
 from legion.controller.inference import check as inference_check
 from legion.controller.loop import LoopEngine, loop_status, swarm_stream
 from legion.controller.preflight import run_preflight
+from legion.controller.prices import cost_usd, type_price_table
 from legion.controller.reconcile import agent_state, harbor_roster, record_heartbeat, worker_state
 from legion.controller.servers import Servers, drain_grace
 from legion.controller.spawn import (
@@ -72,6 +73,7 @@ from legion.models import (
     ServerStatus,
     SwarmSpec,
     SwarmStatus,
+    TokenUsage,
     TypeHealth,
     TypeStatus,
     WorkerHeartbeat,
@@ -243,6 +245,27 @@ def process_stats() -> dict:
             "max_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
             "cpu_s": round(t.user + t.system, 2), "threads": threading.active_count(),
             "time": round(time.time(), 1)}
+
+
+def _event_total_tokens(evs: list[Event]) -> dict[str, TokenUsage]:
+    """Latest cumulative `total_tokens` carried by `turn_ended` / `turn_interrupted` events."""
+    totals: dict[str, TokenUsage] = {}
+    for ev in evs:
+        if ev.type not in ("turn_ended", "turn_interrupted"):
+            continue
+        inner = ev.data.get("data") if isinstance(ev.data, dict) else None
+        raw = inner.get("total_tokens") if isinstance(inner, dict) else None
+        if not isinstance(raw, dict):
+            continue
+        for model, usage in raw.items():
+            if not isinstance(usage, dict):
+                continue
+            try:
+                parsed = TokenUsage.model_validate(usage)
+            except ValueError:
+                continue
+            totals[model] = totals.get(model, TokenUsage()).max_with(parsed)
+    return totals
 
 
 # --------------------------------------------------------------------------- status builders
@@ -733,11 +756,24 @@ def create_app(
     set_token_key(store, token)
 
     def loop_send(swarm: str, type_name: str, agents: list[Row], build) -> list[str]:
-        """The loop engine's prompts: the bulk-prompt path with state=idle, skip_pending."""
-        req = BulkPromptRequest(type=type_name, state=AgentState.idle, text="", skip_pending=True)
+        """The loop engine's prompts: the bulk-prompt path with state=idle, skip_pending.
+        Final prompts also reach `stuck` agents (whose previous turn timed out and was killed)."""
+        built = {a["name"]: build(a) for a in agents}
+        final = bool(built) and all(c.loop and c.loop.kind == "final" for c in built.values())
+        if final:
+            now = clock().timestamp()
+            workers = {w["id"]: w for w in store.list_workers(swarm)}
+            agents = [
+                a for a in agents
+                if turn_state(a, workers.get(a["worker"]), now)
+                in (AgentState.idle, AgentState.stuck)
+            ]
+        req = BulkPromptRequest(
+            type=type_name, state=None if final else AgentState.idle, text="", skip_pending=True
+        )
         ack = BulkPromptAck(swarm=swarm, type=type_name, matched=0, queued=0, pending=0)
         sent: list[str] = []
-        prompt_many(swarm, agents, req, ack, build=build, sent=sent)
+        prompt_many(swarm, agents, req, ack, build=lambda a: built[a["name"]], sent=sent)
         return sent
 
     loops = LoopEngine(store, send=loop_send, clock=clock,
@@ -1710,14 +1746,30 @@ def create_app(
         for agent, evs in grouped.items():
             a = store.get_agent(agent)
             store.append_events(a["swarm"] if a else w["swarm"], agent, evs)
+            spec = sw["spec"] if sw and a is not None and sw["name"] == a["swarm"] else None
+            with loops.ingesting():  # no loop tick between usage/state and loop bookkeeping
+                if a is not None and a["worker"] == worker_id:
+                    if not stale(w, incarnation):
+                        totals = _event_total_tokens(evs)
+                        if totals:
+                            table = type_price_table(spec.types.get(a["type"]) if spec else None)
+                            inc = f"{worker_id}:{w['incarnation']}" if w.get("incarnation") else worker_id
+                            store.record_agent_tokens_monotonic(
+                                agent,
+                                totals,
+                                lambda t, tbl=table: cost_usd(t, tbl),
+                                incarnation=inc,
+                            )
+                            a = store.get_agent(agent)
+                    if a is not None:
+                        released |= turn_seen(a, evs, now)
+                if a is not None:
+                    loops.on_events(a, evs, spec)
+            # Board wakes/notices run after turn usage and loop bookkeeping are applied, so a
+            # wake in the same batch never reaches an agent that just crossed its budget.
             for ev in evs:
                 if ev.type == "resource":
                     comms_event(agent, ev)
-            with loops.ingesting():  # no loop tick between the state and the loop's bookkeeping
-                if a is not None and a["worker"] == worker_id:
-                    released |= turn_seen(a, evs, now)
-                if a is not None:
-                    loops.on_events(a, evs, sw["spec"] if sw and sw["name"] == a["swarm"] else None)
             if a is not None:
                 try:
                     health.on_events(a, evs, now)

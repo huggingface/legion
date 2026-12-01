@@ -151,7 +151,8 @@ private file and execs `legion-worker` with only its path:
   expansion, escapes or multi-line values.
 - Names: the worker's credentials, `LEGION_TOKEN` and `HF_TOKEN`, plus the launch's provider
   key (e.g. `OPENAI_API_KEY`, the type's `api_key_env`), board invite (e.g.
-  `BOARD_INVITE`), `LEGION_WORLD_TOKEN`, and any name in a type's `secrets`.
+  `BOARD_INVITE`), `LEGION_WORLD_TOKEN`, and any name in a type's `secrets` (a Harbor spec's
+  `task.secrets` among them).
 - Precedence: a name in the file wins over the same name in the environment, and every name
   in the file is removed from the worker's `os.environ`, so processes it starts never inherit
   it. Names not in the file are still read from the environment (the old way keeps working).
@@ -370,8 +371,9 @@ stay in the job's cgroup (Slurm's `Contain` kills them, the memory ladder sees t
 on compute nodes so far.
 Every user of a node can read a process's command line (`ps`): a Trial's `compose exec` passes
 the agent's env (its inference key, resource tokens) and sensitive-looking names (`*_TOKEN`,
-`*_API_KEY`, `*SECRET*`, `*PASSWORD*`) by name only. A task's `[verifier.env]` value taken from
-a secret must have such a name, or it stays on the command line.
+`*_API_KEY`, `*SECRET*`, `*PASSWORD*`) by name only. So does the verifier's exec for every
+`[verifier.env]` value it reads from the worker, which it does only for the names in
+`task.secrets` ([tasks](tasks.md#pass-values-to-a-task-workersenv)).
 The pinned task is trusted with the host's container engine: its compose file and its
 `[environment.env]` reach podman as written, and legion only keeps secret values out
 of `ps`. Run a task you do not trust on `hf-sandbox`.

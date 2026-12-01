@@ -20,6 +20,7 @@ from harbor.models.trial.config import (
     EnvironmentConfig,
     TaskConfig,
     TrialConfig,
+    VerifierConfig,
 )
 from harbor.trial.trial import Trial
 
@@ -36,11 +37,13 @@ from .results import now, safe_error, write_json
 from .sources import download_task, resolve_task
 from .tools.bundle import build_tool_bundle
 from .tools.setup import TOOLS_MANIFEST, attach_tool_setup
+from .verifier import VERIFIER, scrub_trial, secret_values, shielded
 
 
 def environment_config(config):
-    """The Trial's environment. Podman's is legion's (`ENVIRONMENTS`), so a standalone Trial
-    too sends podman-compose `-T`, not Harbor's `--no-TTY`; the others are Harbor's own."""
+    """The Trial's environment. Docker's and podman's are legion's (`ENVIRONMENTS`), so a
+    standalone Trial too keeps the verifier's secrets off argv and sends podman-compose `-T`,
+    not Harbor's `--no-TTY`; the sandboxes' are Harbor's own."""
     backend = config.environment.backend
     if backend == "hf-sandbox":
         # The sandbox's idle timeout doesn't count a running foreground command as
@@ -64,7 +67,7 @@ def environment_config(config):
     # Podman Compose force-removes shared images with `down --rmi local`.
     # delete=False still removes trial containers; job cleanup owns images.
     return EnvironmentConfig(type=backend, delete=backend != "podman",
-                             import_path=ENVIRONMENTS[backend] if backend == "podman" else None)
+                             import_path=ENVIRONMENTS.get(backend))
 
 
 # Where a podman container reaches the machine it runs on: podman puts the name in every
@@ -132,6 +135,10 @@ def build_trial_config(
             kwargs=agent_kwargs,
         ),
         environment=environment_config(config),
+        # `[verifier.env]` resolved through secret_env() when the verifier runs (a Slurm worker's
+        # secrets are not in os.environ); `task.secrets` named so they stay off argv and logs
+        verifier=VerifierConfig(import_path=VERIFIER, kwargs=(
+            {"secrets": list(config.task.secrets)} if config.task.secrets else {})),
         extra_instructions=[agent_instructions],
     )
 
@@ -252,6 +259,7 @@ async def _run_experiment(config: Config):
         save()
         trial = None
         result = None
+        trial_dir = trial_config.trials_dir / trial_config.trial_name
         try:
             trial = await Trial.create(trial_config)
             if config.harness == "pi":
@@ -266,8 +274,12 @@ async def _run_experiment(config: Config):
             record["status"] = "cancelled"
             raise
         except Exception as exc:
-            record.update(status="failed", error=safe_error(exc, secrets))
+            record.update(status="failed", error=safe_error(
+                exc, secrets + secret_values(trial_dir)))
         finally:
+            # the verifier's secrets, out of the Trial's files (its log, exception, result) and
+            # out of the errors below
+            secrets_now = secrets + await shielded(scrub_trial, trial_dir)
             if result is None and trial is not None:
                 try:
                     result = trial.result
@@ -292,7 +304,7 @@ async def _run_experiment(config: Config):
                                 RuntimeError(
                                     step["exception_info"]["exception_message"]
                                 ),
-                                secrets,
+                                secrets_now,
                             )
                             if step.get("exception_info")
                             else None,
@@ -301,7 +313,7 @@ async def _run_experiment(config: Config):
                     ]
                 if result.exception_info:
                     record["error"] = safe_error(
-                        RuntimeError(result.exception_info.exception_message), secrets
+                        RuntimeError(result.exception_info.exception_message), secrets_now
                     )
                 result_path = (
                     run_dir / "trials" / trial_config.trial_name / "result.json"
@@ -320,7 +332,7 @@ async def _run_experiment(config: Config):
                 if pi_error:
                     record.update(
                         status="failed",
-                        error=safe_error(RuntimeError(pi_error), secrets),
+                        error=safe_error(RuntimeError(pi_error), secrets_now),
                     )
                 elif record.get("missing_reward_reason"):
                     record.update(

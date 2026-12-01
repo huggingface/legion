@@ -21,6 +21,7 @@ from legion.harbor import agent as legion_agent
 from legion.harbor import launch, sources
 from legion.harbor.spec import Spec, compile_spec
 from legion.harbor.tools.bundle import build_tool_bundle
+from legion.harbor.verifier import VERIFIER
 from legion.worker.adapters.harbor import make_adapter
 from legion.worker.harbor import HarborHost
 
@@ -143,8 +144,8 @@ def world(monkeypatch, tmp_path):
     return fakes
 
 
-def agents(tmp_path, *, mount=False, sha=None, resources=None):
-    text = SPEC.replace("MOUNT", str(mount).lower())
+def agents(tmp_path, *, mount=False, sha=None, resources=None, spec=SPEC):
+    text = spec.replace("MOUNT", str(mount).lower())
     (tmp_path / "spec.yaml").write_text(
         text.replace("{fake: {mount: false}}", resources) if resources else text)
     spec = Spec.load(tmp_path / "spec.yaml", env={})
@@ -487,20 +488,31 @@ class Resource:
 async def test_secrets_from_the_workers_secrets_file_reach_the_trial(world, tmp_path, monkeypatch):
     """A Slurm worker has its secrets in a file, not os.environ (worker.sbatch): the upstream
     build_trial_config and a resource plugin, which read os.environ, still get them, and
-    os.environ is without them again afterwards."""
+    os.environ is without them again afterwards. The task's verifier secret (`task.secrets`) is
+    one of the type's secrets, never in the agent's env: legion's verifier reads it when it runs
+    (test_verifier.py)."""
     monkeypatch.delenv("HF_INFERENCE_TOKEN")
+    monkeypatch.delenv("JUDGE_API_KEY", raising=False)
     monkeypatch.setattr(secrets_file, "_secrets", {})
     f = tmp_path / "secrets"
-    f.write_text("HF_INFERENCE_TOKEN=key-from-file\nFAKE_OPERATOR_TOKEN=op-from-file\n")
+    f.write_text("HF_INFERENCE_TOKEN=key-from-file\nFAKE_OPERATOR_TOKEN=op-from-file\n"
+                 "JUDGE_API_KEY=judge-from-file\n")
     f.chmod(0o600)
     assert secrets_file.load({secrets_file.SECRETS_FILE_ENV: str(f)}) == [
-        "FAKE_OPERATOR_TOKEN", "HF_INFERENCE_TOKEN"]
+        "FAKE_OPERATOR_TOKEN", "HF_INFERENCE_TOKEN", "JUDGE_API_KEY"]
     (tmp_path / "resources" / "tokened.py").write_text(TOKENED)
-    host, (a, *_) = agents(tmp_path, resources="{fake: {mount: false}, tokened: {}}")
+    host, (a, *_) = agents(tmp_path, resources="{fake: {mount: false}, tokened: {}}",
+                           spec=SPEC.replace("  selector: regex-log\n",
+                                             "  selector: regex-log\n  secrets: [JUDGE_API_KEY]\n"))
+    assert "JUDGE_API_KEY" in a.spec.secrets  # sent to the worker job, as the inference key is
     await a.start(a.workdir, None, a.spec)
-    assert world.trials[0].config.agent.env["HF_INFERENCE_TOKEN"] == "key-from-file"
+    config = world.trials[0].config
+    assert config.agent.env["HF_INFERENCE_TOKEN"] == "key-from-file"
+    assert "judge-from-file" not in config.model_dump_json()
+    assert (config.verifier.import_path, config.verifier.kwargs) == (
+        VERIFIER, {"secrets": ["JUDGE_API_KEY"]})
     assert host.resources.providers["tokened"].token == "op-from-file"
-    assert not {"HF_INFERENCE_TOKEN", "FAKE_OPERATOR_TOKEN"} & set(os.environ)
+    assert not {"HF_INFERENCE_TOKEN", "FAKE_OPERATOR_TOKEN", "JUDGE_API_KEY"} & set(os.environ)
     await a.close()
     await host.close()
 

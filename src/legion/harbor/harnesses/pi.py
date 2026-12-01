@@ -9,6 +9,8 @@ from harbor.trial.hooks import TrialEvent
 # Harbor 0.25 writes models.json after AGENT_START and does not expose Pi's
 # supportsDeveloperRole setting. Use Pi's native extension hook instead.
 PI_CONFIG_DIR = "/tmp/harbor-pi-agent"
+OUTPUT_BUDGET_EXTENSION_PATH = f"{PI_CONFIG_DIR}/extensions/legion-output-budget.js"
+COMPACTION_BUDGET_EVENT = "legion_compaction_budget"
 HF_CHAT_EXTENSION = """export default function (pi) {
   pi.on("before_provider_request", (event) => {
     const payload = event.payload;
@@ -21,6 +23,121 @@ HF_CHAT_EXTENSION = """export default function (pi) {
     };
   });
 }
+"""
+
+
+def build_output_budget_extension(budget: int) -> str:
+    """Pi extension that enforces a remaining per-agent output token budget within one turn:
+    clamps each provider call (including automatic/manual context compaction) to the remaining
+    room and aborts the turn once cumulative output tokens reach `budget`."""
+    return f"""export default function (pi) {{
+  const budget = {int(budget)};
+  let spent = 0;
+  let pendingCompactionCap = 0;
+  let cancelledByBudget = false;
+
+  const addUsage = (usage) => {{
+    const out = Number(usage?.output ?? 0);
+    if (Number.isFinite(out) && out > 0) spent += out;
+  }};
+
+  const clampModel = (ctx, ceiling) => {{
+    const model = ctx?.model;
+    if (model && typeof model.maxTokens === "number") {{
+      model.maxTokens = Math.min(model.maxTokens, Math.max(1, ceiling));
+    }}
+  }};
+
+  pi.on("before_provider_request", (event) => {{
+    const payload = event.payload;
+    if (!payload || typeof payload !== "object") return;
+    const left = Math.max(1, budget - spent);
+    const next = {{ ...payload }};
+    if (typeof next.max_tokens === "number") next.max_tokens = Math.min(next.max_tokens, left);
+    if (typeof next.max_completion_tokens === "number") {{
+      next.max_completion_tokens = Math.min(next.max_completion_tokens, left);
+    }}
+    if (typeof next.max_output_tokens === "number") {{
+      next.max_output_tokens = Math.min(next.max_output_tokens, left);
+    }}
+    return next;
+  }});
+
+  pi.on("message_end", (event, ctx) => {{
+    const message = event?.message;
+    if (!message || (message.role !== "assistant" && message.role !== "toolResult")) return;
+    addUsage(message.usage);
+    clampModel(ctx, budget - spent);
+  }});
+
+  // Automatic and manual compaction call streamFn without onPayload/before_provider_request,
+  // sizing their output cap from model.maxTokens. Enforce the remaining budget before each
+  // compaction and account for its usage when it finishes (or conservatively charge its capped
+  // reservation if compaction fails and the SDK drops response.usage).
+  pi.on("session_before_compact", (event, ctx) => {{
+    if (spent >= budget) {{
+      cancelledByBudget = true;
+      pendingCompactionCap = 0;
+      ctx?.abort?.();
+      return {{ cancel: true }};
+    }}
+    const left = budget - spent;
+    const prep = event?.preparation;
+    const calls = (
+      prep?.isSplitTurn
+      && Array.isArray(prep.messagesToSummarize) && prep.messagesToSummarize.length > 0
+      && Array.isArray(prep.turnPrefixMessages) && prep.turnPrefixMessages.length > 0
+    ) ? 2 : 1;
+    const perCall = Math.floor(left / calls);
+    if (perCall < 1) {{
+      cancelledByBudget = true;
+      pendingCompactionCap = 0;
+      ctx?.abort?.();
+      return {{ cancel: true }};
+    }}
+    clampModel(ctx, perCall);
+    const effective = (ctx?.model && typeof ctx.model.maxTokens === "number")
+      ? ctx.model.maxTokens
+      : perCall;
+    cancelledByBudget = false;
+    pendingCompactionCap = Math.min(left, effective * calls);
+  }});
+
+  pi.on("session_compact", (event, ctx) => {{
+    pendingCompactionCap = 0;
+    cancelledByBudget = false;
+    addUsage(event?.compactionEntry?.usage);
+    clampModel(ctx, budget - spent);
+    if (spent >= budget) ctx?.abort?.();
+  }});
+
+  pi.on("session_compact_failed", (event, ctx) => {{
+    const reserved = pendingCompactionCap;
+    const selfCancelled = cancelledByBudget;
+    pendingCompactionCap = 0;
+    cancelledByBudget = false;
+    if (!selfCancelled && reserved > 0 && !event?.aborted) {{
+      spent += reserved;
+      clampModel(ctx, budget - spent);
+      if (typeof process !== "undefined" && process.stderr?.write) {{
+        process.stderr.write(
+          JSON.stringify({{
+            type: "{COMPACTION_BUDGET_EVENT}",
+            reserved,
+            spent,
+            budget,
+            exhausted: spent >= budget,
+          }}) + "\\n",
+        );
+      }}
+    }}
+    if (spent >= budget) ctx?.abort?.();
+  }});
+
+  pi.on("turn_end", (_event, ctx) => {{
+    if (spent >= budget) ctx?.abort?.();
+  }});
+}}
 """
 
 
@@ -47,13 +164,21 @@ def attach_pi_setup(trial, inference):
     trial.add_hook(TrialEvent.AGENT_START, prepare_pi)
 
 
-def terminal_pi_error(path: Path, max_turns: int | None = None) -> str | None:
-    """Read native Pi events without treating recovered errors as failures."""
+def terminal_pi_error(
+    path: Path, max_turns: int | None = None, max_output_tokens: int | None = None
+) -> str | None:
+    """Read native Pi events without treating recovered errors or expected budget aborts
+    (Harbor's max_turns or Legion's output-budget extension) as failures."""
     if not path.is_file():
         return None
     last = None
     completed_turns = 0
     turns_before_last = 0
+    output_tokens = 0
+    reserved_compaction_tokens = 0
+    accounted_failed_compactions = 0
+    failed_compactions = 0
+    compaction_after_last = False
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
@@ -62,23 +187,70 @@ def terminal_pi_error(path: Path, max_turns: int | None = None) -> str | None:
                 continue
             if not isinstance(event, dict):
                 continue
-            if event.get("type") == "turn_end":
+            kind = event.get("type")
+            if kind == "turn_end":
                 completed_turns += 1
-            if event.get("type") != "message_end":
+            elif kind == COMPACTION_BUDGET_EVENT:
+                reserved = int(event.get("reserved") or 0)
+                if reserved > 0:
+                    reserved_compaction_tokens += reserved
+                    accounted_failed_compactions += 1
+                if last is not None:
+                    compaction_after_last = True
+            elif kind == "compaction_end":
+                usage = (event.get("result") or {}).get("usage") or {}
+                compaction_out = int(usage.get("output") or 0)
+                if compaction_out:
+                    output_tokens += compaction_out
+                elif not event.get("aborted"):
+                    failed_compactions += 1
+                if last is not None:
+                    compaction_after_last = True
+            if kind != "message_end":
                 continue
             message = event.get("message")
-            if isinstance(message, dict) and message.get("role") == "assistant":
-                last = message
-                turns_before_last = completed_turns
-    # Harbor's turn-budget extension aborts the next request after the last turn.
+            if isinstance(message, dict):
+                if message.get("role") in ("assistant", "toolResult"):
+                    usage = message.get("usage") or {}
+                    output_tokens += int(usage.get("output") or 0)
+                if message.get("role") == "assistant":
+                    last = message
+                    turns_before_last = completed_turns
+                    compaction_after_last = False
+    output_tokens += reserved_compaction_tokens
+    if max_output_tokens is not None and failed_compactions > accounted_failed_compactions:
+        output_tokens = max(output_tokens, max_output_tokens)
+    # Harbor's turn-budget extension and Legion's output-budget extension both abort the next
+    # request via ctx.abort() after the budget is exhausted (including aborting a post-compaction
+    # overflow retry once the compaction call itself finishes the budget).
     if (
         last
-        and max_turns is not None
-        and turns_before_last >= max_turns
-        and last.get("errorMessage") == "This operation was aborted"
         and not last.get("content")
+        and (
+            (
+                last.get("errorMessage") == "This operation was aborted"
+                and (
+                    (max_turns is not None and turns_before_last >= max_turns)
+                    or (max_output_tokens is not None and output_tokens >= max_output_tokens)
+                )
+            )
+            or (
+                compaction_after_last
+                and max_output_tokens is not None
+                and output_tokens >= max_output_tokens
+            )
+        )
     ):
         return None
     if last and (last.get("errorMessage") or last.get("stopReason") == "error"):
         return str(last.get("errorMessage") or "Pi ended with a provider error")
     return None
+
+
+def pi_output_capped(path: Path, max_output_tokens: int | None) -> bool:
+    """The Pi turn aborted cleanly at Legion's per-turn output token budget."""
+    return (
+        max_output_tokens is not None
+        and terminal_pi_error(path, max_output_tokens=max_output_tokens) is None
+        and terminal_pi_error(path) is not None
+    )

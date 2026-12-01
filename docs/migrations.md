@@ -2,6 +2,26 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-01: `[verifier.env]` reads only `task.secrets`
+
+[huggingface/legion#199](https://github.com/huggingface/legion/pull/199)
+
+- A task's `[verifier.env]` `${NAME}` now reads the worker's value only when the spec lists
+  `NAME` in the new `task.secrets`. Before, Harbor read any name from the worker's environment
+  (its own tokens included) on `compute: local` and `hf-jobs`, and Slurm workers had none of
+  their secrets there. Any other `${NAME:-default}` now gets its default and a bare `${NAME}`
+  fails the verifier (`harness_error`).
+- A spec whose task's verifier reads a key from the worker, such as a judge's
+  `${HF_INFERENCE_TOKEN}` or `${JUDGE_API_KEY}`, must list it: `task.secrets: [JUDGE_API_KEY]`.
+  `experiments/imo-proofbench` does.
+- `task.secrets` refuses `LEGION_*` names, and `HF_TOKEN` (`E2B_API_KEY` on `backend: e2b`)
+  where it is the workers' own token.
+- Every listed value is treated as a secret: redacted as `[redacted]` in all of the Trial's
+  output, and refused when shorter than 8 characters. Don't list settings such as
+  `JUDGE_MODEL`: change them through the task's `${NAME:-default}` or a new dataset revision.
+
+See [tasks.md](tasks.md#pass-values-to-a-task-workersenv).
+
 ## 2026-11-27: `inference.api_format` is back, with `inference.preflight`
 
 [huggingface/legion#156](https://github.com/huggingface/legion/pull/156)

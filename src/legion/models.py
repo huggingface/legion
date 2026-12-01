@@ -1676,13 +1676,16 @@ class LoopWhile(BaseModel):
 
 class LoopFinal(BaseModel):
     """One last prompt per live agent when the loop stops (any reason but `--no-final`).
-    `reserve_usd` is held back from `limits.budget_usd` for it."""
+    `reserve_usd` is held back from `limits.budget_usd` for it. `timeout` optionally bounds how
+    long the final round waits for lingering or stuck agents before stopping them and finishing
+    (default: `max(15m, 2 * turn_timeout + 3m)`)."""
 
     model_config = {"extra": "forbid"}
 
     prompt: str | None = None
     prompt_file: str | None = None  # inlined into `prompt` by `legion launch`
     reserve_usd: float = 0.0
+    timeout: str | None = None
 
     @field_validator("reserve_usd")
     @classmethod
@@ -1690,6 +1693,24 @@ class LoopFinal(BaseModel):
         if v < 0:
             raise ValueError("must be >= 0")
         return v
+
+    @field_validator("timeout")
+    @classmethod
+    def _timeout(cls, v: str | None) -> str | None:
+        if v is not None and parse_duration(v).total_seconds() <= 0:
+            raise ValueError("timeout must be a duration > 0")
+        return v
+
+    @property
+    def timeout_s(self) -> float | None:
+        return None if self.timeout is None else parse_duration(self.timeout).total_seconds()
+
+    @model_serializer(mode="wrap")
+    def _dump(self, handler):  # unset `timeout` stays off the wire (older workers)
+        out = handler(self)
+        if isinstance(out, dict) and out.get("timeout", 0) is None:
+            out.pop("timeout")
+        return out
 
     @model_validator(mode="after")
     def _has_prompt(self) -> LoopFinal:
@@ -1797,16 +1818,18 @@ def hit_max_turns(turn_ended: dict) -> bool:
 
 def worker_type_spec(ts: TypeSpec) -> TypeSpec:
     """The type spec as workers get it: without the controller-only `loop.notices`,
-    `loop.start_prompt` (it reaches workers as `LoopStartCommand.start_text`), `while.quiet` and
-    `while.until_from` (workers validate the spec with extra=forbid; one older than a key would
-    refuse the whole spec)."""
+    `loop.start_prompt` (it reaches workers as `LoopStartCommand.start_text`), `while.quiet`,
+    `while.until_from` and `final.timeout` (workers validate the spec with extra=forbid; one
+    older than a key would refuse the whole spec)."""
     lp = ts.loop
+    final_timeout = lp is not None and lp.final is not None and lp.final.timeout is not None
     if lp is None or not (lp.notices or lp.start_prompt is not None or lp.while_.quiet is not None
-                          or lp.while_.until_from != "launch"):
+                          or lp.while_.until_from != "launch" or final_timeout):
         return ts
     w = lp.while_.model_copy(update={"quiet": None, "until_from": "launch"})
+    final = lp.final.model_copy(update={"timeout": None}) if final_timeout else lp.final
     return ts.model_copy(update={"loop": lp.model_copy(
-        update={"notices": False, "start_prompt": None, "while_": w})})
+        update={"notices": False, "start_prompt": None, "while_": w, "final": final})})
 
 
 def agent_cap(ts: TypeSpec) -> float | None:
@@ -1862,6 +1885,13 @@ class TokenUsage(BaseModel):
             cache_write=self.cache_write + other.cache_write,
             reasoning=self.reasoning + other.reasoning,
         )
+
+    def max_with(self, other: TokenUsage) -> TokenUsage:
+        """Elementwise monotonic maximum across every TokenUsage field."""
+        return TokenUsage(**{
+            f: max(getattr(self, f), getattr(other, f))
+            for f in TokenUsage.model_fields
+        })
 
 
 def type_spec_rev(ts: TypeSpec) -> str:

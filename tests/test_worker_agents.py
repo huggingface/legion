@@ -245,3 +245,47 @@ async def test_start_failure_defers_final_prompt(tmp_path):
     await until(lambda: rt.phase == "none")
     deferred = [e for e in rt.outbox._q if e.type == "prompt_deferred"]
     assert deferred[0].data["data"]["loop"]["kind"] == "final"
+
+
+async def test_output_budget_reported_on_turn_ended_and_stops_worker_loop(tmp_path):
+    """turn_ended carries cumulative total_tokens, worker-side loops stop at agent_output_tokens,
+    and remaining_output_tokens returns None during the exempt final round."""
+    from legion.models import LoopMeta, LoopSpec, LoopStartCommand, LoopWhile, TokenUsage
+    from legion.worker.adapters.base import AdapterEvent
+
+    class BudgetAdapter(ScriptedAdapter):
+        def __init__(self, home):
+            super().__init__(home, turn_time=0.01)
+            self.remaining_seen: list[int | None] = []
+            self._remaining = None
+
+        def set_output_budget(self, fn):
+            self._remaining = fn
+
+        async def send(self, text: str) -> None:
+            self.remaining_seen.append(self._remaining())
+            self._q.put(AdapterEvent("turn_started"))
+            self._q.put(AdapterEvent("usage", model="test-model", usage=TokenUsage(input=50, output=600)))
+            self._q.put(AdapterEvent("turn_ended", status="completed"))
+
+    adapter = BudgetAdapter(tmp_path / "home")
+    rt, _ = runtime(tmp_path, adapter=adapter)
+    rt.spec = rt.spec.model_copy(update={"loop": LoopSpec(prompt="go", while_=LoopWhile(agent_output_tokens=1000))})
+    await rt.setup(restore=False)
+    rt.start_loop(LoopStartCommand(
+        agent=rt.name, text="go",
+        meta=LoopMeta(kind="loop", type="researcher", round=0, why="turn_end"),
+        run="r1",
+    ))
+    await until(lambda: any(e.type == "loop_stopped" for e in rt.outbox._q))
+    ended = [e.data["data"] for e in rt.outbox._q if e.type == "turn_ended"]
+    stopped = [e.data["data"] for e in rt.outbox._q if e.type == "loop_stopped"]
+    assert len(ended) == 2
+    assert ended[0]["total_tokens"]["test-model"]["output"] == 600
+    assert ended[1]["total_tokens"]["test-model"]["output"] == 1200
+    assert stopped[-1]["reason"] == "agent_output_tokens"
+    assert adapter.remaining_seen == [1000, 400]
+    # Final round is exempt from agent_output_tokens.
+    await rt.prompt("final", loop=LoopMeta(kind="final", type="researcher", round=2, why="final"))
+    await until(lambda: rt.state.turns == 3)
+    assert adapter.remaining_seen[-1] is None

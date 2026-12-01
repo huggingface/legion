@@ -16,6 +16,7 @@ task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench
   selector: ${TASK_ID}
   revision: 706935f0f3421427ede77f9bc47dc2d2b706f7de
+  secrets: [HF_INFERENCE_TOKEN]  # the judge's key ([verifier.env]); add JUDGE_API_KEY for a dedicated one
 agents:
   count: 4
 team_file: team.md

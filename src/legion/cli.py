@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import time
 from collections import Counter
 from datetime import datetime
@@ -51,7 +52,7 @@ def _main(ctx: typer.Context, run: str = typer.Option(
         help="Run every command against RUN_DIR (`legion init`): its cluster.env and run.env as "
              "the first --env files, its controller (hosts/controller.host) and token. Also LEGION_RUN_DIR, which "
              "an exported LEGION_URL beats; --run beats LEGION_URL.")) -> None:
-    _API[:] = [] if ctx.invoked_subcommand in ("init", "results", "sweep", "world") else [
+    _API[:] = [] if ctx.invoked_subcommand in ("init", "results", "export", "sweep", "world") else [
         Client.for_run(run, need_host=ctx.invoked_subcommand not in ("launch", "serve"))]
 
 
@@ -309,6 +310,61 @@ def results_(
         _fail([str(e)])
 
 
+@app.command(name="export")
+def export_(
+    runs: Annotated[list[str], typer.Argument(
+        metavar="RUN...", help="A run's bucket folder (hf://buckets/NS/NAME/SWARM; a glob in "
+                               "SWARM, or none for every run), a local copy of one, a Slurm run "
+                               "directory or sweep attempt, or a sweep root (rows.jsonl).")],
+    out: Annotated[Path, typer.Option("--out", help="The Harbor jobs folder to write.")],
+    bucket: str | None = typer.Option(
+        None, "--bucket", metavar="hf://buckets/NS/NAME",
+        help="Local runs: also read each run's bucket folder (sessions, trajectories, board)."),
+    secrets: Annotated[list[Path] | None, typer.Option(
+        "--secrets", metavar="FILE", help="An env file whose values must not be exported, "
+                                          "whatever their names (a run's run.env is read on "
+                                          "its own, for its secret-named values). "
+                                          "Repeatable.")] = None,
+    push_to: str | None = typer.Option(
+        None, "--push", metavar="ORG/NAME",
+        help="Upload the folder to this dataset, created private; a public one is refused."),
+) -> None:
+    """Write finished runs as a Harbor jobs folder that `harbor view` shows (docs/export.md):
+    one job per run, one trial per agent Trial with its result, ATIF trajectory, verifier files
+    and artifacts, Legion's prompts, events and board under artifacts/legion/, and index.jsonl.
+    Secret values and token shapes are replaced in every file. Offline unless it reads a
+    bucket or pushes."""
+    from legion import export  # Harbor's models and converter: only this command needs them
+
+    try:
+        values: set[str] = set()
+        for path in secrets or []:  # fails closed: a missing or unreadable file stops here
+            values |= export.Secrets.read(path, every_value=True)
+        keep = export.Secrets(values)
+        sources: list[export.Source] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            side = export.Bucket(bucket) if bucket else None  # one client for every run
+            if side is not None and side.prefix:  # runs sit at a bucket's top (bucket_id)
+                raise ValueError("--bucket takes a bucket, hf://buckets/NS/NAME, no path")
+            for n, run in enumerate(runs):
+                if run.startswith("hf://"):
+                    sources += export.fetch(run, cache / str(n))
+                    continue
+                local = export.local_sources(Path(run))
+                for source in local if side is not None else []:
+                    fetched = side.fetch(source.name, cache / str(n))
+                    source.bucket, source.spec = fetched.bucket, fetched.spec
+                sources += local
+            rows = export.export(sources, out, keep)
+        trials = sum(r['trial'] is not None for r in rows)
+        typer.echo(f"{len(sources)} runs, {trials} trials -> {out}")
+        if push_to:
+            typer.echo(export.push(out, push_to))
+    except (OSError, ValueError) as e:
+        _fail([str(e)])
+
+
 @app.command()
 def launch(
     target: str = typer.Argument(..., metavar="FOLDER_OR_SPEC_OR_SWARM"),
@@ -366,6 +422,9 @@ def sweep(
     profile: Annotated[Path | None, typer.Option(help="Cluster profile for each run.")] = None,
     secrets: Annotated[Path | None, typer.Option(help="Mode 600 secrets file for legion init.")] = None,
     plan: Annotated[bool, typer.Option("--plan", help="Print cells and task pins without submitting.")] = False,
+    abandon: Annotated[list[str] | None, typer.Option(
+        "--abandon", help="Cancel an open attempt's Slurm jobs and mark it abandoned so a resume can retry it (repeatable)."
+    )] = None,
 ) -> None:
     """Run or resume a fixed matrix of Slurm experiments."""
     # The sweep driver uses POSIX file locks. Other commands do not need them.
@@ -373,10 +432,16 @@ def sweep(
 
     if root is None and not plan:
         raise typer.BadParameter("choose a sweep output directory", param_hint="--root")
+    if abandon and plan:
+        raise typer.BadParameter("--abandon cannot be combined with --plan", param_hint="--abandon")
     try:
         planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets)
         if plan:
             typer.echo(json.dumps([cell.describe() for cell in planned.cells], indent=2))
+            return
+        if abandon:
+            sweep_runner.abandon(planned, root, abandon, say=typer.echo)
+            typer.echo(f"summary: {root / 'rows.jsonl'}")
             return
         rows = sweep_runner.execute(planned, root, profile=profile, secrets_file=secrets, say=typer.echo)
     except (OSError, TypeError, ValueError) as error:

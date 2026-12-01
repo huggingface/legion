@@ -11,6 +11,7 @@ from legion import status as fs
 from legion.controller.jobs import JobState
 from legion.controller.reconcile import (
     BACKOFF_CAP,
+    DRAIN_EXIT_GRACE,
     FAST_END,
     LAUNCH_TIMEOUT,
     NUDGE_EVERY,
@@ -257,9 +258,10 @@ def test_drained_completed_in_a_released_swarm_ends(store, jobs, clock, tick):
     assert fs.normalise(ev, "demo")["name"] == "worker.ended" and ev["data"]["detail"] == "COMPLETED"
 
 
-def test_a_drained_worker_ends_its_slot_without_waiting_for_its_job(store, jobs, clock, tick):
-    """The drain's last heartbeat (`drained`): the next pass ends the slot and cancels the job,
-    without waiting up to INSPECT_EVERY (15 s) for the scheduler to show the job ended."""
+def test_a_drained_worker_gets_grace_to_exit_before_cancel(store, jobs, clock, tick):
+    """After the drain's last heartbeat (`drained`), the controller checks the job every pass
+    so it can finish COMPLETED on its own (no scancel race), cancelling only if it is still
+    running after DRAIN_EXIT_GRACE."""
     store.put_swarm(make_spec(researcher={"replicas": 1}), 0)
     tick()
     store.put_swarm_flags("demo", {"released": {"since": 0, "reason": "", "by": "op"}})
@@ -270,6 +272,28 @@ def test_a_drained_worker_ends_its_slot_without_waiting_for_its_job(store, jobs,
     clock.advance(1)
     assert kinds(tick()) == []  # inspected: its job still runs, so the slot stays
     heartbeat(store, clock, W0, idle, draining=True, drained=True)
+    clock.advance(1)
+    assert kinds(tick()) == [] and jobs.cancels == []  # grace: let the worker exit cleanly
+    jobs.set_stage(job, "COMPLETED")
+    clock.advance(1)  # inspected right away, without waiting INSPECT_EVERY
+    assert kinds(tick()) == ["end"]
+    assert jobs.cancels == [] and store.get_worker(W0)["job_id"] is None
+    (ev,) = [e for e in store.read_events("_swarm.demo", 0) if e["type"] == "end"]
+    assert ev["data"]["detail"] == "COMPLETED: drained: worker reported it"
+
+
+def test_a_drained_worker_stuck_past_grace_is_cancelled(store, jobs, clock, tick):
+    """A drained job that never finishes on its own is cancelled after DRAIN_EXIT_GRACE so
+    compute never lingers, and still ends cleanly (not as an unresponsive crash)."""
+    store.put_swarm(make_spec(researcher={"replicas": 1}), 0)
+    tick()
+    store.put_swarm_flags("demo", {"released": {"since": 0, "reason": "", "by": "op"}})
+    assert "release" in kinds(tick())
+    idle = [("researcher-0000", "idle", None)]
+    job = jobs.job_for(W0)
+    heartbeat(store, clock, W0, idle, draining=True, drained=True)
+    clock.advance(DRAIN_EXIT_GRACE - 1)
+    assert kinds(tick()) == [] and jobs.cancels == []
     clock.advance(1)
     assert kinds(tick()) == ["end"]
     assert jobs.cancels == [job] and store.get_worker(W0)["job_id"] is None

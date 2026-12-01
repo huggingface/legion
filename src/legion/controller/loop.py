@@ -38,7 +38,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from legion.controller.reconcile import agent_state, swarm_stream
+from legion.controller.reconcile import agent_state, can_resume, swarm_stream
 from legion.controller.store import Row, Store, agent_tokens
 from legion.models import (
     AgentState,
@@ -70,6 +70,10 @@ ERROR_LIMIT = 3  # failed loop turns in a row (not max_turns) end an agent's loo
 # server that stays down still ends the loop
 TRANSIENT_FOR = 1800.0
 RESTOP_EVERY = 30.0  # s, hard budget stop: min gap between repeated stops to one working agent
+# Default bound on the final round (and on lingering turns after a loop stops): at least 15 min,
+# or two turn timeouts plus 3 min margin (in-flight turn + final turn + grace).
+FINAL_TIMEOUT_FLOOR = 900.0
+FINAL_TIMEOUT_MARGIN = 180.0
 LOOP_KINDS = ("loop",)
 NOTICE_KEEP = 100  # pending notices kept per agent (the oldest go first)
 NOTICE_GROUPS = 5  # (kind, thread) groups named in the notice line; the rest are counted
@@ -109,6 +113,16 @@ def _custom(ev: Event) -> dict[str, Any]:
     """A worker custom event's own payload (pi `custom` entry: data.data)."""
     inner = ev.data.get("data") if isinstance(ev.data, dict) else None
     return inner if isinstance(inner, dict) else {}
+
+
+def _prompt_ids(data: dict[str, Any]) -> set[str]:
+    """Prompt IDs carried by a `turn_ended` or `turn_interrupted` event payload."""
+    ids: set[str] = set()
+    if isinstance(pid := data.get("prompt_id"), str) and pid:
+        ids.add(pid)
+    if isinstance(pids := data.get("prompt_ids"), list):
+        ids.update(p for p in pids if isinstance(p, str) and p)
+    return ids
 
 
 def _is_loop_body(body: str, kinds: tuple[str, ...] = LOOP_KINDS) -> bool:
@@ -196,9 +210,33 @@ def _new_agent() -> dict[str, Any]:
     return {"phase": "new", "rounds": 0, "last_sent": None,
             "wstarted": None, "stop_sent": None, "acked": False, "last_activity": None,
             "turn_done": False, "errors": 0, "transient_since": None, "done_reason": None,
-            "final": None, "final_sent": None,
+            "final": None, "final_sent": None, "final_prompt_ids": [],
             "wakes": 0, "wake_last": None, "wake_times": [],  # wake prompts sent (`on:`)
             "inflight": None}  # {kind, round} of a loop prompt the worker took, until its turn starts
+
+
+def _agent_output_tokens(a: Row, st: dict | None = None) -> int:
+    """Cumulative output tokens for `a` from the store's monotonic token accounting."""
+    return sum(u.output for u in agent_tokens(a).values())
+
+
+def _final_timeout(ts: TypeSpec) -> float:
+    """How long the final round waits for lingering or stuck agents before stopping them and
+    finishing: explicit `loop.final.timeout`, else at least 15 min (or 2 * turn_timeout + 3 min)."""
+    if ts.loop is not None and ts.loop.final is not None and ts.loop.final.timeout_s is not None:
+        return ts.loop.final.timeout_s
+    return max(FINAL_TIMEOUT_FLOOR, 2 * parse_duration(ts.turn_timeout).total_seconds() + FINAL_TIMEOUT_MARGIN)
+
+
+def _agent_budget_reason(a: Row, ts: TypeSpec, st: dict | None = None) -> str | None:
+    """Per-agent loop budget exceeded: `agent_usd` or `agent_output_tokens`, else None."""
+    cap = agent_cap(ts)
+    if cap is not None and a["cost"] >= cap:
+        return "agent_usd"
+    max_output = ts.loop.while_.agent_output_tokens if ts.loop else None
+    if max_output is not None and _agent_output_tokens(a) >= max_output:
+        return "agent_output_tokens"
+    return None
 
 
 def extended_notice_line(notices: list[dict]) -> str:
@@ -287,6 +325,10 @@ class LoopEngine:
             if not L or L["state"] != "running" or not st or st["phase"] != "looping":
                 return False
             now = self.clock().timestamp()
+            if done := _agent_budget_reason(a, ts, st):
+                self._agent_done(a, st, L, done, now)
+                self.store.put_loop_agent(agent, a["swarm"], a["type"], st)
+                return False
             if _wake_capped(ts.loop, st, now):
                 self._wakes.pop(agent, None)
                 return False
@@ -309,7 +351,8 @@ class LoopEngine:
                 return False
             st = self.store.get_loop_agent(agent)
             thread, mid = data.get("thread"), data.get("msg_id")
-            if st is None or st["phase"] == "done" or not isinstance(thread, int):
+            if (st is None or st["phase"] == "done" or not isinstance(thread, int)
+                    or _agent_budget_reason(a, ts, st) is not None):
                 return False
             kind = reason if reason in ("mention", "dm", "channel") else "reply"
             pending = st.get("notices") or []
@@ -574,7 +617,8 @@ class LoopEngine:
                 elif ev.type == "loop_stopped":
                     st["acked"] = True
                     st["wstarted"] = None
-                    if (d.get("reason") in ("max_rounds", "errors", "deadline")
+                    if (d.get("reason") in ("max_rounds", "errors", "deadline",
+                                            "agent_output_tokens", "agent_usd")
                             and st["phase"] == "looping"):
                         st["phase"], st["done_reason"] = "done", d["reason"]
                 elif ev.type in ("turn_ended", "turn_interrupted"):
@@ -585,18 +629,38 @@ class LoopEngine:
                         self._event(a["swarm"], "loop_max_turns",
                                     {"type": a["type"], "kind": kind, "round": st["rounds"],
                                      "calls": d.get("num_turns")}, agent=a["name"])
-                    if st["final"] == "delivered":
+                    # Only completion of an actual final-round prompt settles the final round:
+                    # ignore delayed completions from the preceding loop turn, while accepting
+                    # completion from any outstanding final prompt attempt (including one whose
+                    # event flush trailed a retry) and dropping queued final retries once done.
+                    known_final_pids = set(st.get("final_prompt_ids") or ())
+                    if legacy_pid := st.get("final_prompt_id"):
+                        known_final_pids.add(legacy_pid)
+                    ev_pids = _prompt_ids(d)
+                    matched_pid = bool(known_final_pids & ev_pids)
+                    if (
+                        (st["final"] == "delivered" and (not known_final_pids or not ev_pids or matched_pid))
+                        or (st["final"] == "sent" and matched_pid)
+                    ):
                         st["final"] = "done"
+                        st["final_prompt_ids"] = []
+                        st.pop("final_prompt_id", None)
+                        self.store.drop_prompts(
+                            a["swarm"],
+                            keep=lambda body: not _is_loop_body(body, ("final",)),
+                            agent=a["name"],
+                        )
                         continue
                     if st["phase"] != "looping":
                         continue
                     held = self.store.held(a)  # a turn cut or ended under a pause hold: not counted
                     status = d.get("status") if ev.type == "turn_ended" else "interrupted"
+                    budget_cut = d.get("reason") == "agent_output_tokens"
                     if L.get("mode") == "controller" and held:
                         st["turn_done"] = True
                     elif L.get("mode") == "controller":
                         transient = d.get("reason") in ("timeout", "model_transport")
-                        if status == "completed" or max_turns:
+                        if status == "completed" or max_turns or budget_cut:
                             st["errors"], st["transient_since"] = 0, None
                         elif not transient:
                             st["errors"] += 1
@@ -607,6 +671,11 @@ class LoopEngine:
                         if st["errors"] >= ERROR_LIMIT:
                             stop_reason = "errors"
                         st["turn_done"] = True
+                    if stop_reason is None:
+                        if budget_cut:
+                            stop_reason = "agent_output_tokens"
+                        elif budget_done := _agent_budget_reason(a, ts, st):
+                            stop_reason = budget_done
             if stop_reason and st["phase"] == "looping":
                 self._agent_done(a, st, L, stop_reason, now)
             self.store.put_loop_agent(a["name"], a["swarm"], a["type"], st)
@@ -910,8 +979,8 @@ class LoopEngine:
             return ((st["phase"] != "done" or st["done_reason"] == "deadline")
                     and (w.max_rounds is None or st["rounds"] < w.max_rounds)
                     and (cap is None or a["cost"] < cap)
-                    and (w.agent_output_tokens is None or sum(
-                        u.output for u in agent_tokens(a).values()) < w.agent_output_tokens))
+                    and (w.agent_output_tokens is None
+                         or _agent_output_tokens(a, st) < w.agent_output_tokens))
         loopers = {a["name"] for a in agents if not a["removing"] and can(a)}
         return loopers if loopers or not agents else None
 
@@ -927,7 +996,8 @@ class LoopEngine:
                 continue
             if st["phase"] == "done" and st["done_reason"] == "deadline":  # the worker-side end
                 st["phase"], st["done_reason"] = "looping", None
-            st["final"], st["final_sent"] = None, None
+            st["final"], st["final_sent"], st["final_prompt_ids"] = None, None, []
+            st.pop("final_prompt_id", None)
             self.store.put_loop_agent(name, swarm, type_name, st)
         self._event(swarm, "loop_started", {"type": type_name, "mode": L["mode"], "every": L["every"],
                                             "restart": False, "reopened": True})
@@ -1064,6 +1134,8 @@ class LoopEngine:
             return False, 0.0
         states = self.store.loop_agents(spec.swarm, type_name)
         workers = {w["id"]: w for w in self.store.list_workers(spec.swarm, type_name)}
+        ts = spec.types.get(type_name)
+        resume_text = ts.resume_prompt if ts is not None else None
         pending = self.store.pending_counts(spec.swarm)
         flags = self.store.swarm_flags(spec.swarm)
         starts = self._queued_starts({a["worker"] for a in agents if a["worker"]})
@@ -1074,13 +1146,17 @@ class LoopEngine:
                 return False, 0.0
             arm = st.get("notice_armed")
             looping = st["phase"] != "done"  # a done agent's wakes and notices are never sent
+            state = self.turn_state(a, workers.get(a["worker"]), now)
+            # A stuck agent whose timed-out turn was killed and has no resume_prompt to come is
+            # settled (mirrors localrun.Tracker.idle), so a timed-out solo turn still reaches quiet.
+            stuck_settled = state == AgentState.stuck and not can_resume(resume_text, a["nudges"], st)
             if ((looping and (name in self._wakes or st.get("notices")
                               or (arm and not arm.get("used"))))
                     or (st["wstarted"] and not st["acked"])
                     # a worker loop's stop not confirmed yet (a mode change, a done agent)
                     or (st["stop_sent"] and not st["acked"] and now - st["stop_sent"] < ACK_TIMEOUT)
                     or self.store.held(a, flags)
-                    or self.turn_state(a, workers.get(a["worker"]), now) != AgentState.idle):
+                    or (state != AgentState.idle and not stuck_settled)):
                 return False, 0.0
             last = max(last, st["last_activity"] or 0.0, a["idle_since"] or 0.0)
         return True, last
@@ -1111,8 +1187,6 @@ class LoopEngine:
             self.store.delete_loop_agent(name)
             self._wakes.pop(name, None)
         workers = {w["id"]: w for w in self.store.list_workers(spec.swarm, type_name)}
-        cap = agent_cap(ts)
-        max_output = lp.while_.agent_output_tokens
         max_rounds = lp.while_.max_rounds
         every = lp.every_s
         flags = self.store.swarm_flags(spec.swarm)
@@ -1136,13 +1210,8 @@ class LoopEngine:
                     st["stop_sent"] = now
                     changed.add(name)
                 continue
-            if cap is not None and a["cost"] >= cap:
-                self._agent_done(a, st, L, "agent_usd", now)
-                changed.add(name)
-                continue
-            if max_output is not None and sum(
-                    u.output for u in agent_tokens(a).values()) >= max_output:
-                self._agent_done(a, st, L, "agent_output_tokens", now)
+            if budget_done := _agent_budget_reason(a, ts, st):
+                self._agent_done(a, st, L, budget_done, now)
                 changed.add(name)
                 continue
             if st["phase"] == "new":
@@ -1302,6 +1371,22 @@ class LoopEngine:
         agents = [a for a in self.store.list_agents(spec.swarm, type_name) if not a["removing"]]
         states = self.store.loop_agents(spec.swarm, type_name)
         workers = {w["id"]: w for w in self.store.list_workers(spec.swarm, type_name)}
+        limit = _final_timeout(ts)
+        if L.get("final_at") is not None and now - L["final_at"] >= limit:
+            # Bound the final round: stop any agent still stuck in a turn and finish the loop so a
+            # wedged agent cannot hold the run open until run_timeout.
+            for a in agents:
+                name = a["name"]
+                st = states.setdefault(name, _new_agent())
+                w = workers.get(a["worker"])
+                if a["worker"] and self.turn_state(a, w, now) == AgentState.working:
+                    self.store.enqueue_command(a["worker"], StopCommand(agent=name).model_dump_json())
+                    self._stops[name] = now
+                if st["final"] not in ("done", "skipped"):
+                    st["final"] = "skipped"
+                    self.store.put_loop_agent(name, spec.swarm, type_name, st)
+            self._finish(spec.swarm, type_name, L, now, f"final timeout after {int(limit)}s")
+            return
         due: dict[str, PromptCommand] = {}
         changed: set[str] = set()
         for a in agents:
@@ -1318,7 +1403,7 @@ class LoopEngine:
                 continue
             if st["stop_sent"] and not st["acked"] and now - st["stop_sent"] < ACK_TIMEOUT:
                 continue  # the worker-side loop has not confirmed its stop yet
-            if state != AgentState.idle:
+            if state not in (AgentState.idle, AgentState.stuck):
                 continue
             why = f"final: {L.get('reason') or 'stop'}"
             due[name] = self._prompt(a, lp.final.prompt or "", self._meta(
@@ -1328,6 +1413,10 @@ class LoopEngine:
         for name in sent:
             again = states[name]["final"] == "sent"
             states[name]["final"], states[name]["final_sent"] = "sent", now
+            pids = list(states[name].get("final_prompt_ids") or ())
+            if due[name].prompt_id not in pids:
+                pids.append(due[name].prompt_id)
+            states[name]["final_prompt_ids"] = pids
             changed.add(name)
             if again:
                 continue

@@ -1,0 +1,100 @@
+# Export runs for viewing
+
+`legion export` writes finished runs as a Harbor jobs folder, which Harbor's own viewer
+(`harbor view`) shows: each run's agents with their prompt, full trajectory (messages, thinking,
+tool calls and results), verifier output and artifacts. `--push` uploads the folder to a private
+dataset, and the [run viewer Space](#the-run-viewer-space) shows such datasets.
+
+```sh
+legion export "hf://buckets/my-org/my-run-bucket/sweep-c62e2fdf-*" --out runs-view
+harbor view runs-view --jobs                  # http://127.0.0.1:8080
+legion export "hf://buckets/my-org/my-run-bucket/sweep-c62e2fdf-*" --out runs-view \
+  --push HuggingFaceSwarms/legion-runs-my-sweep
+```
+
+A run is one of:
+
+- its bucket folder, `hf://buckets/<ns>/<name>/<swarm>`. A glob in `<swarm>` selects several
+  runs (a sweep's attempts are `sweep-<id>-<cell>-rN`), and no `<swarm>` selects every run in the
+  bucket. Agents' workdirs are not downloaded;
+- a local copy of a run's bucket folder;
+- a Slurm run directory or sweep attempt ([run results](results.md)), with `--bucket
+  hf://buckets/<ns>/<name>` to add each run's bucket side;
+- a sweep root: its `rows.jsonl` names every attempt (inside the root), and each attempt's job is
+  named after its cell's axes, `arm` and `problem` first, then the others by name
+  (`team4__0449505ca1df8892__sweep-...-r0`; a character other than letters, digits, `.`, `_`
+  and `-` becomes `-`). Two runs that make the same job name stop the export.
+
+`--out` must be a new or empty folder. An attempt the sweep had not settled (`preparing`,
+`running`) shows its cancelled Trials as running, not errors; one with no Trials is an empty
+job.
+
+Workers keep each Trial in the bucket as Harbor wrote it ([in the bucket](results.md#in-the-bucket)),
+so a run reads from its bucket alone. For a Trial kept before that, the export builds Harbor's
+`TrialResult` from the kept summary and converts the agent's Pi sessions to the ATIF
+`agent/trajectory.json` with Harbor's own Pi converter (the agent's latest Trial). Its verifier
+files and the board export are then only in the Slurm run directory: export the run directory with
+`--bucket`.
+
+## What it writes
+
+```
+<out>/<job>/config.json, result.json         Harbor's JobConfig and JobResult (one job per run)
+<out>/<job>/<trial>/result.json, config.json  Harbor's TrialResult and TrialConfig
+<out>/<job>/<trial>/agent/trajectory.json     ATIF; agent/pi/sessions/ holds the raw sessions
+<out>/<job>/<trial>/verifier/, artifacts/     the verifier's files and the collected artifacts
+<out>/<job>/<trial>/artifacts/legion/
+  run.json      the run's and the agent's outcome (legion.results), the sweep axes
+  prompts.md    the team text, the loop, final and resume prompts (the run's compiled spec)
+  events.jsonl  Legion's own log of the agent: loop prompts, turns, tokens
+  board.md      the message board as one timeline; board.jsonl, channels.json as exported
+<out>/index.jsonl                             one row per Trial: job, run, status (the sweep's),
+                                              run_id, run_outcome, reasons, axes, selected, agent,
+                                              agent_outcome, trial, task, reward, answer,
+                                              exception_type, steps; an empty job's row has
+                                              trial: null
+```
+
+The compiled spec comes from the controller's checkpoint in the bucket
+(`controller/<swarm>/state.db`). Only its `swarms` table is read, from a private temporary folder,
+because the file also holds the agents' tokens.
+
+## Secrets
+
+Every file goes through one writer, which replaces these with `[redacted]`:
+
+- every value of each `--secrets FILE`, whatever its name (a missing file stops the export);
+- the exporting shell's secrets (secret-looking names: `KEY`, `SECRET`, `TOKEN`, `PASSWORD`,
+  `CREDENTIAL`, `AUTH`);
+- per run, the values in its run directory's `run.env`, `cluster.env` and `board.env` under
+  secret-looking names, names with `INVITE`, or names its spec gives secrets (`api_key_env`,
+  `token_env`, `secrets:`);
+- Harbor's masks of a secret (`abcd****xyz`), anywhere;
+- anything shaped like a Hub, OpenAI, Anthropic, GitHub or Slack token, also right after a JSON
+  escape or with a Markdown-escaped `_`.
+
+Each value is replaced as written, JSON-escaped (twice too), as `repr()` and a URL write it, and
+as Harbor masks it. Nothing is read through a symlink or from outside the run. Each run's job is
+built in a staging folder, checked for anything the writer would replace, and only then moved
+into `--out`. `--push` takes `ORG/NAME`, creates the dataset private, refuses one that is public
+(before and after the upload), and replaces the jobs the dataset held.
+
+## The run viewer Space
+
+`scripts/viewer-space/` is a Docker Space that runs Harbor's viewer (`harbor==0.25.0`, the version
+legion pins) over one or more exported datasets. It allows GET and HEAD only, and it refuses
+Harbor's run, upload, stream, login, LLM-summary and API-docs routes with 403. A selector on the
+page switches datasets (a cookie the Space's iframe may keep).
+
+- `LEGION_VIEWER_DATASETS` (variable): the dataset repos, comma-separated. When it is empty or
+  unset, the Space serves a "No runs to show yet." page (HTTP 200) that says how to add one; this
+  is checked before `HF_TOKEN`.
+- `HF_TOKEN` (secret): a fine-grained read-only token that can read them. Without it the Space
+  serves only a page that says how to set it.
+- `LEGION_VIEWER_REFRESH_S` (variable, default 600; 0 or less: never): how often a dataset that
+  changed is downloaded again, into a new folder whose app then replaces the old one.
+
+```sh
+hf repos create HuggingFaceSwarms/legion-run-viewer --repo-type space --space-sdk docker --private
+hf upload HuggingFaceSwarms/legion-run-viewer scripts/viewer-space . --repo-type space
+```

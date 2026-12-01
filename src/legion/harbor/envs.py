@@ -37,6 +37,10 @@ class _EnvOffArgv:
         super().__init__(*args, **kwargs)
         self._secret_names = frozenset(secret_names)
 
+    def keep_off_argv(self, names):
+        """Pass `names` by name only from now on too (the verifier's secrets: legion.harbor.verifier)."""
+        self._secret_names |= frozenset(names)
+
     async def _run_docker_compose_command(self, command, *args, **kwargs):
         if command[:1] != ["exec"]:
             return await super()._run_docker_compose_command(command, *args, **kwargs)

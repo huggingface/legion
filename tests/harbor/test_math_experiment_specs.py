@@ -45,10 +45,11 @@ def test_math_spec(name, revision, filename):
     assert spec.loop.wake.min_gap == "20s" and spec.loop.wake.max is None
     assert spec.loop.while_.until == "30m" and spec.loop.while_.max_rounds == 100
     expected_until_from = "first_turn" if filename == "spec.yaml" else "launch"
-    expected_tokens = 65536 if filename == "hf-jobs-thinking.yaml" else 32768
+    expected_loop_tokens = 65536 if filename == "hf-jobs-thinking.yaml" else 32768
+    expected_tokens = 65536 if name == "smallmath" and filename == "spec.yaml" else expected_loop_tokens
     assert spec.inference.max_tokens == expected_tokens
     assert spec.loop.while_.until_from == expected_until_from and spec.loop.while_.quiet == "90s"
-    assert spec.loop.while_.agent_output_tokens == expected_tokens
+    assert spec.loop.while_.agent_output_tokens == expected_loop_tokens
     artifact = "/app/proof.md" if name == "imo-proofbench" else "/app/answer.txt"
     assert artifact in spec.loop.final.prompt
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
@@ -58,7 +59,7 @@ def test_math_spec(name, revision, filename):
     assert compiled.types["agent"].loop.on == spec.loop.on
     assert compiled.types["agent"].loop.while_.until_from == expected_until_from
     assert compiled.types["agent"].loop.while_.quiet == "90s"
-    assert compiled.types["agent"].loop.while_.agent_output_tokens == expected_tokens
+    assert compiled.types["agent"].loop.while_.agent_output_tokens == expected_loop_tokens
     assert compiled.types["agent"].loop.final.prompt == spec.loop.final.prompt
     if filename == "spec.yaml":
         assert spec.inference.urls == ["https://example.com/v1"]
@@ -110,9 +111,10 @@ def test_solo_math_spec(name, revision, filename):
     assert spec.team_file is None and "message_board" not in spec.resources
     assert spec.loop is None
     assert spec.environment.backend == ("podman" if filename == "solo.yaml" else "hf-sandbox")
-    assert spec.inference.max_tokens == 32768
+    expected_tokens = 65536 if name == "smallmath" and filename == "solo.yaml" else 32768
+    assert spec.inference.max_tokens == expected_tokens
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
-    assert compiled.inference.max_tokens == 32768
+    assert compiled.inference.max_tokens == expected_tokens
     assert "LEGION_RESULTS_DIR" not in compiled.types["agent"].env
     assert compiled.types["agent"].replicas == 1
     assert compiled.types["agent"].turn_timeout == "30m"
@@ -154,11 +156,11 @@ def test_shared_team_turn_timeout(name, revision, override, expected):
 @pytest.mark.parametrize("name", BENCHMARKS)
 def test_agent_output_tokens_override_and_no_custom_scorers(name):
     env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1",
-           "BOARD_SPACE": "test-board", "AGENT_OUTPUT_TOKENS": "131072", "MAX_TOKENS": "65536"}
+           "BOARD_SPACE": "test-board", "AGENT_OUTPUT_TOKENS": "131072", "MAX_TOKENS": "49152"}
     spec = Spec.load(ROOT / name / "spec.yaml", env=env)
     assert spec.loop.while_.agent_output_tokens == 131072
-    assert spec.inference.max_tokens == 65536
-    assert Spec.load(ROOT / name / "solo.yaml", env=env).inference.max_tokens == 65536
+    assert spec.inference.max_tokens == 49152
+    assert Spec.load(ROOT / name / "solo.yaml", env=env).inference.max_tokens == 49152
     assert Spec.load(ROOT / name / "hf-jobs-thinking.yaml", env={
         **env, "MAX_TOKENS": "81920"}).inference.max_tokens == 81920
     assert not (ROOT / name / "score.py").exists()

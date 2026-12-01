@@ -867,8 +867,9 @@ def _up_slurm(api: Client, spec: SwarmSpec, vals: Mapping[str, str], say, hold=F
         opts = {"-p": vals.get(f"{p}_PARTITION") or vals.get("SLURM_PARTITION"),
                 "--qos": vals.get(f"{p}_QOS"), "-c": vals.get(f"{p}_CPUS"),
                 "--mem": vals.get(f"{p}_MEM")}
+        extra = ["--no-requeue"] if role == "controller" and vals.get("CTL_NO_REQUEUE") == "1" else []
         _slurm("sbatch", "-J", name, "-o", str(d / "logs" / "%x-%j.out"),
-               *(a for k, v in opts.items() if v for a in (k, v)), str(script), str(d))
+               *extra, *(a for k, v in opts.items() if v for a in (k, v)), str(script), str(d))
         say(f"submitted {name}")
     end = time.monotonic() + UP_WAIT_S
     while True:

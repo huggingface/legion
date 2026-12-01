@@ -391,6 +391,43 @@ def test_compile_keeps_hub_and_admin_tokens_from_agents(tmp_path, edit, error):
     compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
 
 
+@pytest.mark.parametrize(("secrets", "local_ok", "error"), [
+    (["LEGION_WORLD_ADMIN_TOKEN"], False, "LEGION_WORLD_ADMIN_TOKEN is legion's own"),
+    (["JUDGE_API_KEY", "LEGION_TOKEN"], False, "LEGION_TOKEN is legion's own"),
+    (["HF_TOKEN"], True, "HF_TOKEN is the workers' own token"),
+])
+def test_task_secrets_keep_legion_and_worker_tokens_from_the_verifier(tmp_path, secrets,
+                                                                       local_ok, error):
+    """The task's verifier reads exactly `task.secrets` from the worker: never legion's own
+    names, nor the workers' Hub token on a remote run (local docker: the operator's own)."""
+    data = load_spec_yaml(COMPILE)
+    data["task"]["secrets"] = secrets
+    for name in ("team.md", "answers.md", "round.md"):
+        (tmp_path / name).write_text("x")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match=f"task.secrets: {error}"):
+        compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    data["environment"] = {"backend": "docker"}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    if local_ok:
+        swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+        assert "HF_TOKEN" in swarm.types["answers"].secrets
+    else:
+        with pytest.raises(ValueError, match=error):
+            compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+
+
+def test_task_secrets_keep_the_e2b_key_from_an_e2b_verifier(tmp_path):
+    data = load_spec_yaml(COMPILE)
+    data["task"]["secrets"] = ["E2B_API_KEY"]
+    data["environment"] = {"backend": "e2b"}
+    for name in ("team.md", "answers.md", "round.md"):
+        (tmp_path / name).write_text("x")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="task.secrets: E2B_API_KEY is the workers' own"):
+        compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+
+
 def test_only_the_blocks_the_roles_run_on_are_checked(tmp_path):
     """The run's block (the router, HF_TOKEN by default) is unused when every role has its own:
     no agent gets its key, so it is not refused."""

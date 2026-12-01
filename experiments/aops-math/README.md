@@ -11,7 +11,7 @@ answers the exact grader rejects. The tasks are in
   once every agent has been idle for 45 s (`while.quiet`) or at `until: 30m`, and every agent then gets a final
   prompt to leave just its answer in `/app/answer.txt`. The run then ends by itself. Each agent may write at most
   32,768 output tokens, reasoning included (`loop.while.agent_output_tokens`).
-- `team.md`: how to work as a team and use legion's board tools (`message_board.post`, `read`, `wait`). Agents write
+- `team.md`: how to work as a team and use the message-board bash commands (`legion-tool message_board.post`, `read`, `wait`). Agents write
   a post to `/tmp/msg.txt` with a quoted here-document and post it with `path`, so math, quotes and `$` never pass
   through the shell, and they call `read` and `wait` with `unread` and `compact` to get only unseen posts, one line
   each.
@@ -20,10 +20,8 @@ answers the exact grader rejects. The tasks are in
 
 The task revision pinned in the spec blocks the agents' network, except the model server. The numeric tasks'
 verifier is the exact grader alone, offline, so they need no key. A structured task's verifier calls its judge with
-`JUDGE_API_KEY`: export it in the launching shell for `compute: local` (local workers inherit it), or add
-`JUDGE_API_KEY=...` to `run.env` by hand on `compute: slurm` (`legion init --secrets` does not copy verifier-only
-keys); `compute: hf-jobs` cannot pass it until [huggingface/legion#196](https://github.com/huggingface/legion/issues/196)
-lands ([Pass values to a task](../../docs/tasks.md#pass-values-to-a-task-workersenv)).
+`JUDGE_API_KEY`: to run those, add `secrets: [JUDGE_API_KEY]` under `task:` in the spec and set the key on the workers
+([docs/tasks.md](../../docs/tasks.md#pass-values-to-a-task-workersenv)).
 
 **Needs**
 

@@ -64,6 +64,7 @@ from .config import (
     api_format,
     reasoning_effort,
 )
+from .verifier import OWN_PREFIX
 
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 # the tools a role without `spawn:` rules is not shown (it may still prompt its parent)
@@ -478,20 +479,32 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
             raise ValueError(f"{where}.env: {', '.join(bad)} cannot be set here: the block is "
                              "stored in the spec and lands in the worker job's plain env, so "
                              "names containing KEY/TOKEN/SECRET/PASSWORD/CREDENTIAL/AUTH are "
-                             "refused (even if harmless). Put a task secret in the worker host's "
-                             "environment instead: on Slurm add NAME=value to run.env, which "
-                             "every worker job sources, and the task's ${NAME} reads it there. "
-                             "On hf-jobs only the inference key and resource tokens are passed "
-                             "as secrets")
+                             "refused (even if harmless). Name a secret the task's verifier "
+                             "reads in task.secrets; for another task secret, use the worker "
+                             "host's environment: on Slurm add NAME=value to run.env, which "
+                             "every worker job sources, and the task's ${NAME} reads it there")
     for name, options in spec.resources.items():
         if options.get("token_env") == ADMIN_TOKEN_ENV:
             raise ValueError(f"resources.{name}.token_env: {ADMIN_TOKEN_ENV} is the world's "
                              "admin secret, never a worker's: name the world's agent secret "
                              "(its LEGION_WORLD_TOKEN)")
+    # the task's verifier reads exactly these from the worker (legion.harbor.verifier): never
+    # legion's own tokens, nor the workers' Hub or sandbox token where it is theirs
+    worker_tokens = (["HF_TOKEN"] if remote else []) + (
+        ["E2B_API_KEY"] if any(spec.backend_of(r) == "e2b" for r in roles.values()) else [])
+    for name in spec.task.secrets:
+        if name.startswith(OWN_PREFIX):
+            raise ValueError(f"task.secrets: {name} is legion's own (its controller and world "
+                             "tokens, the worker's settings), never a task's: name the "
+                             "verifier's own key, e.g. JUDGE_API_KEY")
+        if name in worker_tokens:
+            raise ValueError(f"task.secrets: {name} is the workers' own token on this run "
+                             "(bucket, Hub, sandboxes) and would reach the task's verifier: name "
+                             "a verifier-only key, e.g. JUDGE_API_KEY")
     # besides the inference key (the provider's): what the workers read on their own host
     # sandboxes start with the worker's HF token (hf-sandbox) or E2B key (e2b); an HF Jobs
-    # worker needs the HF token for its bucket either way
-    shared = resource_secrets(spec)
+    # worker needs the HF token for its bucket either way; the task's verifier its `secrets`
+    shared = resource_secrets(spec) + spec.task.secrets
 
     def secrets(backend):
         """A role's workers' secrets: the resources', and its backend's (and compute's)."""
