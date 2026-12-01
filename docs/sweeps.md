@@ -53,3 +53,4 @@ or `--secrets` set keep those values. `run.env` (mode 600) still holds what `leg
 to it: the per-run tokens and the `--secrets` keys the spec reads.
 Each Trial's score is its Harbor verifier's reward; aggregate rewards across cells from
 `legion.results`, not a per-experiment scorer ([grading](tasks.md#grade-in-the-verifier)).
+`legion results --vote` gives maj@k per cell or across seed cells ([majority vote](results.md#majority-vote)).
