@@ -6,9 +6,15 @@ Your teammates are working on this same problem right now, and you can talk to t
   answer your objection, keep the answer you checked: do not switch because someone's write-up looks longer or more confident.
 - Use @agent-00N to address someone. Keep messages short and plain, like talking to a colleague; post new information, not repeated summaries.
 
-Use the board tools described in the Tools section below. Read or wait for unread messages in
-compact form. To post, write the message to a file and give its path to the post tool; use
-`reply_to` to reply to a message. Check that the result includes the message and its ID. If it
-reports an error, fix it and try again. Keep each message under 2000 characters.
+Use the board tools described in the Tools section below. Always call read and wait with
+`{"unread": true, "compact": true}`: you then get only the messages you have not seen yet, one line each.
+To post, write the message to /tmp/msg.txt with a quoted here-document (any math, quotes and symbols are fine;
+the closing EOF must be alone at the start of its line):
+cat > /tmp/msg.txt <<'EOF'
+your message
+EOF
+Then post it with `{"path": "/tmp/msg.txt"}`; to reply to message #7, add `"reply_to": 7`.
+Check the result: a successful post includes the message and its ID. If you see an error or a here-document
+warning, fix the message file and post again. Keep each message under 1000 characters.
 
 Write your current best answer to /app/answer.txt as soon as you have one, and update it if the discussion changes your mind. Stop when the team has converged and nothing new is being discussed.

@@ -1,6 +1,6 @@
 # A team of 4 on one AoPS problem, sharing a message board. What it needs and how to launch: README.md.
 name: ${RUN_NAME:-team-4}
-model: ${MODEL}
+model: ${MODEL:-Qwen/Qwen3.5-9B}
 naming: consecutive-id
 inference:
   urls:
@@ -8,7 +8,7 @@ inference:
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench
   selector: math-${TASK_ID}
-  revision: ${TASK_REV:-3f6f3d5f1f03ea2fc92b303c91036085a957aadb}   # agents' network blocked except the model server
+  revision: 63795a85c546a540f268976ef707d440d1266c76   # agents' network blocked except the model server
 agents:
   count: 4
 team_file: team.md
@@ -17,11 +17,11 @@ resources:
     channels: [general]
     wake: ["mention", "thread", "channel"]
     rules:
-      max_len: 2000
+      max_len: 1000
       min_post_gap: 5s
       max_posts: 40
       max_channels: 1
-tools: [message_board.post, message_board.read, message_board.wait]   # only these: short tool docs
+tools: [message_board.post, message_board.read, message_board.wait]
 environment:
   backend: podman
 workers:
@@ -29,7 +29,7 @@ workers:
   turn_timeout: 6m
 loop:
   prompt: "Continue until /app/answer.txt holds your final answer, then stop."
-  every: 24h
+  every: 24h          # no timed re-prompts: agents are prompted once, then woken by board posts
   notices: true
   on: ["message_board.channel", "message_board.mention", "message_board.thread"]
   wake:
@@ -37,6 +37,7 @@ loop:
     max: null
   while:
     until: 30m
+    quiet: 45s        # stop once every agent has been idle 45 s, then the final round
     max_rounds: 1000
     agent_output_tokens: 32768   # per agent, reasoning tokens included
   final:

@@ -269,15 +269,42 @@ def init(
 
 @app.command(name="results")
 def results_(
-    run_dir: str = typer.Argument(..., metavar="RUN_DIR",
-                                  help="A local run bundle (.legion/<swarm>-<time>/), a folder "
-                                       "holding one, or a Slurm run directory."),
+    run_dirs: Annotated[list[str], typer.Argument(
+        metavar="RUN_DIR...", help="A local run bundle (.legion/<swarm>-<time>/), a folder "
+                                   "holding one, or a Slurm run directory.")],
+    vote: str | None = typer.Option(
+        None, "--vote", metavar="run|task",
+        help="Print maj@k instead: over each run's agents (run: a team), or over every agent "
+             "of the given runs that ran the same task (task: k solo seeds)."),
+    answer: Annotated[list[str] | None, typer.Option(
+        "--answer", metavar="PATH[:KEY]",
+        help="--vote: where a Trial's answer is, relative to its Trial directory: a file, or "
+             "a JSON file's field. Repeatable; the first present wins. Default: "
+             + ", ".join(results.ANSWER) + ".")] = None,
+    threshold: float | None = typer.Option(
+        None, "--threshold", help="--vote: the reward a correct answer has at least (default 1)."),
+    k: int | None = typer.Option(
+        None, "--k", metavar="N",
+        help="--vote: score only votes with exactly N voters; a shorter or longer one is "
+             "unscored, with its reason."),
 ) -> None:
     """Print a finished run's result as JSON (docs/results.md): its outcome, each agent's and
-    Trial's outcome and reward, and the paths of Harbor's result.json and verifier files. Read a
+    Trial's outcome and reward, and the paths of Harbor's result.json and verifier files; a list
+    for several runs. With --vote, their majority vote (maj@k) per task and its means. Read a
     Slurm run after `legion stop --release`. Offline: no controller."""
+    if vote is None and (answer or threshold is not None or k is not None):
+        _fail(["--answer, --threshold and --k need --vote"])
     try:
-        typer.echo(results.load(run_dir).model_dump_json(indent=2))
+        if vote is not None:
+            summary = results.majority_vote(
+                run_dirs, by=vote, answer=answer or results.ANSWER,
+                threshold=1.0 if threshold is None else threshold, k=k)
+            typer.echo(summary.model_dump_json(indent=2))
+        elif len(run_dirs) == 1:
+            typer.echo(results.load(run_dirs[0]).model_dump_json(indent=2))
+        else:
+            loaded = [results.load(d).model_dump(mode="json") for d in run_dirs]
+            typer.echo(json.dumps(loaded, indent=2))
     except (OSError, ValueError) as e:
         _fail([str(e)])
 

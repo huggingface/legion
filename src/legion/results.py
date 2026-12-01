@@ -1,5 +1,6 @@
 """A run's result (docs/results.md): `load(path)` reads a finished run, local or Slurm, into one
-typed `RunResult` with an outcome per Trial, per agent and for the run.
+typed `RunResult` with an outcome per Trial, per agent and for the run. `majority_vote(runs)`
+scores maj@k over the agents' answers, within each run (a team) or across runs of a task.
 
 The result is read from the evidence a run already leaves; nothing is copied or written:
 
@@ -31,6 +32,8 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -92,6 +95,7 @@ class TrialResult(BaseModel):
 
     name: str
     outcome: Outcome
+    task: str | None = None  # Harbor's task_name (aops-math/math-0449505ca1df8892)
     reward: float | None = None  # rewards["reward"], or the only reward
     rewards: dict[str, float] = Field(default_factory=dict)
     exception_type: str | None = None
@@ -231,6 +235,7 @@ def _trial(root: Path, path: Path) -> TrialResult:
         return out
     out.result_sha256 = hashlib.sha256(result.read_bytes()).hexdigest()
     out.started_at, out.finished_at = _time(doc.get("started_at")), _time(doc.get("finished_at"))
+    out.task = doc["task_name"] if isinstance(doc.get("task_name"), str) and doc["task_name"] else None
     rewards = (doc.get("verifier_result") or {}).get("rewards")
     if isinstance(rewards, dict) and rewards and all(
             type(v) in (int, float) and math.isfinite(v) for v in rewards.values()):
@@ -493,3 +498,157 @@ def _slurm(root: Path) -> RunResult:
         exports=[e for d in sorted(base.glob("*/resources")) if not d.parent.name.startswith("_")
                  for e in _exports(root, d, d.parent.name)])
     return _settle(result, reasons)
+
+
+# --------------------------------------------------------------------------- majority vote
+
+# Where a Trial's answer is, relative to its Trial directory: `PATH` is a file's text, `PATH:KEY`
+# a field of a JSON file (`a.b` for a nested one). The first source present is the answer. The
+# default reads the submission the HuggingFaceSwarms math verifiers record (kept on Slurm too),
+# then the task's `/app/answer.txt` artifact (Harbor's `artifacts/`, kept only by a local run).
+ANSWER = ("verifier/grade.json:submission", "artifacts/app/answer.txt")
+CORRECT = "<correct>"  # the group of every correct answer
+
+
+class Vote(BaseModel):
+    """One agent's vote: its latest Trial's reward and answer."""
+
+    run: str  # the run's attempt_id
+    agent: str
+    trial: str | None = None  # its latest Trial
+    outcome: Outcome  # the agent's
+    reward: float | None = None
+    correct: bool | None = None  # reward >= the threshold; None: the agent did not complete
+    answer: str | None = None  # as recorded; None: no answer source was found
+
+
+class MajorityVote(BaseModel):
+    """maj@k over one task's votes: every correct answer is one group, a wrong one is grouped by
+    its text with whitespace removed, and an empty or missing answer casts no vote. The vote is
+    right when the correct group is the largest; on a tie, `score` is the chance that a random
+    pick among the tied groups is the correct one. No vote cast scores 0."""
+
+    task: str  # Harbor's task name
+    runs: list[str]  # the attempt_ids voting
+    k: int  # the voters: one per agent
+    score: float | None  # maj@k; None unless every voter completed (and, given k, there are k)
+    accuracy: float | None  # the voters' mean correctness; None when score is
+    reason: str | None = None  # why score is None
+    outcome: Outcome  # the runs' outcome: completed when every one is
+    groups: dict[str, int]  # CORRECT or a wrong answer: its votes
+    votes: list[Vote]
+
+
+class MajoritySummary(BaseModel):
+    """`majority_vote`'s result: a vote per task (`by="task"`) or per run and task (`by="run"`),
+    and their means over the scored ones."""
+
+    by: Literal["run", "task"]
+    answer: list[str]
+    threshold: float
+    k: int | None  # the scored votes' k: the k asked for, else theirs; None when they differ
+    k_counts: dict[int, int]  # each k: its scored votes, so a mixed set shows
+    scored: int
+    unscored: int  # a voter did not complete, or there are not k voters
+    maj_at_k: float | None  # the scored votes' mean score
+    accuracy: float | None  # the scored votes' mean accuracy
+    votes: list[MajorityVote]
+
+
+def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", "task"] = "run",
+                  answer: str | list[str] | tuple[str, ...] = ANSWER,
+                  threshold: float = 1.0, k: int | None = None) -> MajoritySummary:
+    """maj@k over the agents' latest Trials (docs/results.md, "Majority vote"). `by="run"` votes
+    over each run's agents (a team's maj@N); `by="task"` pools the agents of every given run that
+    ran the same task (maj@k over k solo seeds). An agent's answer is the first `answer` source
+    present in its Trial directory; it is correct when its reward is at least `threshold`. Given
+    `k`, a vote with fewer or more than k voters is not scored. ValueError for an unknown `by`, a
+    `k` below 1 or a source outside the Trial directory."""
+    if by not in ("run", "task"):
+        raise ValueError(f"by: 'run' or 'task', not {by!r}")
+    if k is not None and k < 1:
+        raise ValueError(f"k: at least 1, not {k}")
+    sources = [answer] if isinstance(answer, str) else list(answer)
+    for source in sources:
+        rel = Path(source.partition(":")[0])
+        if not source or rel.is_absolute() or ".." in rel.parts or not rel.parts:
+            raise ValueError(f"answer source {source!r}: a path inside the Trial directory")
+    pools: dict[tuple, list[tuple[RunResult, Vote | None]]] = {}  # None: a run with no agents
+    for i, r in enumerate(x if isinstance(x, RunResult) else load(x) for x in runs):
+        tasks = {a.trials[-1].task for a in r.agents if a.trials and a.trials[-1].task}
+        selector = r.task.get("selector")
+        default = (next(iter(tasks)) if len(tasks) == 1
+                   else selector if isinstance(selector, str) else r.run_id)
+        if not r.agents:  # still a run that should have voted
+            pools.setdefault((i, default) if by == "run" else (default,), []).append((r, None))
+        for a in r.agents:
+            last = a.trials[-1] if a.trials else None
+            done = a.outcome.completed and a.reward is not None
+            vote = Vote(run=r.attempt_id, agent=a.name, trial=last.name if last else None,
+                        outcome=a.outcome, reward=a.reward,
+                        correct=a.reward >= threshold if done else None,
+                        answer=_answer(r.root / last.result_path.parent, sources) if last else None)
+            task = (last.task if last else None) or default
+            pools.setdefault((i, task) if by == "run" else (task,), []).append((r, vote))
+    out = []
+    for key, pool in pools.items():
+        votes = [v for _, v in pool if v is not None]
+        voting = list({id(r): r for r, _ in pool}.values())  # each run once, in order
+        score, groups = _tally(v for v in votes if v.correct is not None)
+        reasons = []
+        if len(votes) < len(pool):
+            reasons.append("a run has no agents")
+        if missing := sum(v.correct is None for v in votes):
+            reasons.append(f"{missing} of {len(votes)} voters did not complete")
+        if k is not None and len(votes) != k:
+            reasons.append(f"{len(votes)} voters, {'fewer' if len(votes) < k else 'more'} "
+                           f"than k={k}")
+        out.append(MajorityVote(
+            task=key[-1], runs=[r.attempt_id for r in voting], k=len(votes),
+            score=None if reasons else score,
+            accuracy=None if reasons else sum(bool(v.correct) for v in votes) / len(votes),
+            reason="; ".join(reasons) or None,
+            outcome=next((o for o in _ORDER[1:] if any(r.outcome is o for r in voting)),
+                         Outcome.COMPLETED),
+            groups=groups, votes=votes))
+    scored = [v for v in out if v.score is not None]
+    k_counts = dict(sorted(Counter(v.k for v in scored).items(), reverse=True))
+    return MajoritySummary(
+        by=by, answer=sources, threshold=threshold,
+        k=k if k is not None else next(iter(k_counts)) if len(k_counts) == 1 else None,
+        k_counts=k_counts, scored=len(scored), unscored=len(out) - len(scored),
+        maj_at_k=sum(v.score for v in scored) / len(scored) if scored else None,
+        accuracy=sum(v.accuracy for v in scored) / len(scored) if scored else None,
+        votes=out)
+
+
+def _answer(trial: Path, sources: list[str]) -> str | None:
+    """The first source present: a file's text, or a JSON file's field (a non-string as JSON)."""
+    for source in sources:
+        rel, json_field, key = source.partition(":")
+        if not json_field:
+            try:
+                return (trial / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:  # missing, or a folder
+                continue
+        value = _read(trial / rel)
+        for part in key.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        if value is not None:
+            return value if isinstance(value, str) else json.dumps(value)
+    return None
+
+
+def _tally(votes) -> tuple[float, dict[str, int]]:
+    """The vote's score and groups (MajorityVote)."""
+    groups: dict[str, int] = {}
+    for v in votes:
+        text = "".join((v.answer or "").split())
+        if text:
+            key = CORRECT if v.correct else text
+            groups[key] = groups.get(key, 0) + 1
+    if not groups:
+        return 0.0, groups
+    top = max(groups.values())
+    tied = [k for k, n in groups.items() if n == top]
+    return (1 / len(tied) if CORRECT in tied else 0.0), groups

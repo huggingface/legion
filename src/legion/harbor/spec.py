@@ -441,6 +441,9 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
                              f"{harness.key} (its agents get it under that name)")
         api = api_format(kind, inference, where)
         reasoning_effort(kind, inference, where)  # one the harness does not take: refused here
+        if kind != "pi" and inference.max_tokens is not None:
+            raise ValueError(f"{where}.max_tokens: Pi's maxTokens; harness {kind} does "
+                             "not take it")
         if role.inference is None:
             inherit[name] = api
         own[name] = (role.inference.model_copy(update={"api_format": api})
