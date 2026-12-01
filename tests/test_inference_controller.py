@@ -620,9 +620,10 @@ async def test_preflight_uses_applied_spec_without_body(preflight_client):
 
 @pytest.mark.parametrize("thinking, expected", [
     ({}, None),
-    ({"enable_thinking": False}, {"enable_thinking": False}),
-    ({"enable_thinking": True}, {"enable_thinking": True}),
-    ({"enable_thinking": True, "reasoning_effort": "low"},
+    ({"api_format": "vllm_chat_completions"}, None),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": "off"}, {"enable_thinking": False}),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": "on"}, {"enable_thinking": True}),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": "low"},
      {"enable_thinking": True, "reasoning_effort": "low"}),
 ])
 async def test_preflight_probes_chat_completions(preflight_client, thinking, expected):

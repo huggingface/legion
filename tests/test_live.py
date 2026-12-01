@@ -283,15 +283,14 @@ def test_cli_update_probes_a_model_sent_somewhere_new(tmp_path, monkeypatch, app
     assert r.exit_code == 1 and "preflight inference:m: unverified" in r.output, r.output
 
 
-@pytest.mark.parametrize(("before", "after"), [
-    ({}, {"enable_thinking": False}),
-    ({"enable_thinking": False}, {"enable_thinking": True}),
-    ({"enable_thinking": False}, {}),
-    ({"enable_thinking": True, "reasoning_effort": "low"},
-     {"enable_thinking": True, "reasoning_effort": "medium"}),
+@pytest.mark.parametrize(("before", "after", "expected"), [
+    (None, "off", {"enable_thinking": False}),
+    ("off", "on", {"enable_thinking": True}),
+    ("off", None, None),
+    ("low", "medium", {"enable_thinking": True, "reasoning_effort": "medium"}),
 ])
 def test_cli_update_probes_changed_thinking_settings(
-    tmp_path, monkeypatch, store, clock, tick, before, after,
+    tmp_path, monkeypatch, store, clock, tick, before, after, expected,
 ):
     requests = []
 
@@ -308,7 +307,7 @@ def test_cli_update_probes_changed_thinking_settings(
     exp = tmp_path / "exp"
     f = _experiment(exp)
     d = yaml.safe_load(f.read_text())
-    d["inference"] = GPU | before
+    d["inference"] = {**GPU, "api_format": "vllm_chat_completions", "reasoning_effort": before}
     f.write_text(yaml.safe_dump(d))
     assert runner.invoke(cli.app, ["launch", str(f), "--skip-preflight"]).exit_code == 0
     tick()
@@ -316,13 +315,13 @@ def test_cli_update_probes_changed_thinking_settings(
 
     r = runner.invoke(cli.app, ["update", str(exp)])
     assert r.exit_code == 0 and not requests, r.output
-    d["inference"] = GPU | after
+    d["inference"]["reasoning_effort"] = after
     f.write_text(yaml.safe_dump(d))
     r = runner.invoke(cli.app, ["update", str(exp)])
     assert r.exit_code == 1 and "probe rejected by fake server" in r.output, r.output
     [request] = requests
-    if after:
-        assert request["chat_template_kwargs"] == after
+    if expected is not None:
+        assert request["chat_template_kwargs"] == expected
     else:
         assert "chat_template_kwargs" not in request
     assert store.get_swarm("demo")["spec"] == applied

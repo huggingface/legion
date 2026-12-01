@@ -237,7 +237,7 @@ def test_explicit_thinking_follows_the_roles_inference_block(tmp_path):
 model: Qwen/Qwen3.8-27B
 inference:
   urls: [http://server:8000/v1]
-  enable_thinking: true
+  api_format: vllm_chat_completions
   reasoning_effort: low
 task:
   repo: https://huggingface.co/datasets/org/tasks
@@ -249,7 +249,8 @@ agents:
     checker:
       inference:
         urls: [http://server:8000/v1]
-        enable_thinking: false
+        api_format: vllm_chat_completions
+        reasoning_effort: off
 """)
     swarm = compile_spec(Spec.load(path, env={}), TASK)
     assert swarm.types["solver"].resolved_model.inference.thinking_template_kwargs() == {

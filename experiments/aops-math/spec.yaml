@@ -3,9 +3,10 @@ name: ${RUN_NAME:-team-4}
 model: ${MODEL:-Qwen/Qwen3.5-9B}
 naming: consecutive-id
 inference:
+  api_format: vllm_chat_completions
   urls:
     - ${SERVER_URL}
-  enable_thinking: ${ENABLE_THINKING:-false}
+  reasoning_effort: ${REASONING_EFFORT:-off}
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench
   selector: math-${TASK_ID}

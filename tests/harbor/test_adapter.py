@@ -575,24 +575,28 @@ async def test_pi_gets_inference_max_tokens(fakes, tmp_path, max_tokens):
     await a.close()
 
 
-@pytest.mark.parametrize("settings", [
-    {"enable_thinking": False},
-    {"enable_thinking": True},
-    {"enable_thinking": True, "reasoning_effort": "low"},
+@pytest.mark.parametrize("effort,expected", [
+    ("off", {"enable_thinking": False}),
+    ("on", {"enable_thinking": True}),
+    ("low", {"enable_thinking": True, "reasoning_effort": "low"}),
 ])
-async def test_pi_gets_the_resolved_thinking_template_options(fakes, tmp_path, settings):
-    ts = endpoint_spec({"urls": ["http://model:8000/v1"], **settings})
+async def test_pi_gets_the_resolved_thinking_template_options(fakes, tmp_path, effort, expected):
+    ts = endpoint_spec({"urls": ["http://model:8000/v1"],
+                        "api_format": "vllm_chat_completions", "reasoning_effort": effort})
     a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
     try:
         _, events = await start(a)
         await a.send("go")
         await read(events, "turn_ended")
-        [model] = pi_models(fakes)["models"]
+        provider = pi_models(fakes)
+        assert provider["api"] == "openai-completions"
+        assert "--thinking" not in fakes.pi[0]
+        [model] = provider["models"]
         assert model["reasoning"] is True
         assert model["compat"] == {
             "supportsDeveloperRole": False,
             "thinkingFormat": "chat-template",
-            "chatTemplateKwargs": settings,
+            "chatTemplateKwargs": expected,
         }
     finally:
         await a.close()

@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -60,6 +61,7 @@ def adapter_fakes(monkeypatch):
 
 
 def run_pi(tmp_path, provider, flags, extension=False):
+    assert urlsplit(provider["baseUrl"]).hostname == "127.0.0.1"
     config = tmp_path / "config"
     config.mkdir()
     (config / "models.json").write_text(json.dumps({"providers": {"harbor-endpoint": provider}}))
@@ -83,6 +85,7 @@ def run_pi(tmp_path, provider, flags, extension=False):
         env={
             "PATH": os.environ["PATH"],
             "PI_CODING_AGENT_DIR": str(config),
+            "PI_OFFLINE": "1",
             "OPENAI_API_KEY": "fake-key",
         },
         capture_output=True, text=True, timeout=45,
@@ -90,7 +93,7 @@ def run_pi(tmp_path, provider, flags, extension=False):
     assert result.returncode == 0, result.stderr + result.stdout
     events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
     messages = [event["message"] for event in events if event["type"] == "message_end"]
-    assert messages[-1]["content"] == [{"type": "text", "text": "OK"}]
+    assert messages[-1]["content"] == [{"type": "text", "text": "OK"}], messages[-1].get("errorMessage")
 
 
 @pytest.mark.skipif(not os.environ.get("LEGION_PI_CLI"), reason="native Pi not configured")
@@ -118,13 +121,14 @@ def test_native_pi_reasoning_request(tmp_path, completion_server, extension, exp
     ({}, None, None),
     ({"reasoning_effort": "off"}, None, None),
     ({"reasoning_effort": "low"}, None, "low"),
-    ({"enable_thinking": False}, {"enable_thinking": False}, None),
-    ({"enable_thinking": False, "reasoning_effort": "off"}, {"enable_thinking": False}, None),
-    ({"enable_thinking": True}, {"enable_thinking": True}, None),
-    ({"enable_thinking": True, "reasoning_effort": "low"},
+    ({"api_format": "vllm_chat_completions"}, None, None),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": None}, None, None),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": "off"}, {"enable_thinking": False}, None),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": "on"}, {"enable_thinking": True}, None),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": "low"},
      {"enable_thinking": True, "reasoning_effort": "low"}, None),
 ])
-async def test_native_pi_thinking_toggle(
+async def test_native_pi_reasoning_modes(
     tmp_path, adapter_fakes, completion_server, setting, expected_template, expected_effort,
 ):
     base_url, requests = completion_server
@@ -151,3 +155,27 @@ async def test_native_pi_thinking_toggle(
             assert payload[name] == expected
     if expected_template is not None:
         assert payload["messages"][0]["role"] == "system"
+
+
+@pytest.mark.skipif(not os.environ.get("LEGION_PI_CLI"), reason="native Pi not configured")
+async def test_native_pi_preserves_hosted_reasoning_mapping(tmp_path, adapter_fakes, completion_server):
+    base_url, requests = completion_server
+    ts = endpoint_spec({"urls": ["https://openrouter.ai/api/v1"], "reasoning_effort": "low"})
+    adapter = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
+    try:
+        _, events = await start(adapter)
+        await adapter.send("go")
+        await read(events, "turn_ended")
+        provider = pi_models(adapter_fakes)
+        assert provider["baseUrl"] == "https://openrouter.ai/api/v1"
+        command = shlex.split(adapter_fakes.pi[0])
+        flags = command[command.index("--thinking"):][:2]
+    finally:
+        await adapter.close()
+
+    # Pi 1.5.0 detects OpenRouter by a substring of the base URL. Keep the request on loopback.
+    run_pi(tmp_path, {**provider, "baseUrl": f"{base_url}/openrouter.ai"}, flags)
+    [(path, payload)] = requests
+    assert path == "/v1/openrouter.ai/chat/completions"
+    assert payload["reasoning"] == {"effort": "low"}
+    assert "chat_template_kwargs" not in payload and "reasoning_effort" not in payload

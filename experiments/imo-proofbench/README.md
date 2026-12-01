@@ -24,11 +24,10 @@ The task verifier (`tests/test.sh` + `tests/grade_task.py`) runs in a dedicated 
 
 Each spec sets `inference.max_tokens` explicitly: `32768` in the non-thinking specs (and by default in `spec.yaml` / `solo.yaml` via `MAX_TOKENS`), and `65536` by default in `hf-jobs-thinking.yaml`. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, `MAX_TOKENS=65536`, and optionally raise `AGENT_OUTPUT_TOKENS` (default `32768` in `spec.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
 
-`spec.yaml`, `solo.yaml`, and `hf-jobs-thinking.yaml` use Pi's existing effort routing.
-`REASONING_EFFORT=off` omits the effort, so a shared vLLM server can still enable
-thinking. For an explicit choice on a shared server, copy the run spec and set
-`inference.enable_thinking`. Use `false` with `REASONING_EFFORT=off`, or use `true`
-with a [supported effort](../../docs/open-models.md#reasoning).
+`spec.yaml` and `solo.yaml` inherit the shared vLLM server's thinking defaults when
+`REASONING_EFFORT` is unset. Set `REASONING_EFFORT=off` to disable thinking, `on`
+to enable it at the model's default effort, or choose a
+[supported effort](../../docs/open-models.md#reasoning) such as `low`.
 The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
 
 ## Launch (local)

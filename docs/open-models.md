@@ -45,7 +45,7 @@ inference:
   max_working: 3                   # agents of the swarm in a turn at once on these endpoints
   context_window: 131072           # used only when the servers report none
   max_tokens: 65536                # output cap per model call, Pi's maxTokens (default 32768)
-  reasoning_effort: low            # Pi's --thinking level
+  reasoning_effort: low            # see Reasoning below
   metrics: true                    # urls only: scrape each server's vLLM /metrics (docs/health.md)
   api_format: openai_chat_completions  # Pi's wire API (default)
   preflight: true                     # check the models and probe tool calling (default)
@@ -67,10 +67,9 @@ inference:
 | `max_working` | See [`max_working`](#max_working). |
 | `context_window` | The model's context window in tokens, for servers that do not report one. |
 | `max_tokens` | The output cap per model call (request), passed to Pi as `maxTokens`. Unset: 32768, clamped to `context_window - 4096` when a smaller context window is known. Pi harness only ([below](#output-tokens)). Not `loop.while.agent_output_tokens`, the agent's budget across turns. |
-| `reasoning_effort` | Pi's `--thinking` level (`off` ... `max`). |
-| `enable_thinking` | Explicit chat-template toggle for Pi on vLLM-compatible Chat Completions. Unset inherits the usual request behaviour. See [Reasoning](#reasoning). |
+| `reasoning_effort` | Reasoning mode or effort. Unset inherits on vLLM Chat Completions. See [Reasoning](#reasoning). |
 | `metrics` | `urls` only: scrape each server's vLLM `/metrics` into the health snapshots. |
-| `api_format` | The API Pi speaks to the endpoints: `openai_chat_completions` (the default), `openai_responses` or `anthropic_messages` ([below](#api-format)). |
+| `api_format` | The endpoint's [API format](#api-format). The default is `openai_chat_completions`. |
 | `preflight` | `false`: the controller never calls the endpoints, for ones that exist only inside the Trial ([below](#endpoints-inside-the-trial)). Default `true`. |
 
 A spec sets one of `hf_router`, `urls` and `hf_jobs`. A role (Harbor spec) or a type (swarm spec) may set its own `model`, on the run's endpoints, and
@@ -97,12 +96,15 @@ use the same one:
 | `api_format` | Pi calls | `urls` look like | key header |
 |---|---|---|---|
 | `openai_chat_completions` (default) | `POST {url}/chat/completions` | `https://api.example.com/v1` | `Authorization: Bearer` |
+| `vllm_chat_completions` (Pi) | `POST {url}/chat/completions` | `http://localhost:8000/v1` | `Authorization: Bearer` |
 | `openai_responses` | `POST {url}/responses` | `https://api.openai.com/v1` | `Authorization: Bearer` |
 | `anthropic_messages` | `POST {url}/v1/messages` | `https://api.anthropic.com` (no `/v1`) | `x-api-key` |
 
-Legion's `hf_router` block supports Chat Completions. With `urls`, select the format the
-endpoint serves. If the endpoint's model metadata omits the context window, set
-`context_window`.
+Legion's `hf_router` block supports `openai_chat_completions`. With `urls`, select
+`vllm_chat_completions` for a vLLM-compatible endpoint that supports `chat_template_kwargs`,
+or select the API the endpoint serves. `hf_jobs` already starts vLLM, so its Chat
+Completions API uses the vLLM controls. If the endpoint's model metadata omits the
+context window, set `context_window`.
 
 ```yaml
 model: claude-opus-5-5
@@ -451,21 +453,16 @@ the agent sends can override the corresponding endpoint defaults.
 
 ## Reasoning
 
-`inference.reasoning_effort` is Pi's `--thinking` level. With the toggle unset, Pi sends the
-effort in the endpoint's usual format. On a custom Chat Completions endpoint, Pi sends no
-effort for an omitted value or `off`, so the server can still enable thinking by default.
-
-Use `inference.enable_thinking` with Pi on a vLLM-compatible Chat Completions endpoint
-configured through `urls` or `hf_jobs`. The endpoint and the model's template must accept
-`chat_template_kwargs`. Pi sends the explicit toggle there, along with an active effort if
-one is set. The controller uses the same fields for its Chat Completions preflight.
+On Pi's vLLM Chat Completions route, `inference.reasoning_effort` controls the request's
+`chat_template_kwargs`. The controller tests the same settings in preflight. The model's
+chat template determines which effort levels it accepts.
 
 | Desired behaviour | Settings in `inference` |
 |---|---|
-| Inherit the endpoint's default | Omit both fields |
-| Disable thinking | `enable_thinking: false` |
-| Enable thinking at the endpoint's default effort | `enable_thinking: true` |
-| Enable thinking at low effort | `enable_thinking: true` and `reasoning_effort: low` |
+| Inherit the endpoint's default | Omit `reasoning_effort` or set it to `null` |
+| Disable thinking | `reasoning_effort: off` |
+| Enable thinking at the endpoint's default effort | `reasoning_effort: on` |
+| Enable thinking at low effort | `reasoning_effort: low` |
 
 Use these settings to run Qwen3.8-27B with thinking enabled at low effort on a shared vLLM server.
 
@@ -473,15 +470,20 @@ Use these settings to run Qwen3.8-27B with thinking enabled at low effort on a s
 model: Qwen/Qwen3.8-27B
 inference:
   urls: [http://localhost:8000/v1]
-  enable_thinking: true
+  api_format: vllm_chat_completions
   reasoning_effort: low
   max_tokens: 65536
 ```
 
-Qwen3.8-27B accepts `low`, `medium`, and `xhigh`. Legion rejects an active effort with the
-toggle set to `false` and rejects `reasoning_effort: off` with the toggle set to `true`.
-The existing role rule applies here too. A role with its own inference block supplies the
-whole block, including its thinking settings.
+Qwen3.8-27B accepts `low`, `medium`, and `xhigh`. A role with its own inference block
+sets its own reasoning effort.
+
+Hosted and generic endpoints keep the harness's provider-specific reasoning controls.
+On generic Chat Completions, Pi omits the effort for `off` or when it is unset, so a server
+can still think by default. When moving such a spec to `vllm_chat_completions` or applying
+an older `hf_jobs` spec, remove `reasoning_effort: off` if you intend to keep the
+server's default. Use `${REASONING_EFFORT:-}` to allow an environment override and inherit
+when the variable is unset.
 
 ## Output tokens
 
