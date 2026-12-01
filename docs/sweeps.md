@@ -47,6 +47,13 @@ cancels that attempt's lingering Slurm jobs, marks only that attempt
 `infrastructure_failure` (`controller_lost`), retries it up to
 `infrastructure_retries`, and keeps the other attempts running.
 
+An agent whose worker cannot start its Trials leaves its loop with an infrastructure reason
+after 3 failed starts in a row ([loop](loop.md)). An example is `egress_probe_failed`, when
+Harbor's egress kernel probe keeps failing on that worker. The sweep ends the attempt at once
+as `infrastructure_failure` with that reason as its `failure`, in `attempt.json`,
+`rows.jsonl` and `legion results`. It retries the attempt on fresh workers rather than waiting
+for `run_timeout`.
+
 `infrastructure_retries` defaults to zero. A confirmed infrastructure failure
 can get a new attempt directory and run name with an incremented `-rN` suffix.
 Legion checks worker accounting and verifier artifacts after release: each worker
