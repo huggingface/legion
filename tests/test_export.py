@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from harbor.models.job.result import JobResult
 from harbor.models.trial.config import TrialConfig
-from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
+from harbor.models.trial.result import AgentInfo, ExceptionInfo, ModelInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 from harbor.viewer.server import create_app
 from typer.testing import CliRunner
@@ -51,11 +51,14 @@ def pi_session(leak: str) -> str:
 
 
 def trial_result(folder: Path, name: str, reward: float | None = 1.0, error: str | None = None):
-    config = TrialConfig.model_validate({"task": {"path": "/tmp/tasks/one"}, "trial_name": name})
+    config = TrialConfig.model_validate({  # as a worker runs it: legion's class, not a name
+        "task": {"path": "/tmp/tasks/one"}, "trial_name": name,
+        "agent": {"import_path": "legion.harbor.agent:LegionPi", "model_name": "Qwen/Qwen3.5-9B"}})
     result = TrialResult(
         task_name="math/one", trial_name=name, config=config, trial_uri=folder.as_uri(),
         task_id=config.task.get_task_id(), task_checksum="c",
-        agent_info=AgentInfo(name="pi", version="1"),
+        agent_info=AgentInfo(name="pi", version="1", model_info=ModelInfo(
+            name="Qwen/Qwen3.5-9B", provider="harbor-skip-parsing")),
         verifier_result=VerifierResult(rewards={"reward": reward}) if reward is not None else None,
         exception_info=ExceptionInfo(exception_type=error, exception_message="",
                                      exception_traceback="", occurred_at=datetime.now(UTC))
@@ -219,6 +222,16 @@ def test_a_sweep_root_exports_every_attempt_and_harbor_view_loads_it(sweep, tmp_
     assert sorted(j["name"] for j in listed["items"]) == jobs
     trials = client.get("/api/jobs/team-4__p1__sweep-abc-c1-r0/trials").json()["items"]
     assert [(t["name"], t["reward"]) for t in trials] == [("r-agent-001-t1", 1.0)]
+    # Overview -> Rollouts: the job's eval row (agent__model__dataset) filters the trials, so
+    # the trial's agent must be the eval's (`pi`), not legion's class path
+    job = client.get("/api/jobs/team-4__p1__sweep-abc-c1-r0").json()
+    (key,) = job["stats"]["evals"]
+    agent, dataset = key.split("__")[0], key.split("__")[-1]
+    model = key.removeprefix(f"{agent}__").removesuffix(f"__{dataset}")
+    assert (agent, model, dataset) == ("pi", "Qwen/Qwen3.5-9B", "adhoc")
+    rollouts = client.get("/api/jobs/team-4__p1__sweep-abc-c1-r0/trials", params={
+        "agent": agent, "model": model, "source": dataset}).json()
+    assert [t["name"] for t in rollouts["items"]] == ["r-agent-001-t1"]
     viewer_space(out, tmp_path)
 
 

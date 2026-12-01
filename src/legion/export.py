@@ -560,6 +560,18 @@ def trajectory_from_sessions(dest: Path, model: str, secrets: Secrets) -> None:
         copy_tree(logs / "images", dest / "agent" / "images", secrets)
 
 
+def viewer_agent(config: dict, name: str) -> dict:
+    """A dumped TrialConfig whose agent is named `name` (the agent's own, `pi`) rather than by a
+    class path (`legion.harbor.agent:LegionPi`, how the worker runs it). Harbor's viewer names a
+    trial's agent by its import_path when there is one, and its job stats by `agent_info.name`:
+    the two must agree, or a job's Rollouts tab, filtered by the Overview row's agent, is
+    empty."""
+    agent = config.get("agent")
+    if isinstance(agent, dict) and name:
+        agent["name"], agent["import_path"] = name, None
+    return config
+
+
 def steps_of(dest: Path) -> int:
     """Trajectory steps, over the Trial's own trajectory and each step's."""
     return sum(len((load_json(p) or {}).get("steps") or []) for where in STEPS
@@ -666,11 +678,12 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             result.trial_uri = f"legion:{name}/{trial}"  # not the machine's own path
             data = json.loads(result.model_dump_json())
             redact_env(data.get("config") or {})  # never a secret env value or Harbor's mask
+            viewer_agent(data.get("config") or {}, result.agent_info.name)
             put(dest / "result.json", json.dumps(data, indent=2), secrets)
             config = load_json(dest / "config.json")
-            put(dest / "config.json", json.dumps(redact_env(
-                config if isinstance(config, dict) else data.get("config") or {}), indent=2),
-                secrets)
+            config = config if isinstance(config, dict) else data.get("config") or {}
+            put(dest / "config.json", json.dumps(
+                viewer_agent(redact_env(config), result.agent_info.name), indent=2), secrets)
             info = {**base, "agent": agent.name, "agent_outcome": outcomes.get(agent.name)}
             put(legion / "run.json", json.dumps(info, indent=2, default=str), secrets)
             if text:
