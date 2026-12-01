@@ -92,6 +92,7 @@ class HarborAdapter:
         self._resume_failed: str | None = None  # the last Trial's --continue failed: why
         self._closes = 0  # close() calls: after one, no Trial starts (the adapter is done)
         self._network: Any = None  # the latest Trial's TrialNetworks (docker, podman)
+        self._keeping: set[asyncio.Task] = set()  # ended Trials' files being scrubbed and kept
         self._network_id = uuid.uuid4().hex[:8]  # names and labels this adapter's networks
 
     def session_files(self, session_id: str | None) -> list[Path]:
@@ -101,6 +102,17 @@ class HarborAdapter:
 
     def artifact_files(self) -> list[Path]:
         return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()]
+
+    def _keep_trial(self, trial: Any) -> None:
+        """An ended Trial's files without the values its verifier resolved (its log, exception,
+        result: legion.harbor.verifier), then kept in the results dir when there is one."""
+        from legion.harbor.verifier import scrub_trial  # Harbor loads with the first Trial
+
+        trial_dir = trial.config.trials_dir / trial.config.trial_name
+        scrub_trial(trial_dir)
+        if (results := results_dir()) is not None:
+            keep_results(trial_dir, results / self.agent / "trials" / trial.config.trial_name,
+                         TRIAL_RESULTS)
 
     def _keep_result(self) -> None:
         """Keep grading evidence in the synced harness home, without credential-bearing config."""
@@ -217,6 +229,8 @@ class HarborAdapter:
                 finally:
                     self._closing = False
                     self._prompts = asyncio.Queue()
+        if self._keeping:  # the ended Trials' files, scrubbed before any copy of them
+            await asyncio.gather(*self._keeping, return_exceptions=True)
         if run is not None and run.done():
             try:
                 await asyncio.to_thread(self._keep_result)
@@ -532,19 +546,14 @@ class HarborAdapter:
         """Done callback of a Trial's run(): roll over after trial_hours, report a failure
         (now, or at the next burst). Its results go to the results dir too, when there is
         one (legion.worker.harbor)."""
-        from legion.harbor.verifier import scrub_trial  # Harbor loads with the first Trial
-
         self.result = _result(task)
         if self.resources is not None and (gw := self.resources.providers.get("gateway")):
             agent = trial.config.agent
             gw.end(agent.env.get(agent.model_api_key_name))  # its gateway token (gateway.route)
-        name = trial.config.trial_name
-        # the values its verifier resolved, out of its files (log, exception, result) before
-        # they are kept, and out of `why` (legion.harbor.verifier)
-        scrub_trial(trial.config.trials_dir / name)
-        if (results := results_dir()) is not None:
-            keep_results(trial.config.trials_dir / name, results / self.agent / "trials" / name,
-                         TRIAL_RESULTS)
+        # its files scrubbed, then kept, in a thread: a Trial dir may be large (close() waits)
+        keeping = asyncio.create_task(asyncio.to_thread(self._keep_trial, trial))
+        self._keeping.add(keeping)
+        keeping.add_done_callback(self._keeping.discard)
         if trial is self.trial:
             self._verify_success(self.result)
         if trial is not self.trial or not trial.agent.channel.ready.is_set():

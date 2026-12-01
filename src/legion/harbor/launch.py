@@ -279,7 +279,7 @@ async def _run_experiment(config: Config):
         finally:
             # the verifier's secrets, out of the Trial's files (its log, exception, result) and
             # out of the errors below
-            secrets_now = secrets + scrub_trial(trial_dir)
+            secrets_now = secrets + await asyncio.to_thread(scrub_trial, trial_dir)
             if result is None and trial is not None:
                 try:
                     result = trial.result

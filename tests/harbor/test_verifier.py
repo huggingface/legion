@@ -24,9 +24,10 @@ from harbor.verifier.factory import VerifierFactory
 from harbor.verifier.verifier import RewardFileNotFoundError, VerifierOutputParseError
 
 from legion import secrets_file
+from legion.harbor import verifier as verifier_module
 from legion.harbor.envs import ENVIRONMENTS
 from legion.harbor.results import safe_error
-from legion.harbor.verifier import VERIFIER, Verifier, scrub_trial, secret_values
+from legion.harbor.verifier import VERIFIER, Verifier, scrub, scrub_trial, secret_values
 
 TASK_TOML = """\
 version = "1.0"
@@ -120,7 +121,7 @@ def verifier(monkeypatch, root, backend="podman", secrets=SECRETS, env="", extra
     async def spawn(*argv, env=None, **kw):
         runs.append((argv, env))
         if "PLAIN=x" in argv:  # the test script's exec, as the container would run it
-            assert not secrets_file.names() & set(os.environ)
+            assert not set(secrets_file._secrets) & set(os.environ)
             script(trial_paths, container_env(argv, env))
         return SimpleNamespace(argv=argv, returncode=0, communicate=communicate)
 
@@ -188,20 +189,62 @@ async def test_verifier_env_reads_only_the_task_secrets(worker, monkeypatch, tmp
     if compute == "slurm":
         assert not set(VALUES) & set(os.environ)
     assert sorted(secret_values(v.trial_paths.trial_dir)) == sorted(VALUES.values())
+    # the same Trial dir however a caller spells it
+    (tmp_path / "link").symlink_to(v.trial_paths.trial_dir)
+    for spelling in (v.trial_paths.trial_dir / ".." / "trial", tmp_path / "link"):
+        assert secret_values(spelling) == secret_values(v.trial_paths.trial_dir)
     # Harbor's own resolution, outside the verifier (its Trial's scrub), still reads os.environ
     assert harbor_verifier.resolve_env_vars({"A": "${HF_TOKEN}"}) == resolve_env_vars(
         {"A": "${HF_TOKEN}"}) == {"A": "s3cret-hub"}
 
 
-async def test_a_non_secret_default_holds_unless_listed(worker, monkeypatch, tmp_path):
-    """JUDGE_MODEL set on the worker reaches the verifier only when the spec lists it."""
+async def test_a_setting_keeps_the_tasks_default_and_a_listed_one_is_a_secret(
+        worker, monkeypatch, tmp_path):
+    """JUDGE_MODEL set on the worker keeps the task's default unless the spec lists it; listed,
+    it is a secret, redacted in the Trial's files, and one shorter than 8 characters (which
+    would mangle them) is refused before the test script runs."""
     worker.environ(VALUES | {"JUDGE_MODEL": "other-judge"})
-    v, runs = verifier(monkeypatch, tmp_path / "default")
+
+    def script(trial_paths, env):
+        judge(trial_paths, env)
+        (trial_paths.verifier_dir / "judgment.json").write_text(
+            json.dumps({"model": env["JUDGE_MODEL"]}))
+
+    v, runs = verifier(monkeypatch, tmp_path / "default", script=script)
     await v.verify()
     assert script_env(runs)["JUDGE_MODEL"] == "kimi"
-    v, runs = verifier(monkeypatch, tmp_path / "listed", secrets=[*SECRETS, "JUDGE_MODEL"])
+    v, runs = verifier(monkeypatch, tmp_path / "listed", secrets=[*SECRETS, "JUDGE_MODEL"],
+                       script=script)
     await v.verify()
     assert script_env(runs)["JUDGE_MODEL"] == "other-judge"
+    assert json.loads((v.trial_paths.verifier_dir / "judgment.json").read_text()) == {
+        "model": "[REDACTED]"}
+    worker.environ({"JUDGE_MODEL": "gpt"})
+    v, runs = verifier(monkeypatch, tmp_path / "short", secrets=[*SECRETS, "JUDGE_MODEL"])
+    with pytest.raises(ValueError, match="JUDGE_MODEL's value has 3 characters") as e:
+        await v.verify()
+    assert "gpt" not in str(e.value)
+    assert not [argv for argv, _ in runs if "PLAIN=x" in argv]
+
+
+def test_scrub_streams_large_files(tmp_path, monkeypatch, caplog):
+    """A file read in CHUNK pieces: a value across a boundary, and one in a JSON-escaped form,
+    are still redacted, the rest of the file kept. A file over MAX_SCRUB_BYTES is left, with a
+    warning."""
+    secret = 'k3y"with-quote'
+    head = b"a" * (verifier_module.CHUNK - 5)
+    body = head + secret.encode() + b"b" * (2 * verifier_module.CHUNK) + json.dumps(
+        secret).encode() + b"\n"
+    (tmp_path / "big.log").write_bytes(body)
+    scrub(tmp_path, [secret])
+    assert (tmp_path / "big.log").read_bytes() == (
+        head + b"[REDACTED]" + b"b" * (2 * verifier_module.CHUNK) + b'"[REDACTED]"\n')
+    (tmp_path / "huge.log").write_bytes(b"x" * 64 + secret.encode())
+    monkeypatch.setattr(verifier_module, "MAX_SCRUB_BYTES", 32)
+    scrub(tmp_path, [secret])
+    assert (tmp_path / "huge.log").read_bytes().endswith(secret.encode())
+    assert "over 32 bytes" in caplog.text and secret not in caplog.text
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["big.log", "huge.log"]
 
 
 @pytest.mark.parametrize("listed", [True, False])
@@ -255,9 +298,10 @@ async def test_a_failed_verifier_leaves_no_secret(worker, monkeypatch, tmp_path,
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes any file")
 async def test_files_the_worker_cannot_write_do_not_break_the_scrub(worker, monkeypatch,
                                                                     tmp_path, caplog):
-    """A read-only file (a test script's 0444 output) is replaced by a scrubbed copy. One in a
-    folder the worker can't write either (a container's root-owned output, before Harbor's stop
-    hands it back) is left, with a warning, and verify() still returns its result; once the
+    """A read-only file (a test script's 0444 output) is replaced by a scrubbed copy, and a
+    writable one in a folder the worker can't write is rewritten in place. A read-only one in
+    such a folder (a container's root-owned output, before Harbor's stop hands it back) is left,
+    with a warning, and verify() still returns its result; once the
     folder is the worker's again, scrub_trial redacts it. A binary file is left alone."""
     def script(trial_paths, env):
         judge(trial_paths, env)
@@ -266,6 +310,7 @@ async def test_files_the_worker_cannot_write_do_not_break_the_scrub(worker, monk
         owned.mkdir()
         (owned / "out.txt").write_text(f"key {env['JUDGE_API_KEY']}\n")
         (owned / "out.txt").chmod(0o444)
+        (owned / "mine.txt").write_text(f"key {env['JUDGE_API_KEY']}\n")  # writable: in place
         owned.chmod(0o555)
         (trial_paths.verifier_dir / "blob.bin").write_bytes(b"\0" + env["JUDGE_API_KEY"].encode())
 
@@ -278,6 +323,7 @@ async def test_files_the_worker_cannot_write_do_not_break_the_scrub(worker, monk
         assert paths.test_stdout_path.read_text() == "judge key [REDACTED] grader [REDACTED]\n"
         assert paths.test_stdout_path.stat().st_mode & 0o777 == 0o444
         assert "s3cret-judge" in (owned / "out.txt").read_text()
+        assert (owned / "mine.txt").read_text() == "key [REDACTED]\n"
         assert "keeps a verifier secret" in caplog.text and "s3cret" not in caplog.text
     finally:
         owned.chmod(0o755)

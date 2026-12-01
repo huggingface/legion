@@ -11,9 +11,11 @@ verifier runs and for its own exec only, by one rule:
   is a secret.
 - Any other `${NAME}` is as if unset: `${NAME:-default}` gives its default (a literal, never
   resolved again), `${NAME}` raises Harbor's ValueError. So a task never reads a credential the
-  spec didn't give it, and a non-secret such as `${JUDGE_MODEL:-kimi}` keeps its default unless
-  the spec lists JUDGE_MODEL too.
+  spec didn't give it, and a setting such as `${JUDGE_MODEL:-kimi}` keeps the task's default
+  (a listed name is a secret, redacted everywhere: not for settings).
 - LEGION_* names never resolve (compile_spec refuses them in `task.secrets` too).
+- A listed value shorter than MIN_SECRET is refused (ValueError): redacting it everywhere would
+  mangle the Trial's output, and no key or token is that short.
 
 Nothing goes into os.environ, so the agent phase and the worker's other Trials never see the
 values. Each secret goes on the exec's command line by name only (envs._EnvOffArgv), and is
@@ -22,18 +24,21 @@ the whole Trial dir once the Trial has ended (its log, exception and result), an
 `secret_values` gives the values for redacting error messages. Harbor's own scrub reads
 os.environ only."""
 
+import asyncio
+import codecs
 import contextvars
 import inspect
+import json
 import logging
 import os
+import shutil
 import stat
 import tempfile
 from pathlib import Path
 
 from harbor.models.task.verifier_mode import resolve_verifier_environment_definition
 from harbor.models.verifier.result import VerifierResult
-from harbor.utils.env import get_required_host_vars, is_bool_env_value
-from harbor.utils.redaction import scrub_file_text
+from harbor.utils.env import get_required_host_vars
 from harbor.verifier import verifier
 
 from legion import secrets_file
@@ -43,6 +48,12 @@ log = logging.getLogger(__name__)
 VERIFIER = "legion.harbor.verifier:Verifier"
 OWN_PREFIX = "LEGION_"  # legion's own variables (its tokens, the worker's settings): never a task's
 REDACTED = "[REDACTED]"
+# a value from task.secrets is redacted everywhere in the Trial's output: a shorter one (a flag,
+# a short model name) would mangle it, so it is refused
+MIN_SECRET = 8
+CHUNK = 1 << 20  # scrub reads files in pieces of this many bytes
+MAX_SCRUB_BYTES = 1 << 30  # larger files are left, with a warning
+TMP_PREFIX = ".legion-scrub."
 
 # Inside Verifier.verify the env is already resolved: Harbor's second pass would expand a
 # default that looks like `${OTHER}` from os.environ (past the redaction) or raise on it
@@ -75,8 +86,13 @@ def resolve(env, source, names=()):
         ((name, default),) = ref
         allowed = name in names and not name.startswith(OWN_PREFIX)
         if allowed and name in source:
-            resolved[key] = source[name]
+            resolved[key] = value = source[name]
             secret.add(key)
+            if 0 < len(value) < MIN_SECRET:
+                raise ValueError(f"task.secrets: {name}'s value has {len(value)} characters; legion "
+                                 f"redacts every listed value in all of the Trial's output, so "
+                                 f"one shorter than {MIN_SECRET} is refused: list only secrets "
+                                 "(keys, tokens) and leave settings to the task's defaults")
         elif default is not None:
             resolved[key] = default
         else:
@@ -85,43 +101,101 @@ def resolve(env, source, names=()):
     return resolved, secret
 
 
+def _forms(values):
+    """Each value as it can appear in a file: as written, JSON-escaped (ASCII or not) and as
+    repr() writes it; as bytes, longest first."""
+    forms = set()
+    for v in values:
+        forms |= {v, json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1], repr(v)[1:-1]}
+    return sorted((f.encode() for f in forms if f), key=len, reverse=True)
+
+
+def _replace_all(data, forms):
+    for form in forms:
+        data = data.replace(form, REDACTED.encode())
+    return data
+
+
+def _chunks(path, forms):
+    """`path`'s bytes with `forms` redacted, in CHUNK pieces: the last (longest form - 1) bytes
+    wait for the next piece, so a value across a boundary is still found."""
+    keep = max(len(f) for f in forms) - 1
+    carry = b""
+    with path.open("rb") as f:
+        while chunk := f.read(CHUNK):
+            buf = _replace_all(carry + chunk, forms)
+            cut = max(len(buf) - keep, 0)
+            yield buf[:cut]
+            carry = buf[cut:]
+    yield _replace_all(carry, forms)
+
+
+def _text(path):
+    """Whether `path` looks like text, as Harbor's Trial._scrub_jobs_dir decides from its first
+    8 KiB: no NUL, valid UTF-8 (a character cut at the end of the sample allowed)."""
+    with path.open("rb") as f:
+        sample = f.read(8192)
+    if b"\0" in sample:
+        return False
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(sample, final=False)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _holds(path, forms):
+    """Whether any of `forms` is in `path`, read in CHUNK pieces."""
+    keep = max(len(f) for f in forms) - 1
+    carry = b""
+    with path.open("rb") as f:
+        while chunk := f.read(CHUNK):
+            buf = carry + chunk
+            if any(form in buf for form in forms):
+                return True
+            carry = buf[-keep:] if keep else b""
+    return False
+
+
 def scrub(root, values):
-    """Replace `values` with `[REDACTED]` in every text file under `root`, as Harbor's
-    Trial._scrub_jobs_dir does (a file with a NUL in its first 8 KiB, or not UTF-8, is left
-    alone). A file the worker cannot write (read-only, or a container's root-owned one) is
-    replaced through a copy in its folder; one it cannot replace either is left, with a
-    warning. Never raises for a file."""
-    values = sorted({v for v in values if v}, key=len, reverse=True)
-    if not values:
+    """Replace `values` with `[REDACTED]` in every text file under `root` (a file with a NUL in
+    its first 8 KiB, or not UTF-8, is left alone, as Harbor does), reading each in CHUNK pieces.
+    A file over MAX_SCRUB_BYTES is left, with a warning. A changed file is replaced through a
+    copy in its folder (a read-only or a container's root-owned file too), else rewritten in
+    place; one the worker can do neither for is left, with a warning. Never raises for a file.
+    Blocking: async callers run it in a thread."""
+    forms = _forms({v for v in values if v})
+    if not forms:
         return
     for path in Path(root).rglob("*"):
-        if not path.is_file() or path.is_symlink():
+        if not path.is_file() or path.is_symlink() or path.name.startswith(TMP_PREFIX):
             continue
         try:
-            data = path.read_bytes()
-            if b"\0" in data[:8192]:
+            if path.stat().st_size > MAX_SCRUB_BYTES:
+                log.warning("%s not scrubbed of the verifier's secrets: over %d bytes", path,
+                            MAX_SCRUB_BYTES)
                 continue
-            text = data.decode("utf-8")
-        except (OSError, UnicodeDecodeError):  # unreadable or binary: left alone, as Harbor does
-            continue
-        if (scrubbed := scrub_file_text(path, text, values)) == text:
+            if not _text(path) or not _holds(path, forms):
+                continue
+        except OSError:  # unreadable: left alone, as Harbor does
             continue
         try:
             try:
-                path.write_text(scrubbed, encoding="utf-8")
-            except PermissionError:
-                _replace(path, scrubbed)
+                _replace(path, forms)
+            except PermissionError:  # its folder is not the worker's: the file may still be
+                _rewrite(path, forms)
         except OSError as e:
             log.warning("%s keeps a verifier secret: not rewritable (%s)", path,
                         e.strerror or type(e).__name__)
 
 
-def _replace(path, text):
-    """`path` replaced by a new file holding `text`, with its mode (needs its folder writable)."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+def _replace(path, forms):
+    """`path` replaced by its redacted copy, with its mode (needs its folder writable)."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f"{TMP_PREFIX}{path.name}.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as out:
+            for piece in _chunks(path, forms):
+                out.write(piece)
         os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
         os.replace(tmp, path)
     except BaseException:
@@ -129,15 +203,30 @@ def _replace(path, text):
         raise
 
 
+def _rewrite(path, forms):
+    """`path` rewritten in place with its redacted copy, staged in a private temporary file."""
+    with tempfile.TemporaryFile() as staged:
+        for piece in _chunks(path, forms):
+            staged.write(piece)
+        staged.seek(0)
+        with path.open("wb") as out:
+            shutil.copyfileobj(staged, out)
+
+
+def _key(trial_dir):
+    return Path(trial_dir).resolve()
+
+
 def secret_values(trial_dir) -> list[str]:
     """The secret values the verifier of the Trial in `trial_dir` resolved, longest first."""
-    return sorted(_VALUES.get(Path(trial_dir), ()), key=len, reverse=True)
+    return sorted(_VALUES.get(_key(trial_dir), ()), key=len, reverse=True)
 
 
 def scrub_trial(trial_dir) -> list[str]:
     """After the Trial's run() (its environments stopped, its log, exception and result
     written): its verifier's secret values replaced with `[REDACTED]` in every file of the Trial
-    dir. Returns them (`secret_values`) for the caller's error messages."""
+    dir (`scrub`: blocking, so async callers run it in a thread). Returns them
+    (`secret_values`) for the caller's error messages."""
     values = secret_values(trial_dir)
     scrub(trial_dir, values)
     return values
@@ -178,13 +267,13 @@ class Verifier(verifier.Verifier):
         self.verifier_env, self.override_env = resolved, {}
         if keep_off_argv := getattr(self.environment, "keep_off_argv", None):  # docker, podman
             keep_off_argv(secret)
-        values = {v for k in secret if (v := resolved[k]) and not is_bool_env_value(v)}
+        values = {v for k in secret if (v := resolved[k])}
         if values:
-            trial_dir = self.trial_paths.trial_dir
-            _VALUES[trial_dir] = _VALUES.get(trial_dir, frozenset()) | values
+            key = _key(self.trial_paths.trial_dir)
+            _VALUES[key] = _VALUES.get(key, frozenset()) | values
         token = _RESOLVED.set(True)
         try:
             return await super().verify()
         finally:
             _RESOLVED.reset(token)
-            scrub(self.trial_paths.verifier_dir, values)
+            await asyncio.to_thread(scrub, self.trial_paths.verifier_dir, values)

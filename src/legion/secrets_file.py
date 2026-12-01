@@ -93,11 +93,6 @@ def secret_env() -> Mapping[str, str]:
     return ChainMap(_secrets, os.environ)  # type: ignore[arg-type]
 
 
-def names() -> frozenset[str]:
-    """The names the file defined (none without one)."""
-    return frozenset(_secrets)
-
-
 @contextmanager
 def exposed() -> Iterator[None]:
     """The file's secrets in `os.environ` for the code inside, which reads them there (the upstream
