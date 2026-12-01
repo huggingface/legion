@@ -368,9 +368,9 @@ stay in the job's cgroup (Slurm's `Contain` kills them, the memory ladder sees t
 on compute nodes so far.
 Every user of a node can read a process's command line (`ps`): a Trial's `compose exec` passes
 the agent's env (its inference key, resource tokens) and sensitive-looking names (`*_TOKEN`,
-`*_API_KEY`, `*SECRET*`, `*PASSWORD*`) by name only. So does the verifier's exec for a
-`[verifier.env]` value taken from a secret: one the spec names in `task.secrets`, one from the
-worker's secrets file, or one with such a name ([tasks](tasks.md#pass-values-to-a-task-workersenv)).
+`*_API_KEY`, `*SECRET*`, `*PASSWORD*`) by name only. So does the verifier's exec for every
+`[verifier.env]` value it reads from the worker, which it does only for the names in
+`task.secrets` ([tasks](tasks.md#pass-values-to-a-task-workersenv)).
 The pinned task is trusted with the host's container engine: its compose file and its
 `[environment.env]` reach podman as written, and legion only keeps secret values out
 of `ps`. Run a task you do not trust on `hf-sandbox`.

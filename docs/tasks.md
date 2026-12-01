@@ -230,14 +230,23 @@ workers:
 
 `workers.env` is stored in the spec and reaches the worker job as plain environment, so names
 Harbor treats as sensitive are refused: those containing `KEY`, `TOKEN` (but not `TOKENS`),
-`SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`. A task
-secret goes in the worker host's environment instead: on Slurm add `NAME=value` to `run.env`,
-which every worker job sources ([Slurm](slurm.md)). The
-[pybot spec](../experiments/pybot/spec.yaml) is a working example.
+`SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`. An `[environment.env]` secret goes in the worker
+host's environment instead: on Slurm add `NAME=value` to `run.env`, which every worker job
+sources ([Slurm](slurm.md)). The [pybot spec](../experiments/pybot/spec.yaml) is a working
+example. `[verifier.env]` works differently: see below.
 
-`[verifier.env]` is resolved when the verifier runs, through the secrets the worker holds
-(its secrets file on Slurm, its environment elsewhere), never through the agent's env. Name a
-verifier-only secret, such as a judge's `JUDGE_API_KEY`, in `task.secrets`:
+`[verifier.env]` is resolved once, when the verifier runs, and only through the names the spec
+lists in `task.secrets`:
+
+- `${NAME}` or `${NAME:-default}` with `NAME` in `task.secrets` reads the worker's value (its
+  secrets file on Slurm, its environment elsewhere), and Legion handles that value as a secret.
+- Any other `${NAME}` is treated as unset, whatever the worker holds: `${NAME:-default}` gives
+  its default, as written (a default that looks like `${OTHER}` is not expanded again), and a
+  bare `${NAME}` fails as below. So a task never reads the worker's own tokens (`LEGION_TOKEN`,
+  `HF_TOKEN`, a sandbox key) or the inference key unless the spec lists them. To set a
+  non-secret such as `JUDGE_MODEL` from the worker, list it too.
+
+Name a verifier-only secret, such as a judge's `JUDGE_API_KEY`, in `task.secrets`:
 
 ```yaml
 task:
@@ -254,11 +263,16 @@ task:
   resolves `${JUDGE_API_KEY}` for the verifier's command only, so the agent phase and the
   worker's other Trials never see it.
 - The value goes on the container engine's command line by name only, and Legion replaces it
-  with `[REDACTED]` in the Trial's `verifier/` files.
-- A verifier may also read a secret the spec already names, such as the inference key
-  (`${HF_INFERENCE_TOKEN}`), without listing it.
-- A `${NAME}` that the worker doesn't hold and that has no default makes Harbor raise
-  `ValueError` before `tests/test.sh` runs (`harness_error`). `${NAME:-}` resolves to empty.
+  with `[REDACTED]` in the Trial's files (`verifier/`, `trial.log`, `exception.txt`,
+  `result.json`) and in the errors it reports.
+- A verifier that should use a secret the spec already names, such as the inference key
+  (`${HF_INFERENCE_TOKEN}`), needs it listed too.
+- `task.secrets` refuses Legion's own names (`LEGION_*`), and `HF_TOKEN` (and `E2B_API_KEY` with
+  `backend: e2b`) where it is the workers' own token: with `compute: slurm` or `hf-jobs`, or a
+  sandbox backend.
+- A `${NAME}` without a default that resolves to nothing (not listed, or listed but not held
+  by the worker) raises `ValueError` before `tests/test.sh` runs (`harness_error`).
+  `${NAME:-}` resolves to empty.
 
 ## Choose a compatible environment
 
