@@ -28,6 +28,6 @@ Settings:
 Deploy (from the Legion repository root):
 
 ```sh
-hf repo create HuggingFaceSwarms/legion-run-viewer --repo-type space --space-sdk docker --private
+hf repos create HuggingFaceSwarms/legion-run-viewer --repo-type space --space-sdk docker --private
 hf upload HuggingFaceSwarms/legion-run-viewer scripts/viewer-space . --repo-type space
 ```

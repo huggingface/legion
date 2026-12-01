@@ -1,15 +1,20 @@
-"""`legion export` on a run's bucket folder: a Harbor jobs folder `harbor view` loads (Harbor's
-own models validate it), trajectories from Pi sessions for Trials kept before workers kept
-Harbor's files, Legion's extras, and no secret value or token shape in any file."""
+"""`legion export`: runs as a Harbor jobs folder that Harbor 0.25.0's viewer loads, with no secret
+in any form, nothing read through a symlink, and unfinished attempts shown as such; and the run
+viewer Space's read-only boundary over that folder."""
 
+import importlib.util
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
+import huggingface_hub
 import pytest
+from fastapi.testclient import TestClient
 from harbor.models.job.result import JobResult
 from harbor.models.trial.config import TrialConfig
-from harbor.models.trial.result import AgentInfo, TrialResult
+from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
+from harbor.viewer.server import create_app
 from typer.testing import CliRunner
 
 from legion import cli, export
@@ -17,6 +22,8 @@ from legion import cli, export
 RUN = "sweep-abc-cell-r0"
 HUB_TOKEN = "hf_" + "a" * 34  # a token shape no file names as a secret
 KNOWN = "known-secret-value-1234"  # a --secrets value, under a name that does not look secret
+INVITE = "invite-code-AbC123xyz"  # a run.env value under BOARD_INVITE
+VIEWER = Path(__file__).parents[1] / "scripts" / "viewer-space" / "app.py"
 
 
 def write(path: Path, text: str) -> None:
@@ -42,10 +49,25 @@ def pi_session(leak: str) -> str:
     return "".join(json.dumps(line) + "\n" for line in lines)
 
 
+def trial_result(folder: Path, name: str, reward: float | None = 1.0, error: str | None = None):
+    config = TrialConfig.model_validate({"task": {"path": "/tmp/tasks/one"}, "trial_name": name})
+    result = TrialResult(
+        task_name="math/one", trial_name=name, config=config, trial_uri=folder.as_uri(),
+        task_id=config.task.get_task_id(), task_checksum="c",
+        agent_info=AgentInfo(name="pi", version="1"),
+        verifier_result=VerifierResult(rewards={"reward": reward}) if reward is not None else None,
+        exception_info=ExceptionInfo(exception_type=error, exception_message="",
+                                     exception_traceback="", occurred_at=datetime.now(UTC))
+        if error else None)
+    write(folder / "result.json", result.model_dump_json())
+    return config
+
+
 @pytest.fixture
 def run(tmp_path) -> Path:
-    """A run's bucket folder: agent-001 kept as before (a result summary and its Pi sessions),
-    agent-002 as workers keep it now (Harbor's files), and the board's export."""
+    """A run's bucket folder: agent-001 kept as before #201 (a result summary and its Pi
+    sessions), agent-002 as workers keep it now (Harbor's files), the board's export, and two
+    symlinks that must not be followed (an agent folder, a session file)."""
     root = tmp_path / RUN
     old = root / "agent" / "agent-001"
     write(old / "harness/results" / f"{RUN}-agent-001-t1" / "result.json", json.dumps({
@@ -54,40 +76,48 @@ def run(tmp_path) -> Path:
         "verifier_result": {"rewards": {"reward": 1.0}}, "exception_type": None}))
     write(old / "harness/results" / f"{RUN}-agent-001-t1" / "artifacts/app/answer.txt", "2\n")
     write(old / "harness/sessions/2026-11-30_s1.jsonl", pi_session(HUB_TOKEN))
-    write(old / "sessions/agent-001.jsonl", json.dumps({"type": "custom", "customType":
-                                                       "loop_prompt"}) + "\n")
+    write(old / "sessions/agent-001.jsonl", json.dumps({"customType": "loop_prompt"}) + "\n")
     new = root / "agent" / "agent-002" / "harness/results" / f"{RUN}-agent-002-t1"
-    config = TrialConfig.model_validate({"task": {"path": "/tmp/tasks/one"},
-                                         "trial_name": f"{RUN}-agent-002-t1"})
-    result = TrialResult(task_name="math/one", trial_name=config.trial_name, config=config,
-                         trial_uri=new.as_uri(), task_id=config.task.get_task_id(),
-                         task_checksum="c", agent_info=AgentInfo(name="pi", version="1"),
-                         verifier_result=VerifierResult(rewards={"reward": 0.0}))
-    write(new / "result.json", result.model_dump_json())
+    config = trial_result(new, f"{RUN}-agent-002-t1", reward=0.0)
     masked = json.loads(config.model_dump_json())
     masked["agent"]["env"] = {"MSGBOARD_TOKEN": "abcd****xyz"}  # Harbor's mask of a token
     write(new / "config.json", json.dumps(masked))
-    write(new / "agent/trajectory.json", json.dumps({"schema_version": "ATIF-v1.6",
-          "session_id": "s", "agent": {"name": "pi", "version": "1"}, "steps": [
-              {"step_id": 1, "source": "user", "message": "Solve 1+1."}]}))
+    write(new / "agent/trajectory.json", json.dumps({
+        "schema_version": "ATIF-v1.6", "session_id": "s", "agent": {"name": "pi", "version": "1"},
+        "steps": [{"step_id": 1, "source": "agent",
+                   "message": f"cat config:\n{HUB_TOKEN}\t\"wxyz****abc\""}]}))
     write(new / "verifier/test-stdout.txt",
           f"graded with {KNOWN}\n{json.dumps(json.dumps({'k': KNOWN}))}\n")  # escaped twice
-    outside = root.parent / "outside"
+    write(new / "verifier/grade.json", json.dumps({"submission": "3"}))
+    outside = tmp_path / "outside"
+    write(outside / "harness/results/t9/result.json", "{}")
     write(outside / "host.txt", f"{KNOWN} from outside the run")
     (new / "artifacts").mkdir(parents=True, exist_ok=True)
-    (new / "artifacts" / "evil").symlink_to(outside)  # never followed
-    write(new / "verifier/grade.json", json.dumps({"submission": "3"}))
+    (new / "artifacts" / "evil").symlink_to(outside)
+    (root / "agent" / "agent-003").symlink_to(outside)  # a linked agent folder: never read
+    (old / "harness/sessions/zz.jsonl").symlink_to(outside / "host.txt")
     board = root / "_workers/w0/resources/message_board"
-    write(board / "board.jsonl", json.dumps({"channel_id": 1, "message": {
-        "id": 7, "seq": 1, "sender": {"display_name": "agent-001"}, "body": "I get 2",
-        "created_at": 1796000000.0, "reply_to": None}}) + "\n")
-    write(board / "channels.json", "[]")
+    write(board / "board.jsonl", "".join(json.dumps({"channel_id": 1, "message": m}) + "\n" for m in [
+        {"id": 8, "seq": 2, "sender": {"display_name": "agent-002"}, "body": "a*b = 3",
+         "created_at": 1000.0, "reply_to": 7},
+        {"id": 7, "seq": 1, "sender": {"display_name": "agent-001"},
+         "body": f"I get 2, key {HUB_TOKEN}", "created_at": 900.0, "reply_to": None}]))
+    write(board / "channels.json", json.dumps([{"id": 1, "name": "general"}]))
     return root
+
+
+def scan(out: Path) -> None:
+    """No secret in any form: as written, Markdown- or JSON-escaped, or masked by Harbor."""
+    for path in out.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes().replace(b"\\", b"")
+            for leak in (HUB_TOKEN, KNOWN, INVITE, "abcd****xyz", "wxyz****abc", "outside the run"):
+                assert leak.encode() not in data, (path, leak)
 
 
 def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_path):
     secrets = tmp_path / "secrets.env"
-    secrets.write_text(f"BOARD_INVITE={KNOWN}\n")
+    secrets.write_text(f"BOARD_INVITE={KNOWN}  # the board's\n")
     out = tmp_path / "out"
     res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out),
                                        "--secrets", str(secrets)])
@@ -95,33 +125,138 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     assert "1 runs, 2 trials" in res.output
     job = out / RUN
     JobResult.model_validate_json((job / "result.json").read_text())
+    assert sorted(p.name for p in job.iterdir() if p.is_dir()) == [
+        f"{RUN}-agent-001-t1", f"{RUN}-agent-002-t1"]  # nothing from the linked agent-003
     for agent in ("agent-001", "agent-002"):
         trial = job / f"{RUN}-{agent}-t1"
         TrialResult.model_validate_json((trial / "result.json").read_text())
         TrialConfig.model_validate_json((trial / "config.json").read_text())
-        assert (trial / "agent/trajectory.json").is_file()
-        assert "I get 2" in (trial / "artifacts/legion/board.md").read_text()
+        board = (trial / "artifacts/legion/board.md").read_text()
+        assert board.index("#7 agent-001") < board.index("#8 agent-002")  # by time, not text
+        assert "#general" in board and "a\\*b = 3" in board
     old = json.loads((job / f"{RUN}-agent-001-t1/agent/trajectory.json").read_text())
-    agent_step = old["steps"][1]
-    assert agent_step["reasoning_content"] == "easy"  # converted by Harbor's Pi converter
-    assert agent_step["observation"]["results"][0]["content"] == "HF_TOKEN=[redacted]"
+    assert old["steps"][1]["reasoning_content"] == "easy"  # Harbor's Pi converter
+    assert old["steps"][1]["observation"]["results"][0]["content"] == "HF_TOKEN=[redacted]"
+    kept = json.loads((job / f"{RUN}-agent-002-t1/config.json").read_text())
+    assert kept["agent"]["env"] == {"MSGBOARD_TOKEN": "[redacted]"}
     rows = [json.loads(line) for line in (out / "index.jsonl").read_text().splitlines()]
     assert [(r["agent"], r["reward"], r["answer"]) for r in rows] == [
         ("agent-001", 1.0, "2"), ("agent-002", 0.0, "3")]
-    assert not list(out.rglob("host.txt"))  # nothing through the symlink
-    kept = json.loads((job / f"{RUN}-agent-002-t1/config.json").read_text())
-    assert kept["agent"]["env"] == {"MSGBOARD_TOKEN": "[redacted]"}
-    for path in out.rglob("*"):
-        if path.is_file():
-            data = path.read_bytes()
-            for leak in (HUB_TOKEN, KNOWN, "abcd****xyz"):
-                assert leak.encode() not in data, (path, leak)
+    scan(out)
+
+
+def test_secrets_must_exist(run, tmp_path):
+    """A --secrets file that is not there stops the export: nothing is written unredacted."""
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(tmp_path / "out"),
+                                       "--secrets", str(tmp_path / "missing.env")])
+    assert res.exit_code == 1 and not (tmp_path / "out").exists()
+
+
+@pytest.fixture
+def sweep(tmp_path) -> Path:
+    """A sweep root: a completed attempt (a multi-step Trial, run.env secrets, an axis with a
+    `/`), an attempt the sweep stopped while it ran (a cancelled Trial), one still preparing,
+    an attempt path out of the root, and a blank line in rows.jsonl."""
+    root = tmp_path / "sweep"
+    done = root / "c1" / "sweep-abc-c1-r0"
+    write(done / "experiment/spec.yaml", "name: r\nmodel: m\ntask:\n  repo: x\n  selector: y\n")
+    write(done / "run.env", f"BOARD_INVITE={INVITE}\nVLLM_URL=http://model-host:8000/v1\n")
+    trial = done / "results/r/agent-001/trials/r-agent-001-t1"
+    trial_result(trial, "r-agent-001-t1")
+    write(trial / "steps/check/verifier/grade.json", json.dumps({"submission": "42"}))
+    write(trial / "steps/check/agent/trajectory.json", json.dumps({"steps": [
+        {"step_id": 1, "source": "agent", "message": f"posting {INVITE}"}]}))
+    stopped = root / "c2" / "sweep-abc-c2-r0"
+    write(stopped / "attempt.json", json.dumps({"run_id": "sweep-abc-c2", "attempt": 0,
+                                                "phase": "running"}))
+    trial_result(stopped / "results/r/agent-001/trials/r-agent-001-t1", "r-agent-001-t1",
+                 reward=None, error="CancelledError")
+    write(root / "c3" / "sweep-abc-c3-r0" / "attempt.json",
+          json.dumps({"run_id": "sweep-abc-c3", "attempt": 0, "phase": "preparing"}))
+    write(tmp_path / "outside" / "attempt.json", "{}")
+    rows = [{"axes": {"arm": "team/4", "problem": "p1"}, "selected_attempt": "c1/sweep-abc-c1-r0",
+             "attempts": [{"run": "c1/sweep-abc-c1-r0", "attempt_id": "sweep-abc-c1-r0",
+                           "status": "completed"}]},
+            {"axes": {"arm": "solo", "problem": "p1"},
+             "attempts": [{"run": "c2/sweep-abc-c2-r0", "attempt_id": "sweep-abc-c2-r0",
+                           "status": "running"}]},
+            {"axes": {"arm": "solo", "problem": "p2"},
+             "attempts": [{"run": "c3/sweep-abc-c3-r0", "attempt_id": "sweep-abc-c3-r0",
+                           "status": "preparing"},
+                          {"run": "../outside", "attempt_id": "escape", "status": "completed"}]}]
+    write(root / "rows.jsonl", json.dumps(rows[0]) + "\n\n" + "".join(
+        json.dumps(r) + "\n" for r in rows[1:]))
+    return root
+
+
+def test_a_sweep_root_exports_every_attempt_and_harbor_view_loads_it(sweep, tmp_path):
+    out = tmp_path / "out"
+    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--out", str(out)])
+    assert res.exit_code == 0, res.output
+    jobs = sorted(p.name for p in out.iterdir() if p.is_dir())
+    assert jobs == ["solo__p1__sweep-abc-c2-r0", "solo__p2__sweep-abc-c3-r0",
+                    "team-4__p1__sweep-abc-c1-r0"]  # one segment each; nothing for `../`
+    rows = {r["job"]: r for r in map(json.loads, (out / "index.jsonl").read_text().splitlines())}
+    done = rows["team-4__p1__sweep-abc-c1-r0"]
+    assert (done["answer"], done["steps"], done["reward"]) == ("42", 1, 1.0)  # multi-step
+    assert rows["solo__p2__sweep-abc-c3-r0"]["trial"] is None  # preparing: an empty job
+    stopped = JobResult.model_validate_json((out / "solo__p1__sweep-abc-c2-r0/result.json")
+                                            .read_text()).stats
+    assert (stopped.n_running_trials, stopped.n_errored_trials) == (1, 0)  # not an error
+    scan(out)
+    # Harbor 0.25.0's own viewer loads the folder, as the Space serves it
+    client = TestClient(create_app(out, mode="jobs"))
+    listed = client.get("/api/jobs?page_size=100").json()
+    assert sorted(j["name"] for j in listed["items"]) == jobs
+    trials = client.get("/api/jobs/team-4__p1__sweep-abc-c1-r0/trials").json()["items"]
+    assert [(t["name"], t["reward"]) for t in trials] == [("r-agent-001-t1", 1.0)]
+    viewer_space(out, tmp_path)
+
+
+def viewer_space(out: Path, tmp_path: Path) -> None:
+    """The Space's app over the folder and an empty one: read-only, cookie switching, pages."""
+    spec = importlib.util.spec_from_file_location("legion_viewer_app", VIEWER)
+    app = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(app)
+    second = tmp_path / "second"
+    second.mkdir()
+    viewer = app.Viewer([create_app(out, mode="jobs", static_dir=app.STATIC),
+                         create_app(second, mode="jobs", static_dir=app.STATIC)],
+                        datasets=["org/runs-a", "org/runs-b"])
+    client = TestClient(viewer, base_url="https://space.example")
+    assert client.get("/api/jobs").json()["total"] == 3
+    for method, path in [("POST", "/api/run"), ("DELETE", "/api/jobs/x"), ("POST", "/_legion/use/1"),
+                         ("GET", "/api/jobs/x/upload"), ("GET", "/api/run/options"),
+                         ("GET", "/docs"), ("GET", "/openapi.json"), ("GET", "/api/auth/status"),
+                         ("POST", "/api/jobs/x/trials/y/summarize")]:
+        assert client.request(method, path).status_code == 403, (method, path)
+    page = client.get("/jobs/qwen3.5")  # a client route with a dot still gets the selector
+    assert page.status_code == 200 and b"_legion/use" in page.content
+    moved = client.get("/_legion/use/1/", follow_redirects=False)
+    assert moved.status_code == 303
+    cookie = moved.headers["set-cookie"]
+    assert "legion_dataset=1" in cookie and "SameSite=None" in cookie and "HttpOnly" in cookie
+    client.cookies.set("legion_dataset", "1")
+    assert client.get("/api/jobs").json()["total"] == 0  # the second dataset
+    client.cookies.clear()  # a malformed sibling cookie and an unknown dataset: the first one
+    res = client.get("/api/jobs", headers={"cookie": "foo/bar=1; legion_dataset=9"})
+    assert res.status_code == 200 and res.json()["total"] == 3
+
+
+def test_the_space_without_a_token_only_says_how_to_set_it(monkeypatch):
+    spec = importlib.util.spec_from_file_location("legion_viewer_app", VIEWER)
+    app = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(app)
+    monkeypatch.setattr(app, "DATASETS", ["org/runs"])
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    page, _, _ = app.load()
+    res = TestClient(page).get("/api/jobs")
+    assert res.status_code == 503 and b"read-only" in res.content
+    assert app.refresh_seconds("") == 600.0 and app.refresh_seconds("soon") == 600.0
 
 
 def test_push_creates_a_private_dataset_and_refuses_a_public_one(monkeypatch, tmp_path):
     """The Hub is faked: a repo that already exists public stays untouched."""
-    import huggingface_hub
-
     calls = []
 
     class Api:
@@ -130,6 +265,7 @@ def test_push_creates_a_private_dataset_and_refuses_a_public_one(monkeypatch, tm
 
         def create_repo(self, repo, **kw):
             calls.append(("create", repo, kw["private"]))
+            return huggingface_hub.RepoUrl(f"https://huggingface.co/datasets/{repo}")
 
         def repo_info(self, repo, **kw):
             return type("Info", (), {"private": repo.endswith("private")})()
@@ -137,9 +273,11 @@ def test_push_creates_a_private_dataset_and_refuses_a_public_one(monkeypatch, tm
         def upload_folder(self, **kw):
             calls.append(("upload", kw["repo_id"]))
 
-    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(export, "HfApi", Api)
     assert export.push(tmp_path, "org/runs-private").endswith("/datasets/org/runs-private")
     with pytest.raises(ValueError, match="public"):
         export.push(tmp_path, "org/runs-public")
+    with pytest.raises(ValueError, match="ORG/NAME"):
+        export.push(tmp_path, "runs")
     assert calls == [("create", "org/runs-private", True), ("upload", "org/runs-private"),
                      ("create", "org/runs-public", True)]

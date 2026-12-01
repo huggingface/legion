@@ -5,9 +5,9 @@ One Harbor job per run (a sweep attempt), one Harbor trial folder per agent Tria
     <out>/<job>/config.json, result.json         Harbor's JobConfig and JobResult
     <out>/<job>/<trial>/result.json, config.json  Harbor's TrialResult and TrialConfig
     <out>/<job>/<trial>/agent/trajectory.json     ATIF; agent/pi/sessions/ (raw, latest Trial)
-    <out>/<job>/<trial>/verifier/, artifacts/     as Harbor wrote them
+    <out>/<job>/<trial>/verifier/, artifacts/     as Harbor wrote them (or under steps/<name>/)
     <out>/<job>/<trial>/artifacts/legion/         run.json, prompts.md, events.jsonl, board.*
-    <out>/index.jsonl                             one row per agent Trial
+    <out>/index.jsonl                             one row per agent Trial (or per empty run)
 
 A run is read from its bucket folder (`hf://buckets/<ns>/<name>/<swarm>`, a glob allowed in
 <swarm>), a local copy of one, a Slurm run directory or sweep attempt (legion.results), or a sweep
@@ -16,17 +16,24 @@ bucket side (sessions, trajectories, board). A Trial kept before workers kept Ha
 bucket gets a TrialResult built from its summary and its trajectory converted from the Pi
 sessions with Harbor's own converter.
 
-Every file is written through `scrub()`: the values of the run's run.env and the given secrets
-files under secret-looking names, the exporting shell's secrets, Harbor's masks of secret env
-values (`"abcd****xyz"`) and anything shaped like a Hub, OpenAI, Anthropic, GitHub or Slack token
-are replaced by `[redacted]`. `push()` uploads the folder
-to a private dataset and refuses a public one.
+Secrets: every file is written through one Secrets (worker.harbor's Scrubber), which replaces
+with `[redacted]` every form (as written, JSON-escaped, repr, URL-encoded, Harbor's mask) of each
+known value, Harbor's masks anywhere, and Hub, OpenAI, Anthropic, GitHub and Slack token shapes,
+also right after a JSON escape. Known values: every value of each `--secrets` file, whatever its
+name; the exporting shell's secrets; and per run, the run dir's run.env, cluster.env and board.env
+values under secret-looking names or names its spec gives secrets. Nothing is read through a
+symlink or from outside the run. Each job is built in a staging folder, checked for anything the
+scrub would replace, and only then moved into `out`. `push()` uploads to a private dataset and
+refuses a public one.
 """
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
+import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -38,35 +45,45 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
 from harbor.agents.installed.pi import Pi
 from harbor.metrics.mean import Mean
 from harbor.models.agent.context import AgentContext
 from harbor.models.job.config import JobConfig
 from harbor.models.job.result import JobResult, JobStats
 from harbor.models.trial.config import TrialConfig
-from harbor.models.trial.result import TrialResult
+from harbor.models.trial.result import ExceptionInfo, TrialResult
 from harbor.utils.env import is_sensitive_env_key
+from huggingface_hub import BucketFolder, HfApi
 
 from legion import results
-from legion.secrets_file import parse
+from legion.specrender import read_env_file
 from legion.worker.harbor import (
-    MASKED,
     MIN_SECRET,
-    REDACTED,
+    Scrubber,
     redact_env,
     safe_file,
     safe_files,
-    scrub,
     secret_forms,
     secret_values,
 )
-from legion.worker.sync import HubBucketStore, parse_bucket
+from legion.worker.sync import HubBucketStore, download_resilient, parse_bucket
 
+log = logging.getLogger(__name__)
+
+# a boundary before a token: not inside a word, but right after a JSON escape (\n, \r, \t) too
+_B = rb"(?:(?<![A-Za-z0-9_])|(?<=\\[nrtbf]))"
 # Token shapes replaced even when their value is not known: Hub, OpenAI and Anthropic keys,
-# GitHub and Slack tokens
-TOKEN_SHAPES = re.compile(
-    rb"\bhf_[A-Za-z0-9]{30,}|\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}"
-    rb"|\bgithub_pat_[A-Za-z0-9_]{30,}|\bxox[abprs]-[A-Za-z0-9-]{10,}")
+# GitHub and Slack tokens (an `_` may be Markdown-escaped)
+TOKEN_SHAPES = (
+    _B + rb"hf\\?_[A-Za-z0-9]{30,}", _B + rb"sk-(?:ant-)?[A-Za-z0-9_-]{20,}",
+    _B + rb"gh[pousr]\\?_[A-Za-z0-9]{30,}", _B + rb"github\\?_pat\\?_[A-Za-z0-9_\\]{30,}",
+    _B + rb"xox[abprs]-[A-Za-z0-9-]{10,}")
+# Harbor's mask of a secret (`redact_sensitive_value`: 4 characters, ****, 3 characters) anywhere:
+# in escaped JSON, after `KEY=`, between single quotes
+_M = rb"[A-Za-z0-9_+/=.\-]"
+ANY_MASK = (rb"(?:(?<![A-Za-z0-9_+/=.\-])|(?<=\\[nrt]))" + _M + rb"{1,4}\*{4}" + _M
+            + rb"{1,3}(?!" + _M + rb")")
 # a bucket's top-level folders that are not runs
 NOT_RUNS = {"controller", "events", "snapshots"}
 # a run's bucket files the export never needs (an agent's workdir mirror can be large)
@@ -74,6 +91,23 @@ SKIP = re.compile(r"(^|/)(workdir/|workdir\.base\.)")
 # a sweep attempt still running or being set up (rows.jsonl `status`): not a result yet
 UNSETTLED = {"pending", "preparing", "launching", "running", "draining"}  # legion.sweep phases
 MARKDOWN = re.compile(r"([\\`*_\[\]<>#|~$])")  # escaped in board posts, shown as written
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # one path segment: a run, job or trial name
+UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+TRIAL = re.compile(r"(?:(.*)-)?t([0-9]+)")
+ENV_FILES = ("run.env", "cluster.env", "board.env")
+SECRET_NAME = re.compile(r"invite", re.IGNORECASE)  # secret names is_sensitive_env_key misses
+STEPS = ("", "steps/*/")  # where a Trial's files are: its own folder, or each step's
+
+
+def segment(name: str) -> str:
+    """`name` as one safe path segment (letters, digits, `.`, `_`, `-`; nothing hidden)."""
+    return UNSAFE.sub("-", str(name)).strip(".-") or "run"
+
+
+def check_name(name: str) -> str:
+    if not NAME.fullmatch(name) or name in (".", ".."):
+        raise ValueError(f"not a run name: {name!r}")
+    return name
 
 
 @dataclass
@@ -90,111 +124,174 @@ class Source:
 
 
 class Secrets:
-    """What the export must not write: every form of every known value (worker.harbor's
-    secret_forms: as written, JSON-escaped, repr, URL-encoded, Harbor's mask), any Harbor mask,
-    and token shapes (TOKEN_SHAPES)."""
+    """What the export must not write (module docstring). Immutable: a run's own secrets make a
+    new one (`with_values`), so one run's never scan another's files."""
 
-    def __init__(self, values: Iterable[str] = ()) -> None:
-        self.values = set(secret_values(values=values))
-        self._forms: list[bytes] | None = None
+    def __init__(self, values: Iterable[str] = (), *, shell: bool = True) -> None:
+        self.values = frozenset(secret_values(values=values) if shell else
+                                {v for v in values if len(v) >= MIN_SECRET})
+        self.scrubber = Scrubber(secret_forms(self.values), extra=[*TOKEN_SHAPES, ANY_MASK])
 
-    def add_env_file(self, path: Path, *, every_value: bool = False) -> None:
-        """An env file's values: every one (`every_value`: a secrets file), else those under
-        secret-looking names (a run's run.env, which also holds URLs and names)."""
-        if path.is_file():
-            self.values |= {v for k, v in parse(path.read_text()).items()
-                            if (every_value or is_sensitive_env_key(k)) and len(v) >= MIN_SECRET}
-            self._forms = None
+    @staticmethod
+    def read(path: Path, *, every_value: bool, names: Iterable[str] = ()) -> set[str]:
+        """An env file's values: every one (a secrets file), else those under secret-looking
+        names or in `names`. A missing or unreadable file raises."""
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"{path}: not a regular file")
+        keep = set(names)
+        return {v for k, v in read_env_file(path).items() if len(v) >= MIN_SECRET and (
+            every_value or k in keep or is_sensitive_env_key(k) or SECRET_NAME.search(k))}
 
-    @property
-    def forms(self) -> list[bytes]:
-        if self._forms is None:
-            self._forms = secret_forms(self.values)
-        return self._forms
+    def with_values(self, values: Iterable[str]) -> Secrets:
+        new = set(values) - self.values
+        return self if not new else Secrets(self.values | new, shell=False)
 
     def clean(self, data: bytes) -> bytes:
-        return TOKEN_SHAPES.sub(REDACTED.encode(), scrub(data, self.forms))
-
-    def leaks(self, data: bytes) -> bool:
-        return (any(f in data for f in self.forms) or bool(TOKEN_SHAPES.search(data))
-                or bool(MASKED.search(data)))
+        return self.scrubber.sub(data)
 
 
-def put(path: Path, data: bytes | str, secrets: Secrets) -> None:
+def put(path: Path, data: bytes | str | Path, secrets: Secrets) -> None:
+    """`data` (or a file, read in pieces) cleaned into `path`, never through a link."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(secrets.clean(data.encode() if isinstance(data, str) else data))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as out:
+        if isinstance(data, Path):
+            secrets.scrubber.stream(data, out)
+        else:
+            out.write(secrets.clean(data.encode() if isinstance(data, str) else data))
 
 
 def copy_tree(src: Path, dest: Path, secrets: Secrets) -> None:
     """Every regular file under `src` to the same place under `dest`, cleaned: never through a
     symlink at any level, never from outside `src` (worker.harbor.safe_files)."""
-    if not src.is_dir() or src.is_symlink():
+    if src.is_symlink() or not src.is_dir():
         return
     for path in safe_files(src, ["."]):
-        put(dest / path.relative_to(src), path.read_bytes(), secrets)
+        put(dest / path.relative_to(src), path, secrets)
+
+
+def safe_dir(root: Path, rel: str | Path) -> Path | None:
+    """`root / rel` when it is a folder inside `root` with no symlink at any level."""
+    rel = Path(rel)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    path = root
+    for part in rel.parts:
+        path = path / part
+        if path.is_symlink():
+            return None
+    return path if path.is_dir() and path.resolve().is_relative_to(root.resolve()) else None
+
+
+def subdirs(folder: Path | None) -> list[Path]:
+    """The real (not linked) subfolders of `folder`, by name."""
+    if folder is None or folder.is_symlink() or not folder.is_dir():
+        return []
+    return sorted(p for p in folder.iterdir() if p.is_dir() and not p.is_symlink())
+
+
+def load_json(path: Path | None) -> Any:
+    """A JSON file's content; None when it is missing, linked or unreadable."""
+    if path is None or path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        log.warning("%s: not readable JSON, left out", path)
+        return None
 
 
 # ---------------------------------------------------------------------------------- sources
 
 
-def fetch(url: str, cache: Path, token: str | None = None) -> list[Source]:
-    """The runs a bucket URL names (`hf://buckets/<ns>/<name>/<swarm>`; a glob in <swarm>, or
-    none for every run), each downloaded to `cache/<swarm>/` without workdirs, with the compiled
-    spec read from the controller's checkpoint (`controller/<swarm>/state.db`, its `swarms` table
-    only: it also holds the agents' tokens, so it is deleted at once)."""
-    bucket_id, prefix = parse_bucket(url)
-    store = HubBucketStore(f"hf://buckets/{bucket_id}", token=token)
-    pattern = prefix.strip("/") or "*"
-    if any(c in pattern for c in "*?["):
-        from huggingface_hub import BucketFolder  # the bucket tree's folder type
+class Bucket:
+    """One bucket, listed and downloaded through one client."""
 
-        names = sorted(f.path.strip("/") for f in store.api.list_bucket_tree(bucket_id, recursive=False)
-                       if isinstance(f, BucketFolder))
-        names = [n for n in names if fnmatch.fnmatch(n, pattern) and n not in NOT_RUNS
-                 and not n.startswith((".", "_"))]
-    else:
-        names = [pattern]
-    sources = []
-    for name in names:
-        local = cache / name
-        files = [r for r in store.list(f"{name}/") if not SKIP.search(r)]
-        store.download([(r, cache / r) for r in files])
-        sources.append(Source(name, bucket=local, spec=checkpoint_spec(store, name, cache)))
-    return sources
+    def __init__(self, url: str, token: str | None = None) -> None:
+        self.bucket_id, prefix = parse_bucket(url)
+        self.prefix = prefix.strip("/")
+        self.store = HubBucketStore(f"hf://buckets/{self.bucket_id}", token=token)
+
+    def runs(self, pattern: str) -> list[str]:
+        """The run folders a glob names (top-level folders, not legion's own)."""
+        listed = self.store.api.list_bucket_tree(self.bucket_id, recursive=False)
+        names = sorted(f.path.strip("/") for f in listed if isinstance(f, BucketFolder))
+        return [n for n in names if fnmatch.fnmatch(n, pattern) and n not in NOT_RUNS
+                and NAME.fullmatch(n)]
+
+    def fetch(self, name: str, cache: Path) -> Source:
+        """One run's bucket folder downloaded to `cache/<name>/` (without workdirs), with its
+        compiled spec from the controller's checkpoint."""
+        check_name(name)
+        local, files = cache / name, []
+        for remote in self.store.list(f"{name}/"):
+            rel = Path(remote)
+            if SKIP.search(remote) or rel.is_absolute() or ".." in rel.parts or not remote.startswith(
+                    f"{name}/"):
+                continue
+            files.append((remote, cache / rel))
+        _, failed = download_resilient(self.store, files)
+        if failed:
+            log.warning("%s: %d files not downloaded", name, len(failed))
+        return Source(name, bucket=local if local.is_dir() else None,
+                      spec=self.checkpoint_spec(name) if files else None)
+
+    def checkpoint_spec(self, name: str) -> dict | None:
+        """The run's compiled spec, from `controller/<name>/state.db` (its `swarms` table only:
+        the file also holds the agents' tokens, so it lives in a private temp folder)."""
+        remote = f"controller/{name}/state.db"
+        if self.store.first(remote) is None:
+            return None
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            try:
+                self.store.download([(remote, db)])
+                uri = f"{db.as_uri()}?mode=ro&immutable=1"
+                with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
+                    row = connection.execute("SELECT spec FROM swarms WHERE name = ?",
+                                             (name,)).fetchone()
+                return json.loads(row[0]) if row else None
+            except (sqlite3.Error, OSError, ValueError):
+                return None
 
 
-def checkpoint_spec(store: Any, name: str, cache: Path) -> dict | None:
-    remote = f"controller/{name}/state.db"
-    if store.first(remote) is None:
-        return None
-    db = cache / ".state" / f"{name}.db"
-    try:
-        store.download([(remote, db)])
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as connection:
-            row = connection.execute("SELECT spec FROM swarms WHERE name = ?", (name,)).fetchone()
-        return json.loads(row[0]) if row else None
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-    finally:
-        db.unlink(missing_ok=True)
+def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = False) -> list[Source]:
+    """The runs a bucket URL names: `hf://buckets/<ns>/<name>/<swarm>` (a glob in <swarm> unless
+    `exact`, or none for every run)."""
+    bucket = Bucket(url, token)
+    pattern = bucket.prefix or "*"
+    names = [pattern] if exact or not any(c in pattern for c in "*?[") else bucket.runs(pattern)
+    return [bucket.fetch(name, cache) for name in names]
 
 
 def local_sources(path: Path) -> list[Source]:
     """A sweep root (rows.jsonl), a Slurm run or sweep attempt dir, or a run's bucket folder."""
-    if (path / "rows.jsonl").is_file():
+    if (rows := path / "rows.jsonl").is_file() and not rows.is_symlink():
         out = []
-        for line in (path / "rows.jsonl").read_text().splitlines():
-            row = json.loads(line)
+        for n, line in enumerate(rows.read_text().splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                log.warning("%s:%d: not JSON, left out", rows, n)
+                continue
             for attempt in row.get("attempts") or []:
-                run = path / attempt["run"]
-                out.append(Source(attempt["attempt_id"], run_dir=run, axes=row.get("axes") or {},
+                run = safe_dir(path, attempt.get("run") or "")
+                if run is None:
+                    log.warning("%s: attempt %s is not a folder inside the sweep root",
+                                rows, attempt.get("run"))
+                    continue
+                out.append(Source(check_name(attempt["attempt_id"]), run_dir=run,
+                                  axes={str(k): str(v) for k, v in (row.get("axes") or {}).items()},
                                   selected=attempt["run"] == row.get("selected_attempt"),
                                   status=attempt.get("status")))
         return out
     if (path / "results").is_dir() or (path / "attempt.json").is_file():
-        return [Source(results.load(path).swarm, run_dir=path)]
-    if any(path.glob("*/*/harness")) or (path / "_workers").is_dir():
-        return [Source(path.name, bucket=path)]
+        return [Source(check_name(results.load(path).swarm), run_dir=path)]
+    if subdirs(path) and (any(safe_dir(path, f"{t.name}/{a.name}/harness") for t in subdirs(path)
+                              for a in subdirs(t)) or safe_dir(path, "_workers")):
+        return [Source(check_name(path.name), bucket=path)]
     raise ValueError(f"{path}: not a sweep root, run directory or run bucket folder")
 
 
@@ -205,55 +302,101 @@ def local_sources(path: Path) -> list[Source]:
 class Agent:
     name: str
     type: str | None  # its type in the bucket (`<swarm>/<type>/<agent>/`)
+    home: Path | None = None  # its bucket folder, checked: no symlink from the bucket root
     trials: dict[str, list[Path]] = field(default_factory=dict)  # trial -> its folders, in order
 
 
 def agents(source: Source, run: results.RunResult | None) -> dict[str, Agent]:
     """Every agent with its Trials' folders: the bucket's copy first, then the run dir's
-    (complete verifier files), so the run dir's win where both have a file."""
+    (complete verifier files), so the run dir's win where both have a file. Only real folders
+    inside the run, never through a symlink."""
     out: dict[str, Agent] = {}
     if source.bucket is not None:
-        for home in sorted(source.bucket.glob("*/*/harness")):
-            agent = out.setdefault(home.parent.name, Agent(home.parent.name, home.parent.parent.name))
-            for trial in sorted((home / "results").glob("*")):
-                agent.trials.setdefault(trial.name, []).append(trial)
+        for kind in subdirs(source.bucket):
+            for home in subdirs(kind):
+                if safe_dir(source.bucket, f"{kind.name}/{home.name}/harness") is None:
+                    continue
+                agent = out.setdefault(home.name, Agent(home.name, kind.name, home))
+                for trial in subdirs(safe_dir(home, "harness/results")):
+                    agent.trials.setdefault(trial.name, []).append(trial)
     if run is not None:
         for a in run.agents:
             agent = out.setdefault(a.name, Agent(a.name, None))
             for t in a.trials:
-                agent.trials.setdefault(t.name, []).append(run.root / Path(t.result_path).parent)
+                if (folder := safe_dir(run.root, Path(t.result_path).parent)) is not None:
+                    agent.trials.setdefault(t.name, []).append(folder)
     return out
 
 
 def trial_order(name: str) -> tuple[str, int]:
-    """`<swarm>-<agent>-t<N>` in N's order (t10 after t9)."""
-    stem, _, n = name.rpartition("-t")
-    return (stem, int(n)) if n.isdigit() else (name, 0)
+    """`<swarm>-<agent>-t<N>` (or `t<N>`) in N's order (t10 after t9)."""
+    m = TRIAL.fullmatch(name)
+    return (m.group(1) or "", int(m.group(2))) if m else (name, 0)
 
 
-def harness_of(source: Source) -> tuple[str, str]:
-    """(harness, model) of the run's agents, from its spec (Pi when it is not known)."""
-    for spec in (source.spec or {}).get("types", {}).values():
-        harbor = spec.get("harbor") or {}
-        return (harbor.get("config", {}).get("harness") or "pi"), (spec.get("model") or "")
-    return "pi", ""
+def kinds(source: Source) -> dict[str, tuple[str, str]]:
+    """Each agent type's (harness, model) from the run's spec."""
+    out = {}
+    for name, spec in ((source.spec or {}).get("types") or {}).items():
+        config = (spec.get("harbor") or {}).get("config") or {}
+        out[name] = (config.get("harness") or "pi", spec.get("model") or "")
+    return out
+
+
+def spec_secret_names(source: Source) -> set[str]:
+    """The env names the run's spec gives secrets (`api_key_env`, `token_env`, `invite_env`,
+    `secrets:` lists), from its compiled spec or experiment/spec.yaml."""
+    names: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                if isinstance(k, str) and k.endswith("_env") and isinstance(v, str):
+                    names.add(v)
+                elif k == "secrets" and isinstance(v, list):
+                    names.update(x for x in v if isinstance(x, str))
+                walk(v)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v)
+
+    walk(source.spec)
+    if source.run_dir is not None and (path := safe_file(source.run_dir,
+                                                         "experiment/spec.yaml")) is not None:
+        with contextlib.suppress(yaml.YAMLError, OSError):
+            walk(yaml.safe_load(path.read_text()))
+    return names
+
+
+def run_secrets(source: Source, base: Secrets) -> Secrets:
+    """`base` and the run dir's own secrets (ENV_FILES)."""
+    if source.run_dir is None:
+        return base
+    names, found = spec_secret_names(source), set()
+    for name in ENV_FILES:
+        if (path := safe_file(source.run_dir, name)) is not None:
+            try:
+                found |= Secrets.read(path, every_value=False, names=names)
+            except ValueError as e:
+                log.warning("%s: %s", path, e)
+    return base.with_values(found)
 
 
 def prompts(source: Source) -> str | None:
     """prompts.md: what the agents were told besides the task's instruction."""
     parts = []
-    for name, spec in (source.spec or {}).get("types", {}).items():
+    for name, spec in ((source.spec or {}).get("types") or {}).items():
         harbor, loop = spec.get("harbor") or {}, spec.get("loop") or {}
         for title, text in (("Team", harbor.get("team")), ("Role", harbor.get("role_text")),
                             ("Loop prompt", loop.get("prompt")),
                             ("Final prompt", (loop.get("final") or {}).get("prompt")),
                             ("Resume prompt", spec.get("resume_prompt"))):
-            if text:
+            if isinstance(text, str) and text:
                 parts.append(f"## {title} ({name})\n\n{text.strip()}\n")
     if source.run_dir is not None and not parts:
-        for path in ("experiment/team.md", "experiment/spec.yaml"):
-            if (source.run_dir / path).is_file():
-                parts.append(f"## {path}\n\n```\n{(source.run_dir / path).read_text()}\n```\n")
+        for rel in ("experiment/team.md", "experiment/spec.yaml"):
+            if (path := safe_file(source.run_dir, rel)) is not None:
+                parts.append(f"## {rel}\n\n```\n{path.read_text()}\n```\n")
     return "\n".join(parts) or None
 
 
@@ -266,205 +409,283 @@ def board_files(source: Source, run: results.RunResult | None) -> dict[str, Path
                     path := safe_file(run.root, export.path)) is not None:
                 found.setdefault(path.name, path)
     if source.bucket is not None:
-        for path in sorted(source.bucket.glob("_workers/*/resources/message_board/*")):
-            if safe_file(source.bucket, path.relative_to(source.bucket)) is not None:
-                found.setdefault(path.name, path)
+        for worker in subdirs(safe_dir(source.bucket, "_workers")):
+            for name in ("board.jsonl", "channels.json"):
+                rel = f"_workers/{worker.name}/resources/message_board/{name}"
+                if (path := safe_file(source.bucket, rel)) is not None:
+                    found.setdefault(name, path)
     return found
 
 
-def board_markdown(board: Path) -> str:
-    """The board as one timeline: time, sender, reply, body."""
-    lines = ["# Message board\n"]
+def board_markdown(board: bytes, channels: Any) -> str:
+    """The board (already cleaned) as one timeline: channel, time, sender, reply, body. Bodies
+    are Markdown-escaped after cleaning, so an escape never hides a secret from it."""
+    names = {c.get("id"): c.get("name") for c in channels or [] if isinstance(c, dict)}
     messages = []
-    for line in board.read_text().splitlines():
-        if line.strip():
+    for line in board.decode(errors="replace").splitlines():
+        with contextlib.suppress(ValueError):
             entry = json.loads(line)
-            messages.append(entry.get("message", entry))
-    for m in sorted(messages, key=lambda m: (str(m.get("created_at")), m.get("seq") or 0)):
-        sender = m.get("sender") or {}
+            message = entry.get("message", entry) if isinstance(entry, dict) else None
+            if isinstance(message, dict):
+                messages.append((entry.get("channel_id"), message))
+
+    def when(m: dict) -> float:
+        value = m.get("created_at")
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            return float(value)
+        with contextlib.suppress(TypeError, ValueError):
+            return datetime.fromisoformat(str(value)).timestamp()
+        return 0.0
+
+    lines = ["# Message board\n"]
+    for channel, m in sorted(messages, key=lambda cm: (when(cm[1]), cm[1].get("seq") or 0)):
+        sender = m.get("sender") if isinstance(m.get("sender"), dict) else {}
         who = sender.get("display_name") or sender.get("external_id") or sender.get("id") or "?"
-        when = m.get("created_at")
-        if isinstance(when, int | float):
-            when = datetime.fromtimestamp(when, UTC).strftime("%H:%M:%S")
+        stamp = datetime.fromtimestamp(when(m), UTC).strftime("%H:%M:%S") if when(m) else ""
+        where = f" #{names[channel]}" if names.get(channel) else ""
         reply = f" (reply to #{m['reply_to']})" if m.get("reply_to") else ""
-        body = MARKDOWN.sub(r"\\\1", str(m.get("body", ""))).replace("\n", "  \n")  # math: a*b
-        lines.append(f"**#{m.get('id')} {who}** {when}{reply}\n\n{body}\n")
+        body = MARKDOWN.sub(r"\\\1", str(m.get("body") or "")).replace("\n", "  \n")
+        who = MARKDOWN.sub(r"\\\1", str(who))
+        lines.append(f"**#{m.get('id')} {who}**{where} {stamp}{reply}\n\n{body}\n")
     return "\n".join(lines)
-
-
-def valid_result(path: Path) -> TrialResult | None:
-    try:
-        return TrialResult.model_validate_json(path.read_text())
-    except (OSError, ValueError):
-        return None
 
 
 def harbor_result(dest: Path, harness: str, model: str) -> TrialResult | None:
     """The trial's result.json as Harbor's TrialResult; a summary kept before workers kept
-    Harbor's own (task, reward, times) gets the fields Harbor requires, with a config that holds
-    the task and the trial's name only."""
-    path = dest / "result.json"
-    if (result := valid_result(path)) is not None or not path.is_file():
-        return result
-    data = json.loads(path.read_text())
+    Harbor's own (task, reward, times) gets the fields Harbor requires: its exception, a config
+    holding the task and the trial's name, and the agent and model."""
+    data = load_json(dest / "result.json")
+    if not isinstance(data, dict):
+        return None
+    with contextlib.suppress(ValueError):
+        return TrialResult.model_validate(data)
+    config = load_json(dest / "config.json")
     try:
-        config = TrialConfig.model_validate_json((dest / "config.json").read_text())
-    except (OSError, ValueError):
-        config = TrialConfig.model_validate({"task": data.get("task_id") or {"path": "."},
-                                             "trial_name": data.get("trial_name")})
-    data.update(trial_uri="", config=config.model_dump(mode="json"),
-                agent_info={"name": harness, "version": "unknown",
-                            "model_info": {"name": model.split("/")[-1],
-                                           "provider": model.split("/")[0] if "/" in model else ""}})
+        config = TrialConfig.model_validate(config)
+    except ValueError:
+        task = data.get("task_id") or {"path": "."}
+        if "org" in task and "name" in task:  # a package task: Harbor's TaskConfig spells it so
+            task = {"name": f"{task['org']}/{task['name']}", "ref": task.get("ref")}
+        config = TrialConfig.model_validate({"task": task, "trial_name": data.get("trial_name")})
+    info = {"name": harness, "version": "unknown"}
+    if model:
+        provider, _, name = model.partition("/") if "/" in model else ("", "", model)
+        info["model_info"] = {"name": name, "provider": provider}
+    data.update(trial_uri="", config=config.model_dump(mode="json"), agent_info=info)
+    if data.get("exception_type") and not data.get("exception_info"):
+        data["exception_info"] = ExceptionInfo(
+            exception_type=data["exception_type"], exception_message="", exception_traceback="",
+            occurred_at=data.get("finished_at") or datetime.now(UTC)).model_dump(mode="json")
     data.setdefault("task_checksum", "unknown")
-    return TrialResult.model_validate(data)
+    try:
+        return TrialResult.model_validate(data)
+    except ValueError:
+        log.warning("%s: no valid Trial result, left out", dest)
+        return None
 
 
-def trajectory_from_sessions(dest: Path, sessions: Path, model: str, secrets: Secrets) -> None:
-    """agent/trajectory.json from the agent's Pi sessions, by Harbor's own Pi converter."""
+def trajectory_from_sessions(dest: Path, model: str, secrets: Secrets) -> None:
+    """agent/trajectory.json from the copied (cleaned) Pi sessions, by Harbor's own Pi
+    converter; a session it cannot convert leaves none."""
+    sessions = dest / "agent" / "pi" / "sessions"
     with tempfile.TemporaryDirectory() as tmp:
         logs = Path(tmp)
-        shutil.copytree(sessions, logs / "pi" / "sessions", dirs_exist_ok=True)
-        Pi(logs_dir=logs, model_name=model or "unknown").populate_context_post_run(AgentContext())
+        copy_tree(sessions, logs / "pi" / "sessions", secrets)
+        try:
+            Pi(logs_dir=logs, model_name=model or "unknown").populate_context_post_run(
+                AgentContext())
+        except Exception as e:  # noqa: BLE001 - one bad session must not stop the export
+            log.warning("%s: sessions not converted (%s)", dest, type(e).__name__)
+            return
         if (logs / "trajectory.json").is_file():
-            put(dest / "agent" / "trajectory.json", (logs / "trajectory.json").read_bytes(), secrets)
+            put(dest / "agent" / "trajectory.json", logs / "trajectory.json", secrets)
+        copy_tree(logs / "images", dest / "agent" / "images", secrets)
+
+
+def steps_of(dest: Path) -> int:
+    """Trajectory steps, over the Trial's own trajectory and each step's."""
+    return sum(len((load_json(p) or {}).get("steps") or []) for where in STEPS
+               for p in sorted(dest.glob(f"{where}agent/trajectory.json")))
 
 
 def answer_of(dest: Path) -> str | None:
-    """The agent's answer: the verifier's grade.json `submission`, else /app/answer.txt."""
-    try:
-        grade = json.loads((dest / "verifier" / "grade.json").read_text())
-        if isinstance(grade, dict) and grade.get("submission") is not None:
-            return str(grade["submission"])
-    except (OSError, ValueError):
-        pass
-    path = dest / "artifacts" / "app" / "answer.txt"
-    return path.read_text().strip() if path.is_file() else None
+    """The agent's answer: a verifier's grade.json `submission`, else /app/answer.txt (the
+    Trial's own, else the last step's)."""
+    for where in STEPS:
+        for grade in sorted(dest.glob(f"{where}verifier/grade.json"), reverse=True):
+            data = load_json(grade)
+            if isinstance(data, dict) and data.get("submission") is not None:
+                return str(data["submission"])
+    for where in STEPS:
+        for path in sorted(dest.glob(f"{where}artifacts/app/answer.txt"), reverse=True):
+            if not path.is_symlink():
+                return path.read_text(errors="replace").strip()
+    return None
+
+
+def exception_of(result: TrialResult) -> str | None:
+    if result.exception_info:
+        return result.exception_info.exception_type
+    for step in result.step_results or []:
+        if getattr(step, "exception_info", None):
+            return step.exception_info.exception_type
+    return None
 
 
 def job_name(source: Source) -> str:
-    """`<axis values>__<attempt>` for a sweep attempt (arm and problem first), else the swarm."""
-    axes = [source.axes[k] for k in sorted(source.axes, key=lambda k: (k != "arm", k))]
-    return "__".join([*axes, source.name]) if axes else source.name
+    """`<axis values>__<attempt>` for a sweep attempt (`arm` and `problem` first, then the other
+    axes by name), else the swarm; each part one safe path segment."""
+    keys = sorted(source.axes, key=lambda k: (k != "arm", k != "problem", k))
+    return "__".join(segment(p) for p in [*(source.axes[k] for k in keys), source.name])
 
 
 def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
-    """One run as one Harbor job under `out`; its index rows."""
-    run = (results.load(source.run_dir)
-           if source.run_dir is not None and (source.run_dir / "results").is_dir() else None)
-    if source.run_dir is not None:
-        secrets.add_env_file(source.run_dir / "run.env")
-    harness, model = harness_of(source)
-    job = out / job_name(source)
+    """One run as one Harbor job, built in a staging folder under `out`, checked, then moved to
+    `out/<job>`; its index rows. ValueError when the check finds something to replace."""
+    run = None
+    if source.run_dir is not None and ((source.run_dir / "results").is_dir()
+                                       or (source.run_dir / "attempt.json").is_file()):
+        run = results.load(source.run_dir)
+    secrets = run_secrets(source, secrets)
+    name = job_name(source)
+    job = out / name
+    if job.exists() or job.is_symlink():
+        raise ValueError(f"two runs make the same job {name}")
+    stage = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=out))
+    try:
+        rows = build_job(source, run, stage, name, secrets)
+        dirty = [str(p.relative_to(stage)) for p in stage.rglob("*")
+                 if p.is_file() and secrets.scrubber.found(p)]
+        if dirty:
+            raise ValueError(f"{name}: secrets remain in {len(dirty)} files: {dirty[:5]}")
+        stage.rename(job)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    return [json.loads(secrets.clean(json.dumps(r, default=str).encode())) for r in rows]
+
+
+def build_job(source: Source, run: results.RunResult | None, job: Path, name: str,
+              secrets: Secrets) -> list[dict]:
+    kind = kinds(source)
     board = board_files(source, run)
+    board_bytes = secrets.clean(board["board.jsonl"].read_bytes()) if "board.jsonl" in board \
+        else None
+    board_md = board_markdown(board_bytes, load_json(board.get("channels.json"))) \
+        if board_bytes is not None else None
     text = prompts(source)
     outcomes = {a.name: a.outcome.value for a in run.agents} if run else {}
-    rows, trial_results = [], []
+    base = {"job": name, "run": source.name, "status": source.status,
+            "run_id": run.run_id if run else source.name,
+            "run_outcome": run.outcome.value if run else None,
+            "reasons": run.reasons if run else [], "axes": source.axes,
+            "selected": source.selected}
+    rows, trial_results, pairs = [], [], set()
     for agent in agents(source, run).values():
-        latest = max(agent.trials, key=trial_order) if agent.trials else None
-        home = (source.bucket / agent.type / agent.name
-                if source.bucket is not None and agent.type else None)
-        for trial, folders in sorted(agent.trials.items(), key=lambda t: trial_order(t[0])):
+        harness, model = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))
+        names = [t for t in agent.trials if NAME.fullmatch(t)]
+        latest = max(names, key=trial_order) if names else None
+        for trial in sorted(names, key=trial_order):
             dest = job / trial
-            for folder in folders:
+            for folder in agent.trials[trial]:
                 copy_tree(folder, dest, secrets)
-            sessions = home / "harness" / "sessions" if home is not None else None
-            if trial == latest and sessions is not None and sessions.is_dir():
-                copy_tree(sessions, dest / "agent" / "pi" / "sessions", secrets)
-                if harness == "pi" and not (dest / "agent" / "trajectory.json").is_file():
-                    kept = valid_result(dest / "result.json")  # its model, when no spec says
-                    trajectory_from_sessions(dest, sessions, model or (
-                        kept.config.agent.model_name if kept else "") or "", secrets)
-                if (events := safe_file(home, f"sessions/{agent.name}.jsonl")) is not None:
-                    put(dest / "artifacts" / "legion" / "events.jsonl", events.read_bytes(),
-                        secrets)
             result = harbor_result(dest, harness, model)
-            if result is None:
+            if result is None:  # nothing Harbor can show: no half-written trial folder
+                shutil.rmtree(dest, ignore_errors=True)
                 continue
-            result.trial_uri = f"legion:{job.name}/{trial}"  # not the machine's own path
+            legion = dest / "artifacts" / "legion"
+            if trial == latest and agent.home is not None:
+                if (sessions := safe_dir(agent.home, "harness/sessions")) is not None:
+                    copy_tree(sessions, dest / "agent" / "pi" / "sessions", secrets)
+                    if harness == "pi" and not steps_of(dest):
+                        trajectory_from_sessions(
+                            dest, model or result.config.agent.model_name or "", secrets)
+                if (events := safe_file(agent.home, f"sessions/{agent.name}.jsonl")) is not None:
+                    put(legion / "events.jsonl", events, secrets)
+            result.trial_uri = f"legion:{name}/{trial}"  # not the machine's own path
             data = json.loads(result.model_dump_json())
             redact_env(data.get("config") or {})  # never a secret env value or Harbor's mask
             put(dest / "result.json", json.dumps(data, indent=2), secrets)
-            config = (json.loads((dest / "config.json").read_text())
-                      if (dest / "config.json").is_file() else data.get("config") or {})
-            put(dest / "config.json", json.dumps(redact_env(config), indent=2), secrets)
-            legion = dest / "artifacts" / "legion"
-            info = {"run": source.name, "status": source.status,
-                    "run_id": run.run_id if run else source.name,
-                    "run_outcome": run.outcome.value if run else None,
-                    "reasons": run.reasons if run else [], "agent": agent.name,
-                    "agent_outcome": outcomes.get(agent.name), "axes": source.axes,
-                    "selected": source.selected}
-            put(legion / "run.json", json.dumps(info, indent=2), secrets)
+            config = load_json(dest / "config.json")
+            put(dest / "config.json", json.dumps(redact_env(
+                config if isinstance(config, dict) else data.get("config") or {}), indent=2),
+                secrets)
+            info = {**base, "agent": agent.name, "agent_outcome": outcomes.get(agent.name)}
+            put(legion / "run.json", json.dumps(info, indent=2, default=str), secrets)
             if text:
                 put(legion / "prompts.md", text, secrets)
-            for name, path in board.items():
-                put(legion / name, path.read_bytes(), secrets)
-            if "board.jsonl" in board:
-                put(legion / "board.md", board_markdown(board["board.jsonl"]), secrets)
+            for file, path in board.items():
+                put(legion / file, path, secrets)
+            if board_md is not None:
+                put(legion / "board.md", board_md, secrets)
             trial_results.append(result)
+            pairs.add((result.agent_info.name, result.config.agent.model_name or model or None))
             rewards = (result.verifier_result.rewards or {}) if result.verifier_result else {}
-            steps = 0
-            if (path := dest / "agent" / "trajectory.json").is_file():
-                steps = len(json.loads(path.read_text()).get("steps") or [])
-            rows.append({"job": job.name, **info, "trial": trial, "task": result.task_name,
+            rows.append({**info, "trial": trial, "task": result.task_name,
                          "reward": rewards.get("reward", next(iter(rewards.values()), None)),
-                         "answer": answer_of(dest), "exception_type": (
-                             result.exception_info.exception_type if result.exception_info
-                             else None), "steps": steps})
+                         "answer": answer_of(dest), "exception_type": exception_of(result),
+                         "steps": steps_of(dest)})
     unsettled = source.status in UNSETTLED
-    started = min((r.started_at for r in trial_results if r.started_at), default=None)
-    finished = max((r.finished_at for r in trial_results if r.finished_at), default=None)
     stats = JobStats.from_trial_results(trial_results)
-    for evals in stats.evals.values():  # what Harbor's job list shows: the mean reward
+    for key, evals in stats.evals.items():  # what Harbor's job list shows: the mean reward
+        mine = [r for r in trial_results if JobStats.format_agent_evals_key(
+            r.agent_info.name, r.agent_info.model_info.name if r.agent_info.model_info else None,
+            r.source or "adhoc") == key] or trial_results
         evals.metrics = [Mean().compute([r.verifier_result.rewards if r.verifier_result
-                                         else None for r in trial_results])]
+                                         else None for r in mine])]
     if unsettled:  # a sweep stopped before this attempt settled: its cancelled Trials are
-        stats.n_running_trials += stats.n_errored_trials  # incomplete, not errors
+        moved = stats.n_errored_trials  # incomplete, not errors
+        stats.n_running_trials += moved
         stats.n_errored_trials = 0
+        stats.n_completed_trials = max(0, stats.n_completed_trials - moved)
         for evals in stats.evals.values():
             evals.n_errors = 0
+            evals.exception_stats.clear()
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
-        rows.append({"job": job.name, "run": source.name, "status": source.status,
-                     "run_id": run.run_id if run else source.name,
-                     "run_outcome": run.outcome.value if run else None,
-                     "reasons": run.reasons if run else [], "axes": source.axes,
-                     "selected": source.selected, "trial": None})
+        rows.append({**base, "trial": None})
+    started = min((r.started_at for r in trial_results if r.started_at), default=None) or (
+        run.started_at if run else None)
+    finished = max((r.finished_at for r in trial_results if r.finished_at), default=None) or (
+        run.ended_at if run else None)
+    job.mkdir(parents=True, exist_ok=True)
     put(job / "result.json", JobResult(
-        id=uuid.uuid5(uuid.NAMESPACE_URL, f"legion:{job.name}"),
-        started_at=started or (run.started_at if run and run.started_at else datetime.now(UTC)),
+        id=uuid.uuid5(uuid.NAMESPACE_URL, f"legion:{name}"),
+        started_at=started or datetime.fromtimestamp(0, UTC),
         finished_at=None if unsettled else finished, updated_at=finished,
         n_total_trials=len(trial_results), stats=stats).model_dump_json(indent=2), secrets)
-    put(job / "config.json", JobConfig(job_name=job.name, agents=[
-        {"name": harness, "model_name": model or None}]).model_dump_json(indent=2), secrets)
+    agents_ = sorted(pairs, key=str) or sorted(set(kind.values())) or [("pi", None)]
+    put(job / "config.json", JobConfig(job_name=name, agents=[
+        {"name": n, "model_name": m or None} for n, m in agents_]).model_dump_json(indent=2),
+        secrets)
     return rows
 
 
 def export(sources: list[Source], out: Path, secrets: Secrets) -> list[dict]:
-    """Every source as a job under `out`, `index.jsonl` with every row, then a check that no
-    secret value or token shape is in any written file (ValueError: which files)."""
+    """Every source as a job under `out` (an empty or new folder), then `index.jsonl`."""
+    if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
+        raise ValueError(f"{out}: not an empty folder")
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     for source in sources:
         rows += export_run(source, out, secrets)
     put(out / "index.jsonl", "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)
-    leaked = [str(p.relative_to(out)) for p in out.rglob("*")
-              if p.is_file() and secrets.leaks(p.read_bytes())]
-    if leaked:
-        raise ValueError(f"secret values remain in {len(leaked)} files: {leaked[:5]}")
     return rows
 
 
 def push(out: Path, repo: str, token: str | None = None) -> str:
-    """Upload `out` to the dataset `repo`, created private, replacing the jobs it held; an
-    existing public repo is refused."""
-    from huggingface_hub import HfApi  # only a push needs the Hub client
-
+    """Upload `out` to the dataset `repo` (ORG/NAME), created private, replacing the jobs it
+    held; an existing public repo is refused, before and after the upload. Links in `out` are
+    refused."""
+    if "/" not in repo:
+        raise ValueError(f"{repo}: give the dataset as ORG/NAME")
+    if any(p.is_symlink() for p in out.rglob("*")):
+        raise ValueError(f"{out}: holds a symlink, not uploaded")
     api = HfApi(token=token)
-    api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
+    repo = api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True).repo_id
     if not api.repo_info(repo, repo_type="dataset").private:
         raise ValueError(f"{repo} is public: export only to a private dataset")
     # the folder replaces the dataset's jobs: a job left from an earlier export would still show
     api.upload_folder(repo_id=repo, repo_type="dataset", folder_path=out,
                       commit_message="legion export", delete_patterns=["*/**"])
+    if not api.repo_info(repo, repo_type="dataset").private:  # made public meanwhile
+        raise ValueError(f"{repo} turned public during the upload: make it private now")
     return f"https://huggingface.co/datasets/{repo}"

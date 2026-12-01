@@ -52,7 +52,7 @@ def _main(ctx: typer.Context, run: str = typer.Option(
         help="Run every command against RUN_DIR (`legion init`): its cluster.env and run.env as "
              "the first --env files, its controller (hosts/controller.host) and token. Also LEGION_RUN_DIR, which "
              "an exported LEGION_URL beats; --run beats LEGION_URL.")) -> None:
-    _API[:] = [] if ctx.invoked_subcommand in ("init", "results", "sweep", "world") else [
+    _API[:] = [] if ctx.invoked_subcommand in ("init", "results", "export", "sweep", "world") else [
         Client.for_run(run, need_host=ctx.invoked_subcommand not in ("launch", "serve"))]
 
 
@@ -336,23 +336,25 @@ def export_(
     bucket or pushes."""
     from legion import export  # Harbor's models and converter: only this command needs them
 
-    keep = export.Secrets()
-    for path in secrets or []:
-        keep.add_env_file(path, every_value=True)
     try:
+        values: set[str] = set()
+        for path in secrets or []:  # fails closed: a missing or unreadable file stops here
+            values |= export.Secrets.read(path, every_value=True)
+        keep = export.Secrets(values)
         sources: list[export.Source] = []
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
-            for run in runs:
+            side = export.Bucket(bucket) if bucket else None  # one client for every run
+            if side is not None and side.prefix:  # runs sit at a bucket's top (bucket_id)
+                raise ValueError("--bucket takes a bucket, hf://buckets/NS/NAME, no path")
+            for n, run in enumerate(runs):
                 if run.startswith("hf://"):
-                    sources += export.fetch(run, cache / str(len(sources)))
+                    sources += export.fetch(run, cache / str(n))
                     continue
                 local = export.local_sources(Path(run))
-                if bucket:
-                    for source in local:
-                        fetched = export.fetch(f"{bucket.rstrip('/')}/{source.name}",
-                                               cache / str(len(sources)))
-                        source.bucket, source.spec = fetched[0].bucket, fetched[0].spec
+                for source in local if side is not None else []:
+                    fetched = side.fetch(source.name, cache / str(n))
+                    source.bucket, source.spec = fetched.bucket, fetched.spec
                 sources += local
             rows = export.export(sources, out, keep)
         trials = sum(r['trial'] is not None for r in rows)

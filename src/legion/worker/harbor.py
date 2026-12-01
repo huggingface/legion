@@ -184,62 +184,85 @@ def as_forms(secrets: Iterable[str] | list[bytes]) -> list[bytes]:
     return secrets if all(isinstance(f, bytes) for f in secrets) else secret_forms(secrets)
 
 
-def matcher(forms: list[bytes]) -> re.Pattern[bytes]:
-    """One pattern for every form (longest first, so a secret that is a prefix of another never
-    cuts the longer one) and any Harbor mask."""
-    return re.compile(b"|".join([*(re.escape(f) for f in forms), MASKED.pattern]))
+class Scrubber:
+    """One compiled scrub: every secret form (longest first, so a secret that is a prefix of
+    another never cuts the longer one), Harbor's masks, and `extra` patterns (the export's token
+    shapes). `keep`: how far from the end of a piece a match must start to be replaced there."""
+
+    def __init__(self, forms: list[bytes], extra: Iterable[bytes] = ()) -> None:
+        self.pattern = re.compile(b"|".join(
+            [*(re.escape(f) for f in forms), *extra, MASKED.pattern]))
+        self.keep = max([len(f) for f in forms] + [256])
+
+    @classmethod
+    def of(cls, secrets: Scrubber | Iterable[str] | list[bytes]) -> Scrubber:
+        return secrets if isinstance(secrets, Scrubber) else cls(as_forms(secrets))
+
+    def sub(self, data: bytes) -> bytes:
+        return self.pattern.sub(_replace, data)
+
+    def stream(self, src: Path, out: Any) -> None:
+        """sub() of a regular file (opened without following a link) in CHUNK pieces. Before
+        the end, only matches starting more than `keep` bytes from the end of what was read are
+        replaced; the rest waits, unreplaced, for the next piece."""
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise OSError(f"{src} is not a regular file")
+            buf = b""
+            while chunk := f.read(CHUNK):
+                buf += chunk
+                limit, done, parts = len(buf) - self.keep, 0, []
+                for m in self.pattern.finditer(buf):
+                    if m.start() >= limit:
+                        break
+                    parts += [buf[done:m.start()], _replace(m)]
+                    done = m.end()
+                cut = max(done, limit)
+                parts.append(buf[done:cut])
+                out.write(b"".join(parts))
+                buf = buf[cut:]
+            out.write(self.sub(buf))
+
+    def found(self, src: Path) -> bool:
+        """Whether the file holds anything sub() would replace (read in pieces)."""
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            tail = b""
+            while chunk := f.read(CHUNK):
+                buf = tail + chunk
+                if self.pattern.search(buf):
+                    return True
+                tail = buf[-self.keep:]
+        return False
 
 
 def _replace(match: re.Match[bytes]) -> bytes:
-    return f'"{REDACTED}"'.encode() if match.group().startswith(b'"') and \
-        MASKED.fullmatch(match.group()) else REDACTED.encode()
+    text = match.group()
+    return f'"{REDACTED}"'.encode() if text.startswith(b'"') and MASKED.fullmatch(text) \
+        else REDACTED.encode()
 
 
-def scrub(data: bytes, secrets: Iterable[str] | list[bytes]) -> bytes:
+def scrub(data: bytes, secrets: Scrubber | Iterable[str] | list[bytes]) -> bytes:
     """`data` with every form of every secret (secret_forms) and any Harbor mask replaced by
-    REDACTED. `secrets` may be secret_forms() already."""
-    return matcher(as_forms(secrets)).sub(_replace, data)
+    REDACTED. `secrets` may be secret_forms() or a Scrubber already."""
+    return Scrubber.of(secrets).sub(data)
 
 
-def _scrub_stream(src: Path, out: Any, forms: list[bytes]) -> None:
-    """scrub() of a regular file (opened without following a link) in CHUNK pieces. Before the
-    end, only matches starting more than the longest form from the end of what was read are
-    replaced; the rest waits, unreplaced, for the next piece, so no secret across a boundary is
-    cut, whatever prefix another secret is of it."""
-    pattern = matcher(forms)
-    keep = max([len(f) for f in forms] + [16])
-    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise OSError(f"{src} is not a regular file")
-        buf = b""
-        while chunk := f.read(CHUNK):
-            buf += chunk
-            limit, done, parts = len(buf) - keep, 0, []
-            for m in pattern.finditer(buf):
-                if m.start() >= limit:
-                    break
-                parts += [buf[done:m.start()], _replace(m)]
-                done = m.end()
-            cut = max(done, limit)
-            parts.append(buf[done:cut])
-            out.write(b"".join(parts))
-            buf = buf[cut:]
-        out.write(pattern.sub(_replace, buf))
-
-
-def write_scrubbed(path: Path, data: bytes | Path, secrets: Iterable[str] | list[bytes]) -> None:
+def write_scrubbed(path: Path, data: bytes | Path,
+                   secrets: Scrubber | Iterable[str] | list[bytes]) -> None:
     """`data` (bytes, or a file read in pieces) scrubbed into `path`, through a TMP_SUFFIX file
     that is removed if the write fails."""
-    forms = as_forms(secrets)
+    scrubber = Scrubber.of(secrets)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + TMP_SUFFIX)
     try:
-        with temporary.open("wb") as out:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as out:
             if isinstance(data, Path):
-                _scrub_stream(data, out, forms)
+                scrubber.stream(data, out)
             else:
-                out.write(scrub(data, forms))
+                out.write(scrubber.sub(data))
         os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -288,12 +311,12 @@ def safe_files(src: Path, names: Iterable[str]) -> list[Path]:
 
 
 def keep_redacted(src: Path, dest: Path, names: Iterable[str],
-                  secrets: Iterable[str] | list[bytes]) -> None:
+                  secrets: Scrubber | Iterable[str] | list[bytes]) -> None:
     """keep_results() for files that leave the machine: safe_files() only, each one written
     through scrub() in pieces."""
-    forms = as_forms(secrets)
+    scrubber = Scrubber.of(secrets)
     for file in safe_files(src, names):
-        write_scrubbed(dest / file.relative_to(src), file, forms)
+        write_scrubbed(dest / file.relative_to(src), file, scrubber)
 
 
 def redact_env(config: dict) -> dict:
