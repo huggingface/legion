@@ -518,7 +518,7 @@ class AgentRuntime:
             tokens = {m: u.model_dump() for m, u in self._turn_tokens.items()}  # as turn_ended
             total_tokens = {m: u.model_dump() for m, u in self.state.tokens.items()}
             self.emit("turn_interrupted", {"reason": reason, "tokens": tokens,
-                                           "total_tokens": total_tokens})
+                                           "total_tokens": total_tokens, **self._pid_fields()})
             self._end_turn()
             self._after_turn("interrupted", reason)
         self.awaiting = False

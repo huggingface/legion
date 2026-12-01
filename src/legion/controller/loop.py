@@ -115,25 +115,14 @@ def _custom(ev: Event) -> dict[str, Any]:
     return inner if isinstance(inner, dict) else {}
 
 
-def _agent_output_tokens(a: Row, st: dict | None = None) -> int:
-    """Cumulative output tokens for `a`: store tokens (heartbeats + turn events) or the running
-    sum from `turn_ended` / `turn_interrupted` events in `st`, whichever is higher."""
-    stored = sum(u.output for u in agent_tokens(a).values())
-    return max(stored, int((st or {}).get("event_output") or 0))
-
-
-def _agent_cap_reason(a: Row, ts: TypeSpec, st: dict | None = None) -> str | None:
-    """Why `a` has reached its per-agent loop budget (`agent_usd` or `agent_output_tokens`),
-    else None."""
-    if ts.loop is None:
-        return None
-    cap = agent_cap(ts)
-    if cap is not None and a["cost"] >= cap:
-        return "agent_usd"
-    max_output = ts.loop.while_.agent_output_tokens
-    if max_output is not None and _agent_output_tokens(a, st) >= max_output:
-        return "agent_output_tokens"
-    return None
+def _prompt_ids(data: dict[str, Any]) -> set[str]:
+    """Prompt IDs carried by a `turn_ended` or `turn_interrupted` event payload."""
+    ids: set[str] = set()
+    if isinstance(pid := data.get("prompt_id"), str) and pid:
+        ids.add(pid)
+    if isinstance(pids := data.get("prompt_ids"), list):
+        ids.update(p for p in pids if isinstance(p, str) and p)
+    return ids
 
 
 def _is_loop_body(body: str, kinds: tuple[str, ...] = LOOP_KINDS) -> bool:
@@ -221,28 +210,14 @@ def _new_agent() -> dict[str, Any]:
     return {"phase": "new", "rounds": 0, "last_sent": None,
             "wstarted": None, "stop_sent": None, "acked": False, "last_activity": None,
             "turn_done": False, "errors": 0, "transient_since": None, "done_reason": None,
-            "final": None, "final_sent": None,
+            "final": None, "final_sent": None, "final_prompt_id": None,
             "wakes": 0, "wake_last": None, "wake_times": [],  # wake prompts sent (`on:`)
-            "inflight": None,  # {kind, round} of a loop prompt the worker took, until its turn starts
-            "event_output": 0}  # output tokens reported on turn events before the next heartbeat
-
-
-def _turn_output_tokens(data: dict[str, Any]) -> int:
-    raw = data.get("tokens")
-    if not isinstance(raw, dict):
-        return 0
-    total = 0
-    for usage in raw.values():
-        if isinstance(usage, dict):
-            val = usage.get("output")
-            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                total += val
-    return total
+            "inflight": None}  # {kind, round} of a loop prompt the worker took, until its turn starts
 
 
 def _agent_output_tokens(a: Row, st: dict | None = None) -> int:
-    store_out = sum(u.output for u in agent_tokens(a).values())
-    return max(store_out, int((st or {}).get("event_output") or 0))
+    """Cumulative output tokens for `a` from the store's monotonic token accounting."""
+    return sum(u.output for u in agent_tokens(a).values())
 
 
 def _final_timeout(ts: TypeSpec) -> float:
@@ -259,7 +234,7 @@ def _agent_budget_reason(a: Row, ts: TypeSpec, st: dict | None = None) -> str | 
     if cap is not None and a["cost"] >= cap:
         return "agent_usd"
     max_output = ts.loop.while_.agent_output_tokens if ts.loop else None
-    if max_output is not None and _agent_output_tokens(a, st) >= max_output:
+    if max_output is not None and _agent_output_tokens(a) >= max_output:
         return "agent_output_tokens"
     return None
 
@@ -637,8 +612,6 @@ class LoopEngine:
                         st["rounds"] = max(st["rounds"], d["round"])
                 elif ev.type == "turn_started":
                     st["inflight"] = None
-                    if st["final"] == "sent":
-                        st["final"] = "delivered"
                 elif ev.type == "prompt_deferred":
                     self._undeliver(st, d.get("loop") or st.get("inflight"), now)
                 elif ev.type == "loop_stopped":
@@ -656,12 +629,16 @@ class LoopEngine:
                         self._event(a["swarm"], "loop_max_turns",
                                     {"type": a["type"], "kind": kind, "round": st["rounds"],
                                      "calls": d.get("num_turns")}, agent=a["name"])
-                    if st["final"] in ("sent", "delivered"):
+                    # Only completion of an actually delivered final prompt settles the final
+                    # round; a delayed completion from the preceding loop turn must not drop a
+                    # queued final prompt (st["final"] == "sent") or settle a different prompt_id.
+                    final_pid = st.get("final_prompt_id")
+                    ev_pids = _prompt_ids(d)
+                    if st["final"] == "delivered" and (
+                        not final_pid or not ev_pids or final_pid in ev_pids
+                    ):
                         st["final"] = "done"
                         continue
-                    turn_out = _turn_output_tokens(d)
-                    if turn_out:
-                        st["event_output"] = int(st.get("event_output") or 0) + turn_out
                     if st["phase"] != "looping":
                         continue
                     held = self.store.held(a)  # a turn cut or ended under a pause hold: not counted
@@ -743,7 +720,7 @@ class LoopEngine:
             _unwake(st)
         if kind == "final":
             if st["final"] in ("sent", "delivered"):
-                st["final"], st["final_sent"] = None, None
+                st["final"], st["final_sent"], st["final_prompt_id"] = None, None, None
         elif kind == "loop" and took.get("counted") is False:
             st["turn_done"] = True  # no turn runs; the cadence (`last_sent`) is left as it was
         elif kind == "loop" and isinstance(took.get("round"), int):
@@ -1402,11 +1379,7 @@ class LoopEngine:
         for a in agents:
             name = a["name"]
             st = states.setdefault(name, _new_agent())
-            never_taken = (
-                st["final"] == "sent"
-                and now - (st["final_sent"] or now) >= STALL_AFTER
-                and (st["last_activity"] or 0.0) < (st["final_sent"] or 0.0)
-            )
+            never_taken = st["final"] == "sent" and now - (st["final_sent"] or now) >= STALL_AFTER
             if st["final"] is not None and not never_taken:
                 continue
             w = workers.get(a["worker"])
@@ -1427,6 +1400,7 @@ class LoopEngine:
         for name in sent:
             again = states[name]["final"] == "sent"
             states[name]["final"], states[name]["final_sent"] = "sent", now
+            states[name]["final_prompt_id"] = due[name].prompt_id
             changed.add(name)
             if again:
                 continue

@@ -1755,13 +1755,18 @@ def create_app(
             spec = sw["spec"] if sw and a is not None and sw["name"] == a["swarm"] else None
             with loops.ingesting():  # no loop tick between usage/state and loop bookkeeping
                 if a is not None and a["worker"] == worker_id:
-                    totals = _event_total_tokens(evs)
-                    if totals:
-                        table = type_price_table(spec.types.get(a["type"]) if spec else None)
-                        store.record_agent_tokens_monotonic(
-                            agent, totals, lambda t, tbl=table: cost_usd(t, tbl)
-                        )
-                        a = store.get_agent(agent)
+                    if not stale(w, incarnation):
+                        totals = _event_total_tokens(evs)
+                        if totals:
+                            table = type_price_table(spec.types.get(a["type"]) if spec else None)
+                            inc = f"{worker_id}:{w['incarnation']}" if w.get("incarnation") else worker_id
+                            store.record_agent_tokens_monotonic(
+                                agent,
+                                totals,
+                                lambda t, tbl=table: cost_usd(t, tbl),
+                                incarnation=inc,
+                            )
+                            a = store.get_agent(agent)
                     if a is not None:
                         released |= turn_seen(a, evs, now)
                 if a is not None:

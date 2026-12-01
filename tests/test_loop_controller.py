@@ -1499,3 +1499,111 @@ async def test_stuck_agent_reaches_quiet_gets_final_once_and_final_timeout_ends_
     assert st["per_agent"][A1]["final"] == "skipped"
     done_ev = [d for k, d in sim.swarm_events() if k == "final_done"][-1]
     assert "final timeout" in done_ev["note"]
+
+
+async def test_delayed_heartbeat_and_replayed_turn_ended_do_not_double_count(sim):
+    """Out-of-order delayed heartbeats and replayed turn_ended event batches must use a single
+    monotonic cumulative counter per worker incarnation and never double-count or close an
+    agent's loop early."""
+    await sim.apply({
+        "prompt": "p", "every": "10s",
+        "while": {"until": "1h", "agent_output_tokens": 1000},
+        "final": {"prompt": "fin"},
+    })
+    await sim.heartbeat()
+    sim.tick()
+    await sim.commands()
+    await sim.events(A0, ("loop_prompt", {"kind": "loop", "round": 1, "why": "start"}),
+                     ("turn_started", {}))
+    usage_600 = {"test/model": {"input": 100, "output": 600, "cache_read": 0, "cache_write": 0}}
+    turn_ev = ("turn_ended", {"status": "completed", "tool_calls": 1,
+                              "tokens": usage_600, "total_tokens": usage_600})
+    await sim.events(A0, turn_ev)
+    assert (await sim.c.get(f"/agents/{A0}")).json()["tokens"]["test/model"]["output"] == 600
+
+    # Delayed heartbeat captured mid-turn with older tokens (200 < 600) must NOT fold 600 into base.
+    sim.cost[A0] = 200
+    await sim.heartbeat()
+    assert (await sim.c.get(f"/agents/{A0}")).json()["tokens"]["test/model"]["output"] == 600
+
+    # Replaying the same turn_ended event batch multiple times is idempotent (no += double-counting).
+    for _ in range(3):
+        await sim.events(A0, turn_ev)
+    assert (await sim.c.get(f"/agents/{A0}")).json()["tokens"]["test/model"]["output"] == 600
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["per_agent"][A0]["phase"] == "looping"
+    assert st["per_agent"][A0]["done_reason"] is None
+
+    # A second turn advancing cumulative output to 1000 now cleanly ends A0's loop.
+    sim.tick(10)
+    got2 = prompts(await sim.commands())
+    assert A0 in got2
+    usage_400 = {"test/model": {"input": 50, "output": 400, "cache_read": 0, "cache_write": 0}}
+    usage_1000 = {"test/model": {"input": 150, "output": 1000, "cache_read": 0, "cache_write": 0}}
+    await sim.events(
+        A0,
+        ("loop_prompt", {"kind": "loop", "round": 2, "why": "every"}),
+        ("turn_started", {}),
+        ("turn_ended", {"status": "completed", "tool_calls": 1,
+                        "tokens": usage_400, "total_tokens": usage_1000}),
+    )
+    assert (await sim.c.get(f"/agents/{A0}")).json()["tokens"]["test/model"]["output"] == 1000
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["per_agent"][A0]["done_reason"] == "agent_output_tokens"
+
+
+async def test_delayed_loop_turn_completion_does_not_settle_queued_final_prompt(sim):
+    """Only completion of an actually delivered final-round prompt may settle the final round:
+    a delayed turn_started / turn_ended from the preceding loop turn must not drop a queued
+    final prompt."""
+    await sim.apply({
+        "prompt": "p", "every": "24h",
+        "while": {"until": "60s"},
+        "final": {"prompt": "fin"},
+    })
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    p1_a0 = got[A0]["prompt_id"]
+    await sim.turn(A1, got[A1])
+    # A0's first turn took loop_prompt; after ADMIT_GRACE passes a heartbeat reports idle and loop hits until.
+    await sim.events(A0, ("loop_prompt", {"kind": "loop", "round": 1, "why": "start"}))
+    sim.tick(60)
+    await sim.heartbeat()
+    sim.tick()
+    # Loop stopped on until and queued final prompts (st["final"] == "sent", NOT yet delivered).
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "final"
+    assert st["per_agent"][A0]["final"] == "sent"
+
+    # Delayed turn_started + turn_ended from round 1 arrive BEFORE the worker takes the final prompt.
+    await sim.events(
+        A0,
+        ("turn_started", {"prompt_id": p1_a0}),
+        ("turn_ended", {"status": "completed", "tool_calls": 1, "prompt_id": p1_a0}),
+    )
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "final"
+    assert st["per_agent"][A0]["final"] == "sent"
+
+    # Now worker actually fetches and runs both final prompts.
+    final = prompts(await sim.commands())
+    assert set(final) == {A0, A1}
+    assert all(p["loop"]["kind"] == "final" for p in final.values())
+    # Even after loop_prompt(kind="final") marks A0 delivered, a late turn_ended with p1_a0 does not settle it.
+    await sim.events(A0, ("loop_prompt", {"kind": "final", "round": 1, "why": "final: until"}))
+    await sim.events(A0, ("turn_ended", {"status": "completed", "tool_calls": 1, "prompt_id": p1_a0}))
+    assert (await sim.c.get("/swarms/demo/loop")).json()[0]["per_agent"][A0]["final"] == "delivered"
+
+    # Completing the actual final prompts settles the final round and finishes the loop.
+    await sim.events(
+        A0,
+        ("turn_started", {"prompt_id": final[A0]["prompt_id"]}),
+        ("turn_ended", {"status": "completed", "tool_calls": 1, "prompt_id": final[A0]["prompt_id"]}),
+    )
+    await sim.turn(A1, final[A1])
+    sim.tick()
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "done"
+    assert st["per_agent"][A0]["final"] == "done"
+    assert st["per_agent"][A1]["final"] == "done"

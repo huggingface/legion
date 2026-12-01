@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS agents (
   resumed INTEGER,
   tokens_base TEXT NOT NULL DEFAULT '{}',
   tokens_last TEXT NOT NULL DEFAULT '{}',
+  tokens_incarnation TEXT,
   cost REAL NOT NULL DEFAULT 0,
   turns INTEGER NOT NULL DEFAULT 0,
   last_sync REAL,
@@ -242,6 +243,8 @@ class Store:
         self._db.executescript(SCHEMA)
         if "fast_ends" not in {r["name"] for r in self._q("PRAGMA table_info(workers)")}:
             self._x("ALTER TABLE workers ADD COLUMN fast_ends INTEGER NOT NULL DEFAULT 0")
+        if "tokens_incarnation" not in {r["name"] for r in self._q("PRAGMA table_info(agents)")}:
+            self._x("ALTER TABLE agents ADD COLUMN tokens_incarnation TEXT")
         # Called with ("commands", worker_id) / ("events", agent) / ("reconcile", "") after
         # writes; the API turns these into wake-ups for long-polls. Must be thread-safe.
         self.listener: Callable[[str, str], None] = lambda kind, key: None
@@ -705,14 +708,70 @@ class Store:
             [agent, swarm, token_hash, nonce, now],
         )
 
+    def _merge_agent_tokens(
+        self,
+        row: Row,
+        tokens: dict[str, TokenUsage],
+        cost_fn,
+        incarnation: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute updated token/cost columns from a cumulative token snapshot. Within the same
+        worker incarnation, counters merge monotonically (max per model/field), so delayed
+        heartbeats and replayed turn events never fold backwards or double-count. Across a new
+        incarnation (or when `incarnation` is None), a backwards counter folds the previous
+        incarnation's totals into `tokens_base` (a failed bucket restore)."""
+        base, last = _tokens(row["tokens_base"]), _tokens(row["tokens_last"])
+        prev_inc = row.get("tokens_incarnation")
+        same_inc = incarnation is not None and prev_inc == incarnation
+        first_inc = incarnation is not None and prev_inc is None and not last
+        if same_inc:
+            merged = dict(last)
+            for model, incoming in tokens.items():
+                old = merged.get(model, TokenUsage())
+                merged[model] = TokenUsage(
+                    input=max(old.input, incoming.input),
+                    output=max(old.output, incoming.output),
+                    cache_read=max(old.cache_read, incoming.cache_read),
+                    cache_write=max(old.cache_write, incoming.cache_write),
+                )
+        else:
+            if not first_inc:
+                for model, old in last.items():
+                    new = tokens.get(model, TokenUsage())
+                    if any(getattr(new, f) < getattr(old, f) for f in TokenUsage.model_fields):
+                        base[model] = base.get(model, TokenUsage()) + old
+            merged = dict(tokens)
+        prev = dict(_tokens(row["tokens_base"]))
+        for model, usage in last.items():
+            prev[model] = prev.get(model, TokenUsage()) + usage
+        total = dict(base)
+        for model, usage in merged.items():
+            total[model] = total.get(model, TokenUsage()) + usage
+        # Cost grows by the price of the new tokens only (totals never go backwards), so
+        # a price change on re-apply applies from then on and does not reprice history.
+        delta = cost_fn(total) - cost_fn(prev)
+        out: dict[str, Any] = {
+            "tokens_base": _dump_tokens(base),
+            "tokens_last": _dump_tokens(merged),
+            "cost": round((row["cost"] or 0.0) + max(0.0, delta), 6),
+        }
+        if incarnation is not None:
+            out["tokens_incarnation"] = incarnation
+        return out
+
     def record_agent_heartbeat(
-        self, name: str, fields: dict[str, Any], tokens: dict[str, TokenUsage], cost_fn
+        self,
+        name: str,
+        fields: dict[str, Any],
+        tokens: dict[str, TokenUsage],
+        cost_fn,
+        *,
+        incarnation: str | None = None,
     ) -> None:
         """Store one AgentHeartbeat. Tokens are cumulative (the worker restores them from the
-        bucket); if a model's counters go backwards the count restarted (a failed restore), so
-        fold the old values into base. An empty map means "not known yet" (an agent still
-        restoring on a relaunched worker) and leaves tokens and cost alone: folding there
-        counted every restored agent twice."""
+        bucket); within the same incarnation they advance monotonically, while a counter drop on
+        a new incarnation folds the previous totals into base. An empty map means "not known yet"
+        (an agent still restoring on a relaunched worker) and leaves tokens and cost alone."""
         with self.transaction():
             row = self.get_agent(name)
             if row is None:
@@ -720,69 +779,52 @@ class Store:
             if not tokens and row["tokens_last"] not in ("", "{}"):
                 self._update("agents", "name", name, fields)
                 return
-            base, last = _tokens(row["tokens_base"]), _tokens(row["tokens_last"])
-            for model, old in last.items():
-                new = tokens.get(model, TokenUsage())
-                if any(getattr(new, f) < getattr(old, f) for f in TokenUsage.model_fields):
-                    base[model] = base.get(model, TokenUsage()) + old
-            fields["tokens_base"] = _dump_tokens(base)
-            fields["tokens_last"] = _dump_tokens(tokens)
-            total = dict(base)
-            for model, usage in tokens.items():
-                total[model] = total.get(model, TokenUsage()) + usage
-            # Cost grows by the price of the new tokens only (totals never go backwards), so
-            # a price change on re-apply applies from then on and does not reprice history.
-            prev = dict(_tokens(row["tokens_base"]))
-            for model, usage in last.items():
-                prev[model] = prev.get(model, TokenUsage()) + usage
-            delta = cost_fn(total) - cost_fn(prev)
-            fields["cost"] = round((row["cost"] or 0.0) + max(0.0, delta), 6)
+            fields.update(self._merge_agent_tokens(row, tokens, cost_fn, incarnation))
             self._update("agents", "name", name, fields)
 
     def record_agent_tokens_monotonic(
-        self, name: str, tokens: dict[str, TokenUsage], cost_fn
+        self,
+        name: str,
+        tokens: dict[str, TokenUsage],
+        cost_fn,
+        *,
+        incarnation: str | None = None,
     ) -> None:
-        """Advance an agent's cumulative tokens monotonically from a turn event (before the next
-        heartbeat). Never folds backwards into `tokens_base`, so an out-of-order event after a
-        newer heartbeat or incarnation restart can never double-count."""
+        """Advance an agent's cumulative tokens from a turn event using the same monotonic
+        accounting as heartbeats (idempotent across replays and out-of-order heartbeats)."""
         if not tokens:
             return
         with self.transaction():
             row = self.get_agent(name)
             if row is None:
                 return
-            base, last = _tokens(row["tokens_base"]), _tokens(row["tokens_last"])
-            merged = dict(last)
-            changed = False
-            for model, incoming in tokens.items():
-                old = merged.get(model, TokenUsage())
-                nxt = TokenUsage(
-                    input=max(old.input, incoming.input),
-                    output=max(old.output, incoming.output),
-                    cache_read=max(old.cache_read, incoming.cache_read),
-                    cache_write=max(old.cache_write, incoming.cache_write),
-                )
-                if nxt != old:
-                    merged[model] = nxt
-                    changed = True
-            if not changed:
-                return
-            prev = dict(base)
-            for model, usage in last.items():
-                prev[model] = prev.get(model, TokenUsage()) + usage
-            total = dict(base)
-            for model, usage in merged.items():
-                total[model] = total.get(model, TokenUsage()) + usage
-            delta = cost_fn(total) - cost_fn(prev)
-            self._update(
-                "agents",
-                "name",
-                name,
-                {
+            effective_inc = incarnation if incarnation is not None else row.get("tokens_incarnation")
+            if effective_inc is None:
+                # Direct caller without an incarnation: merge monotonically without folding.
+                base, last = _tokens(row["tokens_base"]), _tokens(row["tokens_last"])
+                merged = dict(last)
+                for model, incoming in tokens.items():
+                    old = merged.get(model, TokenUsage())
+                    merged[model] = TokenUsage(
+                        input=max(old.input, incoming.input),
+                        output=max(old.output, incoming.output),
+                        cache_read=max(old.cache_read, incoming.cache_read),
+                        cache_write=max(old.cache_write, incoming.cache_write),
+                    )
+                prev = dict(base)
+                for model, usage in last.items():
+                    prev[model] = prev.get(model, TokenUsage()) + usage
+                total = dict(base)
+                for model, usage in merged.items():
+                    total[model] = total.get(model, TokenUsage()) + usage
+                delta = cost_fn(total) - cost_fn(prev)
+                updates: dict[str, Any] = {
                     "tokens_last": _dump_tokens(merged),
                     "cost": round((row["cost"] or 0.0) + max(0.0, delta), 6),
-                },
-            )
+                }
+            else:
+                updates = self._merge_agent_tokens(row, tokens, cost_fn, effective_inc)
+            self._update("agents", "name", name, updates)
 
     # ----------------------------------------------------------------- workers
 
