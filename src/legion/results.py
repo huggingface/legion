@@ -36,6 +36,7 @@ from collections import Counter
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Literal
 
@@ -76,6 +77,8 @@ class Outcome(StrEnum):
 _ORDER = list(Outcome)
 # A sweep receipt's `failure` (legion sweep's attempt.json) as an outcome. Its `phase` and
 # `failure` stay in `reasons` as written; a failure not listed here is `unknown`.
+# a local run's stop_reason when it failed (legion.controller.localrun); the others are its limits
+LOCAL_FAILURES = frozenset({"error", "apply_failed", "prompt_failed"})
 RECEIPT_FAILURES = {
     "worker_crash": Outcome.WORKER_LOST,  # worker_replaced if a worker launched twice (_receipt)
     "worker_replacement": Outcome.WORKER_REPLACED,
@@ -168,6 +171,11 @@ class RunResult(BaseModel):
     root: Path  # absolute where it was loaded; every other path is relative to it
     outcome: Outcome
     reasons: list[str] = Field(default_factory=list)  # why the run is not completed
+    # those of `reasons` that are the run's own, not one agent's: it didn't end or stopped on an
+    # error, its spec doesn't load, a worker whose agents are unknown failed, its receipt records
+    # a failure (a run_timeout too: the drain verifies the Trials it cut short, so they read as
+    # completed), planned agents are missing. majority_vote scores no vote such a run is in.
+    run_reasons: list[str] = Field(default_factory=list)
     started_at: datetime | None = None
     ended_at: datetime | None = None
     duration_s: float | None = None
@@ -330,12 +338,20 @@ def _receipt(root: Path, workers: list[WorkerResult]) -> tuple[Outcome, str] | N
 def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]]) -> RunResult:
     """The run's outcome: completed only when every agent is and nothing else is wrong. A sweep
     receipt's failure is evidence too: an agent without any of its own takes it."""
-    reasons = list(run_reasons)
+    own = list(run_reasons)  # the run's own, not one agent's
     if (receipt := _receipt(result.root, result.workers)) is not None:
-        reasons.append(receipt)
+        own.append(receipt)
         for a in result.agents:
             if a.outcome is Outcome.UNKNOWN:
                 a.outcome = receipt[0]
+    if result.planned_agents is not None and len(result.agents) < result.planned_agents:
+        why = f"{len(result.agents)} of the {result.planned_agents} planned agents found"
+        own.append((Outcome.UNKNOWN, why))
+    if not result.agents:
+        own.append((Outcome.UNKNOWN, "no agents"))
+    own.sort(key=lambda r: _ORDER.index(r[0]))
+    result.run_reasons = [why for _, why in own]
+    reasons = list(own)
     for a in result.agents:
         if a.outcome.completed:
             continue
@@ -349,15 +365,21 @@ def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]]) -> RunRes
             why = "no Trials" if last is None else f"Trial {last.name} unverified"
             why += f"; see {RECEIPT}" if receipt is not None and a.outcome is receipt[0] else ""
         reasons.append((a.outcome, f"{a.name}: {a.outcome.value}, {why}"))
-    if result.planned_agents is not None and len(result.agents) < result.planned_agents:
-        why = f"{len(result.agents)} of the {result.planned_agents} planned agents found"
-        reasons.append((Outcome.UNKNOWN, why))
-    if not result.agents:
-        reasons.append((Outcome.UNKNOWN, "no agents"))
     reasons.sort(key=lambda r: _ORDER.index(r[0]))
     result.outcome = reasons[0][0] if reasons else Outcome.COMPLETED
     result.reasons = [why for _, why in reasons]
     return result
+
+
+def _unattributed(workers: Iterable[WorkerResult]) -> list[tuple[Outcome, str]]:
+    """A failed worker that no record or placement says held an agent: the run's own problem."""
+    out = []
+    for w in workers:
+        if not w.agents and (outcome := w.outcome()) is not None:
+            crashes = f", {w.crashes} crashes" if w.crashes else ""
+            why = f"worker {w.id}: {outcome.value} ({len(w.incarnations)} launches{crashes})"
+            out.append((outcome, f"{why}, agents unknown"))
+    return out
 
 
 def _exports(root: Path, folder: Path, worker: str | None) -> list[ResourceExport]:
@@ -424,8 +446,9 @@ def _local(root: Path, run: dict) -> RunResult:
     reasons = []
     if ended is None:
         reasons.append((Outcome.UNKNOWN, "the run has not ended"))
-    if run.get("stop_reason") == "error":
-        reasons.append((Outcome.UNKNOWN, "the run stopped on an error"))
+    if run.get("stop_reason") in LOCAL_FAILURES:
+        reasons.append((Outcome.UNKNOWN, f"the run stopped on an error ({run['stop_reason']})"))
+    reasons += _unattributed(workers.values())
     return _settle(result, reasons)
 
 
@@ -472,10 +495,7 @@ def _slurm(root: Path) -> RunResult:
             incs += [Incarnation(id=i, recorded=False) for i in launches.get(wid, []) if i not in known]
         workers[wid] = WorkerResult(id=wid, incarnations=incs,
                                     agents=sorted({a for i in incs for a in i.agents}))
-    for w in workers.values():  # an older run: no records say which agents it held
-        if not w.agents and (outcome := w.outcome()) is not None:
-            why = f"worker {w.id}: {outcome.value} ({len(w.incarnations)} launches), agents unknown"
-            reasons.append((outcome, why))
+    reasons += _unattributed(workers.values())  # an older run: no records name its agents
     planned = names = None
     if spec is not None:
         planned = None if spec.spawn else sum(r.count for r in spec.roles().values())
@@ -508,6 +528,9 @@ def _slurm(root: Path) -> RunResult:
 # then the task's `/app/answer.txt` artifact (Harbor's `artifacts/`, kept only by a local run).
 ANSWER = ("verifier/grade.json:submission", "artifacts/app/answer.txt")
 CORRECT = "<correct>"  # the group of every correct answer
+# the group of a wrong answer whose text is CORRECT's: no answer text holds a space
+WRONG_CORRECT = f"{CORRECT} (a wrong answer)"
+_AGENT_N = re.compile(r"agent-(\d+)")  # naming: consecutive-id
 
 
 class Vote(BaseModel):
@@ -524,18 +547,18 @@ class Vote(BaseModel):
 
 class MajorityVote(BaseModel):
     """maj@k over one task's votes: every correct answer is one group, a wrong one is grouped by
-    its text with whitespace removed, and an empty or missing answer casts no vote. The vote is
-    right when the correct group is the largest; on a tie, `score` is the chance that a random
-    pick among the tied groups is the correct one. No vote cast scores 0."""
+    its text with whitespace removed, and an empty or missing wrong answer casts no vote. The
+    vote is right when the correct group is the largest; on a tie, `score` is the chance that a
+    random pick among the tied groups is the correct one. No vote cast scores 0."""
 
     task: str  # Harbor's task name
     runs: list[str]  # the attempt_ids voting
     k: int  # the voters: one per agent
-    score: float | None  # maj@k; None unless every voter completed (and, given k, there are k)
+    score: float | None  # maj@k; None when `reason` says why it is not scored
     accuracy: float | None  # the voters' mean correctness; None when score is
     reason: str | None = None  # why score is None
     outcome: Outcome  # the runs' outcome: completed when every one is
-    groups: dict[str, int]  # CORRECT or a wrong answer: its votes
+    groups: dict[str, int]  # CORRECT, or a wrong answer (WRONG_CORRECT for "<correct>"): its votes
     votes: list[Vote]
 
 
@@ -549,7 +572,7 @@ class MajoritySummary(BaseModel):
     k: int | None  # the scored votes' k: the k asked for, else theirs; None when they differ
     k_counts: dict[int, int]  # each k: its scored votes, so a mixed set shows
     scored: int
-    unscored: int  # a voter did not complete, or there are not k voters
+    unscored: int  # a voting run or voter has a problem, or there are not k voters (`reason`)
     maj_at_k: float | None  # the scored votes' mean score
     accuracy: float | None  # the scored votes' mean accuracy
     votes: list[MajorityVote]
@@ -561,45 +584,70 @@ def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", 
     """maj@k over the agents' latest Trials (docs/results.md, "Majority vote"). `by="run"` votes
     over each run's agents (a team's maj@N); `by="task"` pools the agents of every given run that
     ran the same task (maj@k over k solo seeds). An agent's answer is the first `answer` source
-    present in its Trial directory; it is correct when its reward is at least `threshold`. Given
-    `k`, a vote with fewer or more than k voters is not scored. ValueError for an unknown `by`, a
-    `k` below 1 or a source outside the Trial directory."""
+    present in its Trial directory; it is correct when its reward is at least `threshold`. A vote
+    is not scored when a voting run has a problem of its own (`RunResult.run_reasons`: missing
+    planned agents, an infrastructure failure no agent shows), a voter did not complete or is
+    correct without an answer, the runs differ in task repo, dataset or revision, or, given `k`,
+    there are fewer or more than k voters. ValueError for an unknown `by`, a `k` that is not a positive
+    int, a threshold that is not a finite number, no answer source or one outside the Trial
+    directory, or a run given twice."""
     if by not in ("run", "task"):
         raise ValueError(f"by: 'run' or 'task', not {by!r}")
-    if k is not None and k < 1:
-        raise ValueError(f"k: at least 1, not {k}")
+    if k is not None and (isinstance(k, bool) or not isinstance(k, int) or k < 1):
+        raise ValueError(f"k: at least 1 (an int), not {k!r}")
+    if isinstance(threshold, bool) or not isinstance(threshold, int | float) \
+            or not math.isfinite(threshold):
+        raise ValueError(f"threshold: a finite number, not {threshold!r}")
     sources = [answer] if isinstance(answer, str) else list(answer)
+    if not sources:
+        raise ValueError("answer: at least one source")
     for source in sources:
-        rel = Path(source.partition(":")[0])
-        if not source or rel.is_absolute() or ".." in rel.parts or not rel.parts:
-            raise ValueError(f"answer source {source!r}: a path inside the Trial directory")
-    pools: dict[tuple, list[tuple[RunResult, Vote | None]]] = {}  # None: a run with no agents
-    for i, r in enumerate(x if isinstance(x, RunResult) else load(x) for x in runs):
-        tasks = {a.trials[-1].task for a in r.agents if a.trials and a.trials[-1].task}
-        selector = r.task.get("selector")
-        default = (next(iter(tasks)) if len(tasks) == 1
-                   else selector if isinstance(selector, str) else r.run_id)
+        rel, sep, key = source.partition(":") if isinstance(source, str) else ("", "", "")
+        path = Path(rel)
+        if not rel or path.is_absolute() or ".." in path.parts or not path.parts or (
+                sep and not all(key.split("."))):
+            raise ValueError(f"answer source {source!r}: a path inside the Trial directory, "
+                             "then :KEY for a JSON field (a.b for a nested one)")
+    loaded = [x if isinstance(x, RunResult) else load(x) for x in runs]
+    roots = Counter(r.root.resolve() for r in loaded)
+    if twice := sorted(str(p) for p, n in roots.items() if n > 1):
+        raise ValueError(f"a run given twice: {', '.join(twice)}")
+    observed: dict[tuple, set[str]] = {}  # each (repo, revision): the tasks its Trials name
+    for r in loaded:
+        observed.setdefault(_source(r), set()).update(
+            t.task for a in r.agents for t in a.trials if t.task)
+    pools: dict[tuple, list[tuple[int, RunResult, Vote | None]]] = {}  # None: a run, no agents
+    for i, r in enumerate(loaded):
         if not r.agents:  # still a run that should have voted
-            pools.setdefault((i, default) if by == "run" else (default,), []).append((r, None))
+            task = _task(r, None, observed)
+            pools.setdefault((i, task) if by == "run" else (task,), []).append((i, r, None))
         for a in r.agents:
             last = a.trials[-1] if a.trials else None
             done = a.outcome.completed and a.reward is not None
             vote = Vote(run=r.attempt_id, agent=a.name, trial=last.name if last else None,
                         outcome=a.outcome, reward=a.reward,
                         correct=a.reward >= threshold if done else None,
-                        answer=_answer(r.root / last.result_path.parent, sources) if last else None)
-            task = (last.task if last else None) or default
-            pools.setdefault((i, task) if by == "run" else (task,), []).append((r, vote))
+                        answer=_answer(r.root, r.root / last.result_path.parent, sources)
+                        if last else None)
+            task = _task(r, a, observed)
+            pools.setdefault((i, task) if by == "run" else (task,), []).append((i, r, vote))
     out = []
     for key, pool in pools.items():
-        votes = [v for _, v in pool if v is not None]
-        voting = list({id(r): r for r, _ in pool}.values())  # each run once, in order
+        votes = [v for _, _, v in pool if v is not None]
+        voting = list({i: r for i, r, _ in pool}.values())  # each run once, in order
         score, groups = _tally(v for v in votes if v.correct is not None)
-        reasons = []
-        if len(votes) < len(pool):
-            reasons.append("a run has no agents")
-        if missing := sum(v.correct is None for v in votes):
+        reasons = [f"{r.attempt_id}: {'; '.join(p)}" for r in voting if (p := _problems(r))]
+        # a run whose spec didn't load has no task source to compare (and is unscored already)
+        if len({_source(r) for r in voting if r.task.get("repo") or not _problems(r)}) > 1:
+            reasons.append("the runs differ in task repo, dataset or revision")
+        if missing := sum(not v.outcome.completed for v in votes):
             reasons.append(f"{missing} of {len(votes)} voters did not complete")
+        if unrewarded := sum(v.outcome.completed and v.reward is None for v in votes):
+            reasons.append(f"{unrewarded} of {len(votes)} voters completed without a scalar "
+                           "reward (no rewards['reward'])")
+        if blank := sum(bool(v.correct) and not _text(v.answer) for v in votes):
+            reasons.append(f"{blank} of {len(votes)} voters are correct but have no answer: "
+                           "check the answer sources (--answer)")
         if k is not None and len(votes) != k:
             reasons.append(f"{len(votes)} voters, {'fewer' if len(votes) < k else 'more'} "
                            f"than k={k}")
@@ -622,16 +670,78 @@ def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", 
         votes=out)
 
 
-def _answer(trial: Path, sources: list[str]) -> str | None:
-    """The first source present: a file's text, or a JSON file's field (a non-string as JSON)."""
+def _source(r: RunResult) -> tuple:
+    """The task source a run ran: runs of one task name are comparable only with the same."""
+    return r.task.get("repo"), r.task.get("dataset"), r.task.get("revision")
+
+
+def _problems(r: RunResult) -> list[str]:
+    """The run's own problems: its `run_reasons`. A RunResult saved before it had them, or
+    built by hand, says them in its other fields: its reasons not about one agent, missing
+    planned agents, no agents, or a run that is not completed though every agent is."""
+    if r.run_reasons:
+        return r.run_reasons
+    found = [why for why in r.reasons if not any(why.startswith(f"{a.name}: ") for a in r.agents)]
+    planned = f"{len(r.agents)} of the {r.planned_agents} planned agents found"
+    if r.planned_agents is not None and len(r.agents) < r.planned_agents and planned not in found:
+        found.append(planned)
+    if not r.agents and "no agents" not in found:
+        found.append("no agents")
+    if not found and not r.outcome.completed and all(a.outcome.completed for a in r.agents):
+        found.append(f"the run is {r.outcome.value}")
+    return found
+
+
+def _task(r: RunResult, a: AgentResult | None, observed: dict[tuple, set[str]]) -> str:
+    """The Harbor task an agent ran: its latest Trial that names one. Without one (a seed that
+    failed before Harbor wrote its result.json), what its selector matches: its run's one task,
+    else the one task the given runs of its task source name that its selector matches. Else
+    its selector, else the run's id: a vote of its own, which it does not complete. A run with
+    no selector (a spec that didn't load) still has its one task."""
+    if a is not None and (task := next((t.task for t in reversed(a.trials) if t.task), None)):
+        return task
+    selector = r.task.get("selector")
+    if isinstance(selector, list) and len(selector) > 1:  # one task per agent, in naming:
+        m = _AGENT_N.fullmatch(a.name) if a is not None else None  # consecutive-id order
+        n = int(m[1]) if m else 0
+        selector = selector[n - 1] if 1 <= n <= len(selector) else None
+    else:  # every agent of the run ran the same task: one a Trial names is theirs
+        mine = {t.task for b in r.agents for t in b.trials if t.task}
+        if len(mine) == 1:
+            return next(iter(mine))
+        selector = selector[0] if isinstance(selector, list) else selector
+    if not isinstance(selector, str) or not selector:
+        return r.run_id
+    # Harbor's task_name may carry a dataset prefix (aops-math/math-...) the selector does not
+    matches = [t for t in sorted(observed.get(_source(r), ()))
+               if fnmatchcase(t, selector) or fnmatchcase(t.rpartition("/")[2], selector)]
+    return matches[0] if len(matches) == 1 else selector
+
+
+def _answer(root: Path, trial: Path, sources: list[str]) -> str | None:
+    """The first source present: a file's text, or a JSON file's field (a non-string as JSON).
+    Only a regular file inside the Trial directory, once links are resolved, is read: an agent
+    may leave a link to any file on the host in its artifacts."""
+    try:
+        base, top = trial.resolve(strict=True), root.resolve(strict=True)
+        if base == top or not base.is_relative_to(top):  # the Trial directory, not the run's
+            return None
+    except (OSError, RuntimeError):  # missing, or a link loop
+        return None
     for source in sources:
         rel, json_field, key = source.partition(":")
+        try:
+            path = (base / rel).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if not path.is_relative_to(base) or not path.is_file():  # a link out, a folder, a FIFO
+            continue
         if not json_field:
             try:
-                return (trial / rel).read_text(encoding="utf-8", errors="replace")
-            except OSError:  # missing, or a folder
+                return path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
                 continue
-        value = _read(trial / rel)
+        value = _read(path)
         for part in key.split("."):
             value = value.get(part) if isinstance(value, dict) else None
         if value is not None:
@@ -639,16 +749,25 @@ def _answer(trial: Path, sources: list[str]) -> str | None:
     return None
 
 
+def _text(answer: str | None) -> str:
+    """An answer as it is grouped: its text with whitespace removed."""
+    return "".join((answer or "").split())
+
+
 def _tally(votes) -> tuple[float, dict[str, int]]:
-    """The vote's score and groups (MajorityVote)."""
+    """The vote's score and groups (MajorityVote). Every correct voter counts in CORRECT; a wrong
+    answer whose text is CORRECT's is grouped apart, as WRONG_CORRECT."""
     groups: dict[str, int] = {}
     for v in votes:
-        text = "".join((v.answer or "").split())
-        if text:
-            key = CORRECT if v.correct else text
-            groups[key] = groups.get(key, 0) + 1
-    if not groups:
+        if v.correct:
+            key = CORRECT
+        elif text := _text(v.answer):
+            key = WRONG_CORRECT if text == CORRECT else text
+        else:
+            continue
+        groups[key] = groups.get(key, 0) + 1
+    if CORRECT not in groups:
         return 0.0, groups
     top = max(groups.values())
-    tied = [k for k, n in groups.items() if n == top]
-    return (1 / len(tied) if CORRECT in tied else 0.0), groups
+    tied = [g for g, n in groups.items() if n == top]
+    return (1 / len(tied) if groups[CORRECT] == top else 0.0), groups

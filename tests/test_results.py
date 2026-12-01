@@ -252,6 +252,8 @@ def team(root: Path, answers: list[tuple[float | None, str | None]], task: str =
     ([(0, "1"), (0, "2"), (0, "2"), (0, "3")], 0.0, {"1": 1, "2": 2, "3": 1}),  # all wrong
     ([(1, "42"), (0, ""), (0, None), (0, "  \n")], 1.0, {"<correct>": 1}),  # no answer: no vote
     ([(0, ""), (0, None)], 0.0, {}),  # no vote cast
+    ([(1, "42"), (0, "<correct>"), (0, "< correct >")], 0.0,  # not the correct group
+     {"<correct>": 1, "<correct> (a wrong answer)": 2}),
 ])
 def test_a_team_majority_vote(tmp_path, answers, score, groups):
     """maj@k as the aops-math-bench grader scored it: every correct answer is one group, wrong
@@ -351,12 +353,231 @@ def test_a_short_vote_is_mixed_in_unless_k_is_given(tmp_path):
 
 
 def test_a_vote_with_more_than_k_voters_is_unscored(tmp_path):
-    """A run given twice (or a team larger than k) is not trimmed to k: it is unscored."""
+    """A team larger than k, or a task more runs share, is not trimmed to k: it is unscored."""
     run = team(tmp_path, [(1, "1"), (0, "2"), (0, "2")])
     s = results.majority_vote([run], k=2)
     assert (s.votes[0].score, s.votes[0].reason, s.unscored) == (
         None, "3 voters, more than k=2", 1)
-    s = results.majority_vote([run, run], by="task", k=3)
+    other = team(tmp_path / "other", [(1, "1"), (0, "2"), (0, "2")])
+    s = results.majority_vote([run, other], by="task", k=3)
     assert (s.votes[0].k, s.votes[0].reason) == (6, "6 voters, more than k=3")
     with pytest.raises(ValueError, match="k: at least 1"):
         results.majority_vote([run], k=0)
+
+
+def worker_replaced_unattributed(run: Path) -> None:
+    for n in (1, 2):  # a worker without records that launched twice: its agents are unknown
+        write(run / "launch" / f"w1-{n:032x}.env", "WORKER_ID=w1\n")
+
+
+@pytest.mark.parametrize("damage, why", [
+    (lambda run: write(run / "experiment/spec.yaml", SPEC.replace("count: 2", "count: 3")
+                       .replace("consecutive-id", "words")),
+     "2 of the 3 planned agents found"),
+    (worker_replaced_unattributed, "worker w1: worker_replaced (2 launches), agents unknown"),
+    (lambda run: write(run / "attempt.json", {"phase": "infrastructure_failure",
+                                              "failure": "agent_execution_error"}),
+     "attempt.json: infrastructure_failure, agent_execution_error"),
+    (lambda run: write(run / "attempt.json", {"phase": "infrastructure_failure",
+                                              "failure": "run_timeout"}),
+     "attempt.json: infrastructure_failure, run_timeout"),  # the drain verified cut-short Trials
+    (lambda run: write(run / "experiment/spec.yaml", "name: [r\n"), "spec: "),
+])
+def test_a_run_with_a_problem_of_its_own_is_not_scored(tmp_path, damage, why):
+    """Every agent completed with a reward, but the run itself is not sound (a planned agent never
+    ran, a worker whose agents are unknown was relaunched, its receipt records a failure, a run
+    timeout included, its spec doesn't load): no vote it takes part in is scored, and broken runs
+    never add up to k."""
+    runs = [team(tmp_path / f"s{n}", [(1, "1"), (0, "2")]) for n in range(2)]
+    for run in runs:
+        damage(run)
+    assert any(why in x for x in results.load(runs[0]).run_reasons)
+    for by, k in (("run", None), ("task", 4)):  # two 2-agent runs: 4 voters
+        s = results.majority_vote(runs, by=by, k=k)
+        assert len(s.votes) == s.unscored == (2 if by == "run" else 1), s
+        assert (s.scored, s.maj_at_k) == (0, None)
+        for v in s.votes:
+            assert all(f"{run}: " in v.reason for run in v.runs) and why in v.reason, v.reason
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"ended_at": None}, "the run has not ended"),
+    ({"stop_reason": "apply_failed"}, "the run stopped on an error (apply_failed)"),
+    ({"stop_reason": "prompt_failed"}, "the run stopped on an error (prompt_failed)"),
+    ({"workers": [{"id": "w0", "crashes": 0}, {"id": "w9", "crashes": 1}]},
+     "worker w9: worker_replaced (0 launches, 1 crashes), agents unknown"),
+])
+def test_a_failed_local_run_and_a_run_without_agents_are_not_scored(tmp_path, change, why):
+    """A local run that didn't end, failed to start (an earlier type may still have drained and
+    verified), or had a crashed worker whose agents moved on unrecorded."""
+    bundle = local_bundle(tmp_path / "local", [(1, ["a", "b"], "drained")], workers={"w0": 0})
+    for agent in ("a", "b"):
+        write(bundle / "agents/_harbor" / agent / "trials" / f"r-{agent}-t1/artifacts/app/answer.txt",
+              "42")
+    assert results.majority_vote([bundle]).votes[0].score == 1.0
+    doc = json.loads((bundle / "run.json").read_text())
+    write(bundle / "run.json", doc | change)
+    [vote] = results.majority_vote([bundle]).votes
+    assert (vote.score, vote.reason) == (None, f"{bundle.name}: {why}")
+    empty = tmp_path / "sweep-cell-r1"
+    write(empty / "attempt.json", {"phase": "setup_failed"})
+    [vote] = results.majority_vote([empty]).votes
+    assert vote.score is None and vote.reason.endswith("no agents"), vote.reason
+
+
+def test_an_infrastructure_outcome_is_not_scored_whatever_its_reward(tmp_path):
+    """An agent whose worker was relaunched keeps its Trial's reward of 1, but casts no vote."""
+    run = team(tmp_path, [(1, "1"), (1, "1")])
+    record(run / "results/r/_workers", "w0", 1, ["agent-001", "agent-002"], None)
+    record(run / "results/r/_workers", "w0", 2, ["agent-001", "agent-002"], "drained")
+    [vote] = results.majority_vote([run]).votes
+    assert [(v.outcome, v.reward) for v in vote.votes] == [(Outcome.WORKER_REPLACED, 1.0)] * 2
+    assert (vote.score, vote.reason) == (None, "2 of 2 voters did not complete")
+
+
+def test_a_multi_reward_trial_without_a_reward_key_is_not_scored(tmp_path):
+    run = team(tmp_path, [(1, "1"), (1, "1")])
+    write(run / "results/r/agent-002/trials/r-agent-002-t1/result.json", {
+        "task_name": "ns/t-1", "verifier_result": {"rewards": {"a": 1.0, "b": 0.0}}})
+    [vote] = results.majority_vote([run]).votes
+    assert vote.votes[1].outcome is Outcome.COMPLETED and vote.score is None
+    assert vote.reason == "1 of 2 voters completed without a scalar reward (no rewards['reward'])"
+
+
+def test_an_answer_never_leaves_the_trial_directory(tmp_path):
+    """An agent can leave links in its artifacts (and Slurm keeps them): a source that resolves
+    outside its Trial directory is never read, so no host file reaches the result."""
+    secret = tmp_path / "run.env"
+    write(secret, "HF_TOKEN=hf-secret-1234\n")
+    run = team(tmp_path / "run", [(1, "42"), (0, "7"), (0, "7")])
+    trials = [run / f"results/r/agent-00{n}/trials/r-agent-00{n}-t1" for n in (1, 2, 3)]
+    (trials[1] / "artifacts/app").mkdir(parents=True)
+    (trials[1] / "artifacts/app/answer.txt").symlink_to(secret)  # a file link
+    (trials[2] / "artifacts").mkdir()
+    (trials[2] / "artifacts/app").symlink_to(tmp_path)  # a folder link
+    write(trials[0] / "artifacts/app/answer.txt", "42")
+    s = results.majority_vote([run], answer=["artifacts/app/answer.txt",
+                                             "artifacts/app/run.env"])
+    assert [v.answer for v in s.votes[0].votes] == ["42", None, None]
+    assert "secret" not in s.model_dump_json()
+
+
+@pytest.mark.parametrize("answer", [None, " \n"])
+def test_a_correct_voter_without_an_answer_is_not_scored(tmp_path, answer):
+    """A correct voter with no answer means the answer sources miss this Trial layout: the vote
+    is not scored (it would read as 0, or as pass@k)."""
+    run = team(tmp_path, [(1, "42"), (1, answer), (0, "7")])
+    [vote] = results.majority_vote([run]).votes
+    assert (vote.score, vote.groups) == (None, {"<correct>": 2, "7": 1})
+    assert vote.reason == ("1 of 3 voters are correct but have no answer: check the answer "
+                           "sources (--answer)")
+
+
+def test_a_failed_seed_still_votes_for_its_task(tmp_path):
+    """A seed that left no result.json (or only an earlier Trial's) is pooled with its task's
+    other seeds by its selector, so the task is unscored instead of a silent maj@2."""
+    spec = SPEC.replace("count: 2", "count: 1").replace("selector: x", "selector: t-1")
+    runs = [team(tmp_path / f"s{n}", [(1, "42")]) for n in range(2)]
+    failed = tmp_path / "s2"
+    write(failed / "experiment/spec.yaml", spec)
+    (failed / "results/r/agent-001/trials/r-agent-001-t1").mkdir(parents=True)
+    retried = tmp_path / "s3"
+    write(retried / "experiment/spec.yaml", SPEC.replace("count: 2", "count: 1"))
+    write(retried / "results/r/agent-001/trials/r-agent-001-t1/result.json",
+          {"task_name": "ns/t-1", "exception_info": {"exception_type": "RuntimeError"}})
+    (retried / "results/r/agent-001/trials/r-agent-001-t2").mkdir()
+    for k in (None, 4):
+        [vote] = results.majority_vote([*runs, failed, retried], by="task", k=k).votes
+        assert (vote.task, vote.runs, vote.k) == ("ns/t-1", ["s0", "s1", "s2", "s3"], 4)
+        assert vote.score is None and vote.reason == "2 of 4 voters did not complete"
+
+
+def test_a_trial_less_agent_of_a_multi_task_run_keeps_its_own_task(tmp_path):
+    """A list selector gives agent-00N the N-th task: an agent with no Trial is not put on
+    another agent's task."""
+    run = team(tmp_path, [(1, "42")], task="ns/a")
+    write(run / "experiment/spec.yaml", SPEC.replace("selector: x", "selector: [a, b]"))
+    s = results.majority_vote([run])
+    assert [(v.task, v.k, v.score) for v in s.votes] == [("ns/a", 1, 1.0), ("b", 1, None)]
+
+
+def test_runs_that_cannot_be_pooled(tmp_path):
+    """Runs of one task name from another task revision or dataset, or with no task source, are
+    not one vote; a run given twice is an error, also as one RunResult."""
+    runs = [team(tmp_path / f"s{n}", [(1, "42")]) for n in range(2)]
+    spec = runs[1] / "experiment/spec.yaml"
+    base = (runs[0] / "experiment/spec.yaml").read_text()
+    for extra in ("revision: abc123", "dataset: bench@2.0"):
+        spec.write_text(base.replace("selector: x", f"selector: x\n  {extra}"))
+        [vote] = results.majority_vote(runs, by="task").votes
+        assert (vote.score, vote.reason) == (None, "the runs differ in task repo, dataset or revision")
+    spec.write_text(base)
+    loaded = [results.load(run) for run in runs]
+    assert results.majority_vote(loaded, by="task").votes[0].score == 1.0
+    loaded[1].task = {}  # a run that names no task source
+    [vote] = results.majority_vote(loaded, by="task").votes
+    assert (vote.score, vote.reason) == (None, "the runs differ in task repo, dataset or revision")
+    r = results.load(runs[0])
+    for given in ([runs[0], runs[0], runs[1]], [r, r], [runs[0], r]):
+        with pytest.raises(ValueError, match="a run given twice"):
+            results.majority_vote(given, by="task")
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({"threshold": float("nan")}, "threshold"), ({"threshold": float("inf")}, "threshold"),
+    ({"threshold": True}, "threshold"), ({"threshold": "1"}, "threshold"),
+    ({"k": True}, "k: at least 1"), ({"k": 2.5}, "k: at least 1"),
+    ({"answer": []}, "at least one source"), ({"answer": "verifier/grade.json:"}, "inside"),
+    ({"answer": "verifier/grade.json:a..b"}, "inside"), ({"answer": ":a"}, "inside"),
+])
+def test_majority_vote_checks_its_inputs(tmp_path, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        results.majority_vote([team(tmp_path, [(1, "1")])], **kwargs)
+
+
+def test_the_results_command_checks_vote_options(tmp_path):
+    run = str(team(tmp_path, [(1, "42"), (0, "7")], answer_file="out.txt"))
+    out = CliRunner().invoke(cli.app, ["results", run, "--vote", "run", "--answer", "out.txt"])
+    assert out.exit_code == 0, out.output
+    s = results.MajoritySummary.model_validate_json(out.output)
+    assert (s.answer, s.votes[0].groups) == (["out.txt"], {"<correct>": 1, "7": 1})
+    for argv, why in ((["--vote", "seed"], "by: 'run' or 'task'"),
+                      (["--vote", "run", "--threshold", "nan"], "threshold: a finite number")):
+        out = CliRunner().invoke(cli.app, ["results", run, *argv])
+        assert out.exit_code == 1 and why in out.output, out.output
+
+
+def test_a_run_saved_before_run_reasons_is_still_judged(tmp_path):
+    """A RunResult from older saved JSON (no run_reasons) or built by hand: its other fields say
+    what is wrong with the run."""
+    run = team(tmp_path / "s0", [(1, "1"), (0, "2")])
+    spec = run / "experiment/spec.yaml"
+    spec.write_text(spec.read_text().replace("count: 2", "count: 4").replace("consecutive-id", "words"))
+    doc = json.loads(results.load(run).model_dump_json())
+    doc.pop("run_reasons")
+    for saved, why in ((doc, "2 of the 4 planned agents found"),  # older JSON: its reasons
+                       (doc | {"reasons": []}, "2 of the 4 planned agents found"),  # by hand
+                       (doc | {"reasons": [], "planned_agents": None}, "the run is unknown")):
+        [vote] = results.majority_vote([results.RunResult.model_validate(saved)]).votes
+        assert (vote.score, vote.reason) == (None, f"s0: {why}")
+
+
+def test_a_run_without_a_selector_keeps_its_one_task(tmp_path):
+    """A run whose spec didn't load names no selector: an agent without a Trial still votes in the
+    task its run's other agents ran, not a vote of its own."""
+    run = team(tmp_path, [(1, "42"), (0, "7")])
+    (run / "results/r/agent-002/trials/r-agent-002-t1/result.json").unlink()
+    write(run / "experiment/spec.yaml", "name: [r\n")
+    [vote] = results.majority_vote([run]).votes
+    assert (vote.task, vote.k, vote.score) == ("ns/t-1", 2, None)
+
+
+def test_the_run_directory_is_not_a_trial_directory(tmp_path):
+    """A Trial whose directory resolves to the run's root (a linked Trial folder) reads nothing:
+    the run's own files (run.env) are not a Trial's."""
+    run = team(tmp_path, [(1, "42")])
+    write(run / "run.env", "HF_TOKEN=hf-secret-1234\n")
+    r = results.load(run)
+    r.agents[0].trials[-1].result_path = Path("result.json")
+    [vote] = results.majority_vote([r], answer="run.env").votes
+    assert vote.votes[0].answer is None and "secret" not in vote.model_dump_json()

@@ -242,6 +242,9 @@ class HFJobs(BaseModel):
 # Tokens of the context window that `inference.max_tokens` must leave for the input: Pi's
 # own safety margin (pi-ai's CONTEXT_SAFETY_TOKENS), which it also keeps per request
 OUTPUT_MARGIN_TOKENS = 4096
+# Default per-request output cap Legion writes as Pi's `maxTokens` when `inference.max_tokens`
+# is unset (clamped to context_window - OUTPUT_MARGIN_TOKENS when a smaller window is known)
+DEFAULT_PI_MAX_TOKENS = 32768
 
 
 def max_tokens_error(max_tokens: int | None, window: int | None) -> str | None:
@@ -288,7 +291,8 @@ class Inference(BaseModel):
     # admission by the controller (LEGION_MAX_WORKING_ENFORCE=0: report only).
     max_working: int | None = Field(default=None, ge=1)
     context_window: int | None = Field(default=None, ge=1)  # tokens, when the server reports none
-    # None: Pi's default, 16384. Pi harness only; at most the window minus OUTPUT_MARGIN_TOKENS
+    # None: DEFAULT_PI_MAX_TOKENS (32768), clamped to the window minus OUTPUT_MARGIN_TOKENS.
+    # Pi harness only; an explicit value must also leave OUTPUT_MARGIN_TOKENS for the input.
     max_tokens: int | None = Field(default=None, ge=1, strict=True)  # strict: `true` is no 1
     """Per-request output cap, passed to Pi as `maxTokens`; distinct from
     `loop.while.agent_output_tokens` (a cumulative per-agent budget across turns)."""

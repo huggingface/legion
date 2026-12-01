@@ -16,7 +16,7 @@ Each team run uses four task containers and a local board; each solo run uses on
 
 ## Cluster and thinking notes
 
-Pi's default `max_tokens=16384` can truncate long thinking turns; override the limit at the model proxy or server where supported. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, and optionally raise `AGENT_OUTPUT_TOKENS` (default `32768` in `spec.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
+Each spec sets `inference.max_tokens` explicitly: `32768` in the non-thinking specs (and by default in `spec.yaml` / `solo.yaml` via `MAX_TOKENS`), and `65536` by default in `hf-jobs-thinking.yaml`. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, `MAX_TOKENS=65536`, and optionally raise `AGENT_OUTPUT_TOKENS` (default `32768` in `spec.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
 
 ## Launch (local)
 
@@ -33,7 +33,7 @@ uv run legion serve experiments/imo-answerbench/hf-jobs-nothink.yaml --timeout 4
 # uv run legion serve experiments/imo-answerbench/hf-jobs-thinking.yaml --timeout 4h
 export SERVER_URL='https://<job-id>--8000.hf.jobs/v1'
 
-# Launch a 4-agent local team run (for thinking, also export REASONING_EFFORT=xhigh TURN_TIMEOUT=30m AGENT_OUTPUT_TOKENS=65536):
+# Launch a 4-agent local team run (for thinking, also export REASONING_EFFORT=xhigh TURN_TIMEOUT=30m MAX_TOKENS=65536 AGENT_OUTPUT_TOKENS=65536):
 export REASONING_EFFORT=off
 uv run legion launch experiments/imo-answerbench/spec.yaml
 uv run legion status "$RUN_NAME"
@@ -44,7 +44,7 @@ RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/imo-answerbench/hf-j
 
 ## Slurm
 
-`spec.yaml` and `solo.yaml` default to `compute: local`. To run on Slurm ([docs/slurm.md](../../docs/slurm.md)), supply `compute: {kind: slurm, partition: ${SLURM_PARTITION}}` and `bucket_id: ${BUCKET_ID}` (either in a run copy or via `overrides:` in a `legion sweep` YAML, following [`experiments/aops-math/sweep.yaml`](../aops-math/sweep.yaml)). Put spec variables (`TASK_ID`, `SERVER_URL`, `MODEL`, `REASONING_EFFORT`, `TURN_TIMEOUT`, `AGENT_OUTPUT_TOKENS`) in each run's `run.env` rather than only in the shell: `legion.results` re-resolves `experiment/spec.yaml` from `cluster.env` and `run.env` only, and `legion init` leaves shell-exported variables commented out. On Slurm, drain finished runs with `legion stop "$RUN_NAME" --release`. Because `legion sweep` requires a `loop:`, use `spec.yaml` with `aops-math/sweep.yaml`'s `solo-s1` overrides for looped N=1 sweep cells rather than `solo.yaml`.
+`spec.yaml` and `solo.yaml` default to `compute: local`. To run on Slurm ([docs/slurm.md](../../docs/slurm.md)), supply `compute: {kind: slurm, partition: ${SLURM_PARTITION}}` and `bucket_id: ${BUCKET_ID}` (either in a run copy or via `overrides:` in a `legion sweep` YAML, following [`experiments/aops-math/sweep.yaml`](../aops-math/sweep.yaml)). Put spec variables (`TASK_ID`, `SERVER_URL`, `MODEL`, `REASONING_EFFORT`, `MAX_TOKENS`, `TURN_TIMEOUT`, `AGENT_OUTPUT_TOKENS`) in each run's `run.env` rather than only in the shell: `legion.results` re-resolves `experiment/spec.yaml` from `cluster.env` and `run.env` only, and `legion init` leaves shell-exported variables commented out. On Slurm, drain finished runs with `legion stop "$RUN_NAME" --release`. Because `legion sweep` requires a `loop:`, use `spec.yaml` with `aops-math/sweep.yaml`'s `solo-s1` overrides for looped N=1 sweep cells rather than `solo.yaml`.
 
 ## Solo versus team evaluation
 
@@ -55,7 +55,7 @@ For a local 4× solo vs. 4-agent team comparison on one task (each run writes it
 ```sh
 export TASK_ID=imo-bench-algebra-001
 export REASONING_EFFORT=off
-unset TURN_TIMEOUT AGENT_OUTPUT_TOKENS
+unset TURN_TIMEOUT MAX_TOKENS AGENT_OUTPUT_TOKENS
 # Run four independent solos (i=1, 2, 3, 4):
 i=1
 export RUN_NAME="imo-answerbench-solo-$i"
