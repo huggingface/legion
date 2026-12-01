@@ -7,6 +7,7 @@ One Harbor job per run (a sweep attempt), one Harbor trial folder per agent Tria
     <out>/<job>/<trial>/agent/trajectory.json     ATIF; agent/pi/sessions/ (raw, latest Trial)
     <out>/<job>/<trial>/verifier/, artifacts/     as Harbor wrote them (or under steps/<name>/)
     <out>/<job>/<trial>/artifacts/legion/         run.json, prompts.md, events.jsonl, board.*
+    <out>/<job>/latency.json                     the run's derived latency (legion.latency)
     <out>/index.jsonl                             one row per agent Trial (or per empty run)
 
 A run is read from its bucket folder (`hf://buckets/<ns>/<name>/<swarm>`, a glob allowed in
@@ -56,7 +57,7 @@ from harbor.models.trial.result import ExceptionInfo, TrialResult
 from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub import BucketFolder, HfApi
 
-from legion import results
+from legion import latency, results
 from legion.redact import (
     MIN_SECRET,
     Scrubber,
@@ -628,7 +629,8 @@ def job_name(source: Source) -> str:
     return "__".join(segment(p) for p in [*(source.axes[k] for k in keys), source.name])
 
 
-def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
+def export_run(source: Source, out: Path, secrets: Secrets,
+               rates: tuple[float, float] = (latency.PREFILL_RATE, latency.DECODE_RATE)) -> list[dict]:
     """One run as one Harbor job, built in a staging folder under `out`, checked, then moved to
     `out/<job>`; its index rows. ValueError when the check finds something to replace."""
     run = None
@@ -647,7 +649,7 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
     stage = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=out))
     try:
         rows = [json.loads(secrets.clean(json.dumps(r, default=str).encode()))
-                for r in build_job(source, run, stage, name, secrets)]
+                for r in build_job(source, run, stage, name, secrets, rates)]
         dirty = [str(p.relative_to(stage)) for p in stage.rglob("*")
                  if p.is_file() and secrets.scrubber.found(p)]
         if secrets.scrubber.pattern.search(json.dumps(rows).encode()):
@@ -661,7 +663,8 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
 
 
 def build_job(source: Source, run: results.RunResult | None, job: Path, name: str,
-              secrets: Secrets) -> list[dict]:
+              secrets: Secrets,
+              rates: tuple[float, float] = (latency.PREFILL_RATE, latency.DECODE_RATE)) -> list[dict]:
     kind = kinds(source)
     board = board_files(source, run)
     board_bytes = None
@@ -681,7 +684,8 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             "reasons": run.reasons if run else [], "axes": source.axes,
             "selected": source.selected}
     rows, trial_results, pairs = [], [], set()
-    for agent in agents(source, run).values():
+    found = agents(source, run)
+    for agent in found.values():
         harness, model = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))
         names = [t for t in agent.trials if NAME.fullmatch(t)]
         latest = max(names, key=trial_order) if names else None
@@ -747,6 +751,22 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             evals.exception_stats.clear()
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
+    logs, parents = {}, {}
+    for agent in found.values():
+        harness = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))[0]
+        if agent.home is None or (sessions := safe_dir(agent.home, "harness/sessions")) is None:
+            continue
+        logs[agent.name] = latency.read(harness, sessions)
+        events = safe_file(agent.home, f"sessions/{agent.name}.jsonl")  # legion's, for the parent
+        if events and (parent := next((e["data"]["parent"] for e in latency.entries(events)
+                                       if (e.get("data") or {}).get("parent")), None)):
+            parents[agent.name] = parent
+    if logs:
+        derived = latency.derive(logs, latency.board(board.get("board.jsonl")), parents, *rates)
+        put(job / "latency.json", json.dumps(derived, indent=2), secrets)
+        for row in rows:
+            row |= {"latency_s": derived["latency_s"],
+                    "agent_latency_s": derived["agents"].get(row.get("agent"))}
     started = min((r.started_at for r in trial_results if r.started_at), default=None) or (
         run.started_at if run else None)
     finished = max((r.finished_at for r in trial_results if r.finished_at), default=None) or (
@@ -765,14 +785,15 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     return rows
 
 
-def export(sources: list[Source], out: Path, secrets: Secrets) -> list[dict]:
+def export(sources: list[Source], out: Path, secrets: Secrets,
+           rates: tuple[float, float] = (latency.PREFILL_RATE, latency.DECODE_RATE)) -> list[dict]:
     """Every source as a job under `out` (an empty or new folder), then `index.jsonl`."""
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError(f"{out}: not an empty folder")
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     for source in sources:
-        rows += export_run(source, out, secrets)
+        rows += export_run(source, out, secrets, rates)
     index = out / "index.jsonl"
     put(index, "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)
     if secrets.scrubber.found(index):  # every row was cleaned with its run's secrets already

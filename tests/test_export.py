@@ -17,7 +17,7 @@ from harbor.models.verifier.result import VerifierResult
 from harbor.viewer.server import create_app
 from typer.testing import CliRunner
 
-from legion import cli, export, redact
+from legion import cli, export, latency, redact
 from legion.redact import write_scrubbed
 
 RUN = "sweep-abc-cell-r0"
@@ -154,6 +154,9 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     rows = [json.loads(line) for line in (out / "index.jsonl").read_text().splitlines()]
     assert [(r["agent"], r["reward"], r["answer"]) for r in rows] == [
         ("agent-001", 1.0, "2"), ("agent-002", 0.0, "3")]
+    # one call (10/15000 + 5/50 s) and its 1 s tool; agent-002 kept no sessions
+    assert [(r["latency_s"], r["agent_latency_s"]) for r in rows] == [(1.101, 1.101), (1.101, None)]
+    assert json.loads((job / "latency.json").read_text())["critical_agent"] == "agent-001"
     scan(out)
 
 
@@ -388,3 +391,118 @@ def test_a_board_too_large_to_scrub_is_left_out(run, tmp_path, monkeypatch):
     assert res.exit_code == 0, res.output
     assert not list(out.rglob("board.md")) and not list(out.rglob("board.jsonl"))
     scan(out)
+
+
+T0 = datetime(2026, 12, 1, tzinfo=UTC).timestamp()
+
+
+def at(t: float) -> str:
+    return datetime.fromtimestamp(T0 + t, UTC).isoformat()
+
+
+def jsonl(path: Path, entries: list[dict]) -> Path:
+    write(path, "".join(json.dumps(e) + "\n" for e in entries))
+    return path
+
+
+def pi_entries(*steps) -> list[dict]:
+    """Pi session entries: ("call", t, prompt, output, [(id, command, result, end, ms)]),
+    ("compaction", t, prompt, output) and ("user", t, text)."""
+    out = []
+    for kind, t, *rest in steps:
+        if kind == "user":
+            out.append({"type": "message", "timestamp": at(t), "message": {
+                "role": "user", "content": [{"type": "text", "text": rest[0]}]}})
+        elif kind == "compaction":
+            out.append({"type": "compaction", "timestamp": at(t), "summary": "s",
+                        "usage": {"input": rest[0], "output": rest[1]}})
+        else:
+            prompt, output, tools = rest
+            out.append({"type": "message", "timestamp": at(t), "message": {
+                "role": "assistant", "usage": {"input": prompt // 2, "cacheRead": prompt - prompt // 2,
+                                               "output": output},
+                "content": [{"type": "toolCall", "id": i, "name": "bash",
+                             "arguments": {"command": c}} for i, c, *_ in tools]}})
+            out += [{"type": "message", "timestamp": at(end), "message": {
+                "role": "toolResult", "toolCallId": i, "durationMs": ms,
+                "content": [{"type": "text", "text": text}]}} for i, _, text, end, ms in tools]
+    return out
+
+
+def test_derived_latency_replays_the_five_rules(tmp_path):
+    """Rates 100 tok/s prefill, 10 tok/s decode. lead spawns worker, worker posts #7, lead hears
+    of it in a loop prompt's notices and peer in a board read; lead's clock is the run's."""
+    msg = {"id": 7, "channel_id": 1, "seq": 1, "sender": {"external_id": "worker"},
+           "thread_id": None, "created_at": T0 + 17, "body": "done"}
+    shown = json.dumps({"messages": [msg], "next_cursor": 1})
+    sessions = {
+        "lead": pi_entries(
+            ("call", 10, 1000, 50, [  # 10 + 5 s; two concurrent tools: union [11, 15] = 4 s
+                ("a", "cat x", "x", 13, 2000),
+                ("b", "legion-tool spawn.create", '{"name": "worker"}', 15, 3000)]),
+            # idle 15..19 is free; the notice moves lead to worker's clock at 17 (34 s)
+            ("user", 19, ("Go on.\n\nNew for you since your last round: worker mentioned you"
+                          " in thread 7. Read them if useful.")),
+            ("call", 20, 1200, 10, []),  # only the 200 new prompt tokens: 2 + 1 s
+            ("compaction", 30, 1100, 100),  # charged in full: 11 + 10 s
+            ("call", 31, 300, 0, [])),  # the rewritten context in full: 3 s
+        "worker": pi_entries(("call", 16, 500, 100, [])),  # from lead's 19 s at the spawn: +15
+        "peer": pi_entries(("call", 5, 100, 10, [  # 1 + 1 s, a 0.5 s read, a free wait
+            ("r", "legion-tool message_board.read", shown, 18, 500),
+            ("w", "legion-tool message_board.wait", "{}", 50, 32000)])),
+    }
+    logs = {name: latency.read("pi", jsonl(tmp_path / name / "s.jsonl", entries).parent)
+            for name, entries in sessions.items()}
+    derived = latency.derive(logs, [msg], {"worker": "lead"}, prefill_rate=100, decode_rate=10)
+    assert derived["agents"] == {"lead": 61.0, "peer": 34.0, "worker": 34.0}
+    assert (derived["latency_s"], derived["critical_agent"]) == (61.0, "lead")
+
+
+def test_codex_and_claude_code_sessions_map_to_calls_and_tools(tmp_path):
+    """Codex: token_count per call (input includes cached), tools from call to output, a
+    compaction marker. Claude Code: a call split over two entries counted once, a resumed
+    session's repeated history ignored, a blocked board wait free."""
+    def item(t, payload, kind="response_item"):
+        return {"timestamp": at(t), "type": kind, "payload": payload}
+
+    def count(t, total, prompt, output):
+        return item(t, {"type": "token_count", "info": {"total_token_usage": {"t": total},
+                        "last_token_usage": {"input_tokens": prompt, "cached_input_tokens": 1,
+                                             "output_tokens": output}}}, "event_msg")
+    codex = jsonl(tmp_path / "codex/2026/12/01/rollout-1.jsonl", [
+        item(0, {"type": "message", "role": "user", "content": [{"type": "input_text",
+                                                                 "text": "Go."}]}),
+        item(1, {"type": "function_call", "call_id": "c1", "name": "shell",
+                 "arguments": '{"command": ["ls"]}'}),
+        count(1, 1, 400, 20), count(1.5, 1, 400, 20),  # a repeated count is no new call
+        item(3, {"type": "function_call_output", "call_id": "c1", "output": "a b"}),
+        item(4, {"type": "compacted", "message": "summary"}, "compacted"),
+        count(5, 2, 100, 5)])
+    log = latency.read("codex", codex.parents[3])
+    assert sorted(log.calls) == [(T0 + 1, 400, 20, False), (T0 + 4, 0, 0, True),
+                                 (T0 + 5, 100, 5, False)]
+    assert log.tools == [(T0 + 1, T0 + 3)] and log.texts[0] == (T0, "Go.", True)
+
+    usage = {"input_tokens": 3, "cache_read_input_tokens": 290, "cache_creation_input_tokens": 7}
+    history = [
+        {"type": "user", "timestamp": at(0), "message": {"role": "user", "content": "Go."}},
+        {"type": "assistant", "timestamp": at(2), "message": {
+            "id": "m1", "usage": usage | {"output_tokens": 1},
+            "content": [{"type": "tool_use", "id": "t1", "name": "Bash",
+                         "input": {"command": "legion-tool message_board.wait"}}]}},
+        {"type": "assistant", "timestamp": at(3), "message": {
+            "id": "m1", "usage": usage | {"output_tokens": 40},
+            "content": [{"type": "tool_use", "id": "t2", "name": "Read", "input": {}}]}},
+        {"type": "user", "timestamp": at(9), "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t2", "content": "x"},
+            {"type": "tool_result", "tool_use_id": "t1", "content": "{}"}]}},
+        {"type": "system", "subtype": "compact_boundary", "timestamp": at(10)}]
+    root = tmp_path / "claude"
+    jsonl(root / "projects/-app/s1.jsonl", history)
+    jsonl(root / "projects/-app/s2.jsonl", history + [  # a resumed session repeats it
+        {"type": "assistant", "timestamp": at(12), "isSidechain": True, "message": {
+            "id": "m9", "usage": usage | {"output_tokens": 9}, "content": []}}])
+    log = latency.read("claude-code", root)
+    assert sorted(log.calls) == [(T0 + 3, 300, 40, False), (T0 + 10, 0, 0, True),
+                                 (T0 + 10, 0, 0, True)]
+    assert log.tools == [(T0 + 3, T0 + 9)]

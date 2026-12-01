@@ -48,16 +48,64 @@ files and the board export are then only in the Slurm run directory: export the 
   prompts.md    the team text, the loop, final and resume prompts (the run's compiled spec)
   events.jsonl  Legion's own log of the agent: loop prompts, turns, tokens
   board.md      the message board as one timeline; board.jsonl, channels.json as exported
+<out>/<job>/latency.json                     the run's derived latency (below)
 <out>/index.jsonl                             one row per Trial: job, run, status (the sweep's),
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
-                                              exception_type, steps; an empty job's row has
-                                              trial: null
+                                              exception_type, steps, latency_s, agent_latency_s;
+                                              an empty job's row has trial: null
 ```
 
 The compiled spec comes from the controller's checkpoint in the bucket
 (`controller/<swarm>/state.db`). Only its `swarms` table is read, from a private temporary folder,
 because the file also holds the agents' tokens.
+
+## Derived latency
+
+A run's wall-clock time depends on serving load (queueing, batching, a slow lane), so the export
+also gives a derived latency: each agent's raw harness sessions (`harness/sessions`) replayed under
+the five rules of Appendix C.2 of the Avalon-M1 report (https://www.gr.inc/avalonm1.pdf), which
+follows the Claude Opus 5.5 system card. `latency.json` holds `latency_s` (the run's), each
+agent's clock under `agents`, the `critical_agent` and the rates; each index row has the run's
+`latency_s` and its agent's clock, `agent_latency_s`. Runs without kept sessions have none.
+
+1. **Model calls.** Each agent has its own clock. A call adds `n_in / prefill_rate + n_out /
+   decode_rate`: `n_out` is its output tokens, reasoning included; `n_in` the prompt tokens new
+   to the context, its prompt (cached tokens included) minus the previous call's. The whole
+   prompt is charged after a compaction, on a new session, or when the prompt shrank. A Pi
+   compaction is a call: its prompt in full and its output.
+2. **Tools.** A tool adds its measured execution time; tools that overlap (a harness running
+   read-only tools concurrently) add the union of their intervals, not the sum.
+3. **Waiting is free.** Only calls and tools add time: idle time between turns adds nothing,
+   nor does a `message_board.wait` call (a blocked wait for messages).
+4. **Messages.** A spawned agent starts at its parent's clock at the spawn. An agent shown a
+   board message moves its clock to the sender's clock at the message's `created_at` (from the
+   board export), if that is later than its own.
+5. **Latency.** The run's is the largest clock over its agents.
+
+`--prefill-rate` and `--decode-rate` set the rates: by default the report's 15,000 and 50 tokens
+per second.
+
+What each harness records, and what is approximated:
+
+| | Pi | Codex | Claude Code |
+|---|---|---|---|
+| calls | each assistant message's `usage` | each `token_count` (`last_token_usage`) | each assistant `message.id`'s `usage` |
+| compaction | `compaction` records with their `usage`: charged | a `compacted` marker: the next prompt is charged in full; the summary call has no usage, so it is not charged | a `compact_boundary` marker: as Codex |
+| tool time | `durationMs`: exact | call item to output item (record times) | `tool_use` entry to `tool_result` entry (record times); Task subagents' sidechains are left out |
+
+- The previous call's output counts as new prompt tokens of the next call (at the prefill rate,
+  about 0.3 % of its decode time).
+- Rule 2 uses the measured intervals, so read-only tools that a harness ran one after another
+  count in full.
+- Rule 3: a wait the agent writes itself (`sleep`, a polling loop) counts as tool time.
+- Rule 4: a message counts as shown when its id is in a tool result (msgboard's JSON or a
+  compact `#id sender` line), or when a loop or wake prompt's notices name it. A notice names
+  senders and threads, not messages, so it counts each named sender's newest message in the
+  thread created before the prompt. The sender's clock is read at `created_at`, by wall time,
+  so clock skew between the board and the workers shifts it slightly. A spawn happens when the
+  parent's spawn tool result names the child (else when the child starts); the parent comes
+  from the child's `session_started` event.
 
 ## Secrets
 
