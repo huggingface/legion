@@ -2,7 +2,8 @@
 
 Four agents solve one AoPS competition problem as a team sharing a message board (one `#general` channel). Each agent
 works in its own container and writes its final answer to `/app/answer.txt`: one number, or a set, tuple, interval or
-expression. A hidden grader in the container checks it exactly. The tasks are in
+expression. The task's verifier grades it in a separate container: an exact grader, plus an LLM judge for structured
+answers the exact grader rejects. The tasks are in
 `HuggingFaceSwarms/aops-math-bench` (private): 200 problems with a numeric answer and 200 with a structured one.
 
 - `spec.yaml`: the team of 4, the board rules (posts up to 1000 characters, at least 5 s apart, 40 per agent) and the
@@ -17,7 +18,10 @@ expression. A hidden grader in the container checks it exactly. The tasks are in
 - `sweep.yaml`: one agent alone (4 seeds per problem) and the team of 4 over the 200 numeric problems on Slurm
   ("Sweep" below).
 
-The task revision pinned in the spec blocks the agents' network, except the model server.
+The task revision pinned in the spec blocks the agents' network, except the model server. The numeric tasks'
+verifier is the exact grader alone, offline, so they need no key. A structured task's verifier calls its judge with
+`JUDGE_API_KEY`, which legion does not pass to verifiers yet
+([huggingface/legion#196](https://github.com/huggingface/legion/issues/196)), so run the numeric tasks.
 
 **Needs**
 
@@ -70,8 +74,8 @@ uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --pla
 uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --secrets secrets.env --root runs/aops-math
 ```
 
-Score it with `legion results --vote --k 4` ([huggingface/legion#197](https://github.com/huggingface/legion/pull/197))
-from each agent's latest Trial:
+Score it with `legion results --vote --k 4` ([majority vote](../../docs/results.md#majority-vote)) from each agent's
+latest Trial:
 
 - `--vote task --k 4` pools the 4 solo seeds of each problem. Its `accuracy` is one agent's accuracy, and its
   `maj_at_k` is the majority vote of 4 independent agents (maj@4).
@@ -81,7 +85,7 @@ from each agent's latest Trial:
   `k_counts` counts the scored votes per k. Without `--k`, `k_counts` shows a mix such as `{"4": 190, "3": 2}` and
   `k` is `null`.
 
-These are integer and exact answers, so the exact grader is the official score.
+The numeric tasks are graded by the exact grader alone, so these scores need no judge.
 
 ```sh
 root=runs/aops-math
