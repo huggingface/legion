@@ -44,7 +44,13 @@ from legion.models import DEFAULT_PI_MAX_TOKENS, OUTPUT_MARGIN_TOKENS, TokenUsag
 from legion.worker.adapters.base import AdapterEvent, pi_tokens, transient_error
 from legion.world.protocol import TOKEN_HEADER
 
-from .harnesses.pi import terminal_pi_error
+from .harnesses.pi import (
+    OUTPUT_BUDGET_EXTENSION_PATH,
+    PI_CONFIG_DIR,
+    build_output_budget_extension,
+    pi_output_capped,
+    terminal_pi_error,
+)
 from .results import safe_error
 
 PROBE = 60  # seconds between idle probes (`exec true`); also hf-sandbox activity
@@ -97,6 +103,9 @@ class Channel:
     max_tokens: int | None = None  # Pi's maxTokens (inference.max_tokens; None -> DEFAULT_PI_MAX_TOKENS)
     headers: dict[str, str] = field(default_factory=dict)
     metered: bool = False  # the gateway counts each call (resources.gateway): no turn usage
+    # Per-turn remaining output token budget (`loop.while.agent_output_tokens`, None when unset
+    # or exempt such as the final round). Evaluated right before each turn starts.
+    remaining_output_tokens: Callable[[], int | None] | None = None
 
 
 def _events(path):
@@ -202,6 +211,8 @@ class TurnServer:
     _killed = False
     _env = None
     _totals = None  # run()'s tokens, for populate_context_post_run
+    _turn_output_budget: int | None = None
+    _output_budget_written = False
 
     def read_turn(self, path):
         """(messages, TokenUsage, the harness's own error or None, whether the call ended
@@ -211,6 +222,13 @@ class TurnServer:
     def capped(self, path):
         """The call stopped at limits.agent_max_turns (its turn ends with reason max_turns)."""
         return False
+
+    def cap_reason(self, path) -> str | None:
+        """Reason the call stopped at a budget cap (`max_turns` or `agent_output_tokens`), else None."""
+        return "max_turns" if self.capped(path) else None
+
+    async def _prepare_turn(self, environment, budget: int | None) -> None:
+        """Per-turn harness hook run before the CLI call (`budget`: remaining output tokens, or None)."""
 
     def model_error(self, error):
         """`error` (the harness's own) if it is the model API's, not a local failure such as a
@@ -307,6 +325,9 @@ class TurnServer:
         ch = self.channel
         self.busy, self._killed = True, False
         self.idle.clear()
+        self._turn_output_budget = (
+            ch.remaining_output_tokens() if ch.remaining_output_tokens is not None else None
+        )
         ch.emit(AdapterEvent("turn_started", data={"trial": self.logs_dir.parent.name}))
         output = self.logs_dir / self.OUTPUT
         with suppress(OSError):
@@ -314,11 +335,17 @@ class TurnServer:
         error = None
         cleared = environment.is_path_mounted(self.environment_logs_dir, self.logs_dir)
         try:
+            if self._turn_output_budget is not None and self._turn_output_budget <= 0:
+                ended = AdapterEvent("turn_ended", status="completed",
+                                     data={"reason": "agent_output_tokens"})
+                ch.emit(ended)
+                return ended, False, None
             try:
                 if not cleared:
                     remote = (self.environment_logs_dir / self.OUTPUT).as_posix()
                     await self.exec_as_agent(environment, f"rm -f {shlex.quote(remote)}")
                     cleared = True
+                await self._prepare_turn(environment, self._turn_output_budget)
                 if first:
                     await super().run(text, environment, AgentContext())
                 else:
@@ -333,7 +360,7 @@ class TurnServer:
                 ch.emit(AdapterEvent("error", error=f"session sync: {safe_error(exc)[:300]}"))
             messages, usage, own_error, ended_well = self.read_turn(output)
             error = own_error or (None if ended_well else error)  # the harness's own words first
-            capped = self.capped(output)
+            reason = self.cap_reason(output)
             for message in messages:
                 ch.emit(AdapterEvent("message", message=message))
             if usage != TokenUsage() and not ch.metered:
@@ -348,12 +375,13 @@ class TurnServer:
                 transient = own_error and transient_error(own_error)
                 data = {"reason": "model_transport"} if transient else {}
             else:
-                status, data = "completed", {"reason": "max_turns"} if capped else {}
+                status, data = "completed", {"reason": reason} if reason else {}
             ended = AdapterEvent("turn_ended", status=status, data=data,
                                  error=error if status == "error" else None)
             ch.emit(ended)
             return ended, usage != TokenUsage(), self.model_error(own_error)
         finally:
+            self._turn_output_budget = None
             self.busy = False
             self.idle.set()
 
@@ -444,8 +472,32 @@ class LegionPi(TurnServer, Pi):
     OUTPUT = Pi._OUTPUT_FILENAME
     PROCESS = "pi --print"
 
+    async def _prepare_turn(self, environment, budget: int | None) -> None:
+        if budget is not None:
+            directory = f"{PI_CONFIG_DIR}/extensions"
+            extension = build_output_budget_extension(budget)
+            await self.exec_as_agent(
+                environment,
+                f"mkdir -p {directory} && printf %s {shlex.quote(extension)} "
+                f"> {OUTPUT_BUDGET_EXTENSION_PATH}",
+                timeout_sec=30,
+            )
+            self._output_budget_written = True
+        elif self._output_budget_written:
+            await self.exec_as_agent(
+                environment,
+                f"rm -f {OUTPUT_BUDGET_EXTENSION_PATH}",
+                timeout_sec=30,
+            )
+            self._output_budget_written = False
+
     def read_turn(self, path):
-        return *read_turn(path), terminal_pi_error(path, self.channel.max_turns), False
+        return (
+            *read_turn(path),
+            terminal_pi_error(path, self.channel.max_turns,
+                              max_output_tokens=self._turn_output_budget),
+            False,
+        )
 
     def model_error(self, error):
         return error  # Pi's own error is always its provider's (terminal_pi_error)
@@ -454,6 +506,11 @@ class LegionPi(TurnServer, Pi):
         max_turns = self.channel.max_turns
         return (max_turns is not None and terminal_pi_error(path, max_turns) is None
                 and terminal_pi_error(path) == "This operation was aborted")
+
+    def cap_reason(self, path) -> str | None:
+        if pi_output_capped(path, self._turn_output_budget):
+            return "agent_output_tokens"
+        return "max_turns" if self.capped(path) else None
 
     def _build_custom_models_json(self, access, model_id):
         """Harbor's models.json with the channel's endpoint: its base URL, the model's
@@ -484,6 +541,13 @@ class LegionPi(TurnServer, Pi):
                     max_tokens = _default_pi_max_tokens(model.get("contextWindow"))
                     if max_tokens is not None:
                         model["maxTokens"] = max_tokens
+                if self._turn_output_budget is not None and self._turn_output_budget > 0:
+                    existing = model.get("maxTokens")
+                    model["maxTokens"] = (
+                        min(existing, self._turn_output_budget)
+                        if isinstance(existing, int) and not isinstance(existing, bool)
+                        else self._turn_output_budget
+                    )
         with suppress(OSError):
             (self.logs_dir / "models.json").write_text(json.dumps(models, indent=2) + "\n")
         return models

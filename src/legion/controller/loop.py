@@ -111,6 +111,27 @@ def _custom(ev: Event) -> dict[str, Any]:
     return inner if isinstance(inner, dict) else {}
 
 
+def _agent_output_tokens(a: Row, st: dict | None = None) -> int:
+    """Cumulative output tokens for `a`: store tokens (heartbeats + turn events) or the running
+    sum from `turn_ended` / `turn_interrupted` events in `st`, whichever is higher."""
+    stored = sum(u.output for u in agent_tokens(a).values())
+    return max(stored, int((st or {}).get("event_output") or 0))
+
+
+def _agent_cap_reason(a: Row, ts: TypeSpec, st: dict | None = None) -> str | None:
+    """Why `a` has reached its per-agent loop budget (`agent_usd` or `agent_output_tokens`),
+    else None."""
+    if ts.loop is None:
+        return None
+    cap = agent_cap(ts)
+    if cap is not None and a["cost"] >= cap:
+        return "agent_usd"
+    max_output = ts.loop.while_.agent_output_tokens
+    if max_output is not None and _agent_output_tokens(a, st) >= max_output:
+        return "agent_output_tokens"
+    return None
+
+
 def _is_loop_body(body: str, kinds: tuple[str, ...] = LOOP_KINDS) -> bool:
     try:
         meta = json.loads(body).get("loop") or {}
@@ -198,7 +219,37 @@ def _new_agent() -> dict[str, Any]:
             "turn_done": False, "errors": 0, "transient_since": None, "done_reason": None,
             "final": None, "final_sent": None,
             "wakes": 0, "wake_last": None, "wake_times": [],  # wake prompts sent (`on:`)
-            "inflight": None}  # {kind, round} of a loop prompt the worker took, until its turn starts
+            "inflight": None,  # {kind, round} of a loop prompt the worker took, until its turn starts
+            "event_output": 0}  # output tokens reported on turn events before the next heartbeat
+
+
+def _turn_output_tokens(data: dict[str, Any]) -> int:
+    raw = data.get("tokens")
+    if not isinstance(raw, dict):
+        return 0
+    total = 0
+    for usage in raw.values():
+        if isinstance(usage, dict):
+            val = usage.get("output")
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                total += val
+    return total
+
+
+def _agent_output_tokens(a: Row, st: dict | None = None) -> int:
+    store_out = sum(u.output for u in agent_tokens(a).values())
+    return max(store_out, int((st or {}).get("event_output") or 0))
+
+
+def _agent_budget_reason(a: Row, ts: TypeSpec, st: dict | None = None) -> str | None:
+    """Per-agent loop budget exceeded: `agent_usd` or `agent_output_tokens`, else None."""
+    cap = agent_cap(ts)
+    if cap is not None and a["cost"] >= cap:
+        return "agent_usd"
+    max_output = ts.loop.while_.agent_output_tokens if ts.loop else None
+    if max_output is not None and _agent_output_tokens(a, st) >= max_output:
+        return "agent_output_tokens"
+    return None
 
 
 def extended_notice_line(notices: list[dict]) -> str:
@@ -287,6 +338,10 @@ class LoopEngine:
             if not L or L["state"] != "running" or not st or st["phase"] != "looping":
                 return False
             now = self.clock().timestamp()
+            if done := _agent_budget_reason(a, ts, st):
+                self._agent_done(a, st, L, done, now)
+                self.store.put_loop_agent(agent, a["swarm"], a["type"], st)
+                return False
             if _wake_capped(ts.loop, st, now):
                 self._wakes.pop(agent, None)
                 return False
@@ -309,7 +364,8 @@ class LoopEngine:
                 return False
             st = self.store.get_loop_agent(agent)
             thread, mid = data.get("thread"), data.get("msg_id")
-            if st is None or st["phase"] == "done" or not isinstance(thread, int):
+            if (st is None or st["phase"] == "done" or not isinstance(thread, int)
+                    or _agent_budget_reason(a, ts, st) is not None):
                 return False
             kind = reason if reason in ("mention", "dm", "channel") else "reply"
             pending = st.get("notices") or []
@@ -574,7 +630,8 @@ class LoopEngine:
                 elif ev.type == "loop_stopped":
                     st["acked"] = True
                     st["wstarted"] = None
-                    if (d.get("reason") in ("max_rounds", "errors", "deadline")
+                    if (d.get("reason") in ("max_rounds", "errors", "deadline",
+                                            "agent_output_tokens", "agent_usd")
                             and st["phase"] == "looping"):
                         st["phase"], st["done_reason"] = "done", d["reason"]
                 elif ev.type in ("turn_ended", "turn_interrupted"):
@@ -585,18 +642,22 @@ class LoopEngine:
                         self._event(a["swarm"], "loop_max_turns",
                                     {"type": a["type"], "kind": kind, "round": st["rounds"],
                                      "calls": d.get("num_turns")}, agent=a["name"])
-                    if st["final"] == "delivered":
+                    if st["final"] in ("sent", "delivered"):
                         st["final"] = "done"
                         continue
+                    turn_out = _turn_output_tokens(d)
+                    if turn_out:
+                        st["event_output"] = int(st.get("event_output") or 0) + turn_out
                     if st["phase"] != "looping":
                         continue
                     held = self.store.held(a)  # a turn cut or ended under a pause hold: not counted
                     status = d.get("status") if ev.type == "turn_ended" else "interrupted"
+                    budget_cut = d.get("reason") == "agent_output_tokens"
                     if L.get("mode") == "controller" and held:
                         st["turn_done"] = True
                     elif L.get("mode") == "controller":
                         transient = d.get("reason") in ("timeout", "model_transport")
-                        if status == "completed" or max_turns:
+                        if status == "completed" or max_turns or budget_cut:
                             st["errors"], st["transient_since"] = 0, None
                         elif not transient:
                             st["errors"] += 1
@@ -607,6 +668,11 @@ class LoopEngine:
                         if st["errors"] >= ERROR_LIMIT:
                             stop_reason = "errors"
                         st["turn_done"] = True
+                    if stop_reason is None:
+                        if budget_cut:
+                            stop_reason = "agent_output_tokens"
+                        elif budget_done := _agent_budget_reason(a, ts, st):
+                            stop_reason = budget_done
             if stop_reason and st["phase"] == "looping":
                 self._agent_done(a, st, L, stop_reason, now)
             self.store.put_loop_agent(a["name"], a["swarm"], a["type"], st)
@@ -910,8 +976,8 @@ class LoopEngine:
             return ((st["phase"] != "done" or st["done_reason"] == "deadline")
                     and (w.max_rounds is None or st["rounds"] < w.max_rounds)
                     and (cap is None or a["cost"] < cap)
-                    and (w.agent_output_tokens is None or sum(
-                        u.output for u in agent_tokens(a).values()) < w.agent_output_tokens))
+                    and (w.agent_output_tokens is None
+                         or _agent_output_tokens(a, st) < w.agent_output_tokens))
         loopers = {a["name"] for a in agents if not a["removing"] and can(a)}
         return loopers if loopers or not agents else None
 
@@ -1111,8 +1177,6 @@ class LoopEngine:
             self.store.delete_loop_agent(name)
             self._wakes.pop(name, None)
         workers = {w["id"]: w for w in self.store.list_workers(spec.swarm, type_name)}
-        cap = agent_cap(ts)
-        max_output = lp.while_.agent_output_tokens
         max_rounds = lp.while_.max_rounds
         every = lp.every_s
         flags = self.store.swarm_flags(spec.swarm)
@@ -1136,13 +1200,8 @@ class LoopEngine:
                     st["stop_sent"] = now
                     changed.add(name)
                 continue
-            if cap is not None and a["cost"] >= cap:
-                self._agent_done(a, st, L, "agent_usd", now)
-                changed.add(name)
-                continue
-            if max_output is not None and sum(
-                    u.output for u in agent_tokens(a).values()) >= max_output:
-                self._agent_done(a, st, L, "agent_output_tokens", now)
+            if budget_done := _agent_budget_reason(a, ts, st):
+                self._agent_done(a, st, L, budget_done, now)
                 changed.add(name)
                 continue
             if st["phase"] == "new":

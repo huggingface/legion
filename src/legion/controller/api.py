@@ -34,6 +34,7 @@ from legion.controller.inference import InferenceError
 from legion.controller.inference import check as inference_check
 from legion.controller.loop import LoopEngine, loop_status, swarm_stream
 from legion.controller.preflight import run_preflight
+from legion.controller.prices import cost_usd, type_price_table
 from legion.controller.reconcile import agent_state, harbor_roster, record_heartbeat, worker_state
 from legion.controller.servers import Servers, drain_grace
 from legion.controller.spawn import (
@@ -72,6 +73,7 @@ from legion.models import (
     ServerStatus,
     SwarmSpec,
     SwarmStatus,
+    TokenUsage,
     TypeHealth,
     TypeStatus,
     WorkerHeartbeat,
@@ -243,6 +245,33 @@ def process_stats() -> dict:
             "max_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
             "cpu_s": round(t.user + t.system, 2), "threads": threading.active_count(),
             "time": round(time.time(), 1)}
+
+
+def _event_total_tokens(evs: list[Event]) -> dict[str, TokenUsage]:
+    """Latest cumulative `total_tokens` carried by `turn_ended` / `turn_interrupted` events."""
+    totals: dict[str, TokenUsage] = {}
+    for ev in evs:
+        if ev.type not in ("turn_ended", "turn_interrupted"):
+            continue
+        inner = ev.data.get("data") if isinstance(ev.data, dict) else None
+        raw = inner.get("total_tokens") if isinstance(inner, dict) else None
+        if not isinstance(raw, dict):
+            continue
+        for model, usage in raw.items():
+            if not isinstance(usage, dict):
+                continue
+            try:
+                parsed = TokenUsage.model_validate(usage)
+            except ValueError:
+                continue
+            old = totals.get(model, TokenUsage())
+            totals[model] = TokenUsage(
+                input=max(old.input, parsed.input),
+                output=max(old.output, parsed.output),
+                cache_read=max(old.cache_read, parsed.cache_read),
+                cache_write=max(old.cache_write, parsed.cache_write),
+            )
+    return totals
 
 
 # --------------------------------------------------------------------------- status builders
@@ -1710,14 +1739,25 @@ def create_app(
         for agent, evs in grouped.items():
             a = store.get_agent(agent)
             store.append_events(a["swarm"] if a else w["swarm"], agent, evs)
+            spec = sw["spec"] if sw and a is not None and sw["name"] == a["swarm"] else None
+            with loops.ingesting():  # no loop tick between usage/state and loop bookkeeping
+                if a is not None and a["worker"] == worker_id:
+                    totals = _event_total_tokens(evs)
+                    if totals:
+                        table = type_price_table(spec.types.get(a["type"]) if spec else None)
+                        store.record_agent_tokens_monotonic(
+                            agent, totals, lambda t, tbl=table: cost_usd(t, tbl)
+                        )
+                        a = store.get_agent(agent)
+                    if a is not None:
+                        released |= turn_seen(a, evs, now)
+                if a is not None:
+                    loops.on_events(a, evs, spec)
+            # Board wakes/notices run after turn usage and loop bookkeeping are applied, so a
+            # wake in the same batch never reaches an agent that just crossed its budget.
             for ev in evs:
                 if ev.type == "resource":
                     comms_event(agent, ev)
-            with loops.ingesting():  # no loop tick between the state and the loop's bookkeeping
-                if a is not None and a["worker"] == worker_id:
-                    released |= turn_seen(a, evs, now)
-                if a is not None:
-                    loops.on_events(a, evs, sw["spec"] if sw and sw["name"] == a["swarm"] else None)
             if a is not None:
                 try:
                     health.on_events(a, evs, now)

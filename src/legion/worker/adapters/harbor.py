@@ -40,7 +40,7 @@ import shlex
 import shutil
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -93,6 +93,11 @@ class HarborAdapter:
         self._closes = 0  # close() calls: after one, no Trial starts (the adapter is done)
         self._network: Any = None  # the latest Trial's TrialNetworks (docker, podman)
         self._network_id = uuid.uuid4().hex[:8]  # names and labels this adapter's networks
+        self._output_budget: Callable[[], int | None] | None = None
+
+    def set_output_budget(self, fn: Callable[[], int | None]) -> None:
+        """Per-turn remaining output token callback supplied by AgentRuntime."""
+        self._output_budget = fn
 
     def session_files(self, session_id: str | None) -> list[Path]:
         """Every session file of the agent, at its path under the harness's session dir: one
@@ -410,7 +415,8 @@ class HarborAdapter:
             channel = Channel(emit=self._emit, prompts=self._prompts, home=self.home,
                               model=self.spec.harness_model, trial_seconds=trial_seconds,
                               max_turns=config.limits.agent_max_turns, restore=restore,
-                              metered=gateway is not None)
+                              metered=gateway is not None,
+                              remaining_output_tokens=self._output_budget)
             self._endpoint(channel, tc.agent.base_url)
             trial.agent.channel = channel
             self.trial = trial

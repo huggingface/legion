@@ -739,6 +739,51 @@ class Store:
             fields["cost"] = round((row["cost"] or 0.0) + max(0.0, delta), 6)
             self._update("agents", "name", name, fields)
 
+    def record_agent_tokens_monotonic(
+        self, name: str, tokens: dict[str, TokenUsage], cost_fn
+    ) -> None:
+        """Advance an agent's cumulative tokens monotonically from a turn event (before the next
+        heartbeat). Never folds backwards into `tokens_base`, so an out-of-order event after a
+        newer heartbeat or incarnation restart can never double-count."""
+        if not tokens:
+            return
+        with self.transaction():
+            row = self.get_agent(name)
+            if row is None:
+                return
+            base, last = _tokens(row["tokens_base"]), _tokens(row["tokens_last"])
+            merged = dict(last)
+            changed = False
+            for model, incoming in tokens.items():
+                old = merged.get(model, TokenUsage())
+                nxt = TokenUsage(
+                    input=max(old.input, incoming.input),
+                    output=max(old.output, incoming.output),
+                    cache_read=max(old.cache_read, incoming.cache_read),
+                    cache_write=max(old.cache_write, incoming.cache_write),
+                )
+                if nxt != old:
+                    merged[model] = nxt
+                    changed = True
+            if not changed:
+                return
+            prev = dict(base)
+            for model, usage in last.items():
+                prev[model] = prev.get(model, TokenUsage()) + usage
+            total = dict(base)
+            for model, usage in merged.items():
+                total[model] = total.get(model, TokenUsage()) + usage
+            delta = cost_fn(total) - cost_fn(prev)
+            self._update(
+                "agents",
+                "name",
+                name,
+                {
+                    "tokens_last": _dump_tokens(merged),
+                    "cost": round((row["cost"] or 0.0) + max(0.0, delta), 6),
+                },
+            )
+
     # ----------------------------------------------------------------- workers
 
     def get_worker(self, worker_id: str) -> Row | None:
