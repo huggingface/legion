@@ -17,7 +17,8 @@ from harbor.models.verifier.result import VerifierResult
 from harbor.viewer.server import create_app
 from typer.testing import CliRunner
 
-from legion import cli, export
+from legion import cli, export, redact
+from legion.redact import write_scrubbed
 
 RUN = "sweep-abc-cell-r0"
 HUB_TOKEN = "hf_" + "a" * 34  # a token shape no file names as a secret
@@ -321,3 +322,69 @@ def test_a_run_dir_with_a_linked_file_is_refused(sweep, tmp_path):
     receipt.symlink_to(tmp_path / "elsewhere.json")
     res = CliRunner().invoke(cli.app, ["export", str(sweep), "--out", str(tmp_path / "out")])
     assert res.exit_code == 1 and "a symlink" in res.output
+
+
+@pytest.mark.parametrize("pad", range(200, 330))
+def test_token_shapes_hold_across_a_piece_boundary(tmp_path, monkeypatch, pad):
+    """With the export's own patterns: a Markdown-escaped token is replaced whole wherever a
+    piece ends (also right after its backslash), and a token-like run inside a longer word is
+    never replaced, wherever the piece before it ended."""
+    monkeypatch.setattr(redact, "CHUNK", 64)
+    token = b"hf\\_" + b"A" * 34
+    src = tmp_path / "in.md"
+    src.write_bytes(b"x" * pad + b" " + token + b" wordhf_" + b"B" * 34 + b" " + b"y" * 600)
+    out = tmp_path / "out.md"
+    write_scrubbed(out, src, export.Secrets([], shell=False).scrubber)
+    assert out.read_bytes() == (b"x" * pad + b" [redacted] wordhf_" + b"B" * 34 + b" "
+                                + b"y" * 600)
+
+
+def test_env_files_take_export_with_any_whitespace(tmp_path):
+    path = tmp_path / "run.env"
+    path.write_text("export\tBOARD_INVITE=tab-separated-1234\nexport  X_TOKEN=two-spaces-5678\n")
+    assert export.parse_env(path, strict=True) == {"BOARD_INVITE": "tab-separated-1234",
+                                                   "X_TOKEN": "two-spaces-5678"}
+
+
+def test_symlinked_roots_and_run_files_are_refused(sweep, tmp_path):
+    linked = tmp_path / "linked-sweep"
+    linked.symlink_to(sweep)
+    res = CliRunner().invoke(cli.app, ["export", str(linked), "--out", str(tmp_path / "a")])
+    assert res.exit_code == 1 and "a symlink" in res.output
+    run = sweep / "c1" / "sweep-abc-c1-r0"
+    write(tmp_path / "elsewhere.json", "{}")
+    (run / "run.json").symlink_to(tmp_path / "elsewhere.json")  # what a local run reads first
+    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--out", str(tmp_path / "b")])
+    assert res.exit_code == 1 and "run.json" in res.output
+
+
+def test_stats_of_unsettled_and_empty_runs(sweep, tmp_path):
+    """An unsettled run with a finished and a cancelled Trial: the mean is over the finished
+    one only; a settled run with no Trial still has a start and a finish."""
+    stopped = sweep / "c2" / "sweep-abc-c2-r0" / "results/r"
+    trial_result(stopped / "agent-002/trials/r-agent-002-t1", "r-agent-002-t1", reward=1.0)
+    write(sweep / "c3" / "sweep-abc-c3-r0" / "attempt.json",
+          json.dumps({"run_id": "sweep-abc-c3", "attempt": 0, "phase": "setup_failed"}))
+    rows = [json.loads(line) for line in (sweep / "rows.jsonl").read_text().splitlines() if line]
+    rows[-1]["attempts"][0]["status"] = "setup_failed"
+    (sweep / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    out = tmp_path / "out"
+    assert CliRunner().invoke(cli.app, ["export", str(sweep), "--out", str(out)]).exit_code == 0
+    running = JobResult.model_validate_json((out / "solo__p1__sweep-abc-c2-r0/result.json")
+                                            .read_text())
+    (evals,) = running.stats.evals.values()
+    assert (running.stats.n_running_trials, running.stats.n_completed_trials) == (1, 1)
+    assert evals.metrics == [{"mean": 1.0}] and running.finished_at is None
+    empty = JobResult.model_validate_json((out / "solo__p2__sweep-abc-c3-r0/result.json")
+                                          .read_text())
+    assert empty.n_total_trials == 0 and empty.finished_at is not None
+
+
+def test_a_board_too_large_to_scrub_is_left_out(run, tmp_path, monkeypatch):
+    board = run / "_workers/w0/resources/message_board/board.jsonl"
+    monkeypatch.setenv("LEGION_REDACT_MAX_BYTES", str(board.stat().st_size - 1))
+    out = tmp_path / "out"
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out)])
+    assert res.exit_code == 0, res.output
+    assert not list(out.rglob("board.md")) and not list(out.rglob("board.jsonl"))
+    scan(out)

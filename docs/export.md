@@ -86,7 +86,9 @@ legion pins) over one or more exported datasets. It allows GET and HEAD only, an
 Harbor's run, upload, stream, login, LLM-summary and API-docs routes with 403. A selector on the
 page switches datasets (a cookie the Space's iframe may keep).
 
-- `LEGION_VIEWER_DATASETS` (variable): the dataset repos, comma-separated.
+- `LEGION_VIEWER_DATASETS` (variable): the dataset repos, comma-separated. When it is empty or
+  unset, the Space serves a "No runs to show yet." page (HTTP 200) that says how to add one; this
+  is checked before `HF_TOKEN`.
 - `HF_TOKEN` (secret): a fine-grained read-only token that can read them. Without it the Space
   serves only a page that says how to set it.
 - `LEGION_VIEWER_REFRESH_S` (variable, default 600; 0 or less: never): how often a dataset that

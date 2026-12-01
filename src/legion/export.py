@@ -57,7 +57,16 @@ from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub import BucketFolder, HfApi
 
 from legion import results
-from legion.redact import MIN_SECRET, Scrubber, TooLarge, safe_file, safe_files, secret_forms
+from legion.redact import (
+    MIN_SECRET,
+    Scrubber,
+    TooLarge,
+    max_bytes,
+    open_regular,
+    safe_file,
+    safe_files,
+    secret_forms,
+)
 from legion.worker.harbor import redact_env, secret_values
 from legion.worker.sync import HubBucketStore, download_resilient, parse_bucket
 
@@ -100,7 +109,7 @@ def parse_env(path: Path, *, strict: bool) -> dict[str, str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        name, sep, value = line.removeprefix("export ").partition("=")
+        name, sep, value = re.sub(r"^export\s+", "", line).partition("=")
         name, value = name.strip(), value.strip()
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             if strict:
@@ -189,6 +198,14 @@ def put(path: Path, data: bytes | str | Path, secrets: Secrets) -> None:
         raise
 
 
+def put_or_drop(path: Path, data: Path, secrets: Secrets) -> None:
+    """put() of a file, which is left out (logged) when it is too large to scrub."""
+    try:
+        put(path, data, secrets)
+    except TooLarge as e:
+        log.warning("not exported: %s", e)
+
+
 def copy_tree(src: Path, dest: Path, secrets: Secrets) -> None:
     """Every regular file under `src` to the same place under `dest`, cleaned: never through a
     symlink at any level, never from outside `src` (legion.redact.safe_files)."""
@@ -204,7 +221,7 @@ def copy_tree(src: Path, dest: Path, secrets: Secrets) -> None:
 def safe_dir(root: Path, rel: str | Path) -> Path | None:
     """`root / rel` when it is a folder inside `root` with no symlink at any level."""
     rel = Path(rel)
-    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts or root.is_symlink():
         return None
     path = root
     for part in rel.parts:
@@ -214,7 +231,9 @@ def safe_dir(root: Path, rel: str | Path) -> Path | None:
     return path if path.is_dir() and path.resolve().is_relative_to(root.resolve()) else None
 
 
-RUN_PARTS = ("results", "attempt.json", "experiment", "launch", "hosts", *ENV_FILES)
+# what legion.results reads in a run dir: a local run's run.json, .legion/ and agents/ too
+RUN_PARTS = ("results", "attempt.json", "experiment", "launch", "hosts", "run.json", ".legion",
+             "agents", *ENV_FILES)
 
 
 def check_run_dir(run_dir: Path) -> None:
@@ -318,6 +337,8 @@ def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = Fals
 
 def local_sources(path: Path) -> list[Source]:
     """A sweep root (rows.jsonl), a Slurm run or sweep attempt dir, or a run's bucket folder."""
+    if path.is_symlink():
+        raise ValueError(f"{path}: a symlink, not exported")
     if (rows := path / "rows.jsonl").is_file() and not rows.is_symlink():
         out = []
         for n, line in enumerate(rows.read_text().splitlines(), 1):
@@ -339,8 +360,6 @@ def local_sources(path: Path) -> list[Source]:
                                   selected=attempt["run"] == row.get("selected_attempt"),
                                   status=attempt.get("status")))
         return out
-    if path.is_symlink():
-        raise ValueError(f"{path}: a symlink, not exported")
     if (path / "results").is_dir() or (path / "attempt.json").is_file() or (
             path / "results").is_symlink() or (path / "attempt.json").is_symlink():
         check_run_dir(path)
@@ -556,7 +575,7 @@ def trajectory_from_sessions(dest: Path, model: str, secrets: Secrets) -> None:
             log.warning("%s: sessions not converted (%s)", dest, type(e).__name__)
             return
         if (logs / "trajectory.json").is_file():
-            put(dest / "agent" / "trajectory.json", logs / "trajectory.json", secrets)
+            put_or_drop(dest / "agent" / "trajectory.json", logs / "trajectory.json", secrets)
         copy_tree(logs / "images", dest / "agent" / "images", secrets)
 
 
@@ -617,6 +636,9 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
         check_run_dir(source.run_dir)
         if (source.run_dir / "results").is_dir() or (source.run_dir / "attempt.json").is_file():
             run = results.load(source.run_dir)
+            if run.root.is_symlink() or not run.root.resolve().is_relative_to(
+                    source.run_dir.resolve()):
+                raise ValueError(f"{source.run_dir}: its run lies outside it, not exported")
     secrets = run_secrets(source, secrets)
     name = job_name(source)
     job = out / name
@@ -642,8 +664,13 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
               secrets: Secrets) -> list[dict]:
     kind = kinds(source)
     board = board_files(source, run)
-    board_bytes = secrets.clean(board["board.jsonl"].read_bytes()) if "board.jsonl" in board \
-        else None
+    board_bytes = None
+    if "board.jsonl" in board:
+        with open_regular(board["board.jsonl"]) as f:  # never read more than can be scrubbed
+            if os.fstat(f.fileno()).st_size > max_bytes():
+                log.warning("%s: too large to scrub, no board.md", board["board.jsonl"])
+            else:
+                board_bytes = secrets.clean(f.read())
     board_md = board_markdown(board_bytes, load_json(board.get("channels.json"))) \
         if board_bytes is not None else None
     text = prompts(source)
@@ -674,7 +701,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
                         trajectory_from_sessions(
                             dest, model or result.config.agent.model_name or "", secrets)
                 if (events := safe_file(agent.home, f"sessions/{agent.name}.jsonl")) is not None:
-                    put(legion / "events.jsonl", events, secrets)
+                    put_or_drop(legion / "events.jsonl", events, secrets)
             result.trial_uri = f"legion:{name}/{trial}"  # not the machine's own path
             data = json.loads(result.model_dump_json())
             redact_env(data.get("config") or {})  # never a secret env value or Harbor's mask
@@ -689,7 +716,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             if text:
                 put(legion / "prompts.md", text, secrets)
             for file, path in board.items():
-                put(legion / file, path, secrets)
+                put_or_drop(legion / file, path, secrets)
             if board_md is not None:
                 put(legion / "board.md", board_md, secrets)
             trial_results.append(result)
@@ -705,8 +732,10 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         mine = [r for r in trial_results if JobStats.format_agent_evals_key(
             r.agent_info.name, r.agent_info.model_info.name if r.agent_info.model_info else None,
             r.source or "adhoc") == key] or trial_results
+        if unsettled:  # only finished Trials count toward a mean
+            mine = [r for r in mine if not r.exception_info and r.verifier_result]
         evals.metrics = [Mean().compute([r.verifier_result.rewards if r.verifier_result
-                                         else None for r in mine])]
+                                         else None for r in mine])] if mine else []
     if unsettled:  # a sweep stopped before this attempt settled: a Trial without a result (or
         # cancelled) is still running, not an error; Harbor counts a cancel as both
         running = sum(1 for r in trial_results if r.exception_info or not r.verifier_result)
@@ -716,18 +745,17 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         for evals in stats.evals.values():
             evals.n_errors = 0
             evals.exception_stats.clear()
-            if not stats.n_completed_trials:  # no mean over Trials that never finished
-                evals.metrics = []
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
     started = min((r.started_at for r in trial_results if r.started_at), default=None) or (
         run.started_at if run else None)
     finished = max((r.finished_at for r in trial_results if r.finished_at), default=None) or (
         run.ended_at if run else None)
+    started = started or datetime.fromtimestamp(0, UTC)  # deterministic when nothing ran
     job.mkdir(parents=True, exist_ok=True)
     put(job / "result.json", JobResult(
         id=uuid.uuid5(uuid.NAMESPACE_URL, f"legion:{name}"),
-        started_at=started or datetime.fromtimestamp(0, UTC),
+        started_at=started,
         finished_at=None if unsettled else (finished or started), updated_at=finished,
         n_total_trials=len(trial_results), stats=stats).model_dump_json(indent=2), secrets)
     agents_ = sorted(pairs, key=str) or sorted(set(kind.values())) or [("pi", None)]

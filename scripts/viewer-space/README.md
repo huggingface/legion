@@ -19,7 +19,8 @@ events and message board are under the trial's `artifacts/legion/`.
 Settings:
 
 - `LEGION_VIEWER_DATASETS` (variable): the dataset repos, comma-separated; the page's selector
-  switches between them.
+  switches between them. With none set, the Space serves a
+  "No runs to show yet." page (HTTP 200), checked before `HF_TOKEN`.
 - `HF_TOKEN` (secret): a fine-grained read-only token that can read those datasets. Without it the
   Space shows how to set it and nothing else.
 - `LEGION_VIEWER_REFRESH_S` (variable, default 600): how often a changed dataset is downloaded

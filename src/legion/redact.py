@@ -111,47 +111,57 @@ class Scrubber:
     def sub(self, data: bytes) -> bytes:
         return self.pattern.sub(_replace, data)
 
+    def _sub_from(self, text: bytes, pos: int) -> bytes:
+        """sub() of text[pos:], with text[:pos] seen only as context (lookbehind)."""
+        done, parts = pos, []
+        for m in self.pattern.finditer(text, pos):
+            parts += [text[done:m.start()], _replace(m)]
+            done = m.end()
+        parts.append(text[done:])
+        return b"".join(parts)
+
     def stream(self, src: Path, out: Any) -> None:
         """sub() of a regular file (open_regular) in CHUNK pieces; TooLarge past max_bytes().
         Before the end, a match is replaced only when it starts more than `keep` bytes before
-        the end of what was read and ends before it; anything else waits for the next piece."""
+        the end of what was read and ends at least two bytes before it (a trailing `\\` may
+        start an escape); anything else waits for the next piece. The last LOOKBEHIND bytes
+        written stay as context, so a pattern that looks back sees what preceded a piece."""
         with open_regular(src) as f:
             info = os.fstat(f.fileno())
             if info.st_size > (limit_bytes := max_bytes()):
                 raise TooLarge(f"{src}: {info.st_size} bytes, over {limit_bytes}")
-            buf, read = b"", 0
+            context, buf, read = b"", b"", 0
             while chunk := f.read(CHUNK):
                 read += len(chunk)
                 if read > limit_bytes:  # it grew while being read
                     raise TooLarge(f"{src}: over {limit_bytes} bytes")
-                buf += chunk
-                limit, done, parts, held = len(buf) - self.keep, 0, [], None
-                for m in self.pattern.finditer(buf):
-                    if m.start() >= limit or m.end() >= len(buf):
+                text = context + buf + chunk
+                start = len(context)
+                limit, done, parts, held = len(text) - self.keep, start, [], None
+                for m in self.pattern.finditer(text, start):
+                    if m.start() >= limit or m.end() >= len(text) - 1:
                         # it may go on in the next piece (an unbounded token shape, a longer
                         # form): nothing from here on is replaced or written yet
                         held = m.start() if m.start() < limit else None
                         break
-                    parts += [buf[done:m.start()], _replace(m)]
+                    parts += [text[done:m.start()], _replace(m)]
                     done = m.end()
-                # what lies before the cut is written now: keep LOOKBEHIND bytes of it for the
-                # next piece, where a pattern may look back (a token after a JSON `\n`)
-                cut = held if held is not None else max(done, limit - LOOKBEHIND)
-                cut = max(done, min(cut, len(buf) - LOOKBEHIND)) if held is None else cut
-                parts.append(buf[done:cut])
+                cut = held if held is not None else max(done, limit)
+                parts.append(text[done:cut])
                 out.write(b"".join(parts))
-                buf = buf[cut:]
-            out.write(self.sub(buf))
+                context, buf = text[:cut][-LOOKBEHIND:], text[cut:]
+            out.write(self._sub_from(context + buf, len(context)))
 
     def found(self, src: Path) -> bool:
-        """Whether the file holds anything sub() would replace (read in pieces)."""
+        """Whether the file holds anything sub() would replace (read in pieces, each searched
+        with the previous piece's end as overlap and lookbehind context)."""
         with open_regular(src) as f:
             tail = b""
             while chunk := f.read(CHUNK):
                 buf = tail + chunk
                 if self.pattern.search(buf):
                     return True
-                tail = buf[-self.keep:]
+                tail = buf[-(self.keep + LOOKBEHIND):]
         return False
 
 
