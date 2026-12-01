@@ -49,7 +49,17 @@ from harbor.utils.env import is_sensitive_env_key
 
 from legion import results
 from legion.secrets_file import parse
-from legion.worker.harbor import MIN_SECRET, REDACTED, scrub, secret_values
+from legion.worker.harbor import (
+    MASKED,
+    MIN_SECRET,
+    REDACTED,
+    redact_env,
+    safe_file,
+    safe_files,
+    scrub,
+    secret_forms,
+    secret_values,
+)
 from legion.worker.sync import HubBucketStore, parse_bucket
 
 # Token shapes replaced even when their value is not known: Hub, OpenAI and Anthropic keys,
@@ -57,13 +67,12 @@ from legion.worker.sync import HubBucketStore, parse_bucket
 TOKEN_SHAPES = re.compile(
     rb"\bhf_[A-Za-z0-9]{30,}|\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}"
     rb"|\bgithub_pat_[A-Za-z0-9_]{30,}|\bxox[abprs]-[A-Za-z0-9-]{10,}")
-# Harbor's mask of a secret env value in a config or result (`redact_sensitive_value`: its first
-# 4 and last 3 characters around ****), as a JSON string
-MASKED = re.compile(rb'"[^"\\\s]{0,4}\*{4}[^"\\\s]{0,3}"')
 # a bucket's top-level folders that are not runs
 NOT_RUNS = {"controller", "events", "snapshots"}
 # a run's bucket files the export never needs (an agent's workdir mirror can be large)
 SKIP = re.compile(r"(^|/)(workdir/|workdir\.base\.)")
+# a sweep attempt still running or being set up (rows.jsonl `status`): not a result yet
+UNSETTLED = {"pending", "preparing", "launching", "running", "draining"}  # legion.sweep phases
 MARKDOWN = re.compile(r"([\\`*_\[\]<>#|~$])")  # escaped in board posts, shown as written
 
 
@@ -77,26 +86,37 @@ class Source:
     spec: dict | None = None  # the compiled spec, from the controller's checkpoint
     axes: dict[str, str] = field(default_factory=dict)  # a sweep cell's (arm, problem, ...)
     selected: bool | None = None  # the sweep's selected attempt for its cell
+    status: str | None = None  # the sweep's for this attempt (completed, running, preparing, ...)
 
 
 class Secrets:
-    """What the export must not write: known values (scrub) and token shapes (TOKEN_SHAPES)."""
+    """What the export must not write: every form of every known value (worker.harbor's
+    secret_forms: as written, JSON-escaped, repr, URL-encoded, Harbor's mask), any Harbor mask,
+    and token shapes (TOKEN_SHAPES)."""
 
     def __init__(self, values: Iterable[str] = ()) -> None:
         self.values = set(secret_values(values=values))
+        self._forms: list[bytes] | None = None
 
-    def add_env_file(self, path: Path) -> None:
-        """The values under secret-looking names of an env file (run.env, a secrets file)."""
+    def add_env_file(self, path: Path, *, every_value: bool = False) -> None:
+        """An env file's values: every one (`every_value`: a secrets file), else those under
+        secret-looking names (a run's run.env, which also holds URLs and names)."""
         if path.is_file():
             self.values |= {v for k, v in parse(path.read_text()).items()
-                            if is_sensitive_env_key(k) and len(v) >= MIN_SECRET}
+                            if (every_value or is_sensitive_env_key(k)) and len(v) >= MIN_SECRET}
+            self._forms = None
+
+    @property
+    def forms(self) -> list[bytes]:
+        if self._forms is None:
+            self._forms = secret_forms(self.values)
+        return self._forms
 
     def clean(self, data: bytes) -> bytes:
-        data = MASKED.sub(f'"{REDACTED}"'.encode(), scrub(data, self.values))
-        return TOKEN_SHAPES.sub(REDACTED.encode(), data)
+        return TOKEN_SHAPES.sub(REDACTED.encode(), scrub(data, self.forms))
 
     def leaks(self, data: bytes) -> bool:
-        return (any(v.encode() in data for v in self.values) or bool(TOKEN_SHAPES.search(data))
+        return (any(f in data for f in self.forms) or bool(TOKEN_SHAPES.search(data))
                 or bool(MASKED.search(data)))
 
 
@@ -106,12 +126,12 @@ def put(path: Path, data: bytes | str, secrets: Secrets) -> None:
 
 
 def copy_tree(src: Path, dest: Path, secrets: Secrets) -> None:
-    """Every regular file under `src` (links skipped) to the same place under `dest`, cleaned."""
-    if not src.is_dir():
+    """Every regular file under `src` to the same place under `dest`, cleaned: never through a
+    symlink at any level, never from outside `src` (worker.harbor.safe_files)."""
+    if not src.is_dir() or src.is_symlink():
         return
-    for path in sorted(src.rglob("*")):
-        if path.is_file() and not path.is_symlink():
-            put(dest / path.relative_to(src), path.read_bytes(), secrets)
+    for path in safe_files(src, ["."]):
+        put(dest / path.relative_to(src), path.read_bytes(), secrets)
 
 
 # ---------------------------------------------------------------------------------- sources
@@ -168,7 +188,8 @@ def local_sources(path: Path) -> list[Source]:
             for attempt in row.get("attempts") or []:
                 run = path / attempt["run"]
                 out.append(Source(attempt["attempt_id"], run_dir=run, axes=row.get("axes") or {},
-                                  selected=attempt["run"] == row.get("selected_attempt")))
+                                  selected=attempt["run"] == row.get("selected_attempt"),
+                                  status=attempt.get("status")))
         return out
     if (path / "results").is_dir() or (path / "attempt.json").is_file():
         return [Source(results.load(path).swarm, run_dir=path)]
@@ -241,11 +262,13 @@ def board_files(source: Source, run: results.RunResult | None) -> dict[str, Path
     found: dict[str, Path] = {}
     if run is not None:
         for export in run.exports:
-            if export.resource == "message_board":
-                found.setdefault(Path(export.path).name, run.root / export.path)
+            if export.resource == "message_board" and (
+                    path := safe_file(run.root, export.path)) is not None:
+                found.setdefault(path.name, path)
     if source.bucket is not None:
         for path in sorted(source.bucket.glob("_workers/*/resources/message_board/*")):
-            found.setdefault(path.name, path)
+            if safe_file(source.bucket, path.relative_to(source.bucket)) is not None:
+                found.setdefault(path.name, path)
     return found
 
 
@@ -327,7 +350,8 @@ def job_name(source: Source) -> str:
 
 def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
     """One run as one Harbor job under `out`; its index rows."""
-    run = results.load(source.run_dir) if source.run_dir is not None else None
+    run = (results.load(source.run_dir)
+           if source.run_dir is not None and (source.run_dir / "results").is_dir() else None)
     if source.run_dir is not None:
         secrets.add_env_file(source.run_dir / "run.env")
     harness, model = harness_of(source)
@@ -351,18 +375,22 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
                     kept = valid_result(dest / "result.json")  # its model, when no spec says
                     trajectory_from_sessions(dest, sessions, model or (
                         kept.config.agent.model_name if kept else "") or "", secrets)
-                if (events := home / "sessions" / f"{agent.name}.jsonl").is_file():
+                if (events := safe_file(home, f"sessions/{agent.name}.jsonl")) is not None:
                     put(dest / "artifacts" / "legion" / "events.jsonl", events.read_bytes(),
                         secrets)
             result = harbor_result(dest, harness, model)
             if result is None:
                 continue
             result.trial_uri = f"legion:{job.name}/{trial}"  # not the machine's own path
-            put(dest / "result.json", result.model_dump_json(indent=2), secrets)
-            if not (dest / "config.json").is_file():
-                put(dest / "config.json", result.config.model_dump_json(indent=2), secrets)
+            data = json.loads(result.model_dump_json())
+            redact_env(data.get("config") or {})  # never a secret env value or Harbor's mask
+            put(dest / "result.json", json.dumps(data, indent=2), secrets)
+            config = (json.loads((dest / "config.json").read_text())
+                      if (dest / "config.json").is_file() else data.get("config") or {})
+            put(dest / "config.json", json.dumps(redact_env(config), indent=2), secrets)
             legion = dest / "artifacts" / "legion"
-            info = {"run": source.name, "run_id": run.run_id if run else source.name,
+            info = {"run": source.name, "status": source.status,
+                    "run_id": run.run_id if run else source.name,
                     "run_outcome": run.outcome.value if run else None,
                     "reasons": run.reasons if run else [], "agent": agent.name,
                     "agent_outcome": outcomes.get(agent.name), "axes": source.axes,
@@ -384,19 +412,31 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
                          "answer": answer_of(dest), "exception_type": (
                              result.exception_info.exception_type if result.exception_info
                              else None), "steps": steps})
-    if trial_results:
-        started = min((r.started_at for r in trial_results if r.started_at), default=None)
-        finished = max((r.finished_at for r in trial_results if r.finished_at), default=None)
-        stats = JobStats.from_trial_results(trial_results)
-        for evals in stats.evals.values():  # what Harbor's job list shows: the mean reward
-            evals.metrics = [Mean().compute([r.verifier_result.rewards if r.verifier_result
-                                             else None for r in trial_results])]
-        put(job / "result.json", JobResult(
-            id=uuid.uuid5(uuid.NAMESPACE_URL, f"legion:{job.name}"),
-            started_at=started or datetime.now(UTC), finished_at=finished, updated_at=finished,
-            n_total_trials=len(trial_results), stats=stats).model_dump_json(indent=2), secrets)
-        put(job / "config.json", JobConfig(job_name=job.name, agents=[
-            {"name": harness, "model_name": model or None}]).model_dump_json(indent=2), secrets)
+    unsettled = source.status in UNSETTLED
+    started = min((r.started_at for r in trial_results if r.started_at), default=None)
+    finished = max((r.finished_at for r in trial_results if r.finished_at), default=None)
+    stats = JobStats.from_trial_results(trial_results)
+    for evals in stats.evals.values():  # what Harbor's job list shows: the mean reward
+        evals.metrics = [Mean().compute([r.verifier_result.rewards if r.verifier_result
+                                         else None for r in trial_results])]
+    if unsettled:  # a sweep stopped before this attempt settled: its cancelled Trials are
+        stats.n_running_trials += stats.n_errored_trials  # incomplete, not errors
+        stats.n_errored_trials = 0
+        for evals in stats.evals.values():
+            evals.n_errors = 0
+    if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
+        rows.append({"job": job.name, "run": source.name, "status": source.status,
+                     "run_id": run.run_id if run else source.name,
+                     "run_outcome": run.outcome.value if run else None,
+                     "reasons": run.reasons if run else [], "axes": source.axes,
+                     "selected": source.selected, "trial": None})
+    put(job / "result.json", JobResult(
+        id=uuid.uuid5(uuid.NAMESPACE_URL, f"legion:{job.name}"),
+        started_at=started or (run.started_at if run and run.started_at else datetime.now(UTC)),
+        finished_at=None if unsettled else finished, updated_at=finished,
+        n_total_trials=len(trial_results), stats=stats).model_dump_json(indent=2), secrets)
+    put(job / "config.json", JobConfig(job_name=job.name, agents=[
+        {"name": harness, "model_name": model or None}]).model_dump_json(indent=2), secrets)
     return rows
 
 
@@ -416,13 +456,15 @@ def export(sources: list[Source], out: Path, secrets: Secrets) -> list[dict]:
 
 
 def push(out: Path, repo: str, token: str | None = None) -> str:
-    """Upload `out` to the dataset `repo`, created private; an existing public repo is refused."""
+    """Upload `out` to the dataset `repo`, created private, replacing the jobs it held; an
+    existing public repo is refused."""
     from huggingface_hub import HfApi  # only a push needs the Hub client
 
     api = HfApi(token=token)
     api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
     if not api.repo_info(repo, repo_type="dataset").private:
         raise ValueError(f"{repo} is public: export only to a private dataset")
+    # the folder replaces the dataset's jobs: a job left from an earlier export would still show
     api.upload_folder(repo_id=repo, repo_type="dataset", folder_path=out,
-                      commit_message="legion export")
+                      commit_message="legion export", delete_patterns=["*/**"])
     return f"https://huggingface.co/datasets/{repo}"

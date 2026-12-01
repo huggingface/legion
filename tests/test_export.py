@@ -16,7 +16,7 @@ from legion import cli, export
 
 RUN = "sweep-abc-cell-r0"
 HUB_TOKEN = "hf_" + "a" * 34  # a token shape no file names as a secret
-KNOWN = "known-secret-value-1234"  # a value the --secrets file names
+KNOWN = "known-secret-value-1234"  # a --secrets value, under a name that does not look secret
 
 
 def write(path: Path, text: str) -> None:
@@ -64,11 +64,18 @@ def run(tmp_path) -> Path:
                          task_checksum="c", agent_info=AgentInfo(name="pi", version="1"),
                          verifier_result=VerifierResult(rewards={"reward": 0.0}))
     write(new / "result.json", result.model_dump_json())
-    write(new / "config.json", config.model_dump_json())
+    masked = json.loads(config.model_dump_json())
+    masked["agent"]["env"] = {"MSGBOARD_TOKEN": "abcd****xyz"}  # Harbor's mask of a token
+    write(new / "config.json", json.dumps(masked))
     write(new / "agent/trajectory.json", json.dumps({"schema_version": "ATIF-v1.6",
           "session_id": "s", "agent": {"name": "pi", "version": "1"}, "steps": [
               {"step_id": 1, "source": "user", "message": "Solve 1+1."}]}))
-    write(new / "verifier/test-stdout.txt", f"graded with {KNOWN}\n")
+    write(new / "verifier/test-stdout.txt",
+          f"graded with {KNOWN}\n{json.dumps(json.dumps({'k': KNOWN}))}\n")  # escaped twice
+    outside = root.parent / "outside"
+    write(outside / "host.txt", f"{KNOWN} from outside the run")
+    (new / "artifacts").mkdir(parents=True, exist_ok=True)
+    (new / "artifacts" / "evil").symlink_to(outside)  # never followed
     write(new / "verifier/grade.json", json.dumps({"submission": "3"}))
     board = root / "_workers/w0/resources/message_board"
     write(board / "board.jsonl", json.dumps({"channel_id": 1, "message": {
@@ -80,7 +87,7 @@ def run(tmp_path) -> Path:
 
 def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_path):
     secrets = tmp_path / "secrets.env"
-    secrets.write_text(f"JUDGE_API_KEY={KNOWN}\n")
+    secrets.write_text(f"BOARD_INVITE={KNOWN}\n")
     out = tmp_path / "out"
     res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out),
                                        "--secrets", str(secrets)])
@@ -101,10 +108,14 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     rows = [json.loads(line) for line in (out / "index.jsonl").read_text().splitlines()]
     assert [(r["agent"], r["reward"], r["answer"]) for r in rows] == [
         ("agent-001", 1.0, "2"), ("agent-002", 0.0, "3")]
+    assert not list(out.rglob("host.txt"))  # nothing through the symlink
+    kept = json.loads((job / f"{RUN}-agent-002-t1/config.json").read_text())
+    assert kept["agent"]["env"] == {"MSGBOARD_TOKEN": "[redacted]"}
     for path in out.rglob("*"):
         if path.is_file():
             data = path.read_bytes()
-            assert HUB_TOKEN.encode() not in data and KNOWN.encode() not in data, path
+            for leak in (HUB_TOKEN, KNOWN, "abcd****xyz"):
+                assert leak.encode() not in data, (path, leak)
 
 
 def test_push_creates_a_private_dataset_and_refuses_a_public_one(monkeypatch, tmp_path):

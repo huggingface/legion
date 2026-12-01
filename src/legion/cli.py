@@ -321,8 +321,9 @@ def export_(
         None, "--bucket", metavar="hf://buckets/NS/NAME",
         help="Local runs: also read each run's bucket folder (sessions, trajectories, board)."),
     secrets: Annotated[list[Path] | None, typer.Option(
-        "--secrets", metavar="FILE", help="An env file whose secret-looking values must not be "
-                                          "exported (a run's run.env is read on its own). "
+        "--secrets", metavar="FILE", help="An env file whose values must not be exported, "
+                                          "whatever their names (a run's run.env is read on "
+                                          "its own, for its secret-named values). "
                                           "Repeatable.")] = None,
     push_to: str | None = typer.Option(
         None, "--push", metavar="ORG/NAME",
@@ -337,7 +338,7 @@ def export_(
 
     keep = export.Secrets()
     for path in secrets or []:
-        keep.add_env_file(path)
+        keep.add_env_file(path, every_value=True)
     try:
         sources: list[export.Source] = []
         with tempfile.TemporaryDirectory() as tmp:
@@ -354,7 +355,8 @@ def export_(
                         source.bucket, source.spec = fetched[0].bucket, fetched[0].spec
                 sources += local
             rows = export.export(sources, out, keep)
-        typer.echo(f"{len(sources)} runs, {len(rows)} trials -> {out}")
+        trials = sum(r['trial'] is not None for r in rows)
+        typer.echo(f"{len(sources)} runs, {trials} trials -> {out}")
         if push_to:
             typer.echo(export.push(out, push_to))
     except (OSError, ValueError) as e:
