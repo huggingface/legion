@@ -58,6 +58,7 @@ from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub import BucketFolder, HfApi
 
 from legion import latency, results
+from legion.harbor.config import HARNESSES
 from legion.redact import (
     MIN_SECRET,
     Scrubber,
@@ -68,6 +69,7 @@ from legion.redact import (
     safe_files,
     secret_forms,
 )
+from legion.registry import load
 from legion.worker.harbor import redact_env, secret_values
 from legion.worker.sync import HubBucketStore, download_resilient, parse_bucket
 
@@ -685,8 +687,10 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             "selected": source.selected}
     rows, trial_results, pairs = [], [], set()
     found = agents(source, run)
+    harnesses, latest_dirs = {}, {}  # per agent: its harness, its latest Trial's legion/ folder
     for agent in found.values():
         harness, model = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))
+        harnesses[agent.name] = harness
         names = [t for t in agent.trials if NAME.fullmatch(t)]
         latest = max(names, key=trial_order) if names else None
         for trial in sorted(names, key=trial_order):
@@ -698,6 +702,8 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
                 shutil.rmtree(dest, ignore_errors=True)
                 continue
             legion = dest / "artifacts" / "legion"
+            if trial == latest:
+                latest_dirs[agent.name] = legion
             if trial == latest and agent.home is not None:
                 if (sessions := safe_dir(agent.home, "harness/sessions")) is not None:
                     copy_tree(sessions, dest / "agent" / "pi" / "sessions", secrets)
@@ -751,22 +757,17 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             evals.exception_stats.clear()
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
-    logs, parents = {}, {}
-    for agent in found.values():
-        harness = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))[0]
-        if agent.home is None or (sessions := safe_dir(agent.home, "harness/sessions")) is None:
-            continue
-        logs[agent.name] = latency.read(harness, sessions)
-        events = safe_file(agent.home, f"sessions/{agent.name}.jsonl")  # legion's, for the parent
-        if events and (parent := next((e["data"]["parent"] for e in latency.entries(events)
-                                       if (e.get("data") or {}).get("parent")), None)):
-            parents[agent.name] = parent
-    if logs:
-        derived = latency.derive(logs, latency.board(board.get("board.jsonl")), parents, *rates)
+    try:
+        derived = run_latency(found, harnesses, board.get("board.jsonl"), rates, latest_dirs,
+                              secrets)
+    except Exception as exc:  # noqa: BLE001 - a side result: never the export's failure
+        log.warning("%s: no derived latency: %s", name, exc)
+        derived = {"latency_s": None, "error": f"{type(exc).__name__}: {exc}"}
+    if derived is not None:
         put(job / "latency.json", json.dumps(derived, indent=2), secrets)
-        for row in rows:
-            row |= {"latency_s": derived["latency_s"],
-                    "agent_latency_s": derived["agents"].get(row.get("agent"))}
+    for row in rows:
+        row |= {"latency_s": (derived or {}).get("latency_s"),
+                "agent_latency_s": (derived or {}).get("agents", {}).get(row.get("agent"))}
     started = min((r.started_at for r in trial_results if r.started_at), default=None) or (
         run.started_at if run else None)
     finished = max((r.finished_at for r in trial_results if r.finished_at), default=None) or (
@@ -785,11 +786,43 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     return rows
 
 
+def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path | None,
+                rates: tuple[float, float], latest_dirs: dict[str, Path],
+                secrets: Secrets) -> dict | None:
+    """The run's derived latency (legion.latency), with what it is missing; each agent's
+    summary goes next to its latest Trial's events. None when no agent kept sessions."""
+    jobs, missing = [], []
+    for agent in found.values():
+        sessions = safe_dir(agent.home, "harness/sessions") if agent.home else None
+        if sessions is None:
+            missing.append(agent.name)
+            continue
+        harness = harnesses[agent.name]
+        jobs.append((agent.name, harness, sessions, load(HARNESSES[harness].agent).SESSION_GLOB,
+                     safe_file(agent.home, f"sessions/{agent.name}.jsonl")))
+    if not jobs:
+        return None
+    summaries = latency.summarize_all(jobs)
+    index = latency.Board(board)
+    derived = latency.derive(summaries, index, *rates)
+    skipped = {s[0]["agent"]: s[0]["skipped"] for s in summaries if s[0]["skipped"]}
+    if index.skipped:
+        skipped["board.jsonl"] = index.skipped
+    for summary in summaries:
+        if (legion := latest_dirs.get(summary[0]["agent"])) is not None:
+            put(legion / "latency.jsonl", latency.dumps(summary), secrets)
+    # a lower bound when agents or the board are missing
+    return derived | {"missing_sessions": sorted(missing), "board": board is not None,
+                      "skipped": skipped}
+
+
 def export(sources: list[Source], out: Path, secrets: Secrets,
            rates: tuple[float, float] = (latency.PREFILL_RATE, latency.DECODE_RATE)) -> list[dict]:
     """Every source as a job under `out` (an empty or new folder), then `index.jsonl`."""
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError(f"{out}: not an empty folder")
+    if not min(rates) > 0:
+        raise ValueError("--prefill-rate and --decode-rate must be positive")
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     for source in sources:

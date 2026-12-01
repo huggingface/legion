@@ -47,12 +47,14 @@ files and the board export are then only in the Slurm run directory: export the 
   run.json      the run's and the agent's outcome (legion.results), the sweep axes
   prompts.md    the team text, the loop, final and resume prompts (the run's compiled spec)
   events.jsonl  Legion's own log of the agent: loop prompts, turns, tokens
+  latency.jsonl the agent's latency summary (below)
   board.md      the message board as one timeline; board.jsonl, channels.json as exported
 <out>/<job>/latency.json                     the run's derived latency (below)
 <out>/index.jsonl                             one row per Trial: job, run, status (the sweep's),
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
-                                              exception_type, steps, latency_s, agent_latency_s;
+                                              exception_type, steps, latency_s, agent_latency_s
+                                              (null without sessions; seconds at the rates);
                                               an empty job's row has trial: null
 ```
 
@@ -65,26 +67,36 @@ because the file also holds the agents' tokens.
 A run's wall-clock time depends on serving load (queueing, batching, a slow lane), so the export
 also gives a derived latency: each agent's raw harness sessions (`harness/sessions`) replayed under
 the five rules of Appendix C.2 of the Avalon-M1 report (https://www.gr.inc/avalonm1.pdf), which
-follows the Claude Opus 5.5 system card. `latency.json` holds `latency_s` (the run's), each
-agent's clock under `agents`, the `critical_agent` and the rates; each index row has the run's
-`latency_s` and its agent's clock, `agent_latency_s`. Runs without kept sessions have none.
+follows the Claude Opus 5.5 system card. It is time at reference serving speeds, not wall clock:
+it can exceed the run's real duration (a fast endpoint) or fall short of it (a slow one), and two
+exports compare only at the same rates.
+
+`latency.json` holds `latency_s` (the run's), each agent's clock under `agents`, the
+`critical_agent`, the rates, and what the value lacks: `missing_sessions` (agents that kept no
+sessions), `board` (false: the board export is missing, so no message counted) and `skipped`
+(per agent, and `board.jsonl`, the lines or fields that could not be read). With missing
+sessions or no board, `latency_s` is a lower bound. If the computation fails, `latency.json`
+holds `latency_s: null` and the `error`, and the export goes on. Each index row has the run's
+`latency_s` and its agent's clock, `agent_latency_s`.
 
 1. **Model calls.** Each agent has its own clock. A call adds `n_in / prefill_rate + n_out /
    decode_rate`: `n_out` is its output tokens, reasoning included; `n_in` the prompt tokens new
-   to the context, its prompt (cached tokens included) minus the previous call's. The whole
-   prompt is charged after a compaction, on a new session, or when the prompt shrank. A Pi
-   compaction is a call: its prompt in full and its output.
+   to the context, its prompt (cached tokens included) minus the previous call's in the same
+   session file. The whole prompt is charged on a session file's first call, after a
+   compaction, or when the prompt shrank. A Pi compaction is a call: its prompt in full and its
+   output.
 2. **Tools.** A tool adds its measured execution time; tools that overlap (a harness running
    read-only tools concurrently) add the union of their intervals, not the sum.
 3. **Waiting is free.** Only calls and tools add time: idle time between turns adds nothing,
    nor does a `message_board.wait` call (a blocked wait for messages).
-4. **Messages.** A spawned agent starts at its parent's clock at the spawn. An agent shown a
-   board message moves its clock to the sender's clock at the message's `created_at` (from the
-   board export), if that is later than its own.
+4. **Messages.** A spawned agent starts at its parent's clock at the spawn. An agent moves its
+   clock to the sender's clock at the send, if that is later than its own, when it is shown a
+   board message (the board export gives its sender and `created_at`) or gets a `spawn.prompt`
+   (a child's report to its parent, or a parent's prompt to a child).
 5. **Latency.** The run's is the largest clock over its agents.
 
-`--prefill-rate` and `--decode-rate` set the rates: by default the report's 15,000 and 50 tokens
-per second.
+`--prefill-rate` and `--decode-rate` set the rates (positive): by default the report's 15,000 and
+50 tokens per second.
 
 What each harness records, and what is approximated:
 
@@ -92,20 +104,41 @@ What each harness records, and what is approximated:
 |---|---|---|---|
 | calls | each assistant message's `usage` | each `token_count` (`last_token_usage`) | each assistant `message.id`'s `usage` |
 | compaction | `compaction` records with their `usage`: charged | a `compacted` marker: the next prompt is charged in full; the summary call has no usage, so it is not charged | a `compact_boundary` marker: as Codex |
-| tool time | `durationMs`: exact | call item to output item (record times) | `tool_use` entry to `tool_result` entry (record times); Task subagents' sidechains are left out |
+| tool time | `durationMs`: exact | call item to output item (record times) | `tool_use` entry to `tool_result` entry (record times) |
 
 - The previous call's output counts as new prompt tokens of the next call (at the prefill rate,
   about 0.3 % of its decode time).
 - Rule 2 uses the measured intervals, so read-only tools that a harness ran one after another
   count in full.
 - Rule 3: a wait the agent writes itself (`sleep`, a polling loop) counts as tool time.
-- Rule 4: a message counts as shown when its id is in a tool result (msgboard's JSON or a
+- Rule 4: a board message counts as shown when its id is in a tool result (msgboard's JSON or a
   compact `#id sender` line), or when a loop or wake prompt's notices name it. A notice names
   senders and threads, not messages, so it counts each named sender's newest message in the
-  thread created before the prompt. The sender's clock is read at `created_at`, by wall time,
-  so clock skew between the board and the workers shifts it slightly. A spawn happens when the
-  parent's spawn tool result names the child (else when the child starts); the parent comes
-  from the child's `session_started` event.
+  thread created before the prompt. A `spawn.prompt` arrives as the target's next prompt after
+  the call returned. The sender's clock is read at the send, by wall time, so clock skew
+  between the board and the workers shifts it slightly. A spawn happens when the parent's
+  `spawn.spawn` result names the child (else just before the child's first event); the parent
+  comes from the child's `session_started` event. `legion prompt --children` is the operator's,
+  not an agent's, so it moves no clock.
+- A Claude Code Task subagent's calls (its sidechain) are charged as calls of their own context
+  on the agent's clock, one after another even when several ran at once; the Task tool's own
+  wall time is not counted.
+
+**How it is computed.** Pass 1 reads each agent's session files line by line (a process pool for
+many agents) into a summary that keeps no text, written to the agent's latest Trial as
+`artifacts/legion/latency.jsonl`. Pass 2 indexes the board once and replays the summaries in
+wall-clock order at the given rates. The summary format, `legion-latency/1`, one JSON object
+per line, times in epoch seconds and tokens (not seconds):
+
+| line | fields |
+|---|---|
+| header (first) | `format`, `agent`, `harness`, `parent`, `skipped` |
+| `call` | `ts` (the call ended), `new` (new prompt tokens), `out` (output tokens) |
+| `tool` | `start`, `ts`: tools ran then (disjoint; waits left out) |
+| `prompt` | `ts`, `notice` (the notice line, if any) |
+| `seen` | `ts`, `ids` (board messages in msgboard's serialization), `refs` (`[id, sender]` from compact lines) |
+| `spawned` | `ts`, `child`: a `spawn.spawn` result named it |
+| `sent` | `ts`, `to`: a `spawn.prompt` to that agent returned |
 
 ## Secrets
 
