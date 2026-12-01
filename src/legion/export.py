@@ -16,7 +16,7 @@ bucket side (sessions, trajectories, board). A Trial kept before workers kept Ha
 bucket gets a TrialResult built from its summary and its trajectory converted from the Pi
 sessions with Harbor's own converter.
 
-Secrets: every file is written through one Secrets (worker.harbor's Scrubber), which replaces
+Secrets: every file is written through one Secrets (legion.redact's Scrubber), which replaces
 with `[redacted]` every form (as written, JSON-escaped, repr, URL-encoded, Harbor's mask) of each
 known value, Harbor's masks anywhere, and Hub, OpenAI, Anthropic, GitHub and Slack token shapes,
 also right after a JSON escape. Known values: every value of each `--secrets` file, whatever its
@@ -57,16 +57,9 @@ from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub import BucketFolder, HfApi
 
 from legion import results
+from legion.redact import MIN_SECRET, Scrubber, TooLarge, safe_file, safe_files, secret_forms
 from legion.specrender import read_env_file
-from legion.worker.harbor import (
-    MIN_SECRET,
-    Scrubber,
-    redact_env,
-    safe_file,
-    safe_files,
-    secret_forms,
-    secret_values,
-)
+from legion.worker.harbor import redact_env, secret_values
 from legion.worker.sync import HubBucketStore, download_resilient, parse_bucket
 
 log = logging.getLogger(__name__)
@@ -154,20 +147,27 @@ def put(path: Path, data: bytes | str | Path, secrets: Secrets) -> None:
     """`data` (or a file, read in pieces) cleaned into `path`, never through a link."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-    with os.fdopen(fd, "wb") as out:
-        if isinstance(data, Path):
-            secrets.scrubber.stream(data, out)
-        else:
-            out.write(secrets.clean(data.encode() if isinstance(data, str) else data))
+    try:
+        with os.fdopen(fd, "wb") as out:
+            if isinstance(data, Path):
+                secrets.scrubber.stream(data, out)
+            else:
+                out.write(secrets.clean(data.encode() if isinstance(data, str) else data))
+    except TooLarge:  # never kept unscrubbed, not even in part
+        path.unlink(missing_ok=True)
+        raise
 
 
 def copy_tree(src: Path, dest: Path, secrets: Secrets) -> None:
     """Every regular file under `src` to the same place under `dest`, cleaned: never through a
-    symlink at any level, never from outside `src` (worker.harbor.safe_files)."""
+    symlink at any level, never from outside `src` (legion.redact.safe_files)."""
     if src.is_symlink() or not src.is_dir():
         return
     for path in safe_files(src, ["."]):
-        put(dest / path.relative_to(src), path, secrets)
+        try:
+            put(dest / path.relative_to(src), path, secrets)
+        except TooLarge as e:  # dropped from the export
+            log.warning("not exported: %s", e)
 
 
 def safe_dir(root: Path, rel: str | Path) -> Path | None:

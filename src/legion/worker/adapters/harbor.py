@@ -48,20 +48,18 @@ from pathlib import Path
 from typing import Any
 
 from legion.models import DEAD_AFTER, HEARTBEAT_INTERVAL, TypeSpec, parse_duration
+from legion.redact import TMP_SUFFIX, secret_forms, write_scrubbed
 from legion.secrets_file import exposed
 from legion.worker.adapters.base import AdapterEvent, EventQueue, ResumeError
 from legion.worker.harbor import (
-    TMP_SUFFIX,
     TRIAL_RESULTS,
     TRIAL_VIEW,
     keep_redacted,
     keep_results,
     redact_env,
     results_dir,
-    secret_forms,
     secret_values,
     trial_secrets,
-    write_scrubbed,
 )
 from legion.worker.sync import PART_SUFFIX
 

@@ -581,7 +581,8 @@ def test_only_credentials_count_as_provider_secrets(tmp_path, monkeypatch):
     """A board's credentials and a world's or gateway's tokens, as those resources hold them:
     only the token strings are secrets, never agent names (dict keys) or a credential's identity
     metadata, so scrubbing never touches a trial name or a board message's fields."""
-    from legion.worker.harbor import provider_secrets, scrub
+    from legion.redact import scrub
+    from legion.worker.harbor import provider_secrets
 
     class Provider:  # the attributes the board and world resources keep
         def __init__(self, **attrs):
@@ -599,21 +600,6 @@ def test_only_credentials_count_as_provider_secrets(tmp_path, monkeypatch):
                      "world-token-abcdef"}
     text = b'{"trial_name": "sw-researcher-0001-t1", "identity_type": "agent", "created_at": 1}'
     assert scrub(text, found) == text
-
-
-def test_a_secret_never_leaks_across_a_scrub_boundary(tmp_path, monkeypatch):
-    """A secret that is a prefix of a longer one, with the longer one across a piece boundary
-    of the streaming scrub: the whole longer one is replaced."""
-    from legion.worker import harbor as worker_harbor
-
-    monkeypatch.setattr(worker_harbor, "CHUNK", 64)
-    short, long = "sk-proj-12345678", "sk-proj-12345678-REAL-TAIL-9999"
-    for pad in range(70):
-        src = tmp_path / f"in{pad}.txt"
-        src.write_bytes(b"x" * pad + long.encode() + b" and " + short.encode() + b"\n")
-        out = tmp_path / f"out{pad}.txt"
-        worker_harbor.write_scrubbed(out, src, {short, long})
-        assert out.read_bytes() == b"x" * pad + b"[redacted] and [redacted]\n", pad
 
 
 def test_secret_values_follow_templates_only_under_secret_names(monkeypatch):
