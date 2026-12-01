@@ -1,9 +1,11 @@
 """legion-worker: one HF Job hosting up to `agents_per_worker` agents.
 
 Tasks: command long-poll, heartbeat (random initial phase), events flusher, periodic sync,
-deadline watcher. Drain (`drain_window` before DEADLINE, or a drain command): stop starting
-harness processes, let in-flight turns finish (bounded by turn_timeout), final sync per
-agent, flush events, last heartbeat, exit 0. Controller errors are retried with backoff
+deadline watcher. Drain (`drain_window` before DEADLINE, at least the Trials' verify wait and
+headroom, or a drain command): stop starting harness processes, let in-flight turns finish
+(bounded by turn_timeout; at the deadline, by the time left once the Trials' verify wait and
+the final sync are kept back), close each Trial (its verifier runs), final sync per agent,
+flush events, last heartbeat, exit 0. Controller errors are retried with backoff
 (429 and 5xx inside the client first, honouring Retry-After: a Space edge throttles a 1k swarm),
 except 404/409 on our own worker routes: the controller says this slot has no live job (we
 are a stale process and a replacement may already own our agents), so we kill the harness
@@ -49,6 +51,7 @@ import httpx
 from legion.home import homeless_defaults
 from legion.models import (
     HEARTBEAT_INTERVAL,
+    STOP_SLACK_S,
     AssignCommand,
     Command,
     CommandBatch,
@@ -595,7 +598,8 @@ class Worker:
             self.agents[cmd.agent] = rt
             self.record.write([cmd.agent])
             self.spec_rev = type_spec_rev(cmd.spec)
-            self.drain_window = parse_duration(cmd.spec.drain_window)
+            # at least the Trials' verify wait and headroom (TypeSpec.drain_seconds)
+            self.drain_window = timedelta(seconds=cmd.spec.drain_seconds)
             self._spawn(self._setup(rt, cmd))
         elif isinstance(cmd, PromptCommand):
             rt = self.agents.get(cmd.agent)
@@ -878,7 +882,15 @@ class Worker:
             if left <= 0:
                 break
             await asyncio.sleep(min(left, 30))
-        await self.drain("deadline")
+        await self.drain("deadline", deadline=self.turn_cutoff())
+
+    def turn_cutoff(self) -> float:
+        """s in-flight turns may still run in a deadline drain: what is left before DEADLINE
+        once the agents' longest Trial verify wait and the final sync (STOP_SLACK_S) are kept
+        back; a turn still running then is interrupted and resumes after the restart."""
+        left = (self.cfg.deadline - utcnow()).total_seconds()
+        verify = max((rt.verify_wait() for rt in self.agents.values()), default=0.0)
+        return max(0.0, left - verify - STOP_SLACK_S)
 
     async def parent_loop(self, every: float = 2.0) -> None:
         """compute local: a worker whose controller process died (kill -9, a crash) would poll

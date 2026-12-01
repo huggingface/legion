@@ -29,7 +29,7 @@ from legion import ops, rundir
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
-from legion.models import load_spec_yaml
+from legion.models import DRAIN_HEADROOM_S, SwarmSpec, load_spec_yaml
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specrender import read_env_file
 
@@ -434,6 +434,15 @@ def _finished(status: dict, agents: int) -> bool:
     )
 
 
+def drain_wait(spec: SwarmSpec | None) -> float:
+    """s a sweep waits for a run's release before it pauses: _DRAIN_TIMEOUT, at least the
+    drain's grace for the tasks' verifiers (SwarmSpec.stop_grace) plus DRAIN_HEADROOM_S; the
+    run's spec unknown (its controller's unreadable): _DRAIN_TIMEOUT."""
+    if spec is None:
+        return _DRAIN_TIMEOUT
+    return max(_DRAIN_TIMEOUT, spec.stop_grace + DRAIN_HEADROOM_S)
+
+
 def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
     api = _client(run)
     status = _status(api, run)
@@ -441,7 +450,7 @@ def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
         if _jobs_active(_control_jobs(run)):
             raise _Paused("controller or world is still live; resume when its API is reachable")
         return
-    deadline = time.monotonic() + _DRAIN_TIMEOUT
+    deadline = time.monotonic() + drain_wait(ops.live_spec(api, run.name))
 
     def progress(_):
         _check_stop(stop)

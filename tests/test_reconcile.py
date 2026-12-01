@@ -15,6 +15,7 @@ from legion.controller.reconcile import (
     LAUNCH_TIMEOUT,
     NUDGE_EVERY,
     NUDGE_MAX,
+    RETIRE_GRACE,
     agent_state,
     rebuild_from_jobs,
     reconcile,
@@ -23,6 +24,8 @@ from legion.controller.reconcile import (
 from legion.controller.store import DB_NAME, Store
 from legion.models import (
     CRASHLOOP_THRESHOLD,
+    DRAIN_HEADROOM_S,
+    VERIFY_WAIT,
     AgentHeartbeat,
     AssignCommand,
     Command,
@@ -33,7 +36,7 @@ from legion.models import (
     parse_duration,
 )
 
-from .conftest import HB, TOKEN, make_spec
+from .conftest import HARBOR, HB, TOKEN, make_spec
 
 CMD = TypeAdapter(Command)
 W0, W1 = "demo-researcher-w0000", "demo-researcher-w0001"
@@ -75,7 +78,9 @@ def test_apply_creates_agents_and_launches_workers(store, jobs, settings, clock,
     assert env["WORKER_ID"] == W0 and env["SWARM"] == "demo" and env["TYPE"] == "researcher"
     assert env["LEGION_URL"] == "https://controller.invalid"
     assert env["BUCKET_ID"] == "ns/sh" and env["MSGBOARD_URL"]
-    assert env["DRAIN_WINDOW"] == "10m" and len(env["WORKER_INCARNATION"]) == 32
+    # drain_window (10m), which covers the verify wait (unknown here: 300 s) and its headroom
+    assert parse_duration(env["DRAIN_WINDOW"]) == timedelta(minutes=10)
+    assert len(env["WORKER_INCARNATION"]) == 32
     assert "LEGION_TOKEN" not in env
     lifetime = parse_duration("24h").total_seconds()
     assert lifetime <= launch["timeout"] <= lifetime + parse_duration("4h").total_seconds()
@@ -272,6 +277,23 @@ def test_a_drained_worker_ends_its_slot_without_waiting_for_its_job(store, jobs,
     assert ev["data"]["detail"] == "COMPLETED: drained: worker reported it"
 
 
+@pytest.mark.parametrize("verify_wait", [None, 1560.0])
+def test_the_drain_window_covers_the_tasks_verify_wait(store, jobs, clock, tick, verify_wait):
+    """A worker gets DRAIN_WINDOW at least its task's verify wait plus DRAIN_HEADROOM_S (when
+    `legion launch` read it), and the controller takes a job that ends inside that window
+    before its deadline for a planned restart."""
+    harbor = {**HARBOR, "task": {**HARBOR["task"], "verify_wait": verify_wait}}
+    store.put_swarm(make_spec(researcher={"replicas": 1, "harbor": harbor}), 0)
+    tick()
+    drain = 600 if verify_wait is None else verify_wait + DRAIN_HEADROOM_S  # drain_window: 10m
+    assert parse_duration(jobs.launches[0]["env"]["DRAIN_WINDOW"]).total_seconds() == drain
+    heartbeat(store, clock, W0, [("researcher-0000", "idle", None)])
+    jobs.set_stage(jobs.job_for(W0), "COMPLETED")
+    clock.advance(100)
+    store.update_worker(W0, deadline=clock().timestamp() + 1500)  # 25 min to its deadline
+    assert ("planned_restart" if verify_wait else "crash") in kinds(tick())
+
+
 def test_completed_without_drain_is_a_crash(store, jobs, clock, tick):
     store.put_swarm(make_spec(researcher={"replicas": 1}), 0)
     tick()
@@ -322,12 +344,19 @@ def test_backoff_caps_at_15_minutes(store, jobs, clock, tick):
     assert store.get_worker(W0)["next_launch_at"] - clock().timestamp() == 900
 
 
-def test_scale_down_unassigns_highest_and_cancels_empty_workers(store, jobs, clock, tick):
-    store.put_swarm(make_spec(researcher={"replicas": 4, "agents_per_worker": 2}), 0)
+@pytest.mark.parametrize("verify_wait", [None, 1560.0])
+def test_scale_down_unassigns_highest_and_cancels_empty_workers(store, jobs, clock, tick,
+                                                                 verify_wait):
+    """An emptied worker is cancelled only after its unassigned agents' Trials could be graded:
+    the task's verify wait (unknown: VERIFY_WAIT), then RETIRE_GRACE."""
+    harbor = {**HARBOR, "task": {**HARBOR["task"], "verify_wait": verify_wait}}
+    store.put_swarm(make_spec(researcher={"replicas": 4, "agents_per_worker": 2,
+                                          "harbor": harbor}), 0)
     tick()
     store.clear_commands(W0)
     store.clear_commands(W1)
-    store.put_swarm(make_spec(researcher={"replicas": 1, "agents_per_worker": 2}), 0)
+    store.put_swarm(make_spec(researcher={"replicas": 1, "agents_per_worker": 2,
+                                          "harbor": harbor}), 0)
     actions = tick()
     unassigned = [a.target for a in actions if a.kind == "unassign"]
     assert unassigned == ["researcher-0003", "researcher-0002", "researcher-0001"]
@@ -339,20 +368,29 @@ def test_scale_down_unassigns_highest_and_cancels_empty_workers(store, jobs, clo
         UnassignCommand(agent="researcher-0002"),
     ]
     assert w1_cmds[-1] == DrainCommand()
+    grace = (verify_wait or VERIFY_WAIT) + RETIRE_GRACE  # its verifiers may still run until then
+    assert store.get_worker(W1)["retire_at"] == clock().timestamp() + grace
     job1 = jobs.job_for(W1)
-    clock.advance(121)
+    clock.advance(grace + 1)
+    heartbeat(store, clock, W0, [("researcher-0000", "idle", None)])  # W0 lives on
     tick()
     assert job1 in jobs.cancels and store.get_worker(W1) is None
     assert store.get_worker(W0) is not None and jobs.job_for(W0) not in jobs.cancels
 
 
-def test_remove_swarm(store, jobs, clock, tick):
-    store.put_swarm(make_spec(), 0)
+@pytest.mark.parametrize("verify_wait", [None, 1560.0])
+def test_remove_swarm(store, jobs, clock, tick, verify_wait):
+    """A deleted swarm's emptied workers get its task's verify wait too, then RETIRE_GRACE."""
+    harbor = {**HARBOR, "task": {**HARBOR["task"], "verify_wait": verify_wait}}
+    store.put_swarm(make_spec(researcher={"replicas": 3, "agents_per_worker": 2,
+                                          "harbor": harbor}), 0)
     tick()
     store.set_removing("demo")
     tick()
     assert store.list_agents("demo") == []
-    clock.advance(121)
+    grace = (verify_wait or VERIFY_WAIT) + RETIRE_GRACE
+    assert store.get_worker(W0)["retire_at"] == clock().timestamp() + grace
+    clock.advance(grace + 1)
     actions = tick()
     assert "remove_swarm" in kinds(actions)
     assert store.get_swarm("demo") is None and len(jobs.cancels) == 2

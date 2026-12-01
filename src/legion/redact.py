@@ -61,10 +61,14 @@ def secret_forms(secrets: Iterable[str]) -> list[bytes]:
     """Each secret as it can appear in a file (module docstring), longest first."""
     forms: set[str] = set()
     for s in secrets:
+        if len(s) < MIN_SECRET:  # before escaping: an escape can make a short value long
+            continue
         once, raw = json.dumps(s)[1:-1], json.dumps(s, ensure_ascii=False)[1:-1]
         forms |= {s, once, raw, json.dumps(once)[1:-1], json.dumps(raw, ensure_ascii=False)[1:-1],
-                  repr(s)[1:-1], ascii(s)[1:-1], urllib.parse.quote(s, safe=""),
-                  redact_sensitive_value(s)}
+                  repr(s)[1:-1], ascii(s)[1:-1], urllib.parse.quote(s, safe="")}
+        if (masked := redact_sensitive_value(s)) != "****":  # Harbor's mask, also JSON-escaped
+            forms |= {masked, json.dumps(masked)[1:-1],
+                      json.dumps(masked, ensure_ascii=False)[1:-1]}
     return sorted((f.encode() for f in forms if len(f) >= MIN_SECRET and f != "****"),
                   key=lambda f: (-len(f), f))
 
@@ -97,7 +101,10 @@ def _replace(match: re.Match[bytes]) -> bytes:
 class Scrubber:
     """One compiled scrub: every secret form (longest first), Harbor's masks and `extra`
     patterns. `keep`: how far from the end of a piece a match must start to be replaced
-    before the next piece is read."""
+    before the next piece is read: the longest form, and at least 256 bytes, which an `extra`
+    pattern of unbounded length relies on (one that may run longer is held until it ends).
+    The forms and masks are literal; an `extra` pattern that needs flags scopes them inline
+    (`(?i:...)`), since the patterns are joined into one."""
 
     def __init__(self, forms: list[bytes], extra: Iterable[bytes] = ()) -> None:
         self.pattern = re.compile(b"|".join(
@@ -154,14 +161,16 @@ class Scrubber:
 
     def found(self, src: Path) -> bool:
         """Whether the file holds anything sub() would replace (read in pieces, each searched
-        with the previous piece's end as overlap and lookbehind context)."""
+        with the previous piece's end as overlap; its first LOOKBEHIND bytes, already
+        searched, serve only as lookbehind context)."""
         with open_regular(src) as f:
-            tail = b""
+            tail, pos = b"", 0
             while chunk := f.read(CHUNK):
                 buf = tail + chunk
-                if self.pattern.search(buf):
+                if self.pattern.search(buf, pos):
                     return True
-                tail = buf[-(self.keep + LOOKBEHIND):]
+                keep = self.keep + LOOKBEHIND
+                tail, pos = (buf[-keep:], LOOKBEHIND) if len(buf) > keep else (buf, pos)
         return False
 
 
@@ -221,6 +230,8 @@ def safe_files(src: Path, names: Iterable[str]) -> list[Path]:
     base = src.resolve()
     out: list[Path] = []
     for name in names:
+        if Path(name).is_absolute() or ".." in Path(name).parts:
+            continue
         level = [src]
         for part in Path(name).parts:
             matches = []
@@ -245,10 +256,14 @@ def copy_scrubbed(src: Path, dest: Path, names: Iterable[str],
                   secrets: Scrubber | Iterable[str] | Iterable[bytes]) -> list[Path]:
     """safe_files(src, names) written scrubbed to the same places under `dest`. A file over
     max_bytes() is dropped (logged); returns the dropped ones."""
-    scrubber, dropped = Scrubber.of(secrets), []
+    scrubber, dropped, root = Scrubber.of(secrets), [], dest.resolve()
     for file in safe_files(src, names):
+        target = dest / file.relative_to(src)
+        if not target.resolve().is_relative_to(root):  # a link already in `dest`
+            log.warning("not kept: %s leads out of %s", target, dest)
+            continue
         try:
-            write_scrubbed(dest / file.relative_to(src), file, scrubber)
+            write_scrubbed(target, file, scrubber)
         except TooLarge as e:
             log.warning("not kept: %s", e)
             dropped.append(file)

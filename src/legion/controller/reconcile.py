@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -29,6 +30,7 @@ from legion.models import (
     CRASHLOOP_THRESHOLD,
     LAUNCHES_PER_WINDOW,
     RATE_WINDOW,
+    VERIFY_WAIT,
     AgentState,
     AssignCommand,
     CommsSpec,
@@ -60,7 +62,7 @@ LAUNCH_TIMEOUT = 900.0  # s, a RUNNING job that never heartbeats in this long is
 NUDGE_AFTER = 60.0  # s stuck before a stuck agent gets its type's resume_prompt
 NUDGE_EVERY = 1800.0  # s, min gap between resume prompts to one stuck agent
 NUDGE_MAX = 3  # resume prompts to one agent until it completes a turn
-RETIRE_GRACE = 120.0  # s, an emptied worker gets this long to drain before it is cancelled
+RETIRE_GRACE = 120.0  # s past its Trials' verify wait an emptied worker gets to drain, then cancelled
 STABLE_AFTER = 600.0  # s, a heartbeat this long after launch resets the crash streak
 # s, a planned end (drain, timeout) this soon after the job started backs off like a crash
 # (without counting toward crashloop): 2x the default heartbeat, so the job did no real work
@@ -527,7 +529,11 @@ def _reconcile_type(p: _Pass, spec: SwarmSpec, type_name: str, ts: TypeSpec | No
             p.act("remove_worker", w["id"])
         elif w["retire_at"] is None:
             store.enqueue_command(w["id"], DrainCommand().model_dump_json())
-            store.update_worker(w["id"], retire_at=p.now + RETIRE_GRACE)
+            # its unassigned agents' Trials are graded first (their verify wait), then it syncs;
+            # a deleted swarm's types are still in its spec (`ts` is None while it is removing)
+            typed = ts or spec.types.get(type_name)
+            verify = typed.harbor.verify_wait if typed is not None and typed.harbor else VERIFY_WAIT
+            store.update_worker(w["id"], retire_at=p.now + verify + RETIRE_GRACE)
             p.act("retire", w["id"])
         elif p.now >= w["retire_at"]:
             p.cancel(w["job_id"], spec.namespace)
@@ -725,7 +731,7 @@ def _job_ended(p: _Pass, spec: SwarmSpec, w: Row, ts: TypeSpec | None, st: JobSt
         store.delete_worker(wid)
         p.act("remove_worker", wid, st.stage)
         return
-    drain = parse_duration(ts.drain_window).total_seconds() if ts else 0.0
+    drain = ts.drain_seconds if ts else 0.0
     near_deadline = w["deadline"] is not None and p.now >= w["deadline"] - drain
     planned = st.preempted or (st.stage == "ERROR" and st.message == "Job timeout") or (
         st.stage == "COMPLETED" and (bool(w["draining"]) or near_deadline)
@@ -845,7 +851,7 @@ def _launch(p: _Pass, spec: SwarmSpec, type_name: str, ts: TypeSpec, w: Row) -> 
         "SWARM": spec.swarm,
         "TYPE": type_name,
         "DEADLINE": _iso(deadline),
-        "DRAIN_WINDOW": ts.drain_window,  # known before the first assign arrives
+        "DRAIN_WINDOW": f"{math.ceil(ts.drain_seconds)}s",  # known before the first assign arrives
         "BUCKET_ID": spec.bucket_id,
         # the inference block it holds, re-adopted with the job by a restored controller
         **({"INFERENCE_REV": rev} if (rev := inference_rev(ts)) else {}),

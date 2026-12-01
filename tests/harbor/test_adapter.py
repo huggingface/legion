@@ -27,7 +27,7 @@ from legion.harbor import agent as legion_agent
 from legion.harbor import launch, networking
 from legion.harbor.agent import LegionPi
 from legion.harbor.spec import Spec, compile_spec
-from legion.models import Inference
+from legion.models import VERIFY_WAIT, Inference
 from legion.worker.adapters import harbor as harbor_adapter
 from legion.worker.adapters.base import ResumeError, transient_error
 from legion.worker.adapters.harbor import HarborAdapter, make_adapter
@@ -71,6 +71,7 @@ class Fakes:
         self.route_gate = None  # set: `ip route` (a Trial network's first command) waits for it
         self.steps = False  # True: the verifier's files land as a multi-step Trial's
         self.compose = True  # the environment's Harbor docker_compose capability (sidecars)
+        self.task = None  # set: the Trials' Harbor Task (its task.toml: how long they grade)
 
     def gate(self, n):
         return self.gates.setdefault(n, asyncio.Event())
@@ -227,6 +228,8 @@ class Trial(FakeTrial):
         remote.mkdir(exist_ok=True)
         self.agent_environment = FakeEnv(remote, fakes)
         self.fakes, self.verified, self.cancelled = fakes, False, False
+        if fakes.task is not None:
+            self.task = fakes.task
 
     async def run(self):
         try:
@@ -306,14 +309,14 @@ def clock(monkeypatch):
     return now
 
 
-def type_spec(backend="docker", **limits):
+def type_spec(backend="docker", task=TASK, **limits):
     spec = Spec.load(EXAMPLES / "pi-hf.yaml", env={})
     spec.environment.backend = backend
     if backend in ("hf-sandbox", "e2b"):  # never the worker's Hub token
         spec.inference.api_key_env = "HF_INFERENCE_TOKEN"
     for key, value in limits.items():
         setattr(spec.limits, key, value)
-    return compile_spec(spec, TASK).types["agent"]
+    return compile_spec(spec, task).types["agent"]
 
 
 def adapter(tmp_path, **kw) -> HarborAdapter:
@@ -967,9 +970,60 @@ async def test_a_sandbox_trial_gets_no_network(fakes, tmp_path, backend):
     env = fakes.trials[0].config.environment
     assert fakes.net == [] and env.extra_docker_compose == []
     if backend == "e2b":  # Harbor's own E2B environment, living as long as the Trial
-        assert env.import_path == "legion.harbor.envs:E2B"
+        assert env.import_path == "legion.harbor.envs:E2B"  # and its setup and verifier
         assert env.kwargs["sandbox_timeout_secs"] == math.ceil(
-            fakes.trials[0].config.agent.override_timeout_sec) + 600
+            fakes.trials[0].config.agent.override_timeout_sec) + 600 + VERIFY_WAIT
+
+
+@pytest.mark.parametrize("backend", ["hf-sandbox", "e2b"])
+async def test_a_sandbox_outlives_the_tasks_grading(fakes, tmp_path, backend):
+    """A long verifier (here 2400 s, in the agent's environment): hf-sandbox's idle timeout
+    outlasts it, and an e2b sandbox lives the Trial, its setup and the grading; E2B's 24 h cap
+    is checked at compile time and the lifetime clamped to it."""
+    task = {**TASK, "verify_wait": 2400.0, "agent_env_wait": 2400.0}
+    ts = type_spec(backend, task, trial_hours=1)
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
+    await start(a)
+    await a.close()
+    kwargs = fakes.trials[0].config.environment.kwargs
+    with pytest.raises(ValueError, match=f"{backend} caps a sandbox at 24 h.*lower limits.trial_h"):
+        type_spec(backend, task)  # trial_hours 23
+    if backend == "hf-sandbox":  # longer than the turn_timeout (30m)
+        assert kwargs["job_timeout"] == 2400 + 60
+    else:
+        assert kwargs["sandbox_timeout_secs"] == 3600 + 1800 + 600 + 2400
+        ts.harbor.task["agent_env_wait"] = 86400.0  # past the check (a spec from elsewhere)
+        a = make_adapter(tmp_path / "work2" / "agent-0000", "agent-0000", ts)
+        await start(a)
+        await a.close()
+        assert fakes.trials[1].config.environment.kwargs["sandbox_timeout_secs"] == 86400
+
+
+async def test_a_sandbox_is_sized_from_the_agents_own_task_toml(fakes, tmp_path, monkeypatch):
+    """The worker host downloaded the agent's task: its task.toml sizes the e2b sandbox, not
+    the type's values (none here: a spec from before they were read). Its verifier is separate
+    and long, and Harbor gives the verifier's sandbox the same lifetime: it covers that."""
+    from legion.harbor import sources
+    from legion.worker.harbor import HarborHost
+
+    async def download(task, directory):  # the Hub
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "task.toml").write_text(
+            '[verifier]\nenvironment_mode = "separate"\ntimeout_sec = 3000\n')
+        task.local_path = directory
+        return directory
+
+    monkeypatch.setattr(sources, "download_task", download)
+    host = HarborHost(tmp_path / "work" / "_harbor" / "_worker")
+    ts = type_spec("e2b", trial_hours=0.05)
+    ts.harbor.resources = {}  # no board: a sandbox cannot mount the local one
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts, host=host)
+    await start(a)
+    await a.close()
+    config = fakes.trials[0].config
+    agent_life = math.ceil(config.agent.override_timeout_sec) + 600 + 60  # setup, margin
+    assert agent_life < 3000 + 600 + 60  # the separate verifier's wait is the longer
+    assert config.environment.kwargs["sandbox_timeout_secs"] == 3000 + 600 + 60
 
 
 async def test_close_now_cancels_unverified_and_keeps_the_sessions(fakes, tmp_path):
@@ -1173,11 +1227,12 @@ async def test_no_trial_starts_after_the_exit_path_closed_the_agent(fakes, tmp_p
 
 
 async def test_drain_cancels_a_slow_verifier(fakes, tmp_path, monkeypatch):
-    from legion.worker import agents
+    """No task config to read (here: neither the Trial's nor the spec's): VERIFY_WAIT."""
+    from legion import models
 
     from ..worker_fakes import until
 
-    monkeypatch.setattr(agents, "VERIFY_WAIT", 0.1)
+    monkeypatch.setattr(models, "VERIFY_WAIT", 0.1)
     rt, a = runtime(tmp_path)
     await rt.setup(restore=False)
     await rt.prompt("one")
@@ -1186,6 +1241,40 @@ async def test_drain_cancels_a_slow_verifier(fakes, tmp_path, monkeypatch):
     await asyncio.wait_for(rt.drain(), 3)
     trial = fakes.trials[0]
     assert not a.alive() and trial.cancelled and not trial.verified
+
+
+@pytest.mark.parametrize("how", ["drain", "unassign"])
+async def test_a_long_verifier_timeout_is_honoured(fakes, tmp_path, monkeypatch, how):
+    """The task's `[verifier] timeout_sec`, read from the Trial's task.toml, bounds the wait
+    on drain and unassign, not VERIFY_WAIT: a verifier slower than the fallback is graded,
+    one slower than its own timeout is cancelled."""
+    from harbor.models.task.task import Task
+
+    from legion import models
+    from legion.harbor import verify
+
+    from ..worker_fakes import until
+
+    monkeypatch.setattr(models, "VERIFY_WAIT", 0.1)
+    monkeypatch.setattr(verify, "VERIFY_MARGIN", 0.0)
+    task = tmp_path / "task"
+    (task / "tests").mkdir(parents=True)
+    (task / "tests" / "test.sh").write_text("exit 0\n")
+    (task / "instruction.md").write_text("Do it.\n")
+    (task / "task.toml").write_text("[verifier]\ntimeout_sec = 1.5\n")
+    fakes.task = Task(task)
+    for verify_in, graded in ((0.3, True), (None, False)):
+        fakes.verify_gate = asyncio.Event()
+        rt, _ = runtime(tmp_path / f"{verify_in}")
+        await rt.setup(restore=False)
+        await rt.prompt("one")
+        await until(lambda rt=rt: rt.state.turns == 1)
+        assert rt.verify_wait() == 1.5
+        if verify_in is not None:
+            asyncio.get_running_loop().call_later(verify_in, fakes.verify_gate.set)
+        await asyncio.wait_for(rt.drain() if how == "drain" else rt.unassign(), 5)
+        trial = fakes.trials[-1]
+        assert trial.verified is graded and trial.cancelled is not graded
 
 
 def harbor_worker(tmp_path, *texts, sync=None):

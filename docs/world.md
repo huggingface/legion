@@ -6,7 +6,7 @@ secret. legion never reads or stores the world's state.
 
 Harbor agents reach a world through the `world` resource and its `world.*` tools: the run's
 `resources: {world: {url, token_env}}` and `tools: [world.*]`
-(experiments/pybot/spec.yaml; `legion.harbor.builtin.resources.world`). The resource
+(`legion.harbor.builtin.resources.world`). The resource
 adds the secret and the agent's name on the worker, so no world credential enters a Trial's
 container (on hf-sandbox each agent gets its own agent token instead; with a gateway, see "Gateway").
 
@@ -438,6 +438,14 @@ resources:
         # ready, action, advertise: the same shape
 ```
 
+A route's optional `timeout_s` (seconds, default: the gateway's 30) is how long the upstream may
+take to answer; the tool's manifest advertises it plus 30 s as `x-legion-timeout_s`. A route's
+optional `workspace` (`{arg, default, skip, skip_prefix}`, as `x-legion-workspace` in "Local clone
+uploads"; `arg` must be a parameter) has `world.call` upload the agent's clone as a patch: the
+upstream gets it as `workspace: {base_sha, patch}` in the JSON body, next to the arguments.
+The gateway does not check that object (an agent can send any JSON object there, within the
+1 MiB body cap): the upstream must validate it. A larger upload gets a plain 413.
+
 You run the env process (the upstream) yourself, through legion's launcher:
 
 ```sh
@@ -455,7 +463,8 @@ ANTBENCH_ENV_SECRET=... python -m legion.harbor.env spec.yaml -- python ant_serv
   `upstream` at `http://$${HF_NETWORK_GROUP_PREFIX}<alias>:<port>`: `$${` keeps the `${...}`
   through `legion launch`, and the worker fills it from its own environment.
 - Each header value may hold `{credential}`; one must. Paths are fixed: agents choose only the
-  arguments their schema lists, never the route, a header or the seat. Routes the block does not
+  arguments their schema lists (and, on a route with `workspace`, that object), never the
+  route, a header or the seat. Routes the block does not
   name (for example a control route) are not reachable. Arguments are checked against the
   schema (`bad_args`), other tools are `unknown_tool`, and a body is at most 1 MiB.
 - A 2xx answer is the tool's result as the upstream sent it (JSON, else text). Any other status

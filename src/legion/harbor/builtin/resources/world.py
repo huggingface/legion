@@ -166,7 +166,7 @@ class Resource:
         self.options = Options.model_validate(options)
         self.url, self.env = self.options.url, self.options.env
         if self.env is not None:
-            self.upload_max = 1 << 20  # as legion.world.server's without uploads
+            self.upload_max = 1 << 20  # deliberate: an env world takes patch uploads only
             self.derive, secret_env = env_world.credential, self.env.secret_env
         else:
             self.derive, secret_env = agent_token, self.options.token_env
@@ -310,7 +310,8 @@ class Resource:
             payload = json.loads(body)
         except ValueError:
             return _error("bad_request", 'the body must be JSON: {"args": {...}}', 400)
-        args = payload.get("args") if isinstance(payload, dict) else None
+        payload = payload if isinstance(payload, dict) else {}  # e.g. [] or null: no arguments
+        args = payload.get("args")
         args = {} if args is None else args
         if tool not in self.env.tools:
             return _error("unknown_tool", f"no tool {tool!r}; tools: {', '.join(self.env.tools)}",
@@ -322,7 +323,8 @@ class Resource:
             return _error("unknown_agent", f"agent {name!r} has no credential on this worker")
         secrets = sorted([self.secret, *self.tokens.values()], key=len, reverse=True)
         try:
-            result = await env_world.call(self.env, self.client, tool, args, credential, secrets)
+            result = await env_world.call(self.env, self.client, tool, args, credential, secrets,
+                                          payload.get("workspace"))
         except ToolError as e:  # already redacted
             return _error(e.code, e.message, retry_after_s=e.retry_after_s)
         return _json({"ok": True, "result": result})
