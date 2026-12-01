@@ -383,10 +383,12 @@ three steps, on docker and podman alike:
   still fails is not fatal, since the probe pulls the image itself.
 - A failed probe is not kept. Legion's environment raises `EgressProbeFailed` for it. The
   adapter clears Harbor's cache and runs the probe again, up to 3 times with backoff, before
-  the Trial fails. A passing probe stays cached.
+  the Trial fails. Probes on a worker run one at a time, and once one passes it stays passed:
+  a slower failing retry of another Trial start cannot undo it.
 - If the probe still fails on 3 Trial starts in a row, the agent leaves its loop as
   `egress_probe_failed` ([loop](loop.md)). `legion sweep` then retries the attempt as an
   infrastructure failure.
+
 Every user of a node can read a process's command line (`ps`): a Trial's `compose exec` passes
 the agent's env (its inference key, resource tokens) and sensitive-looking names (`*_TOKEN`,
 `*_API_KEY`, `*SECRET*`, `*PASSWORD*`) by name only. So does the verifier's exec for every

@@ -3,6 +3,7 @@ it for every Trial: `ENVIRONMENTS`)."""
 
 import asyncio
 import collections
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -11,6 +12,7 @@ import logging
 import re
 import shlex
 import sys
+import threading
 import uuid
 
 from harbor.environments import e2b, hf_sandbox
@@ -30,6 +32,10 @@ _EXEC_ENV = contextvars.ContextVar("legion_exec_env", default=None)
 # PULL_TIMEOUT s; a failed probe run again up to PROBE_RETRIES times, PROBE_BACKOFF s first
 PULL_TRIES, PULL_BACKOFF, PULL_TIMEOUT = 3, 10.0, 120.0
 PROBE_RETRIES, PROBE_BACKOFF = 3, 5.0
+# One probe at a time in this process (Trial starts run it on the event loop, rechecks in
+# threads), and the classes whose probe passed: never probed or cleared again (EgressProbe)
+_PROBE_LOCK = threading.Lock()
+_EGRESS_OK: set[type] = set()
 
 
 class _EnvOffArgv:
@@ -84,13 +90,26 @@ class EgressProbe:
     busy node included, for a kernel without egress control. Every such Trial on the worker then
     failed at start until run_timeout (#218). Here a cached False raises EgressProbeFailed
     instead, which the adapter answers with `recheck_egress` (the cache cleared, the probe run
-    again with backoff) before the Trial fails; a True stays cached. The worker pulls the image
-    once at its Harbor setup (`pull_probe_image`)."""
+    again with backoff) before the Trial fails. Probes and clears take turns (_PROBE_LOCK), and
+    once a probe passes the class is kept as passed (_EGRESS_OK): a concurrent start's slower
+    False can neither clear nor overwrite it. The worker pulls the image once at its Harbor
+    setup (`pull_probe_image`)."""
 
     @classmethod
-    def egress_supported(cls) -> bool:
-        """Harbor's probe, cached as Harbor caches it."""
-        return super()._egress_control_kernel_support()
+    def egress_supported(cls, again: bool = False) -> bool:
+        """Harbor's probe, cached as Harbor caches it; `again`: its cached False cleared first.
+        True for good once any probe of this class passed."""
+        if cls in _EGRESS_OK:
+            return True
+        with _PROBE_LOCK:
+            if cls in _EGRESS_OK:  # passed while this call waited
+                return True
+            if again:
+                DockerEnvironment._egress_control_kernel_support.cache_clear()  # every class's
+            if super()._egress_control_kernel_support():
+                _EGRESS_OK.add(cls)
+                return True
+            return False
 
     @classmethod
     def _egress_control_kernel_support(cls) -> bool:
@@ -103,10 +122,11 @@ class EgressProbe:
 
 async def recheck_egress(cls: type[EgressProbe]) -> bool:
     """After EgressProbeFailed: clear Harbor's cached answer and run its probe again (in a
-    thread: it blocks up to 30 s), up to PROBE_RETRIES times with backoff. True once it passes
-    (then cached); False leaves the False cached, for the next Trial start to recheck."""
+    thread: it blocks up to 30 s), up to PROBE_RETRIES times with backoff. True once it passes,
+    here or in a concurrent start (then kept); False leaves the False cached, for the next
+    Trial start to recheck."""
     for n in range(PROBE_RETRIES + 1):
-        if await asyncio.to_thread(cls.egress_supported):
+        if await asyncio.to_thread(cls.egress_supported, n > 0):
             if n:
                 log.info("%s: egress kernel probe passed on retry %d", cls.__name__, n)
             return True
@@ -114,9 +134,8 @@ async def recheck_egress(cls: type[EgressProbe]) -> bool:
             log.error("%s: egress kernel probe failed %d times", cls.__name__, n + 1)
             return False
         delay = PROBE_BACKOFF * 2 ** n
-        log.warning("%s: egress kernel probe failed; cache cleared, retry %d of %d in %.0f s",
-                    cls.__name__, n + 1, PROBE_RETRIES, delay)
-        DockerEnvironment._egress_control_kernel_support.cache_clear()  # one cache, every class
+        log.warning("%s: egress kernel probe failed; retry %d of %d in %.0f s, its cached "
+                    "answer cleared", cls.__name__, n + 1, PROBE_RETRIES, delay)
         await asyncio.sleep(delay)
     return False
 
@@ -133,9 +152,12 @@ async def _engine(cls: type[DockerEnvironment], *args: str, timeout: float) -> t
         async with asyncio.timeout(timeout):
             _, err = await process.communicate()
     except TimeoutError:
-        process.kill()
-        await process.wait()
         return -1, f"timed out after {timeout:.0f} s"
+    finally:  # timed out or cancelled (the worker exits): no engine process left behind
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await asyncio.shield(process.wait())
     return process.returncode, err.decode(errors="replace").strip()[-300:]
 
 

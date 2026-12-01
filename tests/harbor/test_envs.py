@@ -227,12 +227,14 @@ async def test_a_bare_exec_secret_interpolates_in_podman_compose(monkeypatch, tm
 PROBE_IMAGE = docker.DockerEnvironment._EGRESS_CONTROL_KERNEL_PROBE_IMAGE
 
 
-def fake_engine(monkeypatch, tmp_path, backend, *, probe_fails=0, pulls_fail=0, present=False):
+def fake_engine(monkeypatch, tmp_path, backend, *, probe_fails=0, fail_after=0, pulls_fail=0,
+                present=False, pull_hangs=False):
     """A fake `docker` or `podman` first on PATH, which logs each call (the returned list reads
     the log): Harbor's egress probe (`container run <PROBE_IMAGE>`) fails its first
-    `probe_fails` runs (-1: every run), `pull` its first `pulls_fail`, and `image inspect` finds
-    the image only when `present`. Harbor's probe cache starts empty (the `engine` fixture
-    clears it again after the test)."""
+    `probe_fails` runs (-1: every run), each after `fail_after` s, `pull` its first
+    `pulls_fail` (with `pull_hangs`, every pull runs until killed, its pid in `pull.pid`), and
+    `image inspect` finds the image only when `present`. Harbor's probe cache starts empty
+    (the `engine` fixture clears it again after the test)."""
     d = tmp_path / f"fake-{backend}"
     d.mkdir()
     log = d / "calls.log"
@@ -246,8 +248,8 @@ fail() {{  # decrement the counter in $1; fail while it was positive (or negativ
 }}
 case "$1 $2" in
     "image inspect") {"exit 0" if present else "exit 1"} ;;
-    "container run") fail probe-fails && {{ echo "Trying to pull: i/o timeout" >&2; exit 125; }}; exit 0 ;;
-    pull*) fail pulls-fail && {{ echo "i/o timeout" >&2; exit 125; }}; exit 0 ;;
+    "container run") fail probe-fails && {{ sleep {fail_after}; echo "Trying to pull: i/o timeout" >&2; exit 125; }}; exit 0 ;;
+    pull*) {f'echo $$ > "{d}/pull.pid"; exec sleep 60' if pull_hangs else ":"}; fail pulls-fail && {{ echo "i/o timeout" >&2; exit 125; }}; exit 0 ;;
 esac
 """)
     (d / backend).chmod(0o755)
@@ -296,6 +298,24 @@ async def test_a_present_probe_image_is_not_pulled(engine):
     assert calls() == [f"image inspect {PROBE_IMAGE}"]
 
 
+async def test_a_cancelled_pull_leaves_no_engine_process(engine, tmp_path):
+    """The worker exits (HarborHost.close cancels the pull) while the engine still pulls: its
+    process is killed and reaped, and the cancellation goes on."""
+    engine("docker", pull_hangs=True)
+    pid_file = tmp_path / "fake-docker" / "pull.pid"
+    pull = asyncio.create_task(envs.pull_probe_image("docker"))
+    for _ in range(500):
+        if pid_file.exists() and pid_file.read_text().strip():
+            break
+        await asyncio.sleep(0.01)
+    pid = int(pid_file.read_text())
+    pull.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pull
+    with pytest.raises(ProcessLookupError):  # killed and reaped: no such pid left
+        os.kill(pid, 0)
+
+
 def allowlisted(tmp_path, backend, name):
     """legion's environment for a task with an allowlist policy, as a Trial builds it: Harbor
     runs its egress probe for it."""
@@ -336,3 +356,29 @@ async def test_a_probe_that_keeps_failing_is_retried_then_given_up(engine, caplo
     assert not await envs.recheck_egress(envs.Docker)  # nothing cached yet: one probe more
     assert len([c for c in calls() if c.startswith("container run")]) == envs.PROBE_RETRIES + 1
     assert f"egress kernel probe failed {envs.PROBE_RETRIES + 1} times" in caplog.text
+
+
+async def test_concurrent_starts_keep_a_passing_probe(engine, tmp_path, monkeypatch):
+    """Two Trials start at once on a worker whose cached probe failed: one rechecks and its
+    probe fails slowly, while the other's passes. The pass is kept: the slow False neither
+    clears nor overwrites it, and the next environment starts with egress control."""
+    calls = engine("docker", probe_fails=2, fail_after=1.5)
+    monkeypatch.setattr(envs, "PROBE_RETRIES", 1)
+    assert not await asyncio.to_thread(envs.Docker.egress_supported)  # Harbor's cached False
+
+    async def start(name):  # as the adapter: create, recheck on EgressProbeFailed, create
+        try:
+            return await asyncio.to_thread(allowlisted, tmp_path, "docker", name)
+        except envs.EgressProbeFailed:
+            if not await envs.recheck_egress(envs.Docker):
+                return None
+            return await asyncio.to_thread(allowlisted, tmp_path, "docker", f"{name}-again")
+
+    slow = asyncio.create_task(start("slow"))
+    await asyncio.sleep(0.3)  # its slow failing probe runs
+    fast = await start("fast")
+    await slow
+    assert fast is not None and fast._enable_egress_control
+    env = allowlisted(tmp_path, "docker", "next")  # no EgressProbeFailed
+    assert env._enable_egress_control
+    assert len([c for c in calls() if c.startswith("container run")]) == 3
