@@ -77,6 +77,8 @@ class Outcome(StrEnum):
 _ORDER = list(Outcome)
 # A sweep receipt's `failure` (legion sweep's attempt.json) as an outcome. Its `phase` and
 # `failure` stay in `reasons` as written; a failure not listed here is `unknown`.
+# a local run's stop_reason when it failed (legion.controller.localrun); the others are its limits
+LOCAL_FAILURES = frozenset({"error", "apply_failed", "prompt_failed"})
 RECEIPT_FAILURES = {
     "worker_crash": Outcome.WORKER_LOST,  # worker_replaced if a worker launched twice (_receipt)
     "worker_replacement": Outcome.WORKER_REPLACED,
@@ -171,8 +173,8 @@ class RunResult(BaseModel):
     reasons: list[str] = Field(default_factory=list)  # why the run is not completed
     # those of `reasons` that are the run's own, not one agent's: it didn't end or stopped on an
     # error, its spec doesn't load, a worker whose agents are unknown failed, its receipt records
-    # a failure, planned agents are missing. A sweep's run_timeout is not one: the agents it cut
-    # short show it. majority_vote scores no vote such a run takes part in.
+    # a failure (a run_timeout too: the drain verifies the Trials it cut short, so they read as
+    # completed), planned agents are missing. majority_vote scores no vote such a run is in.
     run_reasons: list[str] = Field(default_factory=list)
     started_at: datetime | None = None
     ended_at: datetime | None = None
@@ -348,9 +350,7 @@ def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]]) -> RunRes
     if not result.agents:
         own.append((Outcome.UNKNOWN, "no agents"))
     own.sort(key=lambda r: _ORDER.index(r[0]))
-    result.run_reasons = [why for o, why in own
-                          if not (receipt is not None and (o, why) == receipt
-                                  and o is Outcome.TIMEOUT)]
+    result.run_reasons = [why for _, why in own]
     reasons = list(own)
     for a in result.agents:
         if a.outcome.completed:
@@ -369,6 +369,17 @@ def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]]) -> RunRes
     result.outcome = reasons[0][0] if reasons else Outcome.COMPLETED
     result.reasons = [why for _, why in reasons]
     return result
+
+
+def _unattributed(workers: Iterable[WorkerResult]) -> list[tuple[Outcome, str]]:
+    """A failed worker that no record or placement says held an agent: the run's own problem."""
+    out = []
+    for w in workers:
+        if not w.agents and (outcome := w.outcome()) is not None:
+            crashes = f", {w.crashes} crashes" if w.crashes else ""
+            why = f"worker {w.id}: {outcome.value} ({len(w.incarnations)} launches{crashes})"
+            out.append((outcome, f"{why}, agents unknown"))
+    return out
 
 
 def _exports(root: Path, folder: Path, worker: str | None) -> list[ResourceExport]:
@@ -435,8 +446,9 @@ def _local(root: Path, run: dict) -> RunResult:
     reasons = []
     if ended is None:
         reasons.append((Outcome.UNKNOWN, "the run has not ended"))
-    if run.get("stop_reason") == "error":
-        reasons.append((Outcome.UNKNOWN, "the run stopped on an error"))
+    if run.get("stop_reason") in LOCAL_FAILURES:
+        reasons.append((Outcome.UNKNOWN, f"the run stopped on an error ({run['stop_reason']})"))
+    reasons += _unattributed(workers.values())
     return _settle(result, reasons)
 
 
@@ -483,10 +495,7 @@ def _slurm(root: Path) -> RunResult:
             incs += [Incarnation(id=i, recorded=False) for i in launches.get(wid, []) if i not in known]
         workers[wid] = WorkerResult(id=wid, incarnations=incs,
                                     agents=sorted({a for i in incs for a in i.agents}))
-    for w in workers.values():  # an older run: no records say which agents it held
-        if not w.agents and (outcome := w.outcome()) is not None:
-            why = f"worker {w.id}: {outcome.value} ({len(w.incarnations)} launches), agents unknown"
-            reasons.append((outcome, why))
+    reasons += _unattributed(workers.values())  # an older run: no records name its agents
     planned = names = None
     if spec is not None:
         planned = None if spec.spawn else sum(r.count for r in spec.roles().values())
@@ -578,8 +587,8 @@ def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", 
     present in its Trial directory; it is correct when its reward is at least `threshold`. A vote
     is not scored when a voting run has a problem of its own (`RunResult.run_reasons`: missing
     planned agents, an infrastructure failure no agent shows), a voter did not complete or is
-    correct without an answer, the runs differ in task repo or revision, or, given `k`, there are
-    fewer or more than k voters. ValueError for an unknown `by`, a `k` that is not a positive
+    correct without an answer, the runs differ in task repo, dataset or revision, or, given `k`,
+    there are fewer or more than k voters. ValueError for an unknown `by`, a `k` that is not a positive
     int, a threshold that is not a finite number, no answer source or one outside the Trial
     directory, or a run given twice."""
     if by not in ("run", "task"):
@@ -627,11 +636,10 @@ def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", 
         votes = [v for _, _, v in pool if v is not None]
         voting = list({i: r for i, r, _ in pool}.values())  # each run once, in order
         score, groups = _tally(v for v in votes if v.correct is not None)
-        reasons = [f"{r.attempt_id}: {'; '.join(r.run_reasons)}" for r in voting if r.run_reasons]
-        if any(not r.agents and not r.run_reasons for r in voting):  # a RunResult built by hand
-            reasons.append("a run has no agents")
-        if len({_source(r) for r in voting if r.task.get("repo")}) > 1:
-            reasons.append("the runs differ in task repo or revision")
+        reasons = [f"{r.attempt_id}: {'; '.join(p)}" for r in voting if (p := _problems(r))]
+        # a run whose spec didn't load has no task source to compare (and is unscored already)
+        if len({_source(r) for r in voting if r.task.get("repo") or not _problems(r)}) > 1:
+            reasons.append("the runs differ in task repo, dataset or revision")
         if missing := sum(not v.outcome.completed for v in votes):
             reasons.append(f"{missing} of {len(votes)} voters did not complete")
         if unrewarded := sum(v.outcome.completed and v.reward is None for v in votes):
@@ -664,29 +672,46 @@ def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", 
 
 def _source(r: RunResult) -> tuple:
     """The task source a run ran: runs of one task name are comparable only with the same."""
-    return r.task.get("repo"), r.task.get("revision")
+    return r.task.get("repo"), r.task.get("dataset"), r.task.get("revision")
+
+
+def _problems(r: RunResult) -> list[str]:
+    """The run's own problems: its `run_reasons`. A RunResult saved before it had them, or
+    built by hand, says them in its other fields: its reasons not about one agent, missing
+    planned agents, no agents, or a run that is not completed though every agent is."""
+    if r.run_reasons:
+        return r.run_reasons
+    found = [why for why in r.reasons if not any(why.startswith(f"{a.name}: ") for a in r.agents)]
+    planned = f"{len(r.agents)} of the {r.planned_agents} planned agents found"
+    if r.planned_agents is not None and len(r.agents) < r.planned_agents and planned not in found:
+        found.append(planned)
+    if not r.agents and "no agents" not in found:
+        found.append("no agents")
+    if not found and not r.outcome.completed and all(a.outcome.completed for a in r.agents):
+        found.append(f"the run is {r.outcome.value}")
+    return found
 
 
 def _task(r: RunResult, a: AgentResult | None, observed: dict[tuple, set[str]]) -> str:
     """The Harbor task an agent ran: its latest Trial that names one. Without one (a seed that
     failed before Harbor wrote its result.json), what its selector matches: its run's one task,
     else the one task the given runs of its task source name that its selector matches. Else
-    its selector, else the run's id: a vote of its own, which it does not complete."""
+    its selector, else the run's id: a vote of its own, which it does not complete. A run with
+    no selector (a spec that didn't load) still has its one task."""
     if a is not None and (task := next((t.task for t in reversed(a.trials) if t.task), None)):
         return task
     selector = r.task.get("selector")
-    if isinstance(selector, list) and len(selector) == 1:
-        selector = selector[0]
-    elif isinstance(selector, list):  # one task per agent, in naming: consecutive-id order
-        m = _AGENT_N.fullmatch(a.name) if a is not None else None
+    if isinstance(selector, list) and len(selector) > 1:  # one task per agent, in naming:
+        m = _AGENT_N.fullmatch(a.name) if a is not None else None  # consecutive-id order
         n = int(m[1]) if m else 0
         selector = selector[n - 1] if 1 <= n <= len(selector) else None
-    if not isinstance(selector, str) or not selector:
-        return r.run_id
-    if isinstance(r.task.get("selector"), str):  # every agent of the run ran the same task
+    else:  # every agent of the run ran the same task: one a Trial names is theirs
         mine = {t.task for b in r.agents for t in b.trials if t.task}
         if len(mine) == 1:
             return next(iter(mine))
+        selector = selector[0] if isinstance(selector, list) else selector
+    if not isinstance(selector, str) or not selector:
+        return r.run_id
     # Harbor's task_name may carry a dataset prefix (aops-math/math-...) the selector does not
     matches = [t for t in sorted(observed.get(_source(r), ()))
                if fnmatchcase(t, selector) or fnmatchcase(t.rpartition("/")[2], selector)]
@@ -698,8 +723,8 @@ def _answer(root: Path, trial: Path, sources: list[str]) -> str | None:
     Only a regular file inside the Trial directory, once links are resolved, is read: an agent
     may leave a link to any file on the host in its artifacts."""
     try:
-        base = trial.resolve(strict=True)
-        if not base.is_relative_to(root.resolve(strict=True)):
+        base, top = trial.resolve(strict=True), root.resolve(strict=True)
+        if base == top or not base.is_relative_to(top):  # the Trial directory, not the run's
             return None
     except (OSError, RuntimeError):  # missing, or a link loop
         return None

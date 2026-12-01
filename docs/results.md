@@ -91,12 +91,15 @@ infrastructure outcome.
   - `attempt_id`: this execution, the run directory's name.
   - `swarm`, `compute` (`local` or `slurm`), `root` (absolute where it was loaded), `outcome`
     and `reasons`.
-  - `run_reasons`: those of `reasons` that are the run's own rather than one agent's: the run
-    didn't end or stopped on an error, its spec doesn't load, a worker whose agents are unknown
-    failed, its receipt records a failure, or planned agents are missing (or there are none). A
-    receipt's `run_timeout` is left out: the agents it cut short show it in their own outcomes.
+  - `run_reasons`: those of `reasons` that are the run's own rather than one agent's: a local
+    run didn't end or stopped on a failure (`stop_reason` `error`, `apply_failed` or
+    `prompt_failed`), its spec doesn't load, a worker whose agents are unknown failed, its
+    receipt records a failure, or planned agents are missing (or there are none). A receipt's
+    `run_timeout` counts too: the sweep's drain still verifies the Trials it cut short, so they
+    can read as completed.
   - `started_at`, `ended_at`, `duration_s`, and a local run's `stop_reason`.
-  - `limits`: the spec's limits, `task` (repo, revision, selector) and `planned_agents`.
+  - `limits`: the spec's limits, `task` (repo, dataset, revision, selector) and
+    `planned_agents`.
   - `agents`, `workers` and `exports`.
 - `AgentResult`: `name`, `workers` (every worker it was placed on), `outcome`, `reward` and
   `trials`, oldest first.
@@ -146,11 +149,11 @@ solo.maj_at_k, solo.accuracy                     # means over the scored votes
   its `result.json`), so k runs of one agent give maj@k over k independent seeds. Pass the
   runs to pool, for example the selected attempts of a sweep's seed cells. An agent whose latest
   Trial names no task (it failed before Harbor wrote its `result.json`) takes an earlier Trial's,
-  else the task its selector matches: its run's one task, or the one task that the given runs
-  of the same task repo and revision ran and that its selector matches. So a failed seed still
+  else its run's one task (when every agent of the run ran the same one), or the one task that
+  the given runs of the same task repo, dataset and revision ran and that its selector matches. So a failed seed still
   votes in its task, which is then unscored instead of a silent maj@k-1. With a list selector,
-  `agent-00N` ran the N-th one. Runs of one task name from a different task repo or revision
-  are not compared: their vote is unscored. A run given twice is an error.
+  `agent-00N` ran the N-th one. Runs of one task name from a different task repo, dataset or
+  revision (or one without a task source) are not compared: their vote is unscored. A run given twice is an error.
 - **Correct.** An agent's answer is correct when its reward is at least `threshold` (default 1, so
   fractional rewards count only at the threshold). `threshold` must be a finite number and `k`
   an int of at least 1; anything else is a `ValueError` (`legion results` exits 1).
@@ -164,18 +167,20 @@ solo.maj_at_k, solo.accuracy                     # means over the scored votes
   link to any host file among its artifacts, and that is never read into the result.
 - **Vote.** Every correct answer is one group, `<correct>`. A wrong one is grouped by its text
   with whitespace removed; a wrong answer that reads `<correct>` is the group
-  `<correct> (a wrong answer)`. An empty or missing wrong answer casts no vote. The vote is right (1) when the correct group
-  is the largest. On a tie, it scores the chance that a random pick among the tied groups is the
+  `<correct> (a wrong answer)`. An empty or missing wrong answer casts no vote. The vote is
+  right (1) when the correct group is the largest. On a tie, it scores the chance that a random pick among the tied groups is the
   correct one, such as 0.5 for two groups of 2. No vote cast scores 0. These are the semantics of
   the `aops-math-bench` grader the team-size study used.
 - **Scored.** A vote is scored only when every voter completed with a scalar reward, every
   correct voter has an answer (one without means the answer sources miss this Trial layout),
   no voting run has `run_reasons` (such as `2 of the 4 planned agents found`, a worker relaunch
-  no agent shows, or a receipt's failure) and the runs share one task repo and revision.
+  no agent shows, or a receipt's failure, a `run_timeout` included) and the runs share one
+  task repo, dataset and revision. A `RunResult` saved before `run_reasons` existed, or built
+  by hand, is judged on its other fields: its reasons not about one agent, missing planned
+  agents, and a run outcome that is not `completed` though every agent is.
   Otherwise its `score` and `accuracy` are `None`, `reason` says why (a run's problems start
   with its `attempt_id`) and it counts in `unscored`. So several broken runs never add up to k
-  voters. Its `outcome` is the voting runs' (`completed` when every run is), so a sweep attempt
-  that hit its run timeout after its agents were graded is scored but shows `timeout`.
+  voters. Its `outcome` is the voting runs' (`completed` when every run is).
 - **k.** A vote's `k` is its voters, so a task with only 3 of its 4 seeds, or a run with fewer
   agents, is maj@3 and still averages into `maj_at_k`. Pass `k` (`--k`) to score only votes with
   exactly k voters: a shorter one is unscored ("3 voters, fewer than k=4"). A longer one is
