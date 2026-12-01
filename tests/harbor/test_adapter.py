@@ -498,20 +498,47 @@ async def test_pi_gets_the_router_provider_bill_to_and_context_window(fakes, tmp
     provider = pi_models(fakes)
     assert provider["baseUrl"] == "https://router.huggingface.co/v1"
     assert provider.get("headers", {}) == ({"X-HF-Bill-To": namespace} if namespace else {})
-    assert provider["models"] == [{"id": "moonshotai/Kimi-K2.5:deepinfra", "contextWindow": 262144}]
+    assert provider["models"] == [
+        {"id": "moonshotai/Kimi-K2.5:deepinfra", "contextWindow": 262144, "maxTokens": 32768}]
     assert "--model moonshotai/Kimi-K2.5:deepinfra" in fakes.pi[0]
     await a.close()
 
 
-async def test_pi_gets_inference_max_tokens(fakes, tmp_path):
-    """`inference.max_tokens` is Pi's `maxTokens` (unset above: Pi's default)."""
-    ts = endpoint_spec({"hf_router": {}, "max_tokens": 81920}, window=262144)
+@pytest.mark.parametrize(("window", "expected"), [
+    (None, 32768),
+    (131072, 32768),
+    (32768, 28672),
+    (16384, 12288),
+    (4096, None),
+    (2048, None),
+])
+async def test_pi_default_max_tokens_clamps_to_context_window(fakes, tmp_path, window, expected):
+    """Unset `inference.max_tokens` defaults to 32768, clamped to `window - 4096`; tiny windows
+    leave `maxTokens` unset so Pi's existing value stands."""
+    ts = endpoint_spec({"hf_router": {}}, window=window)
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
+    _, events = await start(a)
+    await a.send("go")
+    await read(events, "turn_ended")
+    model = {"id": "moonshotai/Kimi-K2.5"}
+    if window is not None:
+        model["contextWindow"] = window
+    if expected is not None:
+        model["maxTokens"] = expected
+    assert pi_models(fakes)["models"] == [model]
+    await a.close()
+
+
+@pytest.mark.parametrize("max_tokens", [8192, 81920])
+async def test_pi_gets_inference_max_tokens(fakes, tmp_path, max_tokens):
+    """Explicit `inference.max_tokens` overrides the default both lower and higher."""
+    ts = endpoint_spec({"hf_router": {}, "max_tokens": max_tokens}, window=262144)
     a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
     _, events = await start(a)
     await a.send("go")
     await read(events, "turn_ended")
     assert pi_models(fakes)["models"] == [
-        {"id": "moonshotai/Kimi-K2.5", "contextWindow": 262144, "maxTokens": 81920}]
+        {"id": "moonshotai/Kimi-K2.5", "contextWindow": 262144, "maxTokens": max_tokens}]
     await a.close()
 
 
@@ -528,7 +555,8 @@ async def test_pi_reaches_this_machine_through_podman(fakes, tmp_path):
     assert agent.base_url == pi_models(fakes)["baseUrl"] == "http://host.containers.internal:8000/v1"
     assert agent.extra_allowed_hosts == ["host.containers.internal"]
     assert agent.env["LEGION_INFERENCE_KEY"] == "none" and agent.model_api_key_name == "LEGION_INFERENCE_KEY"
-    assert pi_models(fakes)["models"] == [{"id": "moonshotai/Kimi-K2.5", "contextWindow": 32768}]
+    assert pi_models(fakes)["models"] == [
+        {"id": "moonshotai/Kimi-K2.5", "contextWindow": 32768, "maxTokens": 28672}]
     await a.stop()
     await read(events, "exited")
 
