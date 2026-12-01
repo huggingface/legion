@@ -10,6 +10,7 @@ from harbor.trial.hooks import TrialEvent
 # supportsDeveloperRole setting. Use Pi's native extension hook instead.
 PI_CONFIG_DIR = "/tmp/harbor-pi-agent"
 OUTPUT_BUDGET_EXTENSION_PATH = f"{PI_CONFIG_DIR}/extensions/legion-output-budget.js"
+COMPACTION_BUDGET_EVENT = "legion_compaction_budget"
 HF_CHAT_EXTENSION = """export default function (pi) {
   pi.on("before_provider_request", (event) => {
     const payload = event.payload;
@@ -115,12 +116,22 @@ def build_output_budget_extension(budget: int) -> str:
     const selfCancelled = cancelledByBudget;
     pendingCompactionCap = 0;
     cancelledByBudget = false;
-    const msg = typeof event?.errorMessage === "string" ? event.errorMessage : "";
-    if (!selfCancelled && reserved > 0 && (msg.includes("hit the token cap") || !event?.aborted)) {{
+    if (!selfCancelled && reserved > 0 && !event?.aborted) {{
       spent += reserved;
       clampModel(ctx, budget - spent);
+      if (typeof process !== "undefined" && process.stderr?.write) {{
+        process.stderr.write(
+          JSON.stringify({{
+            type: "{COMPACTION_BUDGET_EVENT}",
+            reserved,
+            spent,
+            budget,
+            exhausted: spent >= budget,
+          }}) + "\\n",
+        );
+      }}
     }}
-    if (spent >= budget || msg.includes("hit the token cap")) ctx?.abort?.();
+    if (spent >= budget) ctx?.abort?.();
   }});
 
   pi.on("turn_end", (_event, ctx) => {{
@@ -164,6 +175,9 @@ def terminal_pi_error(
     completed_turns = 0
     turns_before_last = 0
     output_tokens = 0
+    reserved_compaction_tokens = 0
+    accounted_failed_compactions = 0
+    failed_compactions = 0
     compaction_after_last = False
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
@@ -176,17 +190,20 @@ def terminal_pi_error(
             kind = event.get("type")
             if kind == "turn_end":
                 completed_turns += 1
+            elif kind == COMPACTION_BUDGET_EVENT:
+                reserved = int(event.get("reserved") or 0)
+                if reserved > 0:
+                    reserved_compaction_tokens += reserved
+                    accounted_failed_compactions += 1
+                if last is not None:
+                    compaction_after_last = True
             elif kind == "compaction_end":
                 usage = (event.get("result") or {}).get("usage") or {}
                 compaction_out = int(usage.get("output") or 0)
                 if compaction_out:
                     output_tokens += compaction_out
-                elif (
-                    max_output_tokens is not None
-                    and not event.get("aborted")
-                    and "hit the token cap" in str(event.get("errorMessage") or "")
-                ):
-                    output_tokens = max(output_tokens, max_output_tokens)
+                elif not event.get("aborted"):
+                    failed_compactions += 1
                 if last is not None:
                     compaction_after_last = True
             if kind != "message_end":
@@ -200,6 +217,9 @@ def terminal_pi_error(
                     last = message
                     turns_before_last = completed_turns
                     compaction_after_last = False
+    output_tokens += reserved_compaction_tokens
+    if max_output_tokens is not None and failed_compactions > accounted_failed_compactions:
+        output_tokens = max(output_tokens, max_output_tokens)
     # Harbor's turn-budget extension and Legion's output-budget extension both abort the next
     # request via ctx.abort() after the budget is exhausted (including aborting a post-compaction
     # overflow retry once the compaction call itself finishes the budget).

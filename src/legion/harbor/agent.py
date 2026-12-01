@@ -45,6 +45,7 @@ from legion.worker.adapters.base import AdapterEvent, pi_tokens, transient_error
 from legion.world.protocol import TOKEN_HEADER
 
 from .harnesses.pi import (
+    COMPACTION_BUDGET_EVENT,
     OUTPUT_BUDGET_EXTENSION_PATH,
     PI_CONFIG_DIR,
     build_output_budget_extension,
@@ -126,29 +127,42 @@ def _events(path):
 def read_turn(path, max_output_tokens: int | None = None):
     """(messages, usage) of one turn's pi.txt."""
     messages, usage = [], TokenUsage()
+    reserved_compaction = 0
+    accounted_failed_compactions = 0
+    failed_compactions = 0
     for event in _events(path):
-        if event.get("type") == "compaction_end":  # Pi's summary call counts too
+        kind = event.get("type")
+        if kind == COMPACTION_BUDGET_EVENT:
+            # Structured reservation emitted by Legion's output-budget extension when a
+            # compaction call fails and Pi omits response.usage.
+            reserved = int(event.get("reserved") or 0)
+            if reserved > 0:
+                reserved_compaction += reserved
+                accounted_failed_compactions += 1
+            continue
+        if kind == "compaction_end":  # Pi's summary call counts too
             result_usage = (event.get("result") or {}).get("usage")
             if result_usage:
                 usage += pi_tokens(result_usage)
-            elif (
-                max_output_tokens is not None
-                and not event.get("aborted")
-                and "hit the token cap" in str(event.get("errorMessage") or "")
-            ):
-                # Pi drops response.usage when compaction stops at length; conservatively charge
-                # the remaining turn budget so subsequent turns cannot exceed the hard cap.
-                remainder = max(0, max_output_tokens - usage.output)
-                if remainder:
-                    usage += TokenUsage(output=remainder)
+            elif not event.get("aborted"):
+                failed_compactions += 1
             continue
-        if event.get("type") != "message_end":
+        if kind != "message_end":
             continue
         message = event.get("message")
         if isinstance(message, dict):
             messages.append(message)
             if message.get("role") in ("assistant", "toolResult"):  # as Harbor counts them
                 usage += pi_tokens(message.get("usage"))
+    if reserved_compaction:
+        usage += TokenUsage(output=reserved_compaction)
+    if max_output_tokens is not None and failed_compactions > accounted_failed_compactions:
+        # Fallback when a non-aborted compaction failed without a structured reservation line
+        # (e.g. stdout-only capture): conservatively charge the remaining turn budget so
+        # subsequent turns cannot exceed the hard cap.
+        remainder = max(0, max_output_tokens - usage.output)
+        if remainder:
+            usage += TokenUsage(output=remainder)
     return messages, usage
 
 

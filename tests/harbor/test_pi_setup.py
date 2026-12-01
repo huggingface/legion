@@ -12,6 +12,7 @@ from harbor.trial.hooks import TrialEvent
 
 from legion.harbor.agent import read_turn as read_pi_turn
 from legion.harbor.harnesses.pi import (
+    COMPACTION_BUDGET_EVENT,
     HF_CHAT_EXTENSION,
     PI_CONFIG_DIR,
     attach_pi_setup,
@@ -161,31 +162,43 @@ def test_output_budget_extension_and_terminal_pi_error(tmp_path):
     assert terminal_pi_error(path, max_output_tokens=1001) == "This operation was aborted"
     assert pi_output_capped(path, max_output_tokens=1001) is False
 
-    # Failed compaction at length limit drops result.usage; read_turn charges the remaining budget.
-    cap_path = tmp_path / "pi_compact_len.txt"
+    # Failed compaction (any non-aborted failure, e.g. content_filter or length) drops
+    # result.usage: structured legion_compaction_budget carries the exact reservation, and
+    # stdout-only fallback conservatively charges the remaining turn budget.
+    cap_path = tmp_path / "pi_compact_content_filter.txt"
     cap_events = [
         {
             "type": "message_end",
             "message": {
                 "role": "assistant",
                 "content": [{"type": "text", "text": "step 1"}],
-                "usage": {"input": 50, "output": 400},
+                "usage": {"input": 50, "output": 600},
             },
         },
         {
             "type": "compaction_end",
             "reason": "threshold",
             "aborted": False,
-            "errorMessage": (
-                "Auto-compaction failed: Summarization failed: generation hit the token cap "
-                "and the summary is incomplete"
-            ),
+            "errorMessage": "Auto-compaction failed: content_filter",
+        },
+        {
+            "type": COMPACTION_BUDGET_EVENT,
+            "reserved": 250,
+            "spent": 850,
+            "budget": 1000,
+            "exhausted": False,
         },
     ]
     cap_path.write_text("\n".join(map(json.dumps, cap_events)))
-    _, cap_usage = read_pi_turn(cap_path, max_output_tokens=500)
-    assert cap_usage.output == 500
-    assert terminal_pi_error(cap_path, max_output_tokens=500) is None
+    _, cap_usage = read_pi_turn(cap_path, max_output_tokens=1000)
+    assert cap_usage.output == 850
+    assert terminal_pi_error(cap_path, max_output_tokens=1000) is None
+
+    stdout_only = tmp_path / "pi_compact_stdout_only.txt"
+    stdout_only.write_text("\n".join(map(json.dumps, cap_events[:2])))
+    _, fallback_usage = read_pi_turn(stdout_only, max_output_tokens=1000)
+    assert fallback_usage.output == 1000
+    assert terminal_pi_error(stdout_only, max_output_tokens=1000) is None
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")
@@ -221,7 +234,8 @@ if (!resExhausted?.cancel || aborts !== 2) {{
   throw new Error(`expected cancelled compaction when exhausted, got ${{JSON.stringify(resExhausted)}} aborts=${{aborts}}`);
 }}
 
-// Separate instance: failed compaction at length limit charges reserved remainder and aborts.
+// Separate instance: failed compaction (e.g. content_filter, no token-cap string) charges
+// reserved remainder, emits structured budget event, and aborts when exhausted.
 const h2 = {{}};
 init({{ on(name, fn) {{ h2[name] = fn; }} }});
 let aborts2 = 0;
@@ -231,9 +245,9 @@ h2.message_end({{ message: {{ role: "assistant", usage: {{ output: 400 }} }} }},
 h2.session_before_compact({{ preparation: {{ isSplitTurn: false }} }}, ctx2);
 h2.session_compact_failed({{
   aborted: false,
-  errorMessage: "Auto-compaction failed: Summarization failed: generation hit the token cap and the summary is incomplete",
+  errorMessage: "Auto-compaction failed: content_filter",
 }}, ctx2);
-if (aborts2 !== 1) throw new Error(`expected abort after failed length-capped compaction, got ${{aborts2}}`);
+if (aborts2 !== 1) throw new Error(`expected abort after failed compaction, got ${{aborts2}}`);
 const resAfterFail = h2.session_before_compact({{ preparation: {{ isSplitTurn: false }} }}, ctx2);
 if (!resAfterFail?.cancel) {{
   throw new Error(`expected subsequent compaction cancelled after failed compaction charged remainder`);
@@ -244,6 +258,16 @@ console.log("OK");
     proc = subprocess.run(["node", str(driver)], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert proc.stdout.strip() == "OK"
+    budget_events = [
+        json.loads(line) for line in proc.stderr.splitlines() if line.strip().startswith("{")
+    ]
+    assert budget_events == [{
+        "type": COMPACTION_BUDGET_EVENT,
+        "reserved": 100,
+        "spent": 500,
+        "budget": 500,
+        "exhausted": True,
+    }]
 
 
 @pytest.mark.skipif(not shutil.which("pi"), reason="needs pinned pi CLI")
@@ -251,7 +275,7 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
     """Against the real Pi SDK with a local fake OpenAI backend, automatic context compaction
     (threshold and overflow) respects the remaining output budget and never pushes total output
     tokens past the hard cap."""
-    def run_pi_scenario(*, budget: int, scenario: str):
+    def run_pi_scenario(*, budget: int, scenario: str, first_out: int | None = None):
         reqs: list[dict] = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -283,17 +307,25 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
                     }}).encode())
                     return
                 elif n == 1:
-                    first_out = 400 if scenario in ("threshold_room", "threshold_length_limit") else 500
+                    out_1 = (
+                        first_out if first_out is not None
+                        else (400 if scenario in ("threshold_room", "threshold_length_limit") else 500)
+                    )
                     chunks = [
                         {"id": "c1", "object": "chat.completion.chunk", "model": "test-model",
                          "choices": [{"index": 0, "delta": {"role": "assistant", "content": "working on it " * 20}, "finish_reason": None}]},
                         {"id": "c1", "object": "chat.completion.chunk", "model": "test-model",
                          "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                         "usage": {"prompt_tokens": 8500, "completion_tokens": first_out, "total_tokens": 8500 + first_out}},
+                         "usage": {"prompt_tokens": 8500, "completion_tokens": out_1, "total_tokens": 8500 + out_1}},
                     ]
                 else:
                     out_toks = min(cap or 9999, 9999)
-                    finish = "length" if scenario.endswith("_length_limit") else "stop"
+                    if scenario.endswith("_length_limit"):
+                        finish = "length"
+                    elif scenario == "threshold_content_filter":
+                        finish = "content_filter"
+                    else:
+                        finish = "stop"
                     chunks = [
                         {"id": f"c{n}", "object": "chat.completion.chunk", "model": "test-model",
                          "choices": [{"index": 0, "delta": {"role": "assistant", "content": "summary"}, "finish_reason": None}]},
@@ -340,8 +372,10 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
                 env=env, capture_output=True, text=True, timeout=30, check=False,
             )
             assert proc.returncode == 0, proc.stderr
+            # Mirror Harbor's `> /logs/agent/pi.txt 2>&1` (stdout + stderr).
             out = d / "pi.txt"
-            out.write_text(proc.stdout)
+            out.write_text(proc.stdout + proc.stderr)
+            (d / "pi_stdout.txt").write_text(proc.stdout)
             return reqs, out
         finally:
             srv.shutdown()
@@ -383,3 +417,19 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
     assert usage_olen.output == 500
     assert terminal_pi_error(out_olen, max_output_tokens=500) is None
     assert pi_output_capped(out_olen, max_output_tokens=500) is True
+
+    # 6. Threshold auto-compaction failing with finish_reason="content_filter" (no token-cap text)
+    #    after spending 600/1000: structured reservation event + stdout fallback both account all
+    #    1000 output tokens so the subsequent turn receives 0 remaining budget.
+    reqs_cf, out_cf = run_pi_scenario(
+        budget=1000, scenario="threshold_content_filter", first_out=600
+    )
+    assert len(reqs_cf) == 2
+    assert reqs_cf[1]["max_completion_tokens"] == 400
+    assert COMPACTION_BUDGET_EVENT in out_cf.read_text()
+    _, usage_cf = read_pi_turn(out_cf, max_output_tokens=1000)
+    assert usage_cf.output == 1000
+    assert max(0, 1000 - usage_cf.output) == 0
+    _, usage_cf_stdout = read_pi_turn(out_cf.with_name("pi_stdout.txt"), max_output_tokens=1000)
+    assert usage_cf_stdout.output == 1000
+    assert terminal_pi_error(out_cf, max_output_tokens=1000) is None
