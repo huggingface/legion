@@ -63,6 +63,7 @@ NUDGE_AFTER = 60.0  # s stuck before a stuck agent gets its type's resume_prompt
 NUDGE_EVERY = 1800.0  # s, min gap between resume prompts to one stuck agent
 NUDGE_MAX = 3  # resume prompts to one agent until it completes a turn
 RETIRE_GRACE = 120.0  # s past its Trials' verify wait an emptied worker gets to drain, then cancelled
+DRAIN_EXIT_GRACE = 30.0  # s, a drained worker gets this long to exit cleanly before scancel
 STABLE_AFTER = 600.0  # s, a heartbeat this long after launch resets the crash streak
 # s, a planned end (drain, timeout) this soon after the job started backs off like a crash
 # (without counting toward crashloop): 2x the default heartbeat, so the job did no real work
@@ -697,11 +698,16 @@ def _refresh_worker(p: _Pass, spec: SwarmSpec, w: Row, ts: TypeSpec | None) -> N
                                             preempted=True))
         return
     if w.get("drained") and not p.local:  # a local worker's exit is seen at once anyway
-        # The last heartbeat after a finished drain: synced, exiting 0. End the slot as its job's
-        # COMPLETED would, without waiting up to INSPECT_EVERY for the scheduler to show it; the
-        # cancel only makes sure the job never lingers on (compute freed).
-        p.cancel(w["job_id"], spec.namespace)
-        _job_ended(p, spec, w, ts, JobState("COMPLETED", "drained: worker reported it"))
+        # The last heartbeat after a finished drain: synced, exiting 0. Let the job exit on its
+        # own so the scheduler records COMPLETED instead of CANCELLED; cancel only if it still
+        # runs after DRAIN_EXIT_GRACE so a hung exit never lingers.
+        st = p.job_state(w["job_id"], spec.namespace)
+        if st is not None and st.terminal:
+            _job_ended(p, spec, w, ts, JobState("COMPLETED", "drained: worker reported it"))
+            return
+        if p.now - (w["last_heartbeat"] or 0.0) >= DRAIN_EXIT_GRACE:
+            p.cancel(w["job_id"], spec.namespace)
+            _job_ended(p, spec, w, ts, JobState("COMPLETED", "drained: worker reported it"))
         return
     st = p.job_state(w["job_id"], spec.namespace)
     if st is None:

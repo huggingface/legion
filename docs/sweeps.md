@@ -49,7 +49,10 @@ cancels that attempt's lingering Slurm jobs, marks only that attempt
 
 `infrastructure_retries` defaults to zero. A confirmed infrastructure failure
 can get a new attempt directory and run name with an incremented `-rN` suffix.
-Legion checks worker accounting and verifier artifacts after release. A graded
+Legion checks worker accounting and verifier artifacts after release: each worker
+must have a single Slurm job that ended `COMPLETED` (`0:0`), or `CANCELLED`
+after its incarnation record (`results/<swarm>/_workers/<worker>/*.json`)
+recorded `exit: drained` for that job. A graded
 zero counts as a completed result. Attempts with replaced workers are kept
 separate because their artifact copies can be incomplete. [Slurm result
 preservation](https://github.com/huggingface/legion/issues/121)

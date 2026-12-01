@@ -1082,8 +1082,8 @@ class Worker:
             except TimeoutError:
                 log.warning("preempt: events/heartbeat cut at the budget")
         else:
-            # before `drained`: that heartbeat lets the controller cancel the job at once.
-            # Not in a preemption's budget: the job ends anyway
+            # before `drained`: that heartbeat lets the controller end the slot (and cancel
+            # the job after its exit grace). Not in a preemption's budget: the job ends anyway
             # the resources' exports (the board's) go to the bucket too: a run reads from it alone
             # only after a full drain: an abandoned (stale) or terminated worker must not
             # overwrite what its relaunch exports
