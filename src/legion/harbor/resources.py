@@ -4,6 +4,8 @@ import asyncio
 import importlib.util
 import re
 
+from harbor.trial.hooks import TrialEvent
+
 from .config import SANDBOXES
 from .results import safe_error
 
@@ -119,6 +121,22 @@ class Resources:
             metadata[resource_name] = binding.get("metadata", {})
         config.environment.mounts = mounts or None
         return metadata
+
+    def attach_trial_hooks(self, trial):
+        """Prepare resource clients after the agent is installed, before its first turn."""
+        providers = [p for p in self.providers.values() if hasattr(p, "prepare_agent")]
+        if not providers:
+            return
+        prepared = False
+
+        async def prepare(event):
+            nonlocal prepared
+            if not prepared:
+                for provider in providers:
+                    await provider.prepare_agent(trial)
+                prepared = True
+
+        trial.add_hook(TrialEvent.AGENT_START, prepare)
 
     # legion: the optional hooks; the upstream launcher calls none of them
     async def add(self, names):

@@ -272,6 +272,7 @@ async def _run_experiment(config: Config):
                 attach_pi_setup(trial, config.inference)
             if config.tools:
                 attach_tool_setup(trial, bundle)
+            resources.attach_trial_hooks(trial)
             result = await trial.run()
             record["status"] = (
                 "failed" if result.failure_cause is not None else "completed"

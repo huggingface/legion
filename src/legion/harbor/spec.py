@@ -311,6 +311,9 @@ class Spec(Config):
         if sandboxed and "spawn" in self.resources:
             raise ValueError("resources.spawn needs a mount: use backend docker or podman "
                              f"(role {next(iter(sandboxed))} runs on a sandbox)")
+        if sandboxed and "local_repo" in self.resources:
+            raise ValueError("resources.local_repo needs a mount: use backend docker or podman "
+                             f"(role {next(iter(sandboxed))} runs on a sandbox)")
         gateway = "gateway" in self.resources
         if gateway and (len(sandboxed) != len(backends) or self.compute.kind != "hf-jobs"):
             # checked per role: a role outside a sandbox would not reach it
