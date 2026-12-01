@@ -350,12 +350,15 @@ def _keep_exported(plan: Plan, cell: Cell, run: Path, secrets_file: Path | None)
         # a value run.env cannot hold as written (rundir._quote, read line by line): the jobs
         # source it with bash
         and "'" not in value and value.splitlines() == [value]}
-    # Sweep attempts fail over via infrastructure_retries, never via Slurm controller requeue.
-    if "CTL_NO_REQUEUE" not in later:
-        exported["CTL_NO_REQUEUE"] = "1"
     if exported:
         rundir.write_run_env(run / rundir.RUN_ENV, cell.raw, str(plan.source.parent), {},
                              rundir.InitReport(), exported)
+    # Sweep attempts fail over via infrastructure_retries, never via Slurm controller requeue.
+    run_env = run / rundir.RUN_ENV
+    if "CTL_NO_REQUEUE" not in later and "CTL_NO_REQUEUE" not in read_env_file(run_env):
+        with run_env.open("a", encoding="utf-8") as handle:
+            handle.write("CTL_NO_REQUEUE=1\n")
+        run_env.chmod(0o600)
 
 
 def _jobs_active(names: list[str]) -> bool:

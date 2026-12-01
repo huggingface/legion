@@ -109,3 +109,50 @@ def test_only_expected_turn_budget_abort_is_normal(tmp_path, completed, expected
     path.write_text("\n".join(map(json.dumps, events)))
     assert terminal_pi_error(path, max_turns=2) == expected
     assert terminal_pi_error(path) == "This operation was aborted"
+
+
+def test_output_budget_extension_and_terminal_pi_error(tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    from legion.harbor.harnesses.pi import (
+        build_output_budget_extension,
+        pi_output_capped,
+        terminal_pi_error,
+    )
+
+    js = build_output_budget_extension(1000)
+    assert "const budget = 1000;" in js and "ctx.abort()" in js
+    if shutil.which("node"):
+        ext = tmp_path / "ext.mjs"
+        ext.write_text(js)
+        r = subprocess.run(["node", "--check", str(ext)], check=False, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+
+    path = tmp_path / "pi.txt"
+    events = [
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "step 1"}],
+                "usage": {"input": 50, "output": 1000},
+            },
+        },
+        {"type": "turn_end"},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": "This operation was aborted",
+            },
+        },
+    ]
+    path.write_text("\n".join(map(json.dumps, events)))
+    assert terminal_pi_error(path, max_output_tokens=1000) is None
+    assert pi_output_capped(path, max_output_tokens=1000) is True
+    assert terminal_pi_error(path, max_output_tokens=1001) == "This operation was aborted"
+    assert pi_output_capped(path, max_output_tokens=1001) is False

@@ -51,6 +51,7 @@ class Fakes:
 
     def __init__(self):
         self.trials, self.pi, self.root, self.uploads, self.net = [], [], [], [], []
+        self.execs = []
         self.reward = 1.0
         self.success_response = None
         self.success_gate = None
@@ -122,6 +123,7 @@ class FakeEnv:
 
     async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
         f = self.fakes
+        f.execs.append(command)
         if command == "true":
             if f.probe_hangs:
                 await asyncio.Event().wait()
@@ -166,15 +168,27 @@ class FakeEnv:
         }
         if failure == "max_turns":
             message.update(content=[], errorMessage="This operation was aborted", usage={})
+        if failure == "output_budget":
+            message.update(content=[], errorMessage="This operation was aborted", usage={})
         if failure == "provider":
             message.update(content=[], errorMessage="429 Too Many Requests")
         if failure == "server":  # a 500 before any token
             message.update(content=[], errorMessage="500 Internal Server Error", usage={})
         if failure == "rejected":  # the model refuses the request (e.g. the history)
             message.update(content=[], errorMessage="400 Bad Request", usage={})
+        prefix = ""
+        if failure == "max_turns":
+            prefix = json.dumps({"type": "turn_end"}) + "\n"
+        elif failure == "output_budget":
+            prefix = (
+                json.dumps({"type": "message_end", "message": {
+                    "role": "assistant", "content": [{"type": "text", "text": "partial"}],
+                    "usage": {"input": 1000, "output": 500},
+                }}) + "\n"
+                + json.dumps({"type": "turn_end"}) + "\n"
+            )
         (self.logs_dir / "pi.txt").write_text(
-            (json.dumps({"type": "turn_end"}) + "\n" if failure == "max_turns" else "")
-            + json.dumps({"type": "message_end", "message": message}) + "\n"
+            prefix + json.dumps({"type": "message_end", "message": message}) + "\n"
         )
         sessions = self.logs_dir / "pi" / "sessions"
         sessions.mkdir(parents=True, exist_ok=True)
@@ -1398,4 +1412,34 @@ async def test_turn_cap_is_reported_as_max_turns(fakes, tmp_path, monkeypatch, h
     await a.send("first")
     ended = [e for e in await read(events, "turn_ended") if e.kind == "turn_ended"]
     assert ended[0].status == "completed" and ended[0].data["reason"] == "max_turns"
+    await a.close()
+
+
+async def test_pi_output_budget_extension_clamps_max_tokens_and_exempts_final(fakes, tmp_path):
+    """LegionPi installs the per-turn output-budget extension, clamps models.json maxTokens,
+    reports a budget abort as completed/agent_output_tokens, and removes the extension when
+    remaining_output_tokens returns None (exempt final round)."""
+    from legion.harbor.harnesses.pi import OUTPUT_BUDGET_EXTENSION_PATH
+
+    remaining: list[int | None] = [500, None]
+    fakes.fail = lambda n: "output_budget" if n == 1 else None
+    a = adapter(tmp_path)
+    a.set_output_budget(lambda: remaining.pop(0))
+    _, events = await start(a)
+    # Turn 1: remaining=500 -> extension written, maxTokens clamped to 500, budget abort is clean.
+    await a.send("round 1")
+    ended = [e for e in await read(events, "turn_ended") if e.kind == "turn_ended"]
+    assert ended[0].status == "completed" and ended[0].data["reason"] == "agent_output_tokens"
+    models = json.loads((a.trial.agent.logs_dir / "models.json").read_text())
+    model_cfg = next(iter(models["providers"].values()))["models"][0]
+    assert model_cfg["maxTokens"] == 500
+    assert any(OUTPUT_BUDGET_EXTENSION_PATH in cmd and "const budget = 500;" in cmd
+               for cmd in fakes.execs)
+    # Turn 2: remaining=None (final round) -> extension removed, maxTokens back to default.
+    await a.send("final")
+    await read(events, "turn_ended")
+    models_final = json.loads((a.trial.agent.logs_dir / "models.json").read_text())
+    model_cfg_final = next(iter(models_final["providers"].values()))["models"][0]
+    assert model_cfg_final["maxTokens"] > 500
+    assert any("rm -f " in cmd and OUTPUT_BUDGET_EXTENSION_PATH in cmd for cmd in fakes.execs)
     await a.close()

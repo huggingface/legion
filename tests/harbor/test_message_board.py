@@ -156,6 +156,20 @@ async def test_instruction_examples_run_as_written(board, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_aops_team_prompt_and_instructions_describe_board_as_bash_command(tmp_path):
+    from pathlib import Path
+
+    directory = extract_bundle(tmp_path, ["message_board.post", "message_board.read", "message_board.wait"])
+    manifest = json.loads((directory / "manifest.json").read_text())
+    team_md = (Path(__file__).resolve().parents[2] / "experiments" / "aops-math" / "team.md").read_text()
+    assert "board tools" not in team_md.lower()
+    assert "legion-tool message_board.read" in team_md
+    assert "legion-tool message_board.post" in team_md
+    text = build_agent_instructions("agent-001", {"agent-001": None}, manifest, instructions=team_md)
+    assert "not native tool calls" in text
+    assert "bash commands" in text
+
+
 def extract_bundle(tmp_path, names):
     bundle = build_tool_bundle(TOOLS_DIR, names, tmp_path / "tools.tar.gz")
     directory = tmp_path / "bundle"

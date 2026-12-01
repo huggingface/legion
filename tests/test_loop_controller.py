@@ -1387,3 +1387,115 @@ async def test_success_heartbeat_stops_once_and_survives_restart(sim, enabled):
     assert (await sim.c.post(f"/workers/{W0}/heartbeat", json=body)).status_code == 200
     status = (await sim.c.get("/swarms/demo")).json()["status"]
     assert status["success"]["verification"] == "passed"
+
+
+async def test_turn_ended_usage_blocks_board_wake_before_next_heartbeat(sim):
+    """Turn usage reported on turn_ended is counted immediately before any board wake in the same
+    batch or after, never double-counted on the next heartbeat, and still allows the exempt final round."""
+    await sim.apply({
+        "prompt": "p", "every": "24h", "notices": True,
+        "on": ["message_board.mention"],
+        "while": {"until": "1h", "quiet": "45s", "agent_output_tokens": 1000},
+        "final": {"prompt": "fin"},
+    })
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    await sim.events(A0, ("loop_prompt", {"kind": "loop", "round": 1, "why": "start"}),
+                     ("turn_started", {}))
+    # Same batch carries turn_ended crossing the cap AND a board mention: no wake may be queued.
+    usage = {"test/model": {"input": 200, "output": 1000, "cache_read": 0, "cache_write": 0}}
+    await sim.events(
+        A0,
+        ("turn_ended", {"status": "completed", "tool_calls": 1, "tokens": usage, "total_tokens": usage}),
+        board("mention", {"thread": 7, "msg_id": 70, "from": A1}),
+    )
+    assert not sim.loops.wake(A0, "message_board.mention")
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["per_agent"][A0]["done_reason"] == "agent_output_tokens"
+    # Store already reflects the turn's tokens; a subsequent heartbeat with the same cumulative
+    # totals must not double-count.
+    a0 = (await sim.c.get(f"/agents/{A0}")).json()
+    assert a0["tokens"]["test/model"]["output"] == 1000
+    sim.cost[A0] = 1000
+    await sim.heartbeat()
+    assert (await sim.c.get(f"/agents/{A0}")).json()["tokens"]["test/model"]["output"] == 1000
+    await sim.turn(A1, got[A1])
+    sim.tick(3)
+    assert await sim.commands() == []  # no wake prompt ever reaches A0
+    await sim.heartbeat()
+    sim.tick(45)
+    # Both A0 (capped) and A1 get the exempt final prompt once.
+    final = prompts(await sim.commands())
+    assert set(final) == {A0, A1}
+    assert all(p["loop"]["kind"] == "final" for p in final.values())
+
+
+async def test_solo_and_team_output_budget_cut_is_not_an_error(sim):
+    """A turn cut cleanly at agent_output_tokens ends the agent's loop without counting as an error,
+    stops the loop when all agents hit budget, and sends the exempt final round."""
+    await sim.apply({
+        "prompt": "p", "every": "24h",
+        "while": {"until": "1h", "agent_output_tokens": 1000},
+        "final": {"prompt": "fin"},
+    })
+    await sim.heartbeat()
+    sim.tick()
+    await sim.commands()
+    usage = {"test/model": {"input": 100, "output": 1000, "cache_read": 0, "cache_write": 0}}
+    for a in (A0, A1):
+        await sim.events(
+            a,
+            ("loop_prompt", {"kind": "loop", "round": 1, "why": "start"}),
+            ("turn_started", {}),
+            ("turn_ended", {"status": "completed", "reason": "agent_output_tokens",
+                            "tool_calls": 3, "tokens": usage, "total_tokens": usage}),
+        )
+    sim.tick(1)
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "final" and st["reason"] == "agent_output_tokens"
+    assert all(p["errors"] == 0 and p["done_reason"] == "agent_output_tokens"
+               for p in st["per_agent"].values())
+    assert set(prompts(await sim.commands())) == {A0, A1}
+
+
+async def test_stuck_agent_reaches_quiet_gets_final_once_and_final_timeout_ends_stuck_turn(sim):
+    """A stuck agent without resume_prompt counts as settled for while.quiet, receives its final
+    prompt once (even while stuck), does not repeat after a final turn timeout, and final.timeout
+    stops an agent still stuck working."""
+    await sim.apply({
+        "prompt": "p", "every": "24h",
+        "while": {"until": "1h", "quiet": "45s"},
+        "final": {"prompt": "fin", "timeout": "60s"},
+    })
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    # A0 times out its first turn and reports stuck; A1 finishes normally.
+    await sim.events(A0, ("loop_prompt", {"kind": "loop", "round": 1, "why": "start"}),
+                     ("turn_started", {}), ("turn_interrupted", {"reason": "timeout"}))
+    await sim.turn(A1, got[A1])
+    await sim.heartbeat(stuck=(A0,))
+    sim.tick()  # quiet window opens even though A0 is stuck (no resume_prompt)
+    sim.tick(45)
+    # Loop stops on quiet and sends final prompts to both stuck A0 and idle A1.
+    final = prompts(await sim.commands())
+    assert set(final) == {A0, A1}
+    assert all(p["loop"]["kind"] == "final" for p in final.values())
+    # A0's final turn times out: marked done and never repeated. A1 stays stuck working past 60s.
+    await sim.events(A0, ("loop_prompt", {"kind": "final", "round": 1, "why": "final: quiet"}),
+                     ("turn_started", {}), ("turn_interrupted", {"reason": "timeout"}))
+    await sim.events(A1, ("loop_prompt", {"kind": "final", "round": 1, "why": "final: quiet"}),
+                     ("turn_started", {}))
+    await sim.heartbeat(working=(A1,), stuck=(A0,))
+    sim.tick(35)  # past STALL_AFTER: A0's final must NOT be re-sent
+    assert await sim.commands() == []
+    sim.tick(25)  # reaches final.timeout (60s): stops working A1 and finishes the loop
+    cmds = await sim.commands()
+    assert [(c["kind"], c["agent"]) for c in cmds] == [("stop", A1)]
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "done"
+    assert st["per_agent"][A0]["final"] == "done"
+    assert st["per_agent"][A1]["final"] == "skipped"
+    done_ev = [d for k, d in sim.swarm_events() if k == "final_done"][-1]
+    assert "final timeout" in done_ev["note"]

@@ -71,14 +71,16 @@ such as no Trials or an unverified one, takes the receipt's outcome instead of `
 | receipt `failure` | outcome |
 |---|---|
 | `worker_replacement`, or `worker_crash` where a worker shows another incarnation (a second launch or record) | `worker_replaced` |
-| `worker_crash` with one launch per worker, `worker_launch_refused`, `worker_unavailable`, `released_before_completion`, `unsynced_workers`, `worker_accounting_failed` | `worker_lost` |
+| `worker_crash` with one launch per worker, `worker_launch_refused`, `worker_unavailable`, `released_before_completion`, `unsynced_workers`, `worker_accounting_failed`, `controller_lost`, `abandoned` | `worker_lost` |
 | `run_timeout` | `timeout` |
 | `agent_execution_error` | `harness_error` |
 | none, phase `setup_failed` | `harness_error` |
 | any other, or an attempt that has not settled | `unknown` |
 
 A sweep or your analysis decides what to retry. Every outcome except `completed` is an
-infrastructure outcome.
+infrastructure outcome. A sweep attempt ended cleanly by `stuck_timeout` after its loops stopped
+(where each Trial still closed and verified without a Trial exception) records `phase: completed`
+with a note in `attempt.json` and loads as `completed` (scoreable).
 
 ## Fields
 

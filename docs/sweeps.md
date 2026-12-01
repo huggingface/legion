@@ -25,13 +25,27 @@ field from the base. The matrix expands into one cell per combination.
 Give each role a loop and pin `task.revision` to a commit SHA. The sweep waits
 for every planned agent to finish and grade. `max_runs` bounds concurrent
 attempts and `max_agents` optionally bounds their total agent reservation.
-`run_timeout` includes startup and defaults to one hour.
+`run_timeout` includes startup and defaults to one hour. `stuck_timeout`
+defaults to 15 minutes: once every type's loop has stopped and nothing is
+pending, an attempt whose remaining agents are still stuck in a turn past
+`stuck_timeout` is ended cleanly (interrupting lingering turns so Trials still
+close and verify, completing normally when verification passes).
 
 Use an output directory outside the experiment folder. Run the same command
 again to resume. Legion checks the inputs against the saved plan, adopts
 existing attempts before starting new cells, and skips completed cells. It
-pauses if a controller submission or shutdown cannot be verified. Check the
-attempt's Slurm state and logs before resuming.
+pauses if an unconfirmed submission (`launching`) or an edited swarm cannot be
+verified. Check the attempt's Slurm state and logs before resuming, or use
+`legion sweep SWEEP_YAML --root DIR --abandon ATTEMPT_ID` to cancel an open
+attempt's Slurm jobs and mark it `abandoned` so a resume can retry it.
+
+Sweep controllers run with `CTL_NO_REQUEUE=1` (`sbatch --no-requeue`) so Slurm
+does not requeue a reclaimed controller as a zombie; set `CTL_PARTITION` in
+`cluster.env` to place controllers on a non-Spot partition. If a running or
+draining controller dies or stays unreachable past its grace period, the sweep
+cancels that attempt's lingering Slurm jobs, marks only that attempt
+`infrastructure_failure` (`controller_lost`), retries it up to
+`infrastructure_retries`, and keeps the other attempts running.
 
 `infrastructure_retries` defaults to zero. A confirmed infrastructure failure
 can get a new attempt directory and run name with an incremented `-rN` suffix.
