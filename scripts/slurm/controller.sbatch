@@ -51,6 +51,15 @@ on_usr1() {  # Spot reclaim: the watcher cancels the job 30 s after this signal
   # Worst case: SIGTERM -> final push <= LEGION_FINAL_PUSH_TIMEOUT (10 s) + 5 s graceful drain
   # = 15 s, capped by the 18 s loop below, + `scontrol requeue` (~1 s) = 19 s of the 30 s budget.
   # With an empty PID (signal during start-up) nothing is waited for: it requeues at once.
+  if [ "${CTL_NO_REQUEUE:-0}" = 1 ]; then
+    log "SIGUSR1 (Spot reclaim): SIGTERM to legion-controller for its final push (no requeue: CTL_NO_REQUEUE=1)"
+    stop_controller
+    for _ in $(seq 1 18); do
+      { [ -n "$CTL_PID" ] && kill -0 "$CTL_PID" 2>/dev/null; } || break
+      sleep 1
+    done
+    return
+  fi
   log "SIGUSR1 (Spot reclaim): SIGTERM to legion-controller for its final push, then requeue"
   REQUEUE=1
   stop_controller

@@ -87,6 +87,8 @@ RECEIPT_FAILURES = {
     "released_before_completion": Outcome.WORKER_LOST,
     "unsynced_workers": Outcome.WORKER_LOST,
     "worker_accounting_failed": Outcome.WORKER_LOST,
+    "controller_lost": Outcome.WORKER_LOST,
+    "abandoned": Outcome.WORKER_LOST,
     "run_timeout": Outcome.TIMEOUT,
     "agent_execution_error": Outcome.HARNESS_ERROR,
 }

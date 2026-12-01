@@ -35,8 +35,10 @@ from legion.secrets_file import SecretsFileError, read_file
 from legion.specrender import read_env_file
 
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+_LAUNCH_ENV = re.compile(r"(.+)-([0-9a-f]{32})\.env")
 _POLL = 5.0
 _DRAIN_TIMEOUT = 15 * 60.0
+_CONTROLLER_LOST_GRACE = 60.0  # s to wait when a running controller stops answering while its job is still listed
 _OPEN = {"preparing", "launching", "running", "draining"}
 
 
@@ -279,6 +281,10 @@ class _Paused(Exception):
     """The attempt's ownership or state needs to be reconciled before any new work."""
 
 
+class _ControllerLost(Exception):
+    """The attempt's controller died or stayed unreachable (infrastructure failure for this attempt)."""
+
+
 def _load(run: Path) -> Attempt:
     return Attempt.model_validate_json((run / "attempt.json").read_text())
 
@@ -344,6 +350,9 @@ def _keep_exported(plan: Plan, cell: Cell, run: Path, secrets_file: Path | None)
         # a value run.env cannot hold as written (rundir._quote, read line by line): the jobs
         # source it with bash
         and "'" not in value and value.splitlines() == [value]}
+    # Sweep attempts fail over via infrastructure_retries, never via Slurm controller requeue.
+    if "CTL_NO_REQUEUE" not in later:
+        exported["CTL_NO_REQUEUE"] = "1"
     if exported:
         rundir.write_run_env(run / rundir.RUN_ENV, cell.raw, str(plan.source.parent), {},
                              rundir.InitReport(), exported)
@@ -355,6 +364,35 @@ def _jobs_active(names: list[str]) -> bool:
 
 def _control_jobs(run: Path) -> list[str]:
     return [ops._job_name(role, run) for role in ("controller", "world")]
+
+
+def _attempt_worker_names(run: Path, attempt: Attempt) -> list[str]:
+    names = set(attempt.workers)
+    launch = run / "launch"
+    if launch.is_dir():
+        for path in launch.glob("*.env"):
+            if match := _LAUNCH_ENV.fullmatch(path.name):
+                names.add(match[1])
+    return sorted(names)
+
+
+def _cancel_attempt_jobs(run: Path, attempt: Attempt) -> None:
+    """Best-effort cancel of every active Slurm job belonging to this attempt."""
+    for name in [*_control_jobs(run), *_attempt_worker_names(run, attempt)]:
+        if _jobs_active([name]):
+            try:
+                ops._scancel(name)
+            except ops.SpecError:
+                pass
+
+
+def _wait_jobs_gone(run: Path, attempt: Attempt, stop: Event, timeout: float = 60.0) -> None:
+    names = [*_control_jobs(run), *_attempt_worker_names(run, attempt)]
+    deadline = time.monotonic() + timeout
+    while names and _jobs_active(names):
+        if time.monotonic() >= deadline:
+            break
+        _check_stop(stop, _POLL)
 
 
 def _client(run: Path) -> Client:
@@ -374,10 +412,38 @@ def _status(api: Client, run: Path) -> dict | None:
         return None
 
 
-def _running_status(api: Client, run: Path) -> dict:
-    status = _status(api, run)
+def _probe_status(api: Client, run: Path) -> dict | None:
+    """Like `_status`, treating a transport-level connection error (`status is None`) as unreachable."""
+    try:
+        return _status(api, run)
+    except ClientError as exc:
+        if exc.status is None:
+            return None
+        raise
+
+
+def _wait_controller_status(api: Client, run: Path, stop: Event, grace: float = _CONTROLLER_LOST_GRACE) -> dict | None:
+    """Probe the controller; if unreachable while its Slurm job is still active, retry up to `grace` s."""
+    status = _probe_status(api, run)
+    if status is not None:
+        return status
+    controller = _control_jobs(run)[0]
+    deadline = time.monotonic() + grace
+    while _jobs_active([controller]) and time.monotonic() < deadline:
+        _check_stop(stop, min(_POLL, max(0.0, deadline - time.monotonic())))
+        status = _probe_status(_client(run), run)
+        if status is not None:
+            return status
+    return None
+
+
+def _running_status(api: Client, run: Path, stop: Event) -> dict:
+    status = _wait_controller_status(api, run, stop)
     if status is None:
-        raise _Paused("the running controller is unreachable; resume to reconcile its jobs")
+        controller = _control_jobs(run)[0]
+        if not _jobs_active([controller]):
+            raise _ControllerLost("the running controller job ended unexpectedly")
+        raise _ControllerLost("the running controller remained unreachable")
     if status.get("generation", 1) != 1:
         raise _Paused("the running swarm has been edited outside the sweep")
     return status
@@ -481,11 +547,15 @@ def _stuck_after_loop(status: dict, agents: int, now: float, bound: float) -> bo
 
 
 def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
+    if attempt.failure == "controller_lost":
+        _cancel_attempt_jobs(run, attempt)
+        return
     api = _client(run)
-    status = _status(api, run)
+    status = _wait_controller_status(api, run, stop)
     if status is None:
-        if _jobs_active(_control_jobs(run)):
-            raise _Paused("controller or world is still live; resume when its API is reachable")
+        attempt.failure = attempt.failure or "controller_lost"
+        _save(run, attempt)
+        _cancel_attempt_jobs(run, attempt)
         return
     deadline = time.monotonic() + _DRAIN_TIMEOUT
 
@@ -494,17 +564,27 @@ def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
         if time.monotonic() >= deadline:
             raise _Paused("workers are still draining; resume to check again")
 
-    if not status.get("released"):
-        api.stop(
-            run.name,
-            release=True,
-            interrupt=bool(attempt.failure or attempt.stuck_ended),
-            reason="stuck_agent" if attempt.stuck_ended and not attempt.failure else "sweep",
-        )
-    if ops.release_wait(api, run.name, progress=progress):
-        attempt.failure = "unsynced_workers"
-        _save(run, attempt)
-    ops.down(api, run.name)
+    try:
+        if not status.get("released"):
+            api.stop(
+                run.name,
+                release=True,
+                interrupt=bool(attempt.failure or attempt.stuck_ended),
+                reason="stuck_agent" if attempt.stuck_ended and not attempt.failure else "sweep",
+            )
+        if ops.release_wait(api, run.name, progress=progress):
+            attempt.failure = "unsynced_workers"
+            _save(run, attempt)
+        ops.down(api, run.name)
+    except ClientError as exc:
+        if exc.status is not None:
+            raise
+        if _wait_controller_status(_client(run), run, stop) is None:
+            attempt.failure = attempt.failure or "controller_lost"
+            _save(run, attempt)
+            _cancel_attempt_jobs(run, attempt)
+            return
+        raise
 
 
 def _account_workers(run: Path, attempt: Attempt, stop: Event) -> bool:
@@ -585,44 +665,69 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
             attempt.started = time.time()
             _save(run, attempt)
         if attempt.phase == "launching":
-            _launch(cell, run, _client(run), fresh, stop, attempt.input_hash)
+            try:
+                _launch(cell, run, _client(run), fresh, stop, attempt.input_hash)
+            except ops.SpecError as exc:
+                controller = _control_jobs(run)[0]
+                if (fresh and "ended before it came up" in str(exc)
+                        and not _jobs_active([controller]) and not _client(run).answers()):
+                    _cancel_attempt_jobs(run, attempt)
+                    attempt.failure = "controller_lost"
+                    attempt.phase = "infrastructure_failure"
+                    attempt.note = None
+                    _save(run, attempt)
+                    return True
+                raise
             attempt.phase = "running"
             _save(run, attempt)
         while attempt.phase == "running":
             _check_stop(stop)
             api = _client(run)
-            status = _running_status(api, run)
-            _remember(run, attempt, api)
-            finished = _finished(status, cell.agents)
-            if not finished and _stuck_after_loop(
-                status, cell.agents, time.time(), plan.config.stuck_timeout
-            ):
-                attempt.stuck_ended = True
-                finished = True
-            if any(t["health"] == "launch_refused" for t in status["types"].values()):
-                attempt.failure = "worker_launch_refused"
-            elif any(t["health"] == "crashlooping" for t in status["types"].values()):
-                attempt.failure = "worker_unavailable"
-            elif not finished and time.time() - attempt.started > plan.config.run_timeout:
-                attempt.failure = "run_timeout"
-            elif status.get("released") and not finished:
-                attempt.failure = "released_before_completion"
-            elif finished and any(
-                agent.get("done_reason") == "errors"
-                for loop in api.loops(run.name) for agent in (loop.get("per_agent") or {}).values()
-            ):
-                attempt.failure = "agent_execution_error"
+            try:
+                status = _running_status(api, run, stop)
+                _remember(run, attempt, api)
+                finished = _finished(status, cell.agents)
+                if not finished and _stuck_after_loop(
+                    status, cell.agents, time.time(), plan.config.stuck_timeout
+                ):
+                    attempt.stuck_ended = True
+                    finished = True
+                if any(t["health"] == "launch_refused" for t in status["types"].values()):
+                    attempt.failure = "worker_launch_refused"
+                elif any(t["health"] == "crashlooping" for t in status["types"].values()):
+                    attempt.failure = "worker_unavailable"
+                elif not finished and time.time() - attempt.started > plan.config.run_timeout:
+                    attempt.failure = "run_timeout"
+                elif status.get("released") and not finished:
+                    attempt.failure = "released_before_completion"
+                elif finished and any(
+                    agent.get("done_reason") == "errors"
+                    for loop in api.loops(run.name) for agent in (loop.get("per_agent") or {}).values()
+                ):
+                    attempt.failure = "agent_execution_error"
+            except _ControllerLost:
+                attempt.failure = "controller_lost"
+                finished = False
+            except ClientError as exc:
+                if exc.status is None and _wait_controller_status(_client(run), run, stop) is None:
+                    attempt.failure = "controller_lost"
+                    finished = False
+                else:
+                    raise
             if attempt.failure or finished:
                 attempt.phase = "draining"
                 _save(run, attempt)
             else:
                 _check_stop(stop, _POLL)
         _drain(run, attempt, stop)
-        clean = _account_workers(run, attempt, stop)
-        if not attempt.failure and not clean:
-            attempt.failure = "worker_accounting_failed"
-        if not attempt.failure and not _results_present(run, attempt.agents, cell.agents):
-            attempt.failure = "missing_or_failed_trials"
+        if attempt.failure == "controller_lost":
+            _wait_jobs_gone(run, attempt, stop)
+        else:
+            clean = _account_workers(run, attempt, stop)
+            if not attempt.failure and not clean:
+                attempt.failure = "worker_accounting_failed"
+            if not attempt.failure and not _results_present(run, attempt.agents, cell.agents):
+                attempt.failure = "missing_or_failed_trials"
         if attempt.failure == "worker_launch_refused":
             attempt.phase = "setup_failed"
         else:
@@ -692,7 +797,9 @@ def _pending(root: Path, plan: Plan) -> list[tuple[Cell, Path | None, int]]:
 
 
 def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event) -> str | None:
-    """Check resumed receipts without admitting another job or waiting for them to finish."""
+    """Check resumed receipts without admitting another job or waiting for them to finish.
+    A running or draining attempt whose controller died is settled as `controller_lost` (its
+    lingering Slurm jobs cancelled) so the sweep retries it instead of pausing."""
     attempt = _load(run)
     if attempt.phase == "preparing":
         return None  # This receipt was saved before any submission.
@@ -702,15 +809,57 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event) -> str | None:
             _launch(cell, run, api, False, stop, attempt.input_hash)
             attempt.phase = "running"
         if attempt.phase == "running":
-            _running_status(_client(run), run)
-        if (attempt.phase == "draining" and _status(api, run) is None
-                and _jobs_active(_control_jobs(run))):
-            raise _Paused("controller or world is still live; resume when its API is reachable")
+            _running_status(_client(run), run, stop)
+        if attempt.phase == "draining" and _wait_controller_status(api, run, stop) is None:
+            raise _ControllerLost("the draining controller is no longer reachable")
         attempt.note = None
+    except _ControllerLost:
+        _cancel_attempt_jobs(run, attempt)
+        attempt.failure = attempt.failure or "controller_lost"
+        attempt.phase = "infrastructure_failure"
+        attempt.note = None
+        _save(run, attempt)
+        return None
     except (_Paused, ClientError, ops.SpecError, OSError, TypeError, ValueError) as exc:
         attempt.note = _sweep_error(exc, plan.credentials)
     _save(run, attempt)
     return attempt.note
+
+
+def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "abandoned",
+            say: Callable[[str], None] = print) -> list[dict]:
+    """Cancel active Slurm jobs for one or more open attempts and mark them `abandoned`
+    (`infrastructure_failure`), so the next `legion sweep` resumes cleanly and retries them."""
+    root = root.resolve()
+    if not (root / "sweep.json").is_file():
+        raise ValueError(f"{root}: no sweep.json found")
+    with (root / ".sweep.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"another sweep driver holds {root}") from None
+        saved = json.loads((root / "sweep.json").read_text())
+        if saved["fingerprint"] != plan.fingerprint:
+            raise ValueError("the sweep inputs changed; use a new output directory")
+        by_id: dict[str, Path] = {}
+        for cell in plan.cells:
+            for path in _attempts(root, cell):
+                by_id[path.parent.name] = path.parent
+        missing = [aid for aid in attempt_ids if aid not in by_id]
+        if missing:
+            raise ValueError(f"unknown attempt(s): {', '.join(missing)}")
+        for aid in attempt_ids:
+            run = by_id[aid]
+            attempt = _load(run)
+            if attempt.phase not in _OPEN:
+                raise ValueError(f"{aid}: attempt is already settled ({attempt.phase})")
+            _cancel_attempt_jobs(run, attempt)
+            attempt.phase = "infrastructure_failure"
+            attempt.failure = "abandoned"
+            attempt.note = reason
+            _save(run, attempt)
+            say(f"{aid}: abandoned")
+        return _write_rows(root, plan)
 
 
 def execute(plan: Plan, root: Path, *, profile: Path | None = None, secrets_file: Path | None = None,
@@ -742,12 +891,21 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
     stop, init_lock = Event(), Lock()
     active = {}
     pending = _pending(root, plan)
+    reconciled_settled = False
     for cell, run, _ in pending:
         if run is None:
             break
+        before = _load(run).phase
         if note := _reconcile(plan, cell, run, stop):
             say(f"{run.name}: {note}")
             return _write_rows(root, plan)
+        after = _load(run)
+        if after.phase != before and after.phase not in _OPEN:
+            say(f"{run.name}: {after.failure or after.phase}")
+            reconciled_settled = True
+    if reconciled_settled:
+        _write_rows(root, plan)
+        pending = _pending(root, plan)
     with ThreadPoolExecutor(max_workers=plan.config.max_runs) as pool:
         try:
             while active or (pending and not stop.is_set()):
