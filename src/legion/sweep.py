@@ -817,11 +817,13 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event) -> str | None:
             attempt.phase = "running"
         if attempt.phase == "running":
             _running_status(_client(run), run, stop)
-        if attempt.phase == "draining" and _probe_status(api, run) is None:
-            if (_jobs_active(_control_jobs(run)) or (run / "hosts" / "controller.host").is_file()) and (
-                _wait_controller_status(api, run, stop) is None
-            ):
-                raise _ControllerLost("the draining controller is no longer reachable")
+        if (
+            attempt.phase == "draining"
+            and _probe_status(api, run) is None
+            and (_jobs_active(_control_jobs(run)) or (run / "hosts" / "controller.host").is_file())
+            and _wait_controller_status(api, run, stop) is None
+        ):
+            raise _ControllerLost("the draining controller is no longer reachable")
         attempt.note = None
     except _ControllerLost:
         _cancel_attempt_jobs(run, attempt)
