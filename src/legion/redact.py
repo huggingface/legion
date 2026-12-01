@@ -74,6 +74,19 @@ def as_forms(secrets: Iterable[str] | Iterable[bytes]) -> list[bytes]:
     return secrets if all(isinstance(f, bytes) for f in secrets) else secret_forms(secrets)
 
 
+def open_regular(src: Path) -> Any:
+    """`src` opened for reading if it is a regular file: never through a link, and without
+    blocking on a FIFO or device swapped in (O_NONBLOCK; the type is checked on the open fd)."""
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{src} is not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _replace(match: re.Match[bytes]) -> bytes:
     text = match.group()
     return f'"{REDACTED}"'.encode() if text.startswith(b'"') and MASKED.fullmatch(text) \
@@ -98,13 +111,11 @@ class Scrubber:
         return self.pattern.sub(_replace, data)
 
     def stream(self, src: Path, out: Any) -> None:
-        """sub() of a regular file (opened without following a link) in CHUNK pieces; TooLarge
-        past max_bytes()."""
-        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as f:
+        """sub() of a regular file (open_regular) in CHUNK pieces; TooLarge past max_bytes().
+        Before the end, a match is replaced only when it starts more than `keep` bytes before
+        the end of what was read and ends before it; anything else waits for the next piece."""
+        with open_regular(src) as f:
             info = os.fstat(f.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise OSError(f"{src} is not a regular file")
             if info.st_size > (limit_bytes := max_bytes()):
                 raise TooLarge(f"{src}: {info.st_size} bytes, over {limit_bytes}")
             buf, read = b"", 0
@@ -113,13 +124,16 @@ class Scrubber:
                 if read > limit_bytes:  # it grew while being read
                     raise TooLarge(f"{src}: over {limit_bytes} bytes")
                 buf += chunk
-                limit, done, parts = len(buf) - self.keep, 0, []
+                limit, done, parts, held = len(buf) - self.keep, 0, [], None
                 for m in self.pattern.finditer(buf):
-                    if m.start() >= limit:
+                    if m.start() >= limit or m.end() >= len(buf):
+                        # it may go on in the next piece (an unbounded token shape, a longer
+                        # form): nothing from here on is replaced or written yet
+                        held = m.start() if m.start() < limit else None
                         break
                     parts += [buf[done:m.start()], _replace(m)]
                     done = m.end()
-                cut = max(done, limit)
+                cut = held if held is not None else max(done, limit)
                 parts.append(buf[done:cut])
                 out.write(b"".join(parts))
                 buf = buf[cut:]
@@ -127,8 +141,7 @@ class Scrubber:
 
     def found(self, src: Path) -> bool:
         """Whether the file holds anything sub() would replace (read in pieces)."""
-        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as f:
+        with open_regular(src) as f:
             tail = b""
             while chunk := f.read(CHUNK):
                 buf = tail + chunk

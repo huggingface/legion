@@ -3,6 +3,7 @@ and when one secret is a prefix or substring of another; a file too large to scr
 kept unscrubbed; nothing is read through a symlink."""
 
 import json
+import os
 import urllib.parse
 
 import pytest
@@ -77,3 +78,24 @@ def test_no_file_is_read_through_a_symlink(tmp_path):
     assert found == [trial / "verifier" / "reward.txt"]
     assert redact.safe_file(trial, "steps/evil/verifier/host.txt") is None
     assert redact.safe_file(trial, "../outside/verifier/host.txt") is None
+
+
+def test_a_fifo_swapped_in_never_blocks_the_scrub(tmp_path):
+    fifo = tmp_path / "artifact.log"
+    os.mkfifo(fifo)  # no writer: a blocking open would hang here
+    with pytest.raises(OSError, match="not a regular file"):
+        write_scrubbed(tmp_path / "out.log", fifo, {LONG})
+    assert not list(tmp_path.glob("out.log*"))
+
+
+@pytest.mark.parametrize("pad", range(0, 300, 7))
+def test_an_unbounded_pattern_across_a_boundary_is_replaced_whole(tmp_path, monkeypatch, pad):
+    """An extra pattern with no fixed length (a token shape) that reaches the end of a piece
+    waits for the next one: never half replaced."""
+    monkeypatch.setattr(redact, "CHUNK", 64)
+    token = b"tok_" + b"A" * 300
+    src = tmp_path / "in.txt"
+    src.write_bytes(b"x" * pad + token + b" end")
+    out = tmp_path / "out.txt"
+    write_scrubbed(out, src, redact.Scrubber([], extra=[rb"tok_[A-Za-z]{20,}"]))
+    assert out.read_bytes() == b"x" * pad + b"[redacted] end"

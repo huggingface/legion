@@ -1391,6 +1391,17 @@ async def test_close_keeps_the_trial_as_harbor_wrote_it_without_secrets(fakes, t
         "env: HF_TOKEN=[redacted]")
 
 
+async def test_a_config_that_is_not_an_object_falls_back_to_harbors_model(fakes, tmp_path):
+    a = adapter(tmp_path)
+    _, events = await start(a)
+    await a.send("a")
+    await read(events, "turn_ended")
+    (a.trial.config.trials_dir / a.trial.config.trial_name / "config.json").write_text("[]")
+    await a.close()
+    kept = a.home / "results" / a.trial.config.trial_name / "config.json"
+    assert TrialConfig.model_validate_json(kept.read_text()).trial_name == a.trial.config.trial_name
+
+
 async def test_a_cancelled_trial_is_not_kept(fakes, tmp_path):
     """close(0) (a preemption, an abandoned worker) cancels the Trial unverified: nothing is
     kept, and no time goes to it."""

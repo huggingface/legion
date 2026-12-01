@@ -97,9 +97,15 @@ def secret_values(*envs: Mapping[str, str], names: Iterable[str] = (),
         found.add(get_token() or "")
     for source in (*envs, env):
         for k, v in source.items():
-            if v and (k in keep or is_sensitive_env_key(k)):
+            if not isinstance(v, str) or not v:
+                continue
+            if k in keep or is_sensitive_env_key(k):
                 found.add(v)
                 found |= _templated(v, env)
+            else:  # under a plain name, only what a secret-named `${NAME:-default}` stands for
+                for name, default in TEMPLATE.findall(v):
+                    if name in keep or is_sensitive_env_key(name):
+                        found |= {env.get(name, ""), default}
     return {v for v in found if isinstance(v, str) and len(v) >= MIN_SECRET
             and not TEMPLATE.fullmatch(v)}
 
@@ -124,14 +130,27 @@ def trial_secrets(trial: Any, values: Iterable[str] = ()) -> set[str]:
                        or [])]:
         envs += _envs(verifier, getattr(verifier, "environment", None))
     envs += _envs(getattr(task, "environment", None))
-    runner = getattr(trial, "agent", None)
-    if isinstance(extra_env := getattr(runner, "extra_env", None), Mapping):
-        envs.append(extra_env)
     extra = set(values)
-    with exposed(), suppress(Exception):  # a Trial (or a fake) without MCP headers
-        extra |= set(runner.mcp_header_env.secrets)
+    for runner in (getattr(trial, "agent", None), getattr(trial, "user_agent", None)):
+        if runner is None:
+            continue
+        if isinstance(extra_env := getattr(runner, "extra_env", None), Mapping):
+            envs.append(extra_env)
+        with exposed(), suppress(Exception):  # a Trial (or a fake) without MCP headers
+            extra |= set(runner.mcp_header_env.secrets)
+    with suppress(Exception):  # a simulated user's bridge, when the Trial has one
+        if isinstance(bridge_env := trial.bridge.env(), Mapping):
+            envs.append(bridge_env)
     keys = [a.model_api_key_name for a in agents if a.model_api_key_name]
     return secret_values(*envs, names=keys, values=extra)
+
+
+def resource_secrets(resources: Any) -> set[str]:
+    """A worker's Resources' own secrets and its providers' credentials (provider_secrets)."""
+    if resources is None:
+        return set()
+    objects = [resources, *getattr(resources, "providers", {}).values()]
+    return set(getattr(resources, "secrets", None) or ()) | provider_secrets(*objects)
 
 
 def provider_secrets(*objects: Any) -> set[str]:
@@ -360,13 +379,9 @@ class HarborHost:
         self.held |= set(secrets)
 
     def secrets(self) -> set[str]:
-        """Every secret this worker holds: the Trials' (remember), the resources' own and their
-        providers' credentials (provider_secrets), and the worker's (secret_values)."""
-        objects = []
-        if self.resources is not None:
-            objects = [self.resources, *getattr(self.resources, "providers", {}).values()]
-        values = set(getattr(self.resources, "secrets", None) or ())
-        return secret_values(values=self.held | values | provider_secrets(*objects))
+        """Every secret this worker holds: the Trials' (remember), the resources'
+        (resource_secrets), and the worker's (secret_values)."""
+        return secret_values(values=self.held | resource_secrets(self.resources))
 
     def _push_exports(self, store: Any, prefix: str) -> None:
         """Each file a resource's export recorded (Resources.finish: the board's board.jsonl and

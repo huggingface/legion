@@ -248,7 +248,7 @@ class TurnServer:
                 ch.restore_error = safe_error(exc)[:500]
                 raise
         if hasattr(self, "_session_positions"):  # Pi: the restored history is copied context
-            # None when it cannot be read: Harbor's own (first call's) baseline is kept then
+            # None when it cannot be read: the first call's own baseline is latched then (_turn)
             self._trial_usage_start = {} if not ch.restore else None
             if ch.restore:
                 with suppress(Exception):
@@ -333,6 +333,11 @@ class TurnServer:
                     await super().run(text, environment, AgentContext())
                 else:
                     await self.resume(text, environment, AgentContext())
+                if hasattr(self, "_session_usage_start") and getattr(
+                        self, "_trial_usage_start", {}) is None:
+                    # the restored baseline could not be read: the first call's (Harbor's,
+                    # taken before it ran) stands for it, not the last call's
+                    self._trial_usage_start = dict(self._session_usage_start)
             except Exception as exc:
                 error = safe_error(exc)  # Harbor's: the command (with the prompt), then output
                 error = error if len(error) <= 500 else f"{error[:60]} ... {error[-400:]}"
