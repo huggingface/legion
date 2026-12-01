@@ -21,22 +21,14 @@ Two passes, so a run of many large sessions fits in memory:
 - pass 2 (`derive`): index the board once, merge the summaries in wall-clock order, and apply
   the rules at the given rates.
 
-Summary format `legion-latency/1`, one JSON object per line. Times are epoch seconds; tokens,
-not seconds, so the rates apply only in pass 2. The first line is the header
-`{"format", "agent", "harness", "parent", "skipped"}` (`skipped`: lines or fields that could not
-be read). Then, by `ts`, one of:
-- `{"type": "call", "ts", "new", "out"}`: a model call ended: its new prompt and output tokens;
-- `{"type": "tool", "ts", "start"}`: tools ran from `start` to `ts` (disjoint, waits left out);
-- `{"type": "prompt", "ts", "notice"?}`: a prompt reached the agent, with its notice line;
-- `{"type": "seen", "ts", "ids", "refs"}`: a tool result showed board messages: `ids` in
-  msgboard's own serialization, `refs` `[id, sender]` from compact lines;
-- `{"type": "spawned", "ts", "child"}`: a `spawn.spawn` result named the child;
-- `{"type": "sent", "ts", "to"}`: a `spawn.prompt` to `to` returned.
+The summary's format, `legion-latency/1`, is specified in docs/export.md ("How it is computed").
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import multiprocessing
 import os
 import re
@@ -53,6 +45,7 @@ FORMAT = "legion-latency/1"
 PREFILL_RATE = 15_000.0  # tokens/s, the paper's constants
 DECODE_RATE = 50.0
 POOL_MIN = 8  # agents: fewer are summarized in this process (a pool costs more than it saves)
+POOL_MAX = 16  # processes: each holds one agent's state; more barely speeds pass 1 up
 WAIT = "message_board.wait"  # a blocked wait for board messages: free (rule 3)
 SUBAGENT_TOOLS = ("Task", "Agent")  # Claude Code: their sidechain's calls are charged instead
 BAD = (TypeError, ValueError, AttributeError, KeyError, IndexError)  # an unreadable line or field
@@ -60,6 +53,7 @@ BAD = (TypeError, ValueError, AttributeError, KeyError, IndexError)  # an unread
 MESSAGE = re.compile(r'\\*"id\\*":\s*(\d+),\s*\\*"channel_id\\*":\s*\d+,\s*\\*"seq\\*"')
 COMPACT = re.compile(r'(?:^|["\n]|\\n)#(\d+) @?([\w.-]+)')  # message_board.read compact lines
 NAME = re.compile(r'\\*"name\\*":\s*\\*"([\w.-]+)')  # spawn.spawn's ack
+COMMAND = re.compile(r"legion-tool\s+([\w.]+)")  # the legion tool a command runs (the first)
 TARGET = re.compile(r'\\*"agent\\*":\s*\\*"([\w.-]+)')  # spawn.prompt's argument
 THREADS = re.compile(r"threads? (\d+(?:, \d+)*)")
 
@@ -113,11 +107,13 @@ class _Pass1:
         if name in SUBAGENT_TOOLS:
             return ("wait",)
         text = args if isinstance(args, str) else json.dumps(args)
-        if WAIT in text:
+        if not (m := COMMAND.search(text)):  # by the command run, not words in its arguments
+            return None
+        if m.group(1) == WAIT:
             return ("wait",)
-        if "spawn.prompt" in text and (m := TARGET.search(text)):
-            return ("sent", m.group(1))
-        return ("spawn",) if "spawn.spawn" in text else None
+        if m.group(1) == "spawn.prompt" and (to := TARGET.search(text, m.end())):
+            return ("sent", to.group(1))
+        return ("spawn",) if m.group(1) == "spawn.spawn" else None
 
     def tool(self, start: float, end: float, kind: tuple | None, text: str) -> None:
         if kind != ("wait",):
@@ -224,8 +220,8 @@ def codex(paths: list[Path], s: _Pass1) -> None:
 def claude_code(paths: list[Path], s: _Pass1) -> None:
     """Claude Code sessions: one assistant entry per content block, so a call (`message.id`) is
     counted once with its largest output; a tool runs from its tool_use to its tool_result. A
-    Task subagent's calls (its sidechain) are charged as calls of their own context, and the
-    Task tool's wall time is not."""
+    Task subagent's calls (its sidechain) are charged as calls of their own context and its tools
+    as the agent's tools, so the Task tool's own wall time is not counted."""
     calls: dict = {}
     called: dict = {}
     done: set = set()
@@ -248,13 +244,13 @@ def claude_code(paths: list[Path], s: _Pass1) -> None:
                     for b in m.get("content") or ():
                         if isinstance(b, dict) and b.get("type") == "tool_use":
                             called.setdefault(b.get("id"), (ts, s.kind(b.get("name"), b.get("input"))))
-                elif e.get("type") == "user" and not side:
+                elif e.get("type") == "user":
                     content = m.get("content")
                     blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
                     for b in blocks or ():
                         if not isinstance(b, dict):
                             continue
-                        if b.get("type") == "text":
+                        if b.get("type") == "text" and not side:  # a sidechain's is the Task's
                             s.prompt(ts, b.get("text") or "")
                         elif b.get("type") == "tool_result" and b.get("tool_use_id") not in done:
                             done.add(b.get("tool_use_id"))  # a resumed session repeats its history
@@ -282,15 +278,27 @@ def summarize(agent: str, harness: str, sessions: Path, glob: str,
 
 
 def _summarize(job: tuple) -> list[dict]:
-    return summarize(*job)
+    try:
+        return summarize(*job)
+    except Exception as exc:
+        raise RuntimeError(f"{job[0]}: {type(exc).__name__}: {exc}") from exc  # name the agent
+
+
+def cpus() -> int:
+    """The CPUs this process may use: its affinity, within a cgroup v2 CPU quota."""
+    n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    with contextlib.suppress(OSError, ValueError):  # no cgroup v2, or no quota ("max")
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        n = min(n, math.ceil(int(quota) / int(period)))
+    return max(n, 1)
 
 
 def summarize_all(jobs: list[tuple]) -> list[list[dict]]:
     """Every agent's summary: `jobs` are `summarize`'s arguments; a process pool for many."""
     if len(jobs) < POOL_MIN:
-        return [summarize(*job) for job in jobs]
+        return [_summarize(job) for job in jobs]
     # forkserver: the export's process has threads (Hub clients), which fork() can deadlock
-    with ProcessPoolExecutor(min(len(jobs), os.cpu_count() or 1),
+    with ProcessPoolExecutor(min(len(jobs), cpus(), POOL_MAX),
                              mp_context=multiprocessing.get_context("forkserver")) as pool:
         return list(pool.map(_summarize, jobs, chunksize=4))
 
@@ -349,12 +357,20 @@ class Board:
                     yield key[-1], at
 
 
+def _newest(ts: float, me: str, hits) -> list[tuple]:
+    """One catch-up per sender, to its newest message: a clock never goes back, so older ones
+    from the same sender cannot raise it."""
+    return [(ts, me, hit) for hit in dict(sorted(hits, key=lambda h: h[1])).items()]
+
+
 def derive(summaries: list[list[dict]], board: Board | None = None,
            prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE) -> dict:
     """Pass 2: merge the summaries in wall-clock order under the five rules. Returns the
     latency, each agent's clock and the critical agent."""
     if not (prefill_rate > 0 and decode_rate > 0):
         raise ValueError("the prefill and decode rates must be positive")
+    if formats := {s[0].get("format") for s in summaries} - {FORMAT}:
+        raise ValueError(f"unknown summary format {sorted(map(str, formats))}, not {FORMAT}")
     board = board or Board(None)
     heads = {s[0]["agent"]: s[0] for s in summaries}
     prompts = {s[0]["agent"]: [r["ts"] for r in s[1:] if r["type"] == "prompt"] for s in summaries}
@@ -370,11 +386,11 @@ def derive(summaries: list[list[dict]], board: Board | None = None,
             elif kind == "tool":
                 items.append((ts, me, ts - r["start"]))
             elif kind == "prompt" and r.get("notice"):
-                items += [(ts, me, hit) for hit in board.notice(r["notice"], ts, me)]
+                items += _newest(ts, me, board.notice(r["notice"], ts, me))
             elif kind == "seen":
                 found = [board.messages.get(i) for i in r["ids"]]
                 found += [m for i, who in r["refs"] if (m := board.messages.get(i)) and m[0] == who]
-                items += [(ts, me, m) for m in found if m and m[0] != me]
+                items += _newest(ts, me, (m for m in found if m and m[0] != me))
             elif kind == "spawned" and heads.get(r["child"], {}).get("parent") == me:
                 spawned.setdefault(r["child"], ts)
             elif kind == "sent" and r["to"] in prompts:
@@ -383,13 +399,11 @@ def derive(summaries: list[list[dict]], board: Board | None = None,
                     items.append((times[n], r["to"], (me, ts)))
     for summary in summaries:
         child, parent = summary[0]["agent"], summary[0].get("parent")
-        if parent not in heads:
-            continue
-        if child in spawned:
-            items.append((spawned[child], child, (parent, spawned[child])))
-        elif len(summary) > 1:  # no spawn result names it: just before its first event
-            first = summary[1]["ts"] - 1e-6
-            items.append((first, child, (parent, first)))
+        start = spawned.get(child, math.inf)
+        if len(summary) > 1:  # no spawn result, or one after the child began: its first event
+            start = min(start, summary[1]["ts"] - 1e-6)
+        if parent in heads and start < math.inf:
+            items.append((start, child, (parent, start)))
     clock = dict.fromkeys(heads, 0.0)
     history: dict[str, tuple[list[float], list[float]]] = {n: ([], []) for n in heads}
     for ts, name, step in sorted(items, key=lambda i: (i[0], isinstance(i[2], tuple))):

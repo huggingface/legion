@@ -8,6 +8,7 @@ One Harbor job per run (a sweep attempt), one Harbor trial folder per agent Tria
     <out>/<job>/<trial>/verifier/, artifacts/     as Harbor wrote them (or under steps/<name>/)
     <out>/<job>/<trial>/artifacts/legion/         run.json, prompts.md, events.jsonl, board.*
     <out>/<job>/latency.json                     the run's derived latency (legion.latency)
+    <out>/<job>/latency.jsonl                    every agent's summary for it, one after another
     <out>/index.jsonl                             one row per agent Trial (or per empty run)
 
 A run is read from its bucket folder (`hf://buckets/<ns>/<name>/<swarm>`, a glob allowed in
@@ -687,7 +688,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             "selected": source.selected}
     rows, trial_results, pairs = [], [], set()
     found = agents(source, run)
-    harnesses, latest_dirs = {}, {}  # per agent: its harness, its latest Trial's legion/ folder
+    harnesses = {}
     for agent in found.values():
         harness, model = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))
         harnesses[agent.name] = harness
@@ -702,8 +703,6 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
                 shutil.rmtree(dest, ignore_errors=True)
                 continue
             legion = dest / "artifacts" / "legion"
-            if trial == latest:
-                latest_dirs[agent.name] = legion
             if trial == latest and agent.home is not None:
                 if (sessions := safe_dir(agent.home, "harness/sessions")) is not None:
                     copy_tree(sessions, dest / "agent" / "pi" / "sessions", secrets)
@@ -758,8 +757,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
     try:
-        derived = run_latency(found, harnesses, board.get("board.jsonl"), rates, latest_dirs,
-                              secrets)
+        derived = run_latency(found, harnesses, board.get("board.jsonl"), rates, job, secrets)
     except Exception as exc:  # noqa: BLE001 - a side result: never the export's failure
         log.warning("%s: no derived latency: %s", name, exc)
         derived = {"latency_s": None, "error": f"{type(exc).__name__}: {exc}"}
@@ -787,10 +785,9 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
 
 
 def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path | None,
-                rates: tuple[float, float], latest_dirs: dict[str, Path],
-                secrets: Secrets) -> dict | None:
+                rates: tuple[float, float], job: Path, secrets: Secrets) -> dict | None:
     """The run's derived latency (legion.latency), with what it is missing; each agent's
-    summary goes next to its latest Trial's events. None when no agent kept sessions."""
+    summary goes to `<job>/latency.jsonl`, one after another. None when no agent kept sessions."""
     jobs, missing = [], []
     for agent in found.values():
         sessions = safe_dir(agent.home, "harness/sessions") if agent.home else None
@@ -808,9 +805,7 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
     skipped = {s[0]["agent"]: s[0]["skipped"] for s in summaries if s[0]["skipped"]}
     if index.skipped:
         skipped["board.jsonl"] = index.skipped
-    for summary in summaries:
-        if (legion := latest_dirs.get(summary[0]["agent"])) is not None:
-            put(legion / "latency.jsonl", latency.dumps(summary), secrets)
+    put(job / "latency.jsonl", "".join(map(latency.dumps, summaries)), secrets)
     # a lower bound when agents or the board are missing
     return derived | {"missing_sessions": sorted(missing), "board": board is not None,
                       "skipped": skipped}
