@@ -480,10 +480,8 @@ sets its own reasoning effort.
 
 Hosted and generic endpoints keep the harness's provider-specific reasoning controls.
 On generic Chat Completions, Pi omits the effort for `off` or when it is unset, so a server
-can still think by default. When moving such a spec to `vllm_chat_completions` or applying
-an older `hf_jobs` spec, remove `reasoning_effort: off` if you intend to keep the
-server's default. Use `${REASONING_EFFORT:-}` to allow an environment override and inherit
-when the variable is unset.
+can still think by default. On vLLM, use `reasoning_effort: ${REASONING_EFFORT:-}` for
+an environment override. Leave the variable unset or empty to inherit.
 
 ## Output tokens
 

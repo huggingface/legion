@@ -645,6 +645,7 @@ def serve(
     typer.echo("A run uses them with, in its spec:")
     for model, rs in by_model.items():
         typer.echo(f"  model: {model}\n  inference:\n    urls: [{', '.join(r['url'] for r in rs)}]"
+                   "\n    api_format: vllm_chat_completions"
                    f"\n    api_key_env: HF_INFERENCE_TOKEN  # an HF token that can read "
                    f"{rs[0]['namespace']}")
     typer.echo(f"Stop them: legion serve {target} --stop, or "

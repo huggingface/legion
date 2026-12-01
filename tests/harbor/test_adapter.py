@@ -576,6 +576,7 @@ async def test_pi_gets_inference_max_tokens(fakes, tmp_path, max_tokens):
 
 
 @pytest.mark.parametrize("effort,expected", [
+    (None, None),
     ("off", {"enable_thinking": False}),
     ("on", {"enable_thinking": True}),
     ("low", {"enable_thinking": True, "reasoning_effort": "low"}),
@@ -592,12 +593,15 @@ async def test_pi_gets_the_resolved_thinking_template_options(fakes, tmp_path, e
         assert provider["api"] == "openai-completions"
         assert "--thinking" not in fakes.pi[0]
         [model] = provider["models"]
-        assert model["reasoning"] is True
-        assert model["compat"] == {
-            "supportsDeveloperRole": False,
-            "thinkingFormat": "chat-template",
-            "chatTemplateKwargs": expected,
-        }
+        if expected is None:
+            assert "compat" not in model and "reasoning" not in model
+        else:
+            assert model["reasoning"] is True
+            assert model["compat"] == {
+                "supportsDeveloperRole": False,
+                "thinkingFormat": "chat-template",
+                "chatTemplateKwargs": expected,
+            }
     finally:
         await a.close()
 

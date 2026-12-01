@@ -15,6 +15,7 @@ from legion import ops
 from legion.client import Client
 from legion.controller.api import create_app
 from legion.controller.hf_jobs_servers import HFJobsServers
+from legion.controller.reconcile import inference_rev
 from legion.controller.servers import Servers
 from legion.models import DEFAULT_VLLM_IMAGE, SwarmSpec
 
@@ -124,8 +125,6 @@ def test_launch_wait_pin_reattach_and_cancel(controller, hub, proxy, store, cloc
         (job, "ready", "a100-large")]
     assert c.put("/swarms/s", json=body).status_code == 200  # a re-apply keeps them
 
-    from legion.controller.reconcile import inference_rev
-
     previous_rev = inference_rev(store.get_swarm("s")["spec"].types["agent"])
     changed = spec({"hf_jobs": HF_JOBS, "max_working": 3, "reasoning_effort": "off"})
     changed["namespace"] = namespace
@@ -195,8 +194,6 @@ def test_a_changed_block_moves_the_type_to_new_servers(controller, hub, proxy, s
         r = c.put("/swarms/s", json=body)
         assert r.status_code == 200, r.text
         return job
-
-    from legion.controller.reconcile import inference_rev
 
     old = up(spec())
     rev = inference_rev(store.get_swarm("s")["spec"].types["agent"])

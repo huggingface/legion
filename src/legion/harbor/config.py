@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-import yaml
 from huggingface_hub import get_token
 from pydantic import (
     BaseModel,
@@ -19,7 +18,7 @@ from pydantic import (
     model_validator,
 )
 
-from legion.models import ENV_NAME_RE, NO_KEY, Inference, wire_api_format
+from legion.models import ENV_NAME_RE, NO_KEY, Inference, load_spec_yaml, wire_api_format
 from legion.registry import load
 
 PI_VERSION = "1.5.0"
@@ -266,7 +265,7 @@ class Config(Settings):
         """Paths set in the YAML resolve relative to it. By default, resources and
         tools are Legion's built-in ones and results go to ./results."""
         path = path.resolve()
-        spec = cls.model_validate(yaml.safe_load(path.read_text()))
+        spec = cls.model_validate(load_spec_yaml(path.read_text()))
         for field in ("output_dir", "tools_dir", "resources_dir"):
             value = getattr(spec, field)
             if field in spec.model_fields_set:
