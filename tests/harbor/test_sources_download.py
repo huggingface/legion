@@ -43,12 +43,19 @@ class Hub:
         self.cache, self.revisions = cache, revisions
         self.calls, self.returned = [], []
         self.gate: threading.Event | None = None
+        # one call at a time lays out the cache, as huggingface_hub's file locks do: each
+        # makes it writable, then read-only again
+        self.lock = threading.Lock()
 
     def __call__(self, repo_id, *, repo_type, revision, allow_patterns, token):
         self.calls.append({"repo_id": repo_id, "repo_type": repo_type, "revision": revision,
                            "allow_patterns": allow_patterns, "token": token})
         if self.gate is not None:
             self.gate.wait()
+        with self.lock:
+            return self._lay_out(repo_id, revision, allow_patterns)
+
+    def _lay_out(self, repo_id, revision, allow_patterns):
         repo = self.revisions[(repo_id, revision)]
         storage = self.cache / f"datasets--{repo_id.replace('/', '--')}"
         snapshot = storage / "snapshots" / (revision or "0" * 40)
