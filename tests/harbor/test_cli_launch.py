@@ -22,6 +22,7 @@ EXPERIMENTS = Path(__file__).parents[2] / "experiments"
 FIXTURES = Path(__file__).parents[1] / "fixtures"
 
 from ..conftest import wire
+from . import fake_worker
 from .test_worker_host import RESOURCE, TOOL
 
 runner = CliRunner()
@@ -66,6 +67,7 @@ def pins(monkeypatch):
         return sources.ResolvedTask(task, "d" * 40, "terminal-bench-2.1@2.1.0")
 
     monkeypatch.setattr(sources, "resolve_task", resolve)
+    monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
     return pins
 
 
@@ -226,7 +228,9 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     hj = hf.inference.hf_jobs
     assert (hj.flavor, hj.vllm_args, hf.inference.api_key_env) == (
         "h200", ["max_model_len=131072"], "HF_INFERENCE_TOKEN")
-    assert hj.timeout == "3300s"  # startup_timeout 30m + run_timeout_seconds 600 + 15m
+    # startup_timeout 30m + run_timeout_seconds 600 + the task's verify wait (Harbor's default
+    # here, 660 s) + 5 min, more than the 15 min minimum
+    assert hj.timeout == "3360s"
     # mixed.yaml: one agent per harness, the same names, task and loop; Codex on e2b here
     for key in ("OPENAI_MODEL", "ANTHROPIC_MODEL", "PI_BACKEND", "CLAUDE_BACKEND"):
         monkeypatch.delenv(key, raising=False)
@@ -242,6 +246,33 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     assert mixed.types["pi"].harbor.roster == {
         "agent-001": "pi", "agent-002": "codex", "agent-003": "claude"}
     assert mixed.types["pi"].loop == ts.loop
+
+
+def test_launch_reads_the_tasks_verifier_timeout(monkeypatch, pins):
+    """`legion launch` records how long the pinned task's grading may take (from its
+    task.toml), and the drain window and stop grace follow it; a task.toml it cannot read
+    refuses the spec."""
+    from harbor.models.task.config import TaskConfig
+
+    toml = '[verifier]\nenvironment_mode = "separate"\ntimeout_sec = 900\n'
+
+    async def judge(task_ids):
+        return [TaskConfig.model_validate_toml(toml) for _ in task_ids]
+
+    monkeypatch.setattr(sources, "task_configs", judge)
+    rev = "d0e1fee0f1036a80d5400d67f7fad9143668ba94"
+    swarm = experiment_spec(monkeypatch, pins, "mini-swarm", rev, {"BOARD_SPACE": "x"})
+    ts = swarm.types["agent"]
+    # 900 s, the separate container's start (600 s), 60 s margin; in the agent's sandbox: 60 s
+    assert (ts.harbor.verify_wait, ts.harbor.agent_env_wait) == (1560, 60)
+    assert (ts.drain_seconds, swarm.stop_grace) == (1560 + 300, 1560 + 30)
+
+    async def unreadable(task_ids):
+        raise FileNotFoundError("No task.toml at tasks/mini-swarm")
+
+    monkeypatch.setattr(sources, "task_configs", unreadable)
+    with pytest.raises(SpecError, match="cannot read the pinned task's task.toml.*No task.toml"):
+        read_spec(str(EXPERIMENTS / "mini-swarm" / "spec.yaml"))
 
 
 def test_the_escape_room_spec_compiles(monkeypatch, pins):

@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from legion.models import (
+    VERIFY_WAIT,
     AgentHeartbeat,
     Event,
     LoopMeta,
@@ -55,7 +56,6 @@ LOOP_ERROR_BACKOFF = 2.0  # s before re-sending the loop prompt after a failed t
 LOOP_TRANSIENT_BACKOFF = 2.0  # s, first retry; doubles per consecutive transient failure
 LOOP_TRANSIENT_BACKOFF_CAP = 120.0  # s
 LOOP_TRANSIENT_LIMIT = 20  # consecutive transient retries before they count as errors
-VERIFY_WAIT = 300.0  # s drain and unassign give a harbor Trial's verifier, then cancel it
 
 
 def transient_backoff(n: int, rng: Callable[[], float] = random.random) -> float:
@@ -694,15 +694,24 @@ class AgentRuntime:
             finally:
                 self._stop_req = None
         self._defer_buffer("draining")
-        await self.close(VERIFY_WAIT)
+        await self.close(self.verify_wait())
         await self.sync_now("drain")
         return cut
 
     async def unassign(self) -> None:
         self.allow_starts = False
         await self.stop("unassign")
-        await self.close(VERIFY_WAIT)
+        await self.close(self.verify_wait())
         await self.sync_now("unassign")
+
+    def verify_wait(self) -> float:
+        """s drain and unassign give the agent's Trial to be graded before cancelling it: what
+        its task's Harbor config allows (the adapter's `verify_wait`: the live Trial's, else the
+        type's), VERIFY_WAIT for an adapter without one; 0 for one with nothing to close."""
+        if getattr(self.adapter, "close", None) is None:
+            return 0.0
+        wait = getattr(self.adapter, "verify_wait", None)
+        return wait() if wait is not None else VERIFY_WAIT
 
     async def close(self, timeout: float | None = None) -> None:
         """End what outlives a burst (harbor: the Trial, whose verifier then runs; after

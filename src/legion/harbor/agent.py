@@ -220,6 +220,10 @@ class TurnServer:
     def populate_context_post_run(self, context):
         """Harbor's conversion of the sessions (trajectory.json), then the Trial's totals: the
         context run() leaves empty, so Harbor calls this when it ends."""
+        if (start := getattr(self, "_trial_usage_start", None)) is not None:
+            # Harbor's Pi resets this on every resumed turn, which would mark every turn but
+            # the last as copied context: the Trial's own turns start where it started
+            self._session_usage_start = start
         with suppress(Exception):  # a trajectory that fails to convert never fails the Trial
             super().populate_context_post_run(AgentContext())
         for name, value in (self._totals or AgentContext()).model_dump(exclude_none=True).items():
@@ -243,6 +247,12 @@ class TurnServer:
             except Exception as exc:
                 ch.restore_error = safe_error(exc)[:500]
                 raise
+        if hasattr(self, "_session_positions"):  # Pi: the restored history is copied context
+            # None when it cannot be read: the first call's own baseline is latched then (_turn)
+            self._trial_usage_start = {} if not ch.restore else None
+            if ch.restore:
+                with suppress(Exception):
+                    self._trial_usage_start = await self._session_positions(environment)
         ch.ready.set()
         errors = 0
         check = ch.restore  # until a turn runs on the restored sessions
@@ -323,6 +333,11 @@ class TurnServer:
                     await super().run(text, environment, AgentContext())
                 else:
                     await self.resume(text, environment, AgentContext())
+                if hasattr(self, "_session_usage_start") and getattr(
+                        self, "_trial_usage_start", {}) is None:
+                    # the restored baseline could not be read: the first call's (Harbor's,
+                    # taken before it ran) stands for it, not the last call's
+                    self._trial_usage_start = dict(self._session_usage_start)
             except Exception as exc:
                 error = safe_error(exc)  # Harbor's: the command (with the prompt), then output
                 error = error if len(error) <= 500 else f"{error[:60]} ... {error[-400:]}"

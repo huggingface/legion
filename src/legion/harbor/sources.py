@@ -1,9 +1,11 @@
 """Resolve Hub tasks through Harbor's registry or repository discovery: one for every agent,
-or one per agent (pin_tasks); download them from the Hub (download_tasks)."""
+or one per agent (pin_tasks); download them from the Hub (download_tasks); read how long their
+verifiers may take (verify_waits)."""
 
 import asyncio
 import fcntl
 import glob
+import json
 import os
 import re
 import shutil
@@ -16,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from harbor.constants import TASK_CACHE_DIR
+from harbor.models.task.config import TaskConfig
 from harbor.models.task.id import GitTaskId
 from harbor.registry.client.git_repo import GitRepoRegistryClient, resolve_repo_source
 from harbor.tasks.client import TaskClient
@@ -26,6 +29,7 @@ from huggingface_hub.utils import validate_repo_id
 from legion.secrets_file import secret_env
 
 from .config import TaskSettings
+from .verify import verify_seconds
 
 
 @dataclass
@@ -307,3 +311,62 @@ async def _in_thread(download, *args) -> None:
         with placing:  # at most one task's copy
             pass
         raise
+
+
+
+def _hub_tomls(repo_id: str, revision: str | None, paths: list[PurePosixPath]) -> dict:
+    """One snapshot of a Hub dataset revision holding just its tasks' task.toml files (the Hub
+    cache keeps them): task path -> TaskConfig."""
+    snapshot = Path(snapshot_download(
+        repo_id=repo_id, repo_type="dataset", revision=revision,
+        allow_patterns=[f"{glob.escape(str(path))}/task.toml" for path in paths],
+        token=secret_env().get("HF_TOKEN") or None))
+    out = {}
+    for path in paths:
+        toml = snapshot / path / "task.toml"
+        if not toml.is_file():
+            raise FileNotFoundError(f"No task.toml at {path} in dataset {repo_id} at "
+                                    f"{revision or 'main'}")
+        out[path] = TaskConfig.model_validate_toml(toml.read_text(encoding="utf-8"))
+    return out
+
+
+async def task_configs(task_ids: list[GitTaskId]) -> list[TaskConfig]:
+    """Pinned tasks' task.toml, in order: a Hub dataset's in one snapshot per revision (just
+    those files), another repository's through one Harbor download (Git) into a scratch
+    directory."""
+    hub: dict[tuple[str, str | None], list[PurePosixPath]] = {}
+    other = []
+    for task_id in task_ids:
+        if (repo_id := hub_dataset(task_id.git_url)) is None:
+            other.append(task_id)
+        else:
+            hub.setdefault((repo_id, task_id.git_commit_id or None), []).append(
+                _task_path(task_id))
+    groups = list(hub.items())
+    found = await asyncio.gather(*(asyncio.to_thread(_hub_tomls, repo, revision, paths)
+                                   for (repo, revision), paths in groups))
+    configs = {}
+    for ((repo, revision), _), tomls in zip(groups, found, strict=True):
+        configs.update({(repo, revision, path): c for path, c in tomls.items()})
+    downloaded = {}
+    if other:
+        with tempfile.TemporaryDirectory() as directory:
+            result = await TaskClient().download_tasks(other, output_dir=Path(directory))
+            for task_id, path in zip(other, result.paths, strict=True):
+                downloaded[id(task_id)] = TaskConfig.model_validate_toml(
+                    (path / "task.toml").read_text(encoding="utf-8"))
+    return [downloaded[id(t)] if id(t) in downloaded else
+            configs[(hub_dataset(t.git_url), t.git_commit_id or None, _task_path(t))]
+            for t in task_ids]
+
+
+async def verify_waits(manifest: dict) -> dict[str, float]:
+    """How long Harbor may take to grade a Trial of the manifest's task (`verify_seconds`;
+    one task per agent: the longest), and the part of it in the agent's own environment:
+    `verify_wait` and `agent_env_wait` for the manifest (`HarborSpec`)."""
+    ids = [manifest["task"], *(manifest.get("tasks") or {}).values()]
+    unique = list({json.dumps(t, sort_keys=True): t for t in ids}.values())
+    configs = await task_configs([GitTaskId.model_validate(t) for t in unique])
+    return {"verify_wait": max(verify_seconds(c) for c in configs),
+            "agent_env_wait": max(verify_seconds(c, agent_env=True) for c in configs)}

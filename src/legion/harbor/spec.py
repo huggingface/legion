@@ -31,6 +31,7 @@ from pydantic import (
 
 from legion.buckets import BucketId
 from legion.models import (
+    DRAIN_HEADROOM_S,
     ComputeSpec,
     DashboardSpec,
     Inference,
@@ -50,6 +51,7 @@ from legion.world.protocol import ADMIN_TOKEN_ENV
 from .config import (
     E2B_SETUP_S,
     HARNESSES,
+    SANDBOX_MAX_S,
     SANDBOXES,
     AgentSettings,
     Config,
@@ -67,7 +69,8 @@ _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 # the tools a role without `spawn:` rules is not shown (it may still prompt its parent)
 SPAWNING = ("spawn.spawn", "spawn.remove")
 # an `hf_jobs` server's lifetime without `timeout`: its startup_timeout, the run's
-# run_timeout_seconds and this margin (the run's end, the verifiers); the run cancels it sooner
+# run_timeout_seconds and this margin, at least the task's verify wait plus DRAIN_HEADROOM_S (the
+# run's end, the verifiers); the run cancels it sooner
 SERVER_MARGIN_S = 900
 
 
@@ -293,7 +296,8 @@ class Spec(Config):
             turn = ((role.workers and role.workers.turn_timeout) or self.workers.turn_timeout
                     or TypeSpec.model_fields["turn_timeout"].default)
             setup = E2B_SETUP_S if backend == "e2b" else 0  # in an e2b sandbox's lifetime
-            if limits.trial_hours * 3600 + parse_duration(turn).total_seconds() + setup >= 86400:
+            if (limits.trial_hours * 3600 + parse_duration(turn).total_seconds() + setup
+                    >= SANDBOX_MAX_S):
                 raise ValueError(
                     f"{backend} caps a sandbox at 24 h: limits.trial_hours plus {name}'s "
                     f"turn_timeout ({turn}, a Trial's last turn)"
@@ -499,8 +503,9 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
         hj = inference.hf_jobs if inference is not None else None
         if hj is None or hj.timeout is not None:
             return inference
-        s = (parse_duration(hj.startup_timeout).total_seconds() + spec.limits.run_timeout_seconds
-             + SERVER_MARGIN_S)
+        # past the run's end: its drains and the Trials' grading (the task's verify wait)
+        margin = max(SERVER_MARGIN_S, math.ceil(task.get("verify_wait") or 0) + DRAIN_HEADROOM_S)
+        s = parse_duration(hj.startup_timeout).total_seconds() + spec.limits.run_timeout_seconds + margin
         return inference.model_copy(update={"hf_jobs": hj.model_copy(
             update={"timeout": legion_duration(math.ceil(s))})})
 
@@ -571,6 +576,20 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
         "compute": spec.compute,
         "naming": spec.naming,
     })
+    for name, ts in swarm.types.items():  # the task's grading is known only now
+        backend = ts.harbor.config["environment"]["backend"]
+        if backend not in SANDBOXES:
+            continue
+        grading = math.ceil(ts.harbor.agent_env_wait)
+        setup = E2B_SETUP_S if backend == "e2b" else 0  # as Spec.checks counts it
+        if (spec.limits.trial_hours * 3600 + parse_duration(ts.turn_timeout).total_seconds()
+                + setup + grading >= SANDBOX_MAX_S):
+            raise ValueError(
+                f"role {name}: {backend} caps a sandbox at 24 h: limits.trial_hours "
+                f"({spec.limits.trial_hours:g} h), the turn_timeout ({ts.turn_timeout})"
+                f"{', 10 min of setup' if setup else ''} and the task's grading in the agent's "
+                f"sandbox ({grading} s, from its task.toml's verifier timeout) must stay below "
+                "it: lower limits.trial_hours")
     most = [max_workers(ts.model_copy(update={"replicas": ts.replicas_ramp.max}) if ts.replicas_ramp
                         else ts) for ts in swarm.types.values()]  # a ramp's max, not its start
     if board.get("space_id") and sum(most) > 1:

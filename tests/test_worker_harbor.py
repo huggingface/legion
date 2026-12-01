@@ -16,7 +16,7 @@ from legion.worker.agents import VERIFY_WAIT, AgentRuntime
 from legion.worker.events import Outbox
 from legion.worker.main import PREEMPT_EXIT, default_adapter_factory
 
-from .test_worker_main import FakeController, make_worker
+from .test_worker_main import WID, FakeController, make_worker
 from .worker_fakes import MemoryStore, RecordingSync, ScriptedAdapter, event_types, spec, until
 
 HARBOR = {"harness": "harbor", "harbor": {"task": {}, "config": {}},
@@ -91,16 +91,18 @@ def test_the_worker_host_reaches_harbor_adapters_only(tmp_path):
 
 
 async def test_the_worker_closes_its_host_at_exit(tmp_path):
-    worker, _ = make_worker(tmp_path, FakeController())
-    closed = asyncio.Event()
+    """A drained worker hands its bucket to the host, which pushes the resources' exports."""
+    store = MemoryStore()
+    worker, _ = make_worker(tmp_path, FakeController(), sync=RecordingSync(store))
+    closed = []
 
-    async def close():
-        closed.set()
+    async def close(store=None, prefix=""):
+        closed.append((store, prefix))
 
     worker.harbor.close = close
     run = asyncio.create_task(worker.run())
     await worker.drain("test")
-    assert await asyncio.wait_for(run, 5) == 0 and closed.is_set()
+    assert await asyncio.wait_for(run, 5) == 0 and closed == [(store, f"sw/_workers/{WID}")]
 
 
 @pytest.mark.parametrize("path", ["terminate", "abandon", "preempt"])
@@ -120,12 +122,20 @@ async def test_every_exit_path_closes_the_trials_in_parallel(tmp_path, path):
         return adapters[name]
 
     worker.adapter_factory = factory
+    pushed = []
+
+    async def close(store=None, prefix=""):
+        pushed.append(store)
+
+    worker.harbor.close = close
     run = asyncio.create_task(worker.run())
     await until(lambda: len(adapters) == 2 and all(a.sent for a in adapters.values()))
     await getattr(worker, path)("test")
     assert await asyncio.wait_for(run, 5) == (PREEMPT_EXIT if path == "preempt" else 0)
     assert all(a.closed == 1 for a in adapters.values()) and closing["peak"] == 2
     assert [t for a in adapters.values() for t in a.timeouts] == [0, 0]  # cancelled, unverified
+    # no exports from a worker that did not drain: a relaunch's would be overwritten
+    assert pushed == ([] if path == "preempt" else [None])
     if path == "preempt":  # the sync gets the sessions Harbor pulled as the Trial stopped
         for n in names:
             assert order.index(("closed", n)) < order.index(("push", n))

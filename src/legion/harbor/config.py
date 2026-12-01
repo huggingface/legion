@@ -174,6 +174,7 @@ SANDBOXES = ("hf-sandbox", "e2b")
 # An e2b sandbox's lifetime is fixed at creation: it also covers the Trial's setup (Pi's install,
 # the session's restore), which runs before LegionPi's trial_hours clock starts.
 E2B_SETUP_S = 600
+SANDBOX_MAX_S = 86400  # E2B's cap on a sandbox's lifetime (24 h)
 
 
 class EnvironmentSettings(Settings):

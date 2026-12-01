@@ -18,17 +18,20 @@ from harbor.agents.factory import AgentFactory
 from harbor.environments.base import ExecResult
 from harbor.environments.capabilities import EnvironmentCapabilities
 from harbor.models.agent.context import AgentContext
-from harbor.models.trial.result import ExceptionInfo
+from harbor.models.trial.config import TrialConfig
+from harbor.models.trial.result import ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
+from legion import secrets_file
 from legion.harbor import agent as legion_agent
 from legion.harbor import launch, networking
 from legion.harbor.agent import LegionPi
 from legion.harbor.spec import Spec, compile_spec
-from legion.models import Inference
+from legion.models import VERIFY_WAIT, Inference
 from legion.worker.adapters import harbor as harbor_adapter
 from legion.worker.adapters.base import ResumeError, transient_error
 from legion.worker.adapters.harbor import HarborAdapter, make_adapter
+from legion.worker.harbor import HarborHost
 
 from .test_envs import compose
 from .test_launch import FakeTrial
@@ -68,6 +71,7 @@ class Fakes:
         self.route_gate = None  # set: `ip route` (a Trial network's first command) waits for it
         self.steps = False  # True: the verifier's files land as a multi-step Trial's
         self.compose = True  # the environment's Harbor docker_compose capability (sidecars)
+        self.task = None  # set: the Trials' Harbor Task (its task.toml: how long they grade)
 
     def gate(self, n):
         return self.gates.setdefault(n, asyncio.Event())
@@ -224,6 +228,8 @@ class Trial(FakeTrial):
         remote.mkdir(exist_ok=True)
         self.agent_environment = FakeEnv(remote, fakes)
         self.fakes, self.verified, self.cancelled = fakes, False, False
+        if fakes.task is not None:
+            self.task = fakes.task
 
     async def run(self):
         try:
@@ -303,14 +309,14 @@ def clock(monkeypatch):
     return now
 
 
-def type_spec(backend="docker", **limits):
+def type_spec(backend="docker", task=TASK, **limits):
     spec = Spec.load(EXAMPLES / "pi-hf.yaml", env={})
     spec.environment.backend = backend
     if backend in ("hf-sandbox", "e2b"):  # never the worker's Hub token
         spec.inference.api_key_env = "HF_INFERENCE_TOKEN"
     for key, value in limits.items():
         setattr(spec.limits, key, value)
-    return compile_spec(spec, TASK).types["agent"]
+    return compile_spec(spec, task).types["agent"]
 
 
 def adapter(tmp_path, **kw) -> HarborAdapter:
@@ -964,9 +970,60 @@ async def test_a_sandbox_trial_gets_no_network(fakes, tmp_path, backend):
     env = fakes.trials[0].config.environment
     assert fakes.net == [] and env.extra_docker_compose == []
     if backend == "e2b":  # Harbor's own E2B environment, living as long as the Trial
-        assert env.import_path == "legion.harbor.envs:E2B"
+        assert env.import_path == "legion.harbor.envs:E2B"  # and its setup and verifier
         assert env.kwargs["sandbox_timeout_secs"] == math.ceil(
-            fakes.trials[0].config.agent.override_timeout_sec) + 600
+            fakes.trials[0].config.agent.override_timeout_sec) + 600 + VERIFY_WAIT
+
+
+@pytest.mark.parametrize("backend", ["hf-sandbox", "e2b"])
+async def test_a_sandbox_outlives_the_tasks_grading(fakes, tmp_path, backend):
+    """A long verifier (here 2400 s, in the agent's environment): hf-sandbox's idle timeout
+    outlasts it, and an e2b sandbox lives the Trial, its setup and the grading; E2B's 24 h cap
+    is checked at compile time and the lifetime clamped to it."""
+    task = {**TASK, "verify_wait": 2400.0, "agent_env_wait": 2400.0}
+    ts = type_spec(backend, task, trial_hours=1)
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
+    await start(a)
+    await a.close()
+    kwargs = fakes.trials[0].config.environment.kwargs
+    with pytest.raises(ValueError, match=f"{backend} caps a sandbox at 24 h.*lower limits.trial_h"):
+        type_spec(backend, task)  # trial_hours 23
+    if backend == "hf-sandbox":  # longer than the turn_timeout (30m)
+        assert kwargs["job_timeout"] == 2400 + 60
+    else:
+        assert kwargs["sandbox_timeout_secs"] == 3600 + 1800 + 600 + 2400
+        ts.harbor.task["agent_env_wait"] = 86400.0  # past the check (a spec from elsewhere)
+        a = make_adapter(tmp_path / "work2" / "agent-0000", "agent-0000", ts)
+        await start(a)
+        await a.close()
+        assert fakes.trials[1].config.environment.kwargs["sandbox_timeout_secs"] == 86400
+
+
+async def test_a_sandbox_is_sized_from_the_agents_own_task_toml(fakes, tmp_path, monkeypatch):
+    """The worker host downloaded the agent's task: its task.toml sizes the e2b sandbox, not
+    the type's values (none here: a spec from before they were read). Its verifier is separate
+    and long, and Harbor gives the verifier's sandbox the same lifetime: it covers that."""
+    from legion.harbor import sources
+    from legion.worker.harbor import HarborHost
+
+    async def download(task, directory):  # the Hub
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "task.toml").write_text(
+            '[verifier]\nenvironment_mode = "separate"\ntimeout_sec = 3000\n')
+        task.local_path = directory
+        return directory
+
+    monkeypatch.setattr(sources, "download_task", download)
+    host = HarborHost(tmp_path / "work" / "_harbor" / "_worker")
+    ts = type_spec("e2b", trial_hours=0.05)
+    ts.harbor.resources = {}  # no board: a sandbox cannot mount the local one
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts, host=host)
+    await start(a)
+    await a.close()
+    config = fakes.trials[0].config
+    agent_life = math.ceil(config.agent.override_timeout_sec) + 600 + 60  # setup, margin
+    assert agent_life < 3000 + 600 + 60  # the separate verifier's wait is the longer
+    assert config.environment.kwargs["sandbox_timeout_secs"] == 3000 + 600 + 60
 
 
 async def test_close_now_cancels_unverified_and_keeps_the_sessions(fakes, tmp_path):
@@ -1170,11 +1227,12 @@ async def test_no_trial_starts_after_the_exit_path_closed_the_agent(fakes, tmp_p
 
 
 async def test_drain_cancels_a_slow_verifier(fakes, tmp_path, monkeypatch):
-    from legion.worker import agents
+    """No task config to read (here: neither the Trial's nor the spec's): VERIFY_WAIT."""
+    from legion import models
 
     from ..worker_fakes import until
 
-    monkeypatch.setattr(agents, "VERIFY_WAIT", 0.1)
+    monkeypatch.setattr(models, "VERIFY_WAIT", 0.1)
     rt, a = runtime(tmp_path)
     await rt.setup(restore=False)
     await rt.prompt("one")
@@ -1183,6 +1241,40 @@ async def test_drain_cancels_a_slow_verifier(fakes, tmp_path, monkeypatch):
     await asyncio.wait_for(rt.drain(), 3)
     trial = fakes.trials[0]
     assert not a.alive() and trial.cancelled and not trial.verified
+
+
+@pytest.mark.parametrize("how", ["drain", "unassign"])
+async def test_a_long_verifier_timeout_is_honoured(fakes, tmp_path, monkeypatch, how):
+    """The task's `[verifier] timeout_sec`, read from the Trial's task.toml, bounds the wait
+    on drain and unassign, not VERIFY_WAIT: a verifier slower than the fallback is graded,
+    one slower than its own timeout is cancelled."""
+    from harbor.models.task.task import Task
+
+    from legion import models
+    from legion.harbor import verify
+
+    from ..worker_fakes import until
+
+    monkeypatch.setattr(models, "VERIFY_WAIT", 0.1)
+    monkeypatch.setattr(verify, "VERIFY_MARGIN", 0.0)
+    task = tmp_path / "task"
+    (task / "tests").mkdir(parents=True)
+    (task / "tests" / "test.sh").write_text("exit 0\n")
+    (task / "instruction.md").write_text("Do it.\n")
+    (task / "task.toml").write_text("[verifier]\ntimeout_sec = 1.5\n")
+    fakes.task = Task(task)
+    for verify_in, graded in ((0.3, True), (None, False)):
+        fakes.verify_gate = asyncio.Event()
+        rt, _ = runtime(tmp_path / f"{verify_in}")
+        await rt.setup(restore=False)
+        await rt.prompt("one")
+        await until(lambda rt=rt: rt.state.turns == 1)
+        assert rt.verify_wait() == 1.5
+        if verify_in is not None:
+            asyncio.get_running_loop().call_later(verify_in, fakes.verify_gate.set)
+        await asyncio.wait_for(rt.drain() if how == "drain" else rt.unassign(), 5)
+        trial = fakes.trials[-1]
+        assert trial.verified is graded and trial.cancelled is not graded
 
 
 def harbor_worker(tmp_path, *texts, sync=None):
@@ -1281,7 +1373,7 @@ async def test_sidecar_success_survives_until_verification(fakes, tmp_path, body
             assert fakes.trials[0].verified
             saved = a.home / "results" / a.trial.config.trial_name / "result.json"
             assert saved in a.artifact_files()
-            assert "config" not in json.loads(saved.read_text())
+            assert "test-inference-secret" not in saved.read_text()
     finally:
         await a.close(0)
 
@@ -1364,14 +1456,78 @@ async def test_a_sandbox_that_stops_answering_mid_turn_ends_its_trial(fakes, tmp
     await a.close(0)
 
 
-async def test_close_preserves_verifier_without_success_check(fakes, tmp_path):
+async def test_close_keeps_the_trial_as_harbor_wrote_it_without_secrets(fakes, tmp_path,
+                                                                          monkeypatch):
+    """The synced harness home gets the Trial's files that `harbor view` reads: Harbor's result
+    and config, the ATIF trajectory, verifier/ and artifacts/ (a multi-step Trial's under steps/),
+    with no form of any secret the worker holds in any of them: the inference key (as written,
+    masked by Harbor), a secrets-file value whatever its name (JSON-escaped, twice), another
+    agent's token on this worker. Nothing is read through a symlink."""
+    monkeypatch.setitem(secrets_file._secrets, "BOARD_INVITE", "invité-code-0042")
     a = adapter(tmp_path)
     _, events = await start(a)
     await a.send("a")
     await read(events, "turn_ended")
+    host = HarborHost(tmp_path / "host")  # the worker's: another agent's token is held there
+    host.remember({"peer-agent-token-123"})
+    a.host = host
+    trial = a.trial.config.trials_dir / a.trial.config.trial_name
+    secret, masked = "test-inference-secret", "test****ret"
+    invite = json.dumps(json.dumps({"code": "invité-code-0042"}))  # escaped twice, ASCII
+    leak = json.dumps({"steps": [{"source": "agent", "message": f"env: HF_TOKEN={secret}"},
+                                 {"source": "agent", "message": masked},
+                                 {"source": "agent", "message": "peer-agent-token-123"}]})
+    outside = tmp_path / "outside"
+    (outside / "verifier").mkdir(parents=True)
+    (outside / "verifier" / "host.txt").write_text("not the Trial's")
+    config = json.loads(a.trial.config.model_dump_json())  # as Harbor writes it at start
+    config["agent"]["env"]["MSGBOARD_TOKEN"] = "abcd****xyz"
+    for name, text in [("agent/trajectory.json", leak),
+                       ("verifier/test-stdout.txt", f"{secret}\n{invite}\nshe said invité-code-0042"),
+                       ("artifacts/app/answer.txt", "42"), ("steps/check/artifacts/out.txt", "ok"),
+                       ("config.json", json.dumps(config))]:
+        (trial / name).parent.mkdir(parents=True, exist_ok=True)
+        (trial / name).write_text(text)
+    (trial / "artifacts" / "link").symlink_to(trial / "verifier" / "test-stdout.txt")
+    (trial / "steps" / "evil").symlink_to(outside)  # a symlinked parent: never followed
     await a.close()
-    saved = a.home / "results" / a.trial.config.trial_name / "result.json"
-    assert json.loads(saved.read_text())["verifier_result"]["rewards"] == {"reward": 1.0}
+    kept = a.home / "results" / a.trial.config.trial_name
+    files = {p.relative_to(kept).as_posix() for p in kept.rglob("*") if p.is_file()}
+    assert files == {"result.json", "config.json", "success.json", "agent/trajectory.json",
+                     "verifier/reward.txt", "verifier/test-stdout.txt",
+                     "artifacts/app/answer.txt", "steps/check/artifacts/out.txt"}
+    for f in files:
+        text = (kept / f).read_text()
+        for value in (secret, masked, "abcd****xyz", "invit", "peer-agent-token-123"):
+            assert value not in text, (f, value)
+    result = TrialResult.model_validate_json((kept / "result.json").read_text())
+    assert result.verifier_result.rewards == {"reward": 1.0}
+    kept_config = TrialConfig.model_validate_json((kept / "config.json").read_text())
+    assert kept_config.agent.env["MSGBOARD_TOKEN"] == "[redacted]"
+    assert json.loads((kept / "agent/trajectory.json").read_text())["steps"][0]["message"] == (
+        "env: HF_TOKEN=[redacted]")
+
+
+async def test_a_config_that_is_not_an_object_falls_back_to_harbors_model(fakes, tmp_path):
+    a = adapter(tmp_path)
+    _, events = await start(a)
+    await a.send("a")
+    await read(events, "turn_ended")
+    (a.trial.config.trials_dir / a.trial.config.trial_name / "config.json").write_text("[]")
+    await a.close()
+    kept = a.home / "results" / a.trial.config.trial_name / "config.json"
+    assert TrialConfig.model_validate_json(kept.read_text()).trial_name == a.trial.config.trial_name
+
+
+async def test_a_cancelled_trial_is_not_kept(fakes, tmp_path):
+    """close(0) (a preemption, an abandoned worker) cancels the Trial unverified: nothing is
+    kept, and no time goes to it."""
+    a = adapter(tmp_path)
+    _, events = await start(a)
+    await a.send("a")
+    await read(events, "turn_ended")
+    await a.close(0)
+    assert fakes.trials[0].cancelled and not (a.home / "results").exists()
 
 
 async def test_unmounted_failed_turn_does_not_replay_previous_output(fakes, tmp_path):
@@ -1399,3 +1555,32 @@ async def test_turn_cap_is_reported_as_max_turns(fakes, tmp_path, monkeypatch, h
     ended = [e for e in await read(events, "turn_ended") if e.kind == "turn_ended"]
     assert ended[0].status == "completed" and ended[0].data["reason"] == "max_turns"
     await a.close()
+
+
+PI_SESSION = [
+    {"type": "session", "version": 3, "id": "s1", "timestamp": "2026-12-01T09:00:00.000Z",
+     "cwd": "/"},
+    *[{"type": "message", "id": f"m{i}", "parentId": f"m{i - 1}" if i > 1 else None,
+       "timestamp": f"2026-12-01T09:0{i}:00.000Z", "message": m} for i, m in enumerate([
+           {"role": "user", "content": [{"type": "text", "text": "turn 1"}]},
+           {"role": "assistant", "model": "m", "usage": {"input": 10, "output": 100},
+            "content": [{"type": "text", "text": "one"}]},
+           {"role": "user", "content": [{"type": "text", "text": "turn 2"}]},
+           {"role": "assistant", "model": "m", "usage": {"input": 20, "output": 7},
+            "content": [{"type": "text", "text": "two"}]}], 1)]]
+
+
+def test_a_trials_own_turns_are_not_copied_context(tmp_path):
+    """Harbor's Pi resets its session baseline on every `--continue` turn: without the Trial's
+    own baseline (TurnServer._trial_usage_start), every turn but the last would be marked as
+    copied context in agent/trajectory.json, and its output tokens left out."""
+    sessions = tmp_path / "pi" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "s.jsonl").write_text("".join(json.dumps(e) + "\n" for e in PI_SESSION))
+    pi = LegionPi(logs_dir=tmp_path, model_name="m")
+    pi._session_usage_start = {"s.jsonl": 3}  # Harbor's, after the second turn's resume
+    pi._trial_usage_start = {}  # a fresh Trial: nothing before its first turn
+    pi.populate_context_post_run(AgentContext())
+    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    assert not any(step.get("is_copied_context") for step in trajectory["steps"])
+    assert trajectory["final_metrics"]["total_completion_tokens"] == 107

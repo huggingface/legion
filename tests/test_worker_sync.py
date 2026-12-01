@@ -44,9 +44,12 @@ async def test_push_and_restore_round_trip(tmp_path):
     await rt.stop()
 
     # a fresh machine: same paths, empty disk
+    # a kept Trial (adapters/harbor.py) is only pushed: a restore never fetches it back
+    store.files[pre + "harness/results/sw-t1/result.json"] = b"{}"
     rt2, adapter2 = runtime(tmp_path / "b", sync=BucketSync(store, "sw"))
     res = await rt2.sync.restore(rt2)
     assert (res.workdir, res.sessions, res.harness) == (1, 2, 1)
+    assert not (adapter2.home / "results").exists()
     assert (rt2.workdir / "g.txt").read_text() == "g"
     assert (adapter2.home / "s-1.jsonl").exists()
     rt2.load_state()
