@@ -98,8 +98,9 @@ class TaskSettings(Settings):
     # one task for every agent, or a list: one per agent by position (sources.pin_tasks)
     selector: Selector | Annotated[list[Selector], Field(min_length=1)]
     revision: str = Field(default="main", min_length=1)
-    # env names the task's `[verifier.env]` reads as secrets (a judge's key): passed to the
-    # workers as the inference key is, and resolved only when the verifier runs (docs/tasks.md)
+    # the only env names the task's `[verifier.env]` reads from the worker, each as a secret (a
+    # judge's key): passed to the workers as the inference key is, and resolved only when the
+    # verifier runs; any other `${NAME}` gets its default (legion.harbor.verifier, docs/tasks.md)
     secrets: list[EnvName] = Field(default_factory=list, exclude_if=lambda v: not v)
 
     @field_validator("repo")

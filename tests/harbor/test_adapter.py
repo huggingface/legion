@@ -10,6 +10,7 @@ import math
 import re
 import shlex
 import shutil
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +33,7 @@ from legion.worker.adapters.harbor import HarborAdapter, make_adapter
 
 from .test_envs import compose
 from .test_launch import FakeTrial
+from .test_verifier import SECRETS, VALUES, bad_reward, verifier
 
 EXAMPLES = Path(__file__).parent / "examples"
 TASK = {
@@ -68,6 +70,7 @@ class Fakes:
         self.route_gate = None  # set: `ip route` (a Trial network's first command) waits for it
         self.steps = False  # True: the verifier's files land as a multi-step Trial's
         self.compose = True  # the environment's Harbor docker_compose capability (sidecars)
+        self.verify = None  # set: verify(trial_dir) is the verifier (a real one: test_verifier)
 
     def gate(self, n):
         return self.gates.setdefault(n, asyncio.Event())
@@ -253,8 +256,16 @@ class Trial(FakeTrial):
         if self.fakes.verify_gate:
             await self.fakes.verify_gate.wait()
         self.verified = True
-        self.result.verifier_result = VerifierResult(rewards={"reward": self.fakes.reward})
         trial_dir = self.config.trials_dir / self.config.trial_name  # as Harbor leaves it
+        if self.fakes.verify is not None:  # Harbor records its error, then the result
+            try:
+                self.result.verifier_result = await self.fakes.verify(trial_dir)
+            except Exception as exc:  # noqa: BLE001 - as Harbor's Trial.run
+                self.result.exception_info = ExceptionInfo.from_exception(exc)
+                (trial_dir / "exception.txt").write_text("".join(traceback.format_exception(exc)))
+            (trial_dir / "result.json").write_text(self.result.model_dump_json())
+            return self.result
+        self.result.verifier_result = VerifierResult(rewards={"reward": self.fakes.reward})
         verifier = trial_dir / ("steps/check/verifier" if self.fakes.steps else "verifier")
         verifier.mkdir(parents=True, exist_ok=True)
         (verifier / "reward.txt").write_text("1")
@@ -1344,6 +1355,34 @@ async def test_close_preserves_verifier_without_success_check(fakes, tmp_path):
     await a.close()
     saved = a.home / "results" / a.trial.config.trial_name / "result.json"
     assert json.loads(saved.read_text())["verifier_result"]["rewards"] == {"reward": 1.0}
+
+
+async def test_a_verifier_error_quoting_a_secret_is_kept_scrubbed(fakes, tmp_path, monkeypatch):
+    """A verifier error that quotes a `task.secrets` value reaches the Trial's exception and
+    result after the verifier's own scrub: the adapter scrubs the Trial dir before keeping its
+    results (legion.harbor.verifier)."""
+    for name, value in VALUES.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
+
+    async def verify(trial_dir):
+        v, _ = verifier(monkeypatch, tmp_path / "judged", secrets=SECRETS, script=bad_reward,
+                        trial_dir=trial_dir)
+        return await v.verify()
+
+    fakes.verify = verify
+    a = adapter(tmp_path)
+    _, events = await start(a)
+    await a.send("a")
+    await read(events, "turn_ended")
+    result = await a.close()
+    assert "s3cret-judge" in result.exception_info.exception_message  # Harbor's, in memory
+    trial_dir = a.trial.config.trials_dir / a.trial.config.trial_name
+    kept = tmp_path / "results" / "swarm" / a.agent / "trials" / a.trial.config.trial_name
+    assert "[REDACTED]" in (kept / "result.json").read_text()
+    for folder in (trial_dir, kept, a.home / "results"):
+        files = [p for p in folder.rglob("*") if p.is_file()]
+        assert files and not [p for p in files if "s3cret" in p.read_text()]
 
 
 async def test_unmounted_failed_turn_does_not_replay_previous_output(fakes, tmp_path):

@@ -62,6 +62,7 @@ from .config import (
     api_format,
     reasoning_effort,
 )
+from .verifier import OWN_PREFIX
 
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 # the tools a role without `spawn:` rules is not shown (it may still prompt its parent)
@@ -483,6 +484,19 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
             raise ValueError(f"resources.{name}.token_env: {ADMIN_TOKEN_ENV} is the world's "
                              "admin secret, never a worker's: name the world's agent secret "
                              "(its LEGION_WORLD_TOKEN)")
+    # the task's verifier reads exactly these from the worker (legion.harbor.verifier): never
+    # legion's own tokens, nor the workers' Hub or sandbox token where it is theirs
+    worker_tokens = (["HF_TOKEN"] if remote else []) + (
+        ["E2B_API_KEY"] if any(spec.backend_of(r) == "e2b" for r in roles.values()) else [])
+    for name in spec.task.secrets:
+        if name.startswith(OWN_PREFIX):
+            raise ValueError(f"task.secrets: {name} is legion's own (its controller and world "
+                             "tokens, the worker's settings), never a task's: name the "
+                             "verifier's own key, e.g. JUDGE_API_KEY")
+        if name in worker_tokens:
+            raise ValueError(f"task.secrets: {name} is the workers' own token on this run "
+                             "(bucket, Hub, sandboxes) and would reach the task's verifier: name "
+                             "a verifier-only key, e.g. JUDGE_API_KEY")
     # besides the inference key (the provider's): what the workers read on their own host
     # sandboxes start with the worker's HF token (hf-sandbox) or E2B key (e2b); an HF Jobs
     # worker needs the HF token for its bucket either way; the task's verifier its `secrets`

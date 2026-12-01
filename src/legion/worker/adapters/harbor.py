@@ -532,12 +532,17 @@ class HarborAdapter:
         """Done callback of a Trial's run(): roll over after trial_hours, report a failure
         (now, or at the next burst). Its results go to the results dir too, when there is
         one (legion.worker.harbor)."""
+        from legion.harbor.verifier import scrub_trial  # Harbor loads with the first Trial
+
         self.result = _result(task)
         if self.resources is not None and (gw := self.resources.providers.get("gateway")):
             agent = trial.config.agent
             gw.end(agent.env.get(agent.model_api_key_name))  # its gateway token (gateway.route)
+        name = trial.config.trial_name
+        # the values its verifier resolved, out of its files (log, exception, result) before
+        # they are kept, and out of `why` (legion.harbor.verifier)
+        scrub_trial(trial.config.trials_dir / name)
         if (results := results_dir()) is not None:
-            name = trial.config.trial_name
             keep_results(trial.config.trials_dir / name, results / self.agent / "trials" / name,
                          TRIAL_RESULTS)
         if trial is self.trial:
@@ -565,14 +570,18 @@ def _result(task: asyncio.Task) -> Any:
 
 
 def _why(trial: Any, task: asyncio.Task) -> str:
-    """Why a Trial's run() ended: the turn server's reason, else Harbor's error."""
+    """Why a Trial's run() ended: the turn server's reason, else Harbor's error (without the
+    values its verifier resolved from the worker's secrets)."""
+    from legion.harbor.verifier import redact, secret_values  # Harbor loads with the first Trial
+
     if task.cancelled():  # the heartbeat says why when it cancelled the Trial
         return getattr(trial.agent, "why", None) or "cancelled"
+    values = secret_values(trial.config.trials_dir / trial.config.trial_name)
     if task.exception() is not None:
-        return f"{type(task.exception()).__name__}: {task.exception()}"
+        return redact(f"{type(task.exception()).__name__}: {task.exception()}", values)
     info = task.result().exception_info
     return (getattr(trial.agent, "why", None)
-            or (info.exception_message if info is not None else None) or "ended")
+            or (redact(info.exception_message, values) if info is not None else None) or "ended")
 
 
 def make_adapter(workdir: Path, name: str, spec: TypeSpec, *, host: Any = None) -> HarborAdapter:
