@@ -403,9 +403,7 @@ resources:
 An upstream HTTP API that gives each player its own credential (a game, a simulator) can be the
 world without code: the world resource's `env` block, in place of `url`, turns each route it
 names into a tool, and the gateway forwards an agent's call with that agent's own credential.
-There is no world server; agents keep the `world.*` tools. A task may bring its own client
-instead: each sandbox also gets `WORLD_URL` (`<gateway>/world`) and `WORLD_TOKEN`, and the spec
-lists no `world.*` tool (experiments/pybot, whose task serves the pybot tools over MCP).
+There is no world server; agents keep the `world.*` tools.
 
 ```yaml
 naming: consecutive-id                     # agent-001 has seat 0, agent-002 seat 1, ...
@@ -441,7 +439,10 @@ resources:
 ```
 
 A route's optional `timeout_s` (seconds, default: the gateway's 30) is how long the upstream may
-take to answer; the tool's manifest advertises it plus 30 s as `x-legion-timeout_s`.
+take to answer; the tool's manifest advertises it plus 30 s as `x-legion-timeout_s`. A route's
+optional `workspace` (`{arg, default, skip, skip_prefix}`, as `x-legion-workspace` in "Local clone
+uploads"; `arg` must be a parameter) has `world.call` upload the agent's clone as a patch: the
+upstream gets it as `workspace: {base_sha, patch}` in the JSON body, next to the arguments.
 
 You run the env process (the upstream) yourself, through legion's launcher:
 

@@ -28,6 +28,7 @@ from . import test_world
 from .test_world import SECRET, TOOLS_DIR, WorldResource, world_tools
 
 served = test_world.served  # the fixture: a legion.world server
+clone = test_world.clone  # the fixture: a clone with a change
 gateway_module = load_module(TOOLS_DIR.parent / "resources" / "gateway.py")
 Gateway = gateway_module.Resource
 KEY = "hf_real-inference-key"
@@ -247,7 +248,11 @@ def env_spec(tmp_path):
                                    "read_only": True, "parameters": route},
                        "act": {"method": "POST", "path": "/v1/action", "parameters": route,
                                "timeout_s": 300},
-                       "refused": {"method": "POST", "path": "/v1/refuse"}}}
+                       "refused": {"method": "POST", "path": "/v1/refuse"},
+                       "submit": {"method": "POST", "path": "/v1/submit",
+                                  "workspace": {"arg": "path", "skip": ["main"]},
+                                  "parameters": {"type": "object",
+                                                 "properties": {"path": {"type": "string"}}}}}}
     spec = {"naming": "consecutive-id", "agents": {"count": 2},
             "resources": {"world": {"transport": "gateway", "env": block}}}
     (tmp_path / "spec.yaml").write_text(yaml.safe_dump(spec, sort_keys=False))
@@ -255,7 +260,7 @@ def env_spec(tmp_path):
 
 
 async def test_an_env_world_acts_as_each_agent_with_its_own_credential(
-    tmp_path, monkeypatch, caplog
+    tmp_path, monkeypatch, caplog, clone
 ):
     caplog.set_level(logging.DEBUG)
     Upstream.seen.clear()
@@ -287,8 +292,16 @@ async def test_an_env_world_acts_as_each_agent_with_its_own_credential(
             await asyncio.to_thread(call, "agent-001", "refused", {})
         assert "agent-001 /world/tools/refused: 200 upstream_403" in caplog.text  # its code, logged
         assert [s["seat"] for s in Upstream.seen] == [0, 1, 0]
-        specs = {t["name"]: t for t in world.env.manifest()["tools"]}
+        manifest = world.env.manifest()
+        specs = {t["name"]: t for t in manifest["tools"]}
         assert specs["act"]["x-legion-timeout_s"] == 330 and "x-legion-timeout_s" not in specs["observe"]
+        assert manifest["capabilities"] == ["workspace-upload-v1", "workspace-upload-v2"]
+        assert specs["submit"]["x-legion-workspace"] == {"arg": "path", "skip": ["main"]}
+        assert "x-legion-workspace" not in specs["act"]  # so act's body above had no workspace
+        s = await asyncio.to_thread(call, "agent-001", "submit", {"path": str(clone)})
+        assert s["body"]["path"] == str(clone) and set(s["body"]["workspace"]) == {"base_sha", "patch"}
+        s = await asyncio.to_thread(call, "agent-001", "submit", {"path": "main"})
+        assert s["body"] == {"path": "main"}  # skipped: no upload
         sent = []
         client = httpx.AsyncClient(base_url="http://up", timeout=30, transport=httpx.MockTransport(
             lambda r: sent.append(r.extensions["timeout"]) or httpx.Response(200, json={})))

@@ -9,9 +9,9 @@ and wake only on mentions and threads; the other lanes take rounds back to back.
 
 Each agent is a Trial of the Harbor task `pybot-agent` from the public dataset
 `HuggingFaceSwarms/pybot` (`tasks/` and `world/`, pinned by commit in the spec), in its own HF
-Sandbox, with one worker job per lane on HF Jobs (`compute: hf-jobs`). The task's own MCP
-server gives agents the pybot tools (`open_pr`, `run_bot`, ...); they call the worker's gateway,
-which adds each agent's own credential (docs/world.md, "Env worlds"), so sandboxes hold neither
+Sandbox, with one worker job per lane on HF Jobs (`compute: hf-jobs`). Agents call the pybot
+tools (`open_pr`, `run_bot`, ...) with the `world.*` tools through the worker's gateway, which
+adds each agent's own credential (docs/world.md, "Env worlds"), so sandboxes hold neither
 a world credential nor a key. The world runs in one trusted job on port 7860 in the run's
 network group, with no exposed port, so only the workers reach it; it runs bots in a second job
 there, the sidecar (`sandbox`, port 8000), since HF Jobs block `unshare`. `agent-001` has seat

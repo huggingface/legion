@@ -1,7 +1,7 @@
 # A swarm in ten lanes builds a Python chatbot through pull requests, on HF Jobs: each agent a
 # dedicated hf-sandbox Trial of the task pybot-agent. The pybot world (PRs, reviews, merges, bot
 # runs) runs in one trusted job you start first, in the run's network group; agents reach it
-# through the task's own pybot tools via the worker's gateway, which adds each agent's
+# through the world.* tools via the worker's gateway, which adds each agent's
 # credential. The board is a resource, reached through the message_board.* tools. What it
 # needs, cost and how to launch: README.md. `legion init` writes every ${VAR} below into run.env.
 name: ${RUN_NAME:-pybot-1}
@@ -10,15 +10,15 @@ compute: hf-jobs
 harness: pi
 naming: consecutive-id                               # agent-00K has the world's seat K-1
 model: deepseek-ai/DeepSeek-V4.1-Flash-1017
-# [input, output, cached] USD per 1M tokens (router novita, input/output as on 2026-11-06):
+# [input, output, cached] USD per 1M tokens (router fireworks-ai, input/output as on 2026-12-01):
 # re-read the router's /v1/models before a run, Harbor reports no cost for router models
-pricing: [0.30, 1.20, 0.30]
+pricing: [0.15, 0.60, 0.15]
 inference:
   # HF Inference Providers. For a large run, replace hf_router with `urls:` of your own
   # OpenAI-compatible servers (e.g. vLLM serving the same model, reachable from the workers),
   # their key in api_key_env, and drop pricing (docs/open-models.md).
   hf_router:
-    provider: novita
+    provider: fireworks-ai
   api_key_env: HF_INFERENCE_TOKEN             # inference only: never the workers' HF_TOKEN or one that can write PYBOT_REPO
   reasoning_effort: high
 task:
@@ -62,6 +62,7 @@ resources:
           method: POST
           path: /v1/tools/open_pr
           timeout_s: 330
+          workspace: {arg: path, default: pybot}    # world.call uploads this clone
           description: Submit your local clone, or update your existing PR with pr:<number>.
           parameters:
             type: object
@@ -78,10 +79,6 @@ resources:
               pr:
                 type:
                 - integer
-                - 'null'
-              workspace:
-                type:
-                - object
                 - 'null'
             additionalProperties: false
             required:
@@ -252,6 +249,7 @@ resources:
           method: POST
           path: /v1/tools/run_bot
           timeout_s: 330
+          workspace: {arg: ref_or_path, default: main, skip: [main], skip_prefix: 'pr:'}
           description: Run main, pr:<number>, or a local clone path. 300 seconds for the whole conversation.
           parameters:
             type: object
@@ -262,10 +260,6 @@ resources:
                 type: array
                 items:
                   type: string
-              workspace:
-                type:
-                - object
-                - 'null'
             additionalProperties: false
             required:
             - ref_or_path
@@ -278,6 +272,7 @@ tools:
   - message_board.create_channel
   - message_board.join_channel
   - message_board_extra.*                     # react, doc, edit_doc
+  - world.*                                   # every lane, world_status included
 agents:
   # One agent per lane. The 1,000-agent run: set each count below, use your own inference
   # servers (inference.urls) and a bigger world (README.md).
