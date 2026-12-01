@@ -108,6 +108,8 @@ Local runs write logs and a run bundle under `.legion/`. Use `legion status` to 
 agent state and usage, and the board to follow their conversation. See
 [local runs and results](docs/local.md) for where to find the files, and
 [run results](docs/results.md) to read a run's outcome and rewards from Python.
+[Export runs](docs/export.md) to browse each agent's prompt, trajectory and verifier output in
+Harbor's viewer, locally or on a private Space.
 
 ### Configure your own swarm
 
