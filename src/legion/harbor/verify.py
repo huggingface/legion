@@ -36,18 +36,21 @@ def verify_seconds(task: TaskConfig, trial: TrialConfig | None = None, *,
     environment_mode "separate" the verifier container's start (bounded by
     `[environment] build_timeout_sec`), and the verifier's `timeout_sec`, with the Trial's
     overrides, caps and multipliers (with verification disabled, the collect hooks only); plus
-    VERIFY_MARGIN. `agent_env`: only what runs in the agent's own environment (a separate
-    verifier gets a container of its own), what the agent's sandbox must outlive."""
+    VERIFY_MARGIN. `agent_env`: only what the agent's environment stays up for (Harbor stops it
+    before the last pass's separate verifier), what the agent's sandbox must outlive."""
     trial = trial or TrialConfig(task={"path": "."})
     build = _resolve(trial, task.environment.build_timeout_sec,
                      trial.environment_build_timeout_multiplier)
     passes = [(s.verifier, resolve_step_verifier_mode(task, s), s.verifier.collect)
               for s in task.steps or ()] or [(task.verifier, resolve_task_verifier_mode(task), [])]
     total = VERIFY_MARGIN
-    for verifier, mode, collect in passes:
+    for n, (verifier, mode, collect) in enumerate(passes, 1):
         hooks = [*task.verifier.collect, *collect]  # collect hooks run unscaled, and also
         total += sum(h.timeout_sec for h in hooks)  # when verification is disabled
-        if trial.verifier.disable or (agent_env and mode == VerifierEnvironmentMode.SEPARATE):
+        # Harbor stops the agent's environment before a separate verifier only on the last
+        # pass: an earlier step's runs while it is still up
+        last_separate = n == len(passes) and mode == VerifierEnvironmentMode.SEPARATE
+        if trial.verifier.disable or (agent_env and last_separate):
             continue
         timeout = _resolve(trial, trial.verifier.override_timeout_sec or verifier.timeout_sec,
                            trial.verifier_timeout_multiplier, trial.verifier.max_timeout_sec)

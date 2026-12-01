@@ -390,10 +390,13 @@ class HarborAdapter:
             tc.environment.kwargs.update(job_timeout=math.ceil(longest) + 60,
                                          namespace=config.namespace or None)
         elif config.environment.backend == "e2b":
-            # the sandbox's lifetime: the Trial's, setup, and the grading in it (a separate
-            # verifier runs in a sandbox of its own), within E2B's cap (compile_spec checks it)
-            tc.environment.kwargs["sandbox_timeout_secs"] = min(SANDBOX_MAX_S, (
-                math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S + math.ceil(in_agent_env)))
+            # the sandbox's lifetime: the Trial's, setup, and the grading in it; Harbor gives a
+            # separate verifier's sandbox these kwargs too, so they cover its whole verify wait.
+            # Within E2B's cap (compile_spec checks it)
+            agent_life = (math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S
+                          + math.ceil(in_agent_env))
+            tc.environment.kwargs["sandbox_timeout_secs"] = min(
+                SANDBOX_MAX_S, max(agent_life, math.ceil(verify)))
         # legion's subclasses: no secret in an argv (docker, podman); hf-sandbox's namespace
         tc.environment.import_path = ENVIRONMENTS[config.environment.backend]
         gateway = self.resources.providers.get("gateway") if self.resources is not None else None

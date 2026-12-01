@@ -47,6 +47,24 @@ def test_the_grading_in_the_agents_own_environment(toml, seconds):
     assert verify_seconds(task, agent_env=True) == seconds + VERIFY_MARGIN
 
 
+def test_a_multi_step_tasks_agent_env_keeps_earlier_separate_verifiers():
+    """Harbor stops the agent's environment only before the last step's separate verifier."""
+    task = TaskConfig.model_validate_toml("""
+[[steps]]
+name = "one"
+[steps.verifier]
+timeout_sec = 100
+environment_mode = "separate"
+
+[[steps]]
+name = "two"
+[steps.verifier]
+timeout_sec = 200
+environment_mode = "separate"
+""")
+    assert verify_seconds(task, agent_env=True) == 100 + 600 + VERIFY_MARGIN
+
+
 def test_verify_seconds_adds_up_a_multi_step_tasks_passes():
     task = TaskConfig.model_validate_toml("""
 [[steps]]

@@ -577,16 +577,19 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
         "naming": spec.naming,
     })
     for name, ts in swarm.types.items():  # the task's grading is known only now
-        if ts.harbor.config["environment"]["backend"] != "e2b":
+        backend = ts.harbor.config["environment"]["backend"]
+        if backend not in SANDBOXES:
             continue
         grading = math.ceil(ts.harbor.agent_env_wait)
+        setup = E2B_SETUP_S if backend == "e2b" else 0  # as Spec.checks counts it
         if (spec.limits.trial_hours * 3600 + parse_duration(ts.turn_timeout).total_seconds()
-                + E2B_SETUP_S + grading >= SANDBOX_MAX_S):
+                + setup + grading >= SANDBOX_MAX_S):
             raise ValueError(
-                f"role {name}: e2b caps a sandbox at 24 h: limits.trial_hours "
-                f"({spec.limits.trial_hours:g} h), the turn_timeout ({ts.turn_timeout}), 10 min "
-                f"of setup and the task's grading in the agent's sandbox ({grading} s, from its "
-                "task.toml's verifier timeout) must stay below it: lower limits.trial_hours")
+                f"role {name}: {backend} caps a sandbox at 24 h: limits.trial_hours "
+                f"({spec.limits.trial_hours:g} h), the turn_timeout ({ts.turn_timeout})"
+                f"{', 10 min of setup' if setup else ''} and the task's grading in the agent's "
+                f"sandbox ({grading} s, from its task.toml's verifier timeout) must stay below "
+                "it: lower limits.trial_hours")
     most = [max_workers(ts.model_copy(update={"replicas": ts.replicas_ramp.max}) if ts.replicas_ramp
                         else ts) for ts in swarm.types.values()]  # a ramp's max, not its start
     if board.get("space_id") and sum(most) > 1:

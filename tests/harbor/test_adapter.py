@@ -955,17 +955,44 @@ async def test_a_sandbox_outlives_the_tasks_grading(fakes, tmp_path, backend):
     await start(a)
     await a.close()
     kwargs = fakes.trials[0].config.environment.kwargs
+    with pytest.raises(ValueError, match=f"{backend} caps a sandbox at 24 h.*lower limits.trial_h"):
+        type_spec(backend, task)  # trial_hours 23
     if backend == "hf-sandbox":  # longer than the turn_timeout (30m)
         assert kwargs["job_timeout"] == 2400 + 60
     else:
         assert kwargs["sandbox_timeout_secs"] == 3600 + 1800 + 600 + 2400
-        with pytest.raises(ValueError, match="e2b caps a sandbox at 24 h.*lower limits.trial_hours"):
-            type_spec("e2b", task)  # trial_hours 23
         ts.harbor.task["agent_env_wait"] = 86400.0  # past the check (a spec from elsewhere)
         a = make_adapter(tmp_path / "work2" / "agent-0000", "agent-0000", ts)
         await start(a)
         await a.close()
         assert fakes.trials[1].config.environment.kwargs["sandbox_timeout_secs"] == 86400
+
+
+async def test_a_sandbox_is_sized_from_the_agents_own_task_toml(fakes, tmp_path, monkeypatch):
+    """The worker host downloaded the agent's task: its task.toml sizes the e2b sandbox, not
+    the type's values (none here: a spec from before they were read). Its verifier is separate
+    and long, and Harbor gives the verifier's sandbox the same lifetime: it covers that."""
+    from legion.harbor import sources
+    from legion.worker.harbor import HarborHost
+
+    async def download(task, directory):  # the Hub
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "task.toml").write_text(
+            '[verifier]\nenvironment_mode = "separate"\ntimeout_sec = 3000\n')
+        task.local_path = directory
+        return directory
+
+    monkeypatch.setattr(sources, "download_task", download)
+    host = HarborHost(tmp_path / "work" / "_harbor" / "_worker")
+    ts = type_spec("e2b", trial_hours=0.05)
+    ts.harbor.resources = {}  # no board: a sandbox cannot mount the local one
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts, host=host)
+    await start(a)
+    await a.close()
+    config = fakes.trials[0].config
+    agent_life = math.ceil(config.agent.override_timeout_sec) + 600 + 60  # setup, margin
+    assert agent_life < 3000 + 600 + 60  # the separate verifier's wait is the longer
+    assert config.environment.kwargs["sandbox_timeout_secs"] == 3000 + 600 + 60
 
 
 async def test_close_now_cancels_unverified_and_keeps_the_sessions(fakes, tmp_path):
