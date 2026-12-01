@@ -17,7 +17,7 @@ resources:
     channels: [general]
     wake: ["mention", "thread", "channel"]
     rules:
-      max_len: 2000
+      max_len: 4000
       min_post_gap: 5s
       max_posts: 40
       max_channels: 1

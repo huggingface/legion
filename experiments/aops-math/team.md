@@ -15,6 +15,6 @@ your message
 EOF
 Then post it with `{"path": "/tmp/msg.txt"}`; to reply to message #7, add `"reply_to": 7`.
 Check the result: a successful post includes the message and its ID. If you see an error or a here-document
-warning, fix the message file and post again. Keep each message under 2000 characters.
+warning, fix the message file and post again. Keep each message under 4000 characters.
 
 Write your current best answer to /app/answer.txt as soon as you have one, and update it if the discussion changes your mind. Stop when the team has converged and nothing new is being discussed.
