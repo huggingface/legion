@@ -111,3 +111,45 @@ def test_a_lookbehind_across_a_boundary_still_sees_its_context(tmp_path, monkeyp
     out = tmp_path / "out.txt"
     write_scrubbed(out, src, redact.Scrubber([], extra=[rb"(?<=\\n)tok_[A-Za-z]{20,}"]))
     assert out.read_bytes() == b"x" * pad + b"\\n[redacted] end" + b"y" * 600
+
+
+@pytest.mark.parametrize("pad", range(200, 330, 3))
+def test_a_long_lookbehind_token_across_a_boundary_is_replaced_whole(tmp_path, monkeypatch, pad):
+    """A token longer than `keep` (256), found by a positive lookbehind, reaching the end of a
+    piece; and a negative lookbehind judged with the bytes before a piece: never cut, never
+    matched inside a word."""
+    monkeypatch.setattr(redact, "CHUNK", 64)
+    extra = [rb"(?<=\\n)tok_[A-Za-z]{20,}", rb"(?<![A-Za-z])key_[0-9]{20,}"]
+    src = tmp_path / "in.txt"
+    src.write_bytes(b"x" * pad + b"\\ntok_" + b"A" * 400 + b" wordkey_" + b"1" * 30
+                    + b" key_" + b"2" * 30 + b" " + b"y" * 600)
+    out = tmp_path / "out.txt"
+    write_scrubbed(out, src, redact.Scrubber([], extra=extra))
+    assert out.read_bytes() == (b"x" * pad + b"\\n[redacted] wordkey_" + b"1" * 30
+                                + b" [redacted] " + b"y" * 600)
+    assert redact.Scrubber([], extra=extra).found(src)
+    clean = tmp_path / "clean.txt"
+    clean.write_bytes(b"x" * pad + b" wordkey_" + b"1" * 30 + b" " + b"y" * 600)
+    assert not redact.Scrubber([], extra=extra).found(clean)
+
+
+def test_paths_out_of_the_source_or_destination_are_never_used(tmp_path):
+    src, dest, outside = tmp_path / "src", tmp_path / "dest", tmp_path / "outside"
+    (src / "verifier").mkdir(parents=True)
+    (src / "verifier" / "reward.txt").write_text("1")
+    outside.mkdir()
+    (outside / "host.txt").write_text("host")
+    assert safe_files(src, ["../outside", str(outside), "verifier"]) == [
+        src / "verifier" / "reward.txt"]
+    dest.mkdir()
+    (dest / "verifier").symlink_to(outside)  # a link already in the destination
+    copy_scrubbed(src, dest, ["verifier"], {LONG})
+    assert sorted(p.name for p in outside.iterdir()) == ["host.txt"]
+
+
+def test_short_values_are_skipped_and_masks_are_escaped_too():
+    assert redact.secret_forms({'a"b\\c'}) == []  # under MIN_SECRET, however it escapes
+    secret = "tokén-0123456789"
+    masked = secret[:4] + "****" + secret[-3:]
+    forms = set(redact.secret_forms({secret}))
+    assert {masked.encode(), json.dumps(masked)[1:-1].encode()} <= forms

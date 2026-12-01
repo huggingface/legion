@@ -411,6 +411,8 @@ class HarborHost:
                 base_key = prefix.strip("/")
                 staged.append((Path(tmp) / rel, f"{base_key}/{rel.as_posix()}"
                                if base_key else rel.as_posix()))
+            if not staged:  # every export was too large to scrub
+                return
             try:
                 store.upload(staged)
             except Exception:  # noqa: BLE001 - one retry, then the caller logs it
