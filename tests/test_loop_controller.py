@@ -246,6 +246,29 @@ async def test_max_turns_is_not_a_failed_turn_but_is_logged(sim):
     assert (st["phase"], st["done_reason"], st["errors"]) == ("done", "errors", 3)
 
 
+async def test_an_agent_whose_trials_cannot_start_leaves_the_loop(sim):
+    """A worker whose Trial starts keep failing on its infrastructure (legion.worker.agents:
+    START_FAILURE_LIMIT, here Harbor's egress probe) sends `loop_stopped` with that reason. A
+    controller-side loop takes the agent out with it, as legion sweep reads it, and stops
+    sending it the prompt its failed starts deferred; the other agent loops on."""
+    await sim.apply({"prompt": "p", "every": "5s"})
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    loop = {k: got[A0]["loop"][k] for k in ("kind", "round")}
+    await sim.events(A0, ("loop_prompt", {**loop, "why": "start"}),
+                     ("prompt_deferred", {"reason": "start_failed", "loop": loop}),
+                     ("loop_stopped", {"reason": "egress_probe_failed", "round": 0,
+                                       "active": False, "start_failures": 3}))
+    status = (await sim.c.get("/swarms/demo")).json()["status"]["types"]["researcher"]["loop"]
+    assert status["agents_done"] == 1
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]["per_agent"]
+    assert (st[A0]["phase"], st[A0]["done_reason"]) == ("done", "egress_probe_failed")
+    await sim.turn(A1, got[A1])
+    sim.tick(5)
+    assert set(prompts(await sim.commands())) == {A1}
+
+
 async def test_while_until_clock_time_stops_regardless_of_start(sim):
     at = (sim.clock() + timedelta(seconds=90)).isoformat()
     await sim.apply({"prompt": "p", "every": "10s", "while": {"until": at}, "final": {"prompt": "fin"}})

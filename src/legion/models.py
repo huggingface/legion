@@ -1862,6 +1862,13 @@ class LoopSpec(BaseModel):
         return parse_duration(self.every).total_seconds()
 
 
+# `loop_stopped` reasons that are the worker's infrastructure's fault, not the agent's: the same
+# failed harness start several times in a row, no turn between them (legion.worker.agents,
+# START_FAILURE_LIMIT). The controller takes the agent out of its loop; legion sweep ends the
+# attempt as an infrastructure failure of that name, which `infrastructure_retries` retries.
+INFRA_STOP_REASONS = frozenset({"egress_probe_failed"})
+
+
 def hit_max_turns(turn_ended: dict) -> bool:
     """A `turn_ended` that stopped at the type's `max_turns` (its `reason`, or `subtype: error_max_turns`).
     Not a failed turn for a loop."""
