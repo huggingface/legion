@@ -21,6 +21,7 @@ from legion import cli, export
 
 RUN = "sweep-abc-cell-r0"
 HUB_TOKEN = "hf_" + "a" * 34  # a token shape no file names as a secret
+PAT = "github_pat_" + "A" * 22 + "_" + "b" * 59  # another, inside escaped JSON
 KNOWN = "known-secret-value-1234"  # a --secrets value, under a name that does not look secret
 INVITE = "invite-code-AbC123xyz"  # a run.env value under BOARD_INVITE
 VIEWER = Path(__file__).parents[1] / "scripts" / "viewer-space" / "app.py"
@@ -85,9 +86,11 @@ def run(tmp_path) -> Path:
     write(new / "agent/trajectory.json", json.dumps({
         "schema_version": "ATIF-v1.6", "session_id": "s", "agent": {"name": "pi", "version": "1"},
         "steps": [{"step_id": 1, "source": "agent",
-                   "message": f"cat config:\n{HUB_TOKEN}\t\"wxyz****abc\""}]}))
+                   "message": f"cat config:\n{HUB_TOKEN}\t\"wxyz****abc\"",
+                   "observation": json.dumps({"t": PAT}) + "\nnext"}]}))
     write(new / "verifier/test-stdout.txt",
-          f"graded with {KNOWN}\n{json.dumps(json.dumps({'k': KNOWN}))}\n")  # escaped twice
+          f"graded with {KNOWN}\n{json.dumps(json.dumps({'k': KNOWN}))}\n"  # escaped twice
+          "env: HF_TOKEN=qrst****uvw\n")  # Harbor's mask after KEY=
     write(new / "verifier/grade.json", json.dumps({"submission": "3"}))
     outside = tmp_path / "outside"
     write(outside / "harness/results/t9/result.json", "{}")
@@ -111,8 +114,13 @@ def scan(out: Path) -> None:
     for path in out.rglob("*"):
         if path.is_file():
             data = path.read_bytes().replace(b"\\", b"")
-            for leak in (HUB_TOKEN, KNOWN, INVITE, "abcd****xyz", "wxyz****abc", "outside the run"):
+            for leak in (HUB_TOKEN, PAT, KNOWN, INVITE, "abcd****xyz", "wxyz****abc",
+                         "qrst****uvw", "outside the run"):
                 assert leak.encode() not in data, (path, leak)
+            if path.suffix == ".json":  # scrubbing never breaks a JSON file
+                json.loads(path.read_text())
+            elif path.suffix == ".jsonl":
+                [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_path):
@@ -183,7 +191,8 @@ def sweep(tmp_path) -> Path:
             {"axes": {"arm": "solo", "problem": "p2"},
              "attempts": [{"run": "c3/sweep-abc-c3-r0", "attempt_id": "sweep-abc-c3-r0",
                            "status": "preparing"},
-                          {"run": "../outside", "attempt_id": "escape", "status": "completed"}]}]
+                          {"run": "../outside", "attempt_id": "escape", "status": "completed"},
+                          {"run": "", "attempt_id": "root", "status": "completed"}]}]
     write(root / "rows.jsonl", json.dumps(rows[0]) + "\n\n" + "".join(
         json.dumps(r) + "\n" for r in rows[1:]))
     return root
@@ -252,7 +261,14 @@ def test_the_space_without_a_token_only_says_how_to_set_it(monkeypatch):
     page, _, _ = app.load()
     res = TestClient(page).get("/api/jobs")
     assert res.status_code == 503 and b"read-only" in res.content
-    assert app.refresh_seconds("") == 600.0 and app.refresh_seconds("soon") == 600.0
+    with TestClient(page) as client:  # its lifespan too
+        assert client.get("/").status_code == 503
+    monkeypatch.setattr(app, "DATASETS", [])  # none yet, or all retired: a page, not an error
+    page, _, _ = app.load()
+    res = TestClient(page).get("/")
+    assert res.status_code == 200 and b"No runs to show yet" in res.content
+    for value in ("", "soon", "inf", "nan", "1e300"):
+        assert app.refresh_seconds(value) == 600.0, value
 
 
 def test_push_creates_a_private_dataset_and_refuses_a_public_one(monkeypatch, tmp_path):
@@ -281,3 +297,14 @@ def test_push_creates_a_private_dataset_and_refuses_a_public_one(monkeypatch, tm
         export.push(tmp_path, "runs")
     assert calls == [("create", "org/runs-private", True), ("upload", "org/runs-private"),
                      ("create", "org/runs-public", True)]
+
+
+def test_a_run_dir_with_a_linked_file_is_refused(sweep, tmp_path):
+    """legion.results would read a linked attempt.json (or results/, experiment/) wherever it
+    points: such a run is not exported."""
+    receipt = sweep / "c3" / "sweep-abc-c3-r0" / "attempt.json"
+    receipt.unlink()
+    write(tmp_path / "elsewhere.json", json.dumps({"phase": "preparing", "note": "outside"}))
+    receipt.symlink_to(tmp_path / "elsewhere.json")
+    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--out", str(tmp_path / "out")])
+    assert res.exit_code == 1 and "a symlink" in res.output

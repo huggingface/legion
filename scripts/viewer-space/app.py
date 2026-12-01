@@ -17,9 +17,11 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -31,7 +33,8 @@ from huggingface_hub import HfApi, snapshot_download
 from starlette.requests import cookie_parser
 
 log = logging.getLogger("legion-viewer")
-DATASETS = [d.strip() for d in os.environ.get("LEGION_VIEWER_DATASETS", "").split(",") if d.strip()]
+DATASETS = list(dict.fromkeys(  # in order, each once
+    d.strip() for d in os.environ.get("LEGION_VIEWER_DATASETS", "").split(",") if d.strip()))
 ROOT = Path(os.environ.get("LEGION_VIEWER_DIR", "/tmp/legion-viewer"))
 COOKIE = "legion_dataset"
 STATIC = Path(harbor.viewer.__file__).parent / "static"  # the built frontend `harbor view` serves
@@ -70,13 +73,25 @@ datasets <code>legion export --push</code> wrote, comma-separated) and <code>HF_
 Space.</p></body>"""
 
 
+EMPTY = """<!doctype html><meta charset="utf-8"><title>Legion run viewer</title>
+<body style="font:15px/1.5 system-ui,sans-serif;max-width:40em;margin:4em auto;padding:0 1em">
+<h1>Legion run viewer</h1><p>%s</p>
+<p>Export runs with <code>legion export RUN... --out DIR --push ORG/NAME</code> (a private
+dataset), add the dataset to the Space's <code>LEGION_VIEWER_DATASETS</code> variable and restart
+the Space.</p></body>"""
+
+
 def refresh_seconds(value: str | None) -> float:
-    """LEGION_VIEWER_REFRESH_S: 600 when unset, empty or not a number; 0 or less: no refresh."""
+    """LEGION_VIEWER_REFRESH_S: 600 when unset, empty, not a finite number, or over a week; 0 or
+    less: no refresh."""
     try:
-        return float(value) if value and value.strip() else 600.0
+        seconds = float(value) if value and value.strip() else 600.0
     except ValueError:
-        log.warning("LEGION_VIEWER_REFRESH_S=%r is not a number: 600 s", value)
+        seconds = math.nan
+    if not math.isfinite(seconds) or seconds > 7 * 86400:
+        log.warning("LEGION_VIEWER_REFRESH_S=%r is not a usable number of seconds: 600 s", value)
         return 600.0
+    return seconds
 
 
 def slug(repo: str) -> str:
@@ -84,10 +99,13 @@ def slug(repo: str) -> str:
 
 
 def download(repo: str, sha: str) -> Path:
-    """Revision `sha` of the dataset in a folder of its own, which Harbor reads as its jobs
+    """Revision `sha` of the dataset in a new folder of its own, which Harbor reads as its jobs
     folder: every folder in it is listed as a job, so huggingface_hub's download metadata
-    (.cache/) is removed. A failed download leaves nothing behind."""
-    local = ROOT / f"{slug(repo)}-{sha[:12]}"
+    (.cache/) is removed. A failed download removes only that new folder."""
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError(f"{repo}: no revision to download")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    local = Path(tempfile.mkdtemp(prefix=f"{slug(repo)}-{sha[:12]}-", dir=ROOT))
     try:
         snapshot_download(repo, repo_type="dataset", revision=sha, local_dir=local)
     except BaseException:
@@ -118,14 +136,21 @@ class Viewer:
         return 0
 
     def secure(self, scope) -> bool:
-        """HTTPS as the browser sees it (a Space serves it behind a proxy, in an iframe)."""
-        forwarded = dict(scope.get("headers", [])).get(b"x-forwarded-proto", b"")
+        """HTTPS as the browser sees it (a Space serves it behind a proxy, in an iframe): the
+        scheme, or the first hop of X-Forwarded-Proto."""
+        forwarded = b""
+        for name, value in scope.get("headers", []):
+            if name.lower() == b"x-forwarded-proto":
+                forwarded = value.split(b",")[0].strip().lower()
+                break
         return scope.get("scheme") == "https" or forwarded == b"https"
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":  # Harbor's own only reaps streams, which are refused
             return await self._lifespan(receive, send)
-        if scope["type"] != "http":  # no websocket: nothing here streams
+        if scope["type"] == "websocket":  # nothing here streams: refused
+            return await send({"type": "websocket.close", "code": 1008})
+        if scope["type"] != "http":
             return
         path, method = scope["path"], scope["method"]
         if method not in READ or BLOCKED.search(path):
@@ -150,7 +175,8 @@ class Viewer:
                     "headers": [(b"content-type", b"text/plain")]})
         await send({"type": "http.response.body", "body": body})
 
-    async def _lifespan(self, receive, send):
+    @staticmethod
+    async def _lifespan(receive, send):
         message = await receive()
         if message["type"] == "lifespan.startup":
             await send({"type": "lifespan.startup.complete"})
@@ -185,10 +211,14 @@ class Viewer:
 
 def refresh(viewer: Viewer, shas: dict[str, str], folders: dict[str, Path], every: float) -> None:
     """Download a dataset again when its revision changed (a new export was pushed) into a new
-    folder, swap its app in, and remove the old folder."""
-    api = HfApi()
+    folder and swap its app in. The old folder is removed a cycle later, once requests that
+    were reading it are long done."""
+    api, retired = HfApi(), []
     while True:
         time.sleep(every)
+        for old in retired:
+            shutil.rmtree(old, ignore_errors=True)
+        retired = []
         for i, repo in enumerate(DATASETS):
             try:
                 sha = api.dataset_info(repo).sha
@@ -196,22 +226,26 @@ def refresh(viewer: Viewer, shas: dict[str, str], folders: dict[str, Path], ever
                     continue
                 folder = download(repo, sha)
                 viewer.apps[i] = create_app(folder, mode="jobs", static_dir=STATIC)
-                old, folders[repo], shas[repo] = folders.get(repo), folder, sha
-                if old is not None and old != folder:
-                    shutil.rmtree(old, ignore_errors=True)
+                if (old := folders.get(repo)) is not None:
+                    retired.append(old)
+                folders[repo], shas[repo] = folder, sha
                 log.info("refreshed %s at %s", repo, sha)
             except Exception as e:  # noqa: BLE001 - keep serving the copy we have
                 log.warning("refresh of %s failed: %s", repo, type(e).__name__)
 
 
-def setup_page(reason: str):
-    """What the Space serves when it cannot read its datasets: how to fix it, nothing else."""
-    body = (SETUP % html.escape(reason)).encode()
+def setup_page(reason: str, *, status: int = 503, page: str = SETUP):
+    """What the Space serves when it shows no dataset: why, and how to fix it, nothing else."""
+    body = (page % html.escape(reason)).encode()
 
     async def app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            return await Viewer._lifespan(receive, send)
+        if scope["type"] == "websocket":
+            return await send({"type": "websocket.close", "code": 1008})
         if scope["type"] != "http":
             return
-        await send({"type": "http.response.start", "status": 503,
+        await send({"type": "http.response.start", "status": status,
                     "headers": [(b"content-type", b"text/html; charset=utf-8")]})
         await send({"type": "http.response.body", "body": body})
 
@@ -220,8 +254,8 @@ def setup_page(reason: str):
 
 def load() -> tuple[object, dict[str, str], dict[str, Path]]:
     """The viewer over every dataset, or the setup page saying what is missing."""
-    if not DATASETS:
-        return setup_page("LEGION_VIEWER_DATASETS is not set."), {}, {}
+    if not DATASETS:  # nothing exported yet, or every dataset was retired: not an error
+        return setup_page("No runs to show yet.", status=200, page=EMPTY), {}, {}
     if not os.environ.get("HF_TOKEN"):
         return setup_page("The HF_TOKEN secret is not set: set a read-only token."), {}, {}
     api, shas, folders, apps = HfApi(), {}, {}, []

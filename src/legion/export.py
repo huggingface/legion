@@ -58,7 +58,6 @@ from huggingface_hub import BucketFolder, HfApi
 
 from legion import results
 from legion.redact import MIN_SECRET, Scrubber, TooLarge, safe_file, safe_files, secret_forms
-from legion.specrender import read_env_file
 from legion.worker.harbor import redact_env, secret_values
 from legion.worker.sync import HubBucketStore, download_resilient, parse_bucket
 
@@ -67,16 +66,16 @@ log = logging.getLogger(__name__)
 # a boundary before a token: not inside a word, but right after a JSON escape (\n, \r, \t) too
 _B = rb"(?:(?<![A-Za-z0-9_])|(?<=\\[nrtbf]))"
 # Token shapes replaced even when their value is not known: Hub, OpenAI and Anthropic keys,
-# GitHub and Slack tokens (an `_` may be Markdown-escaped)
+# GitHub and Slack tokens (an `_` may be Markdown-escaped). A backslash is taken only right
+# before an `_`, never before a quote or an escape letter, so JSON around a token stays valid
 TOKEN_SHAPES = (
-    _B + rb"hf\\?_[A-Za-z0-9]{30,}", _B + rb"sk-(?:ant-)?[A-Za-z0-9_-]{20,}",
-    _B + rb"gh[pousr]\\?_[A-Za-z0-9]{30,}", _B + rb"github\\?_pat\\?_[A-Za-z0-9_\\]{30,}",
+    _B + rb"hf\\?_[A-Za-z0-9]{30,}", _B + rb"sk-(?:ant-)?(?:\\?_|[A-Za-z0-9-]){20,}",
+    _B + rb"gh[pousr]\\?_[A-Za-z0-9]{30,}", _B + rb"github\\?_pat\\?_(?:\\?_|[A-Za-z0-9]){30,}",
     _B + rb"xox[abprs]-[A-Za-z0-9-]{10,}")
 # Harbor's mask of a secret (`redact_sensitive_value`: 4 characters, ****, 3 characters) anywhere:
-# in escaped JSON, after `KEY=`, between single quotes
-_M = rb"[A-Za-z0-9_+/=.\-]"
-ANY_MASK = (rb"(?:(?<![A-Za-z0-9_+/=.\-])|(?<=\\[nrt]))" + _M + rb"{1,4}\*{4}" + _M
-            + rb"{1,3}(?!" + _M + rb")")
+# in escaped JSON, after `KEY=`, between single quotes (`=` may end a base64 value)
+ANY_MASK = (rb"(?:(?<![A-Za-z0-9_+/.\-])|(?<=\\[nrtbf]))[A-Za-z0-9_+/.\-]{4}\*{4}"
+            rb"[A-Za-z0-9_+/=.\-]{3}(?![A-Za-z0-9_+/=.\-])")
 # a bucket's top-level folders that are not runs
 NOT_RUNS = {"controller", "events", "snapshots"}
 # a run's bucket files the export never needs (an agent's workdir mirror can be large)
@@ -86,10 +85,39 @@ UNSETTLED = {"pending", "preparing", "launching", "running", "draining"}  # legi
 MARKDOWN = re.compile(r"([\\`*_\[\]<>#|~$])")  # escaped in board posts, shown as written
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # one path segment: a run, job or trial name
 UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")  # ORG/NAME
 TRIAL = re.compile(r"(?:(.*)-)?t([0-9]+)")
 ENV_FILES = ("run.env", "cluster.env", "board.env")
 SECRET_NAME = re.compile(r"invite", re.IGNORECASE)  # secret names is_sensitive_env_key misses
 STEPS = ("", "steps/*/")  # where a Trial's files are: its own folder, or each step's
+
+
+def parse_env(path: Path, *, strict: bool) -> dict[str, str]:
+    """NAME=value lines (an `export ` prefix, `#` comments, also after a value, and quoted values
+    with `\\"` and `\\\\` escapes). Any other line raises when `strict`, else is skipped."""
+    env = {}
+    for n, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, value = line.removeprefix("export ").partition("=")
+        name, value = name.strip(), value.strip()
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            if strict:
+                raise ValueError(f"{path}:{n}: expected NAME=value")
+            continue
+        if value[:1] in ("'", '"'):
+            quote, out, i = value[0], [], 1
+            while i < len(value) and value[i] != quote:
+                if quote == '"' and value[i] == "\\" and i + 1 < len(value):
+                    i += 1
+                out.append(value[i])
+                i += 1
+            value = "".join(out)
+        else:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        env[name] = value
+    return env
 
 
 def segment(name: str) -> str:
@@ -127,13 +155,16 @@ class Secrets:
 
     @staticmethod
     def read(path: Path, *, every_value: bool, names: Iterable[str] = ()) -> set[str]:
-        """An env file's values: every one (a secrets file), else those under secret-looking
-        names or in `names`. A missing or unreadable file raises."""
+        """An env file's values (parse_env): every one (a secrets file, where a line that is not
+        NAME=value raises), else those under secret-looking names or in `names` (a run's env
+        files, which may hold shell lines: those are skipped, the other lines still count). A
+        missing or linked file raises."""
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"{path}: not a regular file")
         keep = set(names)
-        return {v for k, v in read_env_file(path).items() if len(v) >= MIN_SECRET and (
-            every_value or k in keep or is_sensitive_env_key(k) or SECRET_NAME.search(k))}
+        return {v for k, v in parse_env(path, strict=every_value).items()
+                if len(v) >= MIN_SECRET and (every_value or k in keep or is_sensitive_env_key(k)
+                                             or SECRET_NAME.search(k))}
 
     def with_values(self, values: Iterable[str]) -> Secrets:
         new = set(values) - self.values
@@ -173,7 +204,7 @@ def copy_tree(src: Path, dest: Path, secrets: Secrets) -> None:
 def safe_dir(root: Path, rel: str | Path) -> Path | None:
     """`root / rel` when it is a folder inside `root` with no symlink at any level."""
     rel = Path(rel)
-    if rel.is_absolute() or ".." in rel.parts:
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
         return None
     path = root
     for part in rel.parts:
@@ -181,6 +212,25 @@ def safe_dir(root: Path, rel: str | Path) -> Path | None:
         if path.is_symlink():
             return None
     return path if path.is_dir() and path.resolve().is_relative_to(root.resolve()) else None
+
+
+RUN_PARTS = ("results", "attempt.json", "experiment", "launch", "hosts", *ENV_FILES)
+
+
+def check_run_dir(run_dir: Path) -> None:
+    """legion.results reads a run dir's files as they are: refuse one that has a symlink on its
+    own path or anywhere among what it reads (RUN_PARTS), which could pull files from outside."""
+    if run_dir.is_symlink() or not run_dir.is_dir():
+        raise ValueError(f"{run_dir}: not a run folder (a symlink, or missing)")
+    for part in RUN_PARTS:
+        path = run_dir / part
+        if path.is_symlink():
+            raise ValueError(f"{path}: a symlink, the run is not exported")
+        if path.is_dir():
+            for top, dirs, files in os.walk(path, followlinks=False):
+                for entry in (*dirs, *files):
+                    if (Path(top) / entry).is_symlink():
+                        raise ValueError(f"{Path(top) / entry}: a symlink, the run is not exported")
 
 
 def subdirs(folder: Path | None) -> list[Path]:
@@ -223,6 +273,8 @@ class Bucket:
         """One run's bucket folder downloaded to `cache/<name>/` (without workdirs), with its
         compiled spec from the controller's checkpoint."""
         check_name(name)
+        if name in NOT_RUNS:
+            raise ValueError(f"{name}: legion's own folder, not a run")
         local, files = cache / name, []
         for remote in self.store.list(f"{name}/"):
             rel = Path(remote)
@@ -287,7 +339,11 @@ def local_sources(path: Path) -> list[Source]:
                                   selected=attempt["run"] == row.get("selected_attempt"),
                                   status=attempt.get("status")))
         return out
-    if (path / "results").is_dir() or (path / "attempt.json").is_file():
+    if path.is_symlink():
+        raise ValueError(f"{path}: a symlink, not exported")
+    if (path / "results").is_dir() or (path / "attempt.json").is_file() or (
+            path / "results").is_symlink() or (path / "attempt.json").is_symlink():
+        check_run_dir(path)
         return [Source(check_name(results.load(path).swarm), run_dir=path)]
     if subdirs(path) and (any(safe_dir(path, f"{t.name}/{a.name}/harness") for t in subdirs(path)
                               for a in subdirs(t)) or safe_dir(path, "_workers")):
@@ -459,27 +515,29 @@ def harbor_result(dest: Path, harness: str, model: str) -> TrialResult | None:
         return None
     with contextlib.suppress(ValueError):
         return TrialResult.model_validate(data)
-    config = load_json(dest / "config.json")
-    try:
-        config = TrialConfig.model_validate(config)
-    except ValueError:
-        task = data.get("task_id") or {"path": "."}
-        if "org" in task and "name" in task:  # a package task: Harbor's TaskConfig spells it so
-            task = {"name": f"{task['org']}/{task['name']}", "ref": task.get("ref")}
-        config = TrialConfig.model_validate({"task": task, "trial_name": data.get("trial_name")})
-    info = {"name": harness, "version": "unknown"}
-    if model:
-        provider, _, name = model.partition("/") if "/" in model else ("", "", model)
-        info["model_info"] = {"name": name, "provider": provider}
-    data.update(trial_uri="", config=config.model_dump(mode="json"), agent_info=info)
-    if data.get("exception_type") and not data.get("exception_info"):
-        data["exception_info"] = ExceptionInfo(
-            exception_type=data["exception_type"], exception_message="", exception_traceback="",
-            occurred_at=data.get("finished_at") or datetime.now(UTC)).model_dump(mode="json")
-    data.setdefault("task_checksum", "unknown")
-    try:
+    try:  # a summary kept before #201: anything malformed in it leaves the Trial out
+        try:
+            config = TrialConfig.model_validate(load_json(dest / "config.json"))
+        except (TypeError, ValueError):
+            task = data.get("task_id")
+            task = task if isinstance(task, dict) else {"path": "."}
+            if "org" in task and "name" in task:  # a package task: TaskConfig spells it so
+                task = {"name": f"{task['org']}/{task['name']}", "ref": task.get("ref")}
+            config = TrialConfig.model_validate({"task": task,
+                                                 "trial_name": data.get("trial_name")})
+        info = {"name": harness, "version": "unknown"}
+        if model:
+            provider, _, name = model.partition("/") if "/" in model else ("", "", model)
+            info["model_info"] = {"name": name, "provider": provider}
+        data.update(trial_uri="", config=config.model_dump(mode="json"), agent_info=info)
+        if data.get("exception_type") and not data.get("exception_info"):
+            data["exception_info"] = ExceptionInfo(
+                exception_type=str(data["exception_type"]), exception_message="",
+                exception_traceback="", occurred_at=data.get("finished_at") or datetime.now(UTC)
+            ).model_dump(mode="json")
+        data.setdefault("task_checksum", "unknown")
         return TrialResult.model_validate(data)
-    except ValueError:
+    except (TypeError, ValueError):
         log.warning("%s: no valid Trial result, left out", dest)
         return None
 
@@ -543,9 +601,10 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
     """One run as one Harbor job, built in a staging folder under `out`, checked, then moved to
     `out/<job>`; its index rows. ValueError when the check finds something to replace."""
     run = None
-    if source.run_dir is not None and ((source.run_dir / "results").is_dir()
-                                       or (source.run_dir / "attempt.json").is_file()):
-        run = results.load(source.run_dir)
+    if source.run_dir is not None:
+        check_run_dir(source.run_dir)
+        if (source.run_dir / "results").is_dir() or (source.run_dir / "attempt.json").is_file():
+            run = results.load(source.run_dir)
     secrets = run_secrets(source, secrets)
     name = job_name(source)
     job = out / name
@@ -553,15 +612,18 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
         raise ValueError(f"two runs make the same job {name}")
     stage = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=out))
     try:
-        rows = build_job(source, run, stage, name, secrets)
+        rows = [json.loads(secrets.clean(json.dumps(r, default=str).encode()))
+                for r in build_job(source, run, stage, name, secrets)]
         dirty = [str(p.relative_to(stage)) for p in stage.rglob("*")
                  if p.is_file() and secrets.scrubber.found(p)]
+        if secrets.scrubber.pattern.search(json.dumps(rows).encode()):
+            dirty.append("index.jsonl rows")
         if dirty:
             raise ValueError(f"{name}: secrets remain in {len(dirty)} files: {dirty[:5]}")
         stage.rename(job)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
-    return [json.loads(secrets.clean(json.dumps(r, default=str).encode())) for r in rows]
+    return rows
 
 
 def build_job(source: Source, run: results.RunResult | None, job: Path, name: str,
@@ -632,14 +694,17 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             r.source or "adhoc") == key] or trial_results
         evals.metrics = [Mean().compute([r.verifier_result.rewards if r.verifier_result
                                          else None for r in mine])]
-    if unsettled:  # a sweep stopped before this attempt settled: its cancelled Trials are
-        moved = stats.n_errored_trials  # incomplete, not errors
-        stats.n_running_trials += moved
-        stats.n_errored_trials = 0
-        stats.n_completed_trials = max(0, stats.n_completed_trials - moved)
+    if unsettled:  # a sweep stopped before this attempt settled: a Trial without a result (or
+        # cancelled) is still running, not an error; Harbor counts a cancel as both
+        running = sum(1 for r in trial_results if r.exception_info or not r.verifier_result)
+        stats.n_running_trials = running
+        stats.n_completed_trials = len(trial_results) - running
+        stats.n_errored_trials = stats.n_cancelled_trials = 0
         for evals in stats.evals.values():
             evals.n_errors = 0
             evals.exception_stats.clear()
+            if not stats.n_completed_trials:  # no mean over Trials that never finished
+                evals.metrics = []
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
     started = min((r.started_at for r in trial_results if r.started_at), default=None) or (
@@ -650,7 +715,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     put(job / "result.json", JobResult(
         id=uuid.uuid5(uuid.NAMESPACE_URL, f"legion:{name}"),
         started_at=started or datetime.fromtimestamp(0, UTC),
-        finished_at=None if unsettled else finished, updated_at=finished,
+        finished_at=None if unsettled else (finished or started), updated_at=finished,
         n_total_trials=len(trial_results), stats=stats).model_dump_json(indent=2), secrets)
     agents_ = sorted(pairs, key=str) or sorted(set(kind.values())) or [("pi", None)]
     put(job / "config.json", JobConfig(job_name=name, agents=[
@@ -667,7 +732,11 @@ def export(sources: list[Source], out: Path, secrets: Secrets) -> list[dict]:
     rows = []
     for source in sources:
         rows += export_run(source, out, secrets)
-    put(out / "index.jsonl", "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)
+    index = out / "index.jsonl"
+    put(index, "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)
+    if secrets.scrubber.found(index):  # every row was cleaned with its run's secrets already
+        index.unlink()
+        raise ValueError(f"{index}: secrets remain, removed")
     return rows
 
 
@@ -675,8 +744,10 @@ def push(out: Path, repo: str, token: str | None = None) -> str:
     """Upload `out` to the dataset `repo` (ORG/NAME), created private, replacing the jobs it
     held; an existing public repo is refused, before and after the upload. Links in `out` are
     refused."""
-    if "/" not in repo:
+    if not REPO.fullmatch(repo):
         raise ValueError(f"{repo}: give the dataset as ORG/NAME")
+    if out.is_symlink() or not out.is_dir():
+        raise ValueError(f"{out}: not a folder, not uploaded")
     if any(p.is_symlink() for p in out.rglob("*")):
         raise ValueError(f"{out}: holds a symlink, not uploaded")
     api = HfApi(token=token)
