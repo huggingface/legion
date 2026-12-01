@@ -315,7 +315,13 @@ class HarborAdapter:
 
         from legion.harbor import launch
         from legion.harbor.agent import Channel
-        from legion.harbor.config import E2B_SETUP_S, HARNESSES, SANDBOXES, inference_key
+        from legion.harbor.config import (
+            E2B_SETUP_S,
+            HARNESSES,
+            SANDBOX_MAX_S,
+            SANDBOXES,
+            inference_key,
+        )
         from legion.harbor.envs import ENVIRONMENTS
         from legion.harbor.sources import ResolvedTask
         from legion.harbor.spec import Spec
@@ -363,18 +369,31 @@ class HarborAdapter:
         # the turn server serves turns for trial_hours; its last turn may take a turn_timeout more
         tc.agent.override_timeout_sec = (
             trial_seconds + parse_duration(self.spec.turn_timeout).total_seconds())
-        verify = h.verify_wait  # the task's grading after the agent (its verifier, in shared mode here)
+        # the task's grading after the agent: this agent's own task.toml when it is here (the
+        # host downloaded it), else the type's, read at launch
+        verify, in_agent_env = h.verify_wait, h.agent_env_wait
+        if path is not None and (toml := Path(path) / "task.toml").is_file():
+            from harbor.models.task.config import TaskConfig  # as below: the Trial path only
+
+            from legion.harbor.verify import verify_seconds
+
+            task_config = TaskConfig.model_validate_toml(toml.read_text(encoding="utf-8"))
+            verify = verify_seconds(task_config, tc)
+            in_agent_env = verify_seconds(task_config, tc, agent_env=True)
         if config.environment.backend == "hf-sandbox":
             # job_timeout is the sandbox's idle timeout, and a running command is no activity:
             # the upstream launcher's outlasts its one Pi command (the run) by 60 s, legion's one
-            # turn (the turn server probes between turns) or the verifier, whichever is longer.
-            # Billed to the spec's namespace (unset: the token's owner).
+            # turn (the turn server probes between turns) or the verifier, whichever is longer
+            # (a separate verifier's sandbox gets these kwargs too). Billed to the spec's
+            # namespace (unset: the token's owner).
             longest = max(parse_duration(self.spec.turn_timeout).total_seconds(), verify)
             tc.environment.kwargs.update(job_timeout=math.ceil(longest) + 60,
                                          namespace=config.namespace or None)
-        elif config.environment.backend == "e2b":  # the sandbox's lifetime: the Trial's, setup, grading
-            tc.environment.kwargs["sandbox_timeout_secs"] = (
-                math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S + math.ceil(verify))
+        elif config.environment.backend == "e2b":
+            # the sandbox's lifetime: the Trial's, setup, and the grading in it (a separate
+            # verifier runs in a sandbox of its own), within E2B's cap (compile_spec checks it)
+            tc.environment.kwargs["sandbox_timeout_secs"] = min(SANDBOX_MAX_S, (
+                math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S + math.ceil(in_agent_env)))
         # legion's subclasses: no secret in an argv (docker, podman); hf-sandbox's namespace
         tc.environment.import_path = ENVIRONMENTS[config.environment.backend]
         gateway = self.resources.providers.get("gateway") if self.resources is not None else None

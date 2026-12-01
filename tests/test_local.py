@@ -504,25 +504,56 @@ async def test_until_idle_stops_on_recorded_success(tmp_path):
     assert json.loads((result.run_dir / "run.json").read_text())["success"] == {"agent": "winner"}
 
 
-@pytest.mark.parametrize("verify_wait", [None, 1560.0])
+def long_verifier(spec: SwarmSpec, verify_wait: float | None) -> SwarmSpec:
+    """`spec` with its first type's task taking `verify_wait` s to grade (None: not known)."""
+    spec = spec.model_copy(deep=True)
+    next(iter(spec.types.values())).harbor.task["verify_wait"] = verify_wait
+    return spec
+
+
+def test_the_stop_grace_is_the_longest_verify_wait():
+    """Over every type; a type whose task was not read counts VERIFY_WAIT."""
+    two = SwarmSpec.model_validate({"swarm": "loc", "compute": "local", "inference": FAKE,
+                                    "types": {"a": TYPE, "b": TYPE}})
+    assert two.stop_grace == VERIFY_WAIT + STOP_SLACK_S
+    assert long_verifier(two, 1560.0).stop_grace == 1560 + STOP_SLACK_S
+    assert long_verifier(two, 60.0).stop_grace == VERIFY_WAIT + STOP_SLACK_S  # b: unknown
+
+
+async def test_a_local_run_stops_with_its_specs_stop_grace(tmp_path, monkeypatch):
+    """No --grace: the drain at stop gives the active spec's tasks their verify wait."""
+    graces = []
+
+    async def stop_workers(store, jobs, spec, reconcile_task, grace, force):
+        graces.append(grace)
+
+    monkeypatch.setattr(localrun, "_stop_workers", stop_workers)
+    spec = long_verifier(local_spec(replicas=0), 1560.0)
+    result = await asyncio.wait_for(localrun.run_local(localrun.RunOptions(
+        spec=spec, data_dir=tmp_path, until=0.3, refresh=0.05, out=io.StringIO())), 30)
+    assert result.reason == "until" and graces == [1560 + STOP_SLACK_S]
+
+
+@pytest.mark.parametrize("verify_wait", [None, 1560.0, "unreadable"])
 @pytest.mark.parametrize("finish_at", [200, None])
 def test_stop_waits_for_local_shutdown_and_reports_timeout(monkeypatch, finish_at, verify_wait):
     """`legion stop --delete` waits for the local run's drain, which gives the spec's tasks
-    their verify wait (unknown: VERIFY_WAIT; localrun's default --grace), then its cleanup."""
+    their verify wait (unknown, or its controller's spec unreadable: VERIFY_WAIT; localrun's
+    default --grace), then its cleanup."""
     from legion import ops
 
-    spec = local_spec()
-    for ts in spec.types.values():
-        ts.harbor.task["verify_wait"] = verify_wait
+    spec = long_verifier(local_spec(), None if verify_wait == "unreadable" else verify_wait)
     assert localrun.RunOptions(spec=spec).grace is None  # at stop: the active spec's stop_grace
-    assert spec.stop_grace == (verify_wait or VERIFY_WAIT) + STOP_SLACK_S
+    assert spec.stop_grace == ((verify_wait if isinstance(verify_wait, float) else VERIFY_WAIT)
+                               + STOP_SLACK_S)
     now = [0.0]
     run = {"pid": 123, "swarm": "loc", "run_dir": "/tmp/local-run"}
     monkeypatch.setattr(ops.os, "kill", lambda *args: None)
     monkeypatch.setattr(ops.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(ops, "_sleep", lambda _: now.__setitem__(0, now[0] + 1))
     monkeypatch.setattr(ops, "local_run", lambda env: None if finish_at and now[0] >= finish_at else run)
-    monkeypatch.setattr(ops, "live_spec", lambda api, swarm: spec)  # its controller's
+    live = None if verify_wait == "unreadable" else spec  # its controller's
+    monkeypatch.setattr(ops, "live_spec", lambda api, swarm: live)
     api = Client(env={})
     if finish_at:
         assert ops.stop(api, "loc", delete=True) == {"ended": run}

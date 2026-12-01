@@ -647,6 +647,7 @@ async def run_local(opts: RunOptions) -> RunResult:
         else:
             if reason == "error":
                 reason = "interrupted"
+        spec = active_spec(store, spec)  # a PUT since the last frame counts
         # the active spec's: its tasks' verifiers (SwarmSpec.stop_grace)
         grace = opts.grace if opts.grace is not None else spec.stop_grace
         if jobs.alive():

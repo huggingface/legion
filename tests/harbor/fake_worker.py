@@ -30,13 +30,13 @@ async def resolve(settings):
     return sources.ResolvedTask(task, "d" * 40, "tasks@1")
 
 
-async def task_config(task_id):
-    """The pinned task's task.toml without the Hub: one that sets nothing (Harbor's defaults)."""
+async def task_configs(task_ids):
+    """The pinned tasks' task.toml without the Hub: ones that set nothing (Harbor's defaults)."""
     # here, not at the top: sitecustomize imports this module while the interpreter starts,
     # and building TaskConfig's validator then panics in pydantic_core
     from harbor.models.task.config import TaskConfig
 
-    return TaskConfig()
+    return [TaskConfig() for _ in task_ids]
 
 
 def fake_harbor():
@@ -45,5 +45,5 @@ def fake_harbor():
 
     install(setattr).reward = float(os.environ.get("TINY_FAKE_REWARD", "1"))
     sources.download_task, sources.resolve_task = download, resolve
-    sources.task_config = task_config
+    sources.task_configs = task_configs
     inference.TRANSPORT = fake_models.transport()  # the controller's GET /models

@@ -529,8 +529,10 @@ def _reconcile_type(p: _Pass, spec: SwarmSpec, type_name: str, ts: TypeSpec | No
             p.act("remove_worker", w["id"])
         elif w["retire_at"] is None:
             store.enqueue_command(w["id"], DrainCommand().model_dump_json())
-            # its unassigned agents' Trials are graded first (their verify wait), then it syncs
-            verify = ts.harbor.verify_wait if ts is not None and ts.harbor else VERIFY_WAIT
+            # its unassigned agents' Trials are graded first (their verify wait), then it syncs;
+            # a deleted swarm's types are still in its spec (`ts` is None while it is removing)
+            typed = ts or spec.types.get(type_name)
+            verify = typed.harbor.verify_wait if typed is not None and typed.harbor else VERIFY_WAIT
             store.update_worker(w["id"], retire_at=p.now + verify + RETIRE_GRACE)
             p.act("retire", w["id"])
         elif p.now >= w["retire_at"]:

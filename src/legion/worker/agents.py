@@ -707,7 +707,9 @@ class AgentRuntime:
     def verify_wait(self) -> float:
         """s drain and unassign give the agent's Trial to be graded before cancelling it: what
         its task's Harbor config allows (the adapter's `verify_wait`: the live Trial's, else the
-        type's), VERIFY_WAIT for an adapter without one."""
+        type's), VERIFY_WAIT for an adapter without one; 0 for one with nothing to close."""
+        if getattr(self.adapter, "close", None) is None:
+            return 0.0
         wait = getattr(self.adapter, "verify_wait", None)
         return wait() if wait is not None else VERIFY_WAIT
 

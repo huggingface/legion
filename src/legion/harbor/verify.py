@@ -4,8 +4,9 @@
 A worker's drain and unassign give each Trial that long before cancelling it unverified, and
 every outer timer sized from it (drain windows, a local run's stop grace, an emptied worker's
 retirement) covers it: a task whose `[verifier] timeout_sec` plain `harbor run` honours is graded
-under legion too. The compile step records it for the run (`HarborSpec.verify_wait`); a worker
-computes it again from each Trial it closes.
+under legion too. The compile step records it for the run (`HarborSpec.verify_wait`, and the part
+in the agent's own environment, `HarborSpec.agent_env_wait`); a worker computes it again from
+each Trial's task.
 """
 
 from harbor.models.task.config import TaskConfig
@@ -28,24 +29,27 @@ def _resolve(trial: TrialConfig, base: float, multiplier: float | None,
     return min(base, most or float("inf")) * factor
 
 
-def verify_seconds(task: TaskConfig, trial: TrialConfig | None = None) -> float:
+def verify_seconds(task: TaskConfig, trial: TrialConfig | None = None, *,
+                   agent_env: bool = False) -> float:
     """Seconds Harbor may take, after the agent's run, to grade a Trial of `task`: for each
     verify pass (one, or one per step), its `[[verifier.collect]]` hooks, in
     environment_mode "separate" the verifier container's start (bounded by
     `[environment] build_timeout_sec`), and the verifier's `timeout_sec`, with the Trial's
-    overrides, caps and multipliers; plus VERIFY_MARGIN."""
+    overrides, caps and multipliers (with verification disabled, the collect hooks only); plus
+    VERIFY_MARGIN. `agent_env`: only what runs in the agent's own environment (a separate
+    verifier gets a container of its own), what the agent's sandbox must outlive."""
     trial = trial or TrialConfig(task={"path": "."})
-    if trial.verifier.disable:
-        return VERIFY_MARGIN
     build = _resolve(trial, task.environment.build_timeout_sec,
                      trial.environment_build_timeout_multiplier)
     passes = [(s.verifier, resolve_step_verifier_mode(task, s), s.verifier.collect)
               for s in task.steps or ()] or [(task.verifier, resolve_task_verifier_mode(task), [])]
     total = VERIFY_MARGIN
     for verifier, mode, collect in passes:
+        hooks = [*task.verifier.collect, *collect]  # collect hooks run unscaled, and also
+        total += sum(h.timeout_sec for h in hooks)  # when verification is disabled
+        if trial.verifier.disable or (agent_env and mode == VerifierEnvironmentMode.SEPARATE):
+            continue
         timeout = _resolve(trial, trial.verifier.override_timeout_sec or verifier.timeout_sec,
                            trial.verifier_timeout_multiplier, trial.verifier.max_timeout_sec)
-        hooks = [*task.verifier.collect, *collect]  # collect hooks run unscaled
-        total += timeout + sum(h.timeout_sec for h in hooks) + (
-            build if mode == VerifierEnvironmentMode.SEPARATE else 0.0)
+        total += timeout + (build if mode == VerifierEnvironmentMode.SEPARATE else 0.0)
     return total

@@ -24,6 +24,7 @@ from legion.controller.reconcile import (
 from legion.controller.store import DB_NAME, Store
 from legion.models import (
     CRASHLOOP_THRESHOLD,
+    DRAIN_HEADROOM_S,
     VERIFY_WAIT,
     AgentHeartbeat,
     AssignCommand,
@@ -276,6 +277,23 @@ def test_a_drained_worker_ends_its_slot_without_waiting_for_its_job(store, jobs,
     assert ev["data"]["detail"] == "COMPLETED: drained: worker reported it"
 
 
+@pytest.mark.parametrize("verify_wait", [None, 1560.0])
+def test_the_drain_window_covers_the_tasks_verify_wait(store, jobs, clock, tick, verify_wait):
+    """A worker gets DRAIN_WINDOW at least its task's verify wait plus DRAIN_HEADROOM_S (when
+    `legion launch` read it), and the controller takes a job that ends inside that window
+    before its deadline for a planned restart."""
+    harbor = {**HARBOR, "task": {**HARBOR["task"], "verify_wait": verify_wait}}
+    store.put_swarm(make_spec(researcher={"replicas": 1, "harbor": harbor}), 0)
+    tick()
+    drain = 600 if verify_wait is None else verify_wait + DRAIN_HEADROOM_S  # drain_window: 10m
+    assert parse_duration(jobs.launches[0]["env"]["DRAIN_WINDOW"]).total_seconds() == drain
+    heartbeat(store, clock, W0, [("researcher-0000", "idle", None)])
+    jobs.set_stage(jobs.job_for(W0), "COMPLETED")
+    clock.advance(100)
+    store.update_worker(W0, deadline=clock().timestamp() + 1500)  # 25 min to its deadline
+    assert ("planned_restart" if verify_wait else "crash") in kinds(tick())
+
+
 def test_completed_without_drain_is_a_crash(store, jobs, clock, tick):
     store.put_swarm(make_spec(researcher={"replicas": 1}), 0)
     tick()
@@ -360,13 +378,19 @@ def test_scale_down_unassigns_highest_and_cancels_empty_workers(store, jobs, clo
     assert store.get_worker(W0) is not None and jobs.job_for(W0) not in jobs.cancels
 
 
-def test_remove_swarm(store, jobs, clock, tick):
-    store.put_swarm(make_spec(), 0)
+@pytest.mark.parametrize("verify_wait", [None, 1560.0])
+def test_remove_swarm(store, jobs, clock, tick, verify_wait):
+    """A deleted swarm's emptied workers get its task's verify wait too, then RETIRE_GRACE."""
+    harbor = {**HARBOR, "task": {**HARBOR["task"], "verify_wait": verify_wait}}
+    store.put_swarm(make_spec(researcher={"replicas": 3, "agents_per_worker": 2,
+                                          "harbor": harbor}), 0)
     tick()
     store.set_removing("demo")
     tick()
     assert store.list_agents("demo") == []
-    clock.advance(VERIFY_WAIT + RETIRE_GRACE + 1)
+    grace = (verify_wait or VERIFY_WAIT) + RETIRE_GRACE
+    assert store.get_worker(W0)["retire_at"] == clock().timestamp() + grace
+    clock.advance(grace + 1)
     actions = tick()
     assert "remove_swarm" in kinds(actions)
     assert store.get_swarm("demo") is None and len(jobs.cancels) == 2

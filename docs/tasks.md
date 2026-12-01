@@ -97,8 +97,8 @@ JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
   build_timeout_sec` to start the separate container, plus the `[[verifier.collect]]` hooks'
   timeouts and a minute to move artifacts. `legion launch` reads these from the pinned
   `task.toml`, and drains, stops and worker deadlines leave room for them. A verifier that runs
-  past its own `timeout_sec` is recorded as a verifier error (`harness_error`), as under
-  `harbor run`.
+  past its own `timeout_sec` ends in Harbor's `VerifierTimeoutError`, which
+  [`legion.results`](results.md#outcomes) reports as `timeout`, as under `harbor run`.
 
 Upstream judge adapters mostly use shared mode and a public network ([omnimath][h-omnimath]):
 the verifier then runs in the agent's container with open egress. We recommend separate and
@@ -214,7 +214,8 @@ selection still reads the repository with Git. A snapshot keeps no Git file mode
 needs a `chmod +x` (in its Dockerfile, say) or an explicit interpreter (`bash script.sh`).
 
 For a private dataset, the process resolving the task needs Git credentials with read
-access, and the worker downloading it needs `HF_TOKEN` (or a saved `hf auth login`).
+access, and both it (`legion launch` reads the task's `task.toml`) and the worker downloading
+the task need `HF_TOKEN` (or a saved `hf auth login`).
 Configure your existing HF login for Git, for example with
 `hf auth login --add-to-git-credential`. Do not put tokens in the URL or commit them in
 the spec.

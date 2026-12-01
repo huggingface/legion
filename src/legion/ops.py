@@ -131,7 +131,7 @@ def harbor_spec(path: Path, env_files=()) -> SwarmSpec:
         raise SpecError([(f"{path}: task: cannot pin {spec.task.repo} "
                           f"({spec.task.selector}@{spec.task.revision}): {e}")]) from None
     try:  # how long its verifier may take: the drain, unassign and stop timers follow it
-        task["verify_wait"] = asyncio.run(sources.verify_wait(task))
+        task.update(asyncio.run(sources.verify_waits(task)))
     except Exception as e:  # noqa: BLE001 - the Hub, git or a task.toml Harbor refuses
         raise SpecError([(f"{path}: task: cannot read the pinned task's task.toml "
                           f"({spec.task.selector}@{spec.task.revision}): {e}")]) from None

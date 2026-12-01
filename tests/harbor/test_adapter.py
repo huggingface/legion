@@ -306,14 +306,14 @@ def clock(monkeypatch):
     return now
 
 
-def type_spec(backend="docker", **limits):
+def type_spec(backend="docker", task=TASK, **limits):
     spec = Spec.load(EXAMPLES / "pi-hf.yaml", env={})
     spec.environment.backend = backend
     if backend in ("hf-sandbox", "e2b"):  # never the worker's Hub token
         spec.inference.api_key_env = "HF_INFERENCE_TOKEN"
     for key, value in limits.items():
         setattr(spec.limits, key, value)
-    return compile_spec(spec, TASK).types["agent"]
+    return compile_spec(spec, task).types["agent"]
 
 
 def adapter(tmp_path, **kw) -> HarborAdapter:
@@ -942,6 +942,30 @@ async def test_a_sandbox_trial_gets_no_network(fakes, tmp_path, backend):
         assert env.import_path == "legion.harbor.envs:E2B"  # and its setup and verifier
         assert env.kwargs["sandbox_timeout_secs"] == math.ceil(
             fakes.trials[0].config.agent.override_timeout_sec) + 600 + VERIFY_WAIT
+
+
+@pytest.mark.parametrize("backend", ["hf-sandbox", "e2b"])
+async def test_a_sandbox_outlives_the_tasks_grading(fakes, tmp_path, backend):
+    """A long verifier (here 2400 s, in the agent's environment): hf-sandbox's idle timeout
+    outlasts it, and an e2b sandbox lives the Trial, its setup and the grading; E2B's 24 h cap
+    is checked at compile time and the lifetime clamped to it."""
+    task = {**TASK, "verify_wait": 2400.0, "agent_env_wait": 2400.0}
+    ts = type_spec(backend, task, trial_hours=1)
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
+    await start(a)
+    await a.close()
+    kwargs = fakes.trials[0].config.environment.kwargs
+    if backend == "hf-sandbox":  # longer than the turn_timeout (30m)
+        assert kwargs["job_timeout"] == 2400 + 60
+    else:
+        assert kwargs["sandbox_timeout_secs"] == 3600 + 1800 + 600 + 2400
+        with pytest.raises(ValueError, match="e2b caps a sandbox at 24 h.*lower limits.trial_hours"):
+            type_spec("e2b", task)  # trial_hours 23
+        ts.harbor.task["agent_env_wait"] = 86400.0  # past the check (a spec from elsewhere)
+        a = make_adapter(tmp_path / "work2" / "agent-0000", "agent-0000", ts)
+        await start(a)
+        await a.close()
+        assert fakes.trials[1].config.environment.kwargs["sandbox_timeout_secs"] == 86400
 
 
 async def test_close_now_cancels_unverified_and_keeps_the_sessions(fakes, tmp_path):

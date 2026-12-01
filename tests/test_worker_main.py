@@ -190,7 +190,10 @@ async def test_live_worker_knobs_beat_env_and_bump_knobs_rev(tmp_path, monkeypat
     await worker.client.aclose()
 
 
-async def test_drain_sequence_at_deadline(tmp_path):
+async def test_drain_sequence_at_deadline(tmp_path, monkeypatch):
+    from legion.worker import main
+
+    monkeypatch.setattr(main, "STOP_SLACK_S", 0.0)  # the turn has the second before DEADLINE
     ctrl = FakeController()
     sync = RecordingSync(MemoryStore())
     s = spec(drain_window="1s", idle_grace="10s")

@@ -930,6 +930,12 @@ class HarborSpec(BaseModel):
         task.toml (`task["verify_wait"]`, legion.harbor.verify); VERIFY_WAIT if not known."""
         return float(self.task.get("verify_wait") or VERIFY_WAIT)
 
+    @property
+    def agent_env_wait(self) -> float:
+        """The part of `verify_wait` in the agent's own environment (a separate verifier gets a
+        container of its own): what the agent's sandbox must outlive its run by."""
+        return float(self.task.get("agent_env_wait") or self.verify_wait)
+
 
 class TypeSpec(BaseModel):
     """One agent type inside a swarm. See design.md 'Spec'."""
@@ -1082,6 +1088,15 @@ class TypeSpec(BaseModel):
         if self.harbor is None:
             raise ValueError("harness harbor needs the `harbor:` block (written by the compile "
                              "step of a legion.harbor spec)")
+        window = parse_duration(self.drain_window).total_seconds()
+        lifetime = parse_duration(self.worker_lifetime).total_seconds()
+        if self.drain_seconds > window and self.drain_seconds >= lifetime:
+            # a worker would drain as it starts, and relaunch as a planned restart forever
+            raise ValueError(
+                f"worker_lifetime ({self.worker_lifetime}) must be longer than the drain before "
+                f"it: drain_window ({self.drain_window}), here widened to the task's verify wait "
+                f"({self.harbor.verify_wait:.0f} s, from its task.toml) plus "
+                f"{DRAIN_HEADROOM_S:.0f} s")
         return self
 
     @field_validator("workers")

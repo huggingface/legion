@@ -31,11 +31,20 @@ timeout_sec = 30
      30 + 150 + 1800),  # the Trial's multipliers, as Harbor applies them
     (SEPARATE, {"verifier": {"override_timeout_sec": 120}}, 30 + 300 + 120),
     (SEPARATE, {"verifier": {"max_timeout_sec": 600}}, 30 + 300 + 600),
-    (SEPARATE, {"verifier": {"disable": True}}, 0),
+    (SEPARATE, {"verifier": {"disable": True}}, 30),  # Harbor still runs the collect hooks
 ])
 def test_verify_seconds_follows_the_task_and_the_trial(toml, trial, seconds):
     config = TrialConfig(task={"path": "."}, **trial)
     assert verify_seconds(TaskConfig.model_validate_toml(toml), config) == seconds + VERIFY_MARGIN
+
+
+@pytest.mark.parametrize(("toml", "seconds"), [
+    ("[verifier]\ntimeout_sec = 900\n", 900),  # shared: the verifier runs in the agent's env
+    (SEPARATE, 30),  # separate: only the collect hooks run there
+])
+def test_the_grading_in_the_agents_own_environment(toml, seconds):
+    task = TaskConfig.model_validate_toml(toml)
+    assert verify_seconds(task, agent_env=True) == seconds + VERIFY_MARGIN
 
 
 def test_verify_seconds_adds_up_a_multi_step_tasks_passes():
@@ -64,3 +73,12 @@ def test_drain_window_covers_the_tasks_verify_wait(verify_wait, window, drain):
     harbor = {**HARBOR, "task": {**HARBOR["task"], "verify_wait": verify_wait}}
     ts = make_spec(w={"drain_window": window, "harbor": harbor}).types["w"]
     assert ts.drain_seconds == drain
+
+
+def test_a_drain_widened_past_the_worker_lifetime_is_refused():
+    """A worker would drain as it starts and relaunch forever: refused, naming the knobs."""
+    harbor = {**HARBOR, "task": {**HARBOR["task"], "verify_wait": 1560.0}}
+    with pytest.raises(ValueError, match="worker_lifetime \\(30m\\) must be longer.*1560 s"):
+        make_spec(w={"worker_lifetime": "30m", "lifetime_jitter": "0s", "harbor": harbor})
+    make_spec(w={"worker_lifetime": "1h", "harbor": harbor})  # 31 min of drain fits
+    make_spec(w={"worker_lifetime": "5m", "drain_window": "10m"})  # as set: not widened, kept
