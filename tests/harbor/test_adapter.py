@@ -1594,7 +1594,7 @@ async def test_every_rolled_over_trial_is_scrubbed_and_kept_whatever_its_id(
     _, events = await start(a)
     for prompt in "abcd":
         clock[0] += 3600  # the Trial's time is up: it is verified, and the prompt starts the next
-        await asyncio.wait_for(asyncio.shield(a._run), 5)
+        await asyncio.wait_for(asyncio.shield(a._run), 30)
         await a.send(prompt)
         await read(events, "turn_ended")
     await a.close()

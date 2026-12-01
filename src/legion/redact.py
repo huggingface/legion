@@ -168,18 +168,19 @@ class Scrubber:
                 context, buf = text[:cut][-LOOKBEHIND:], text[cut:]
             out.write(self._sub_from(context + buf, len(context)))
 
-    def found(self, src: Path) -> bool:
+    def found(self, src: Path, bounded: bool = False) -> bool:
         """Whether the file holds anything sub() would replace (read in pieces, each searched
         with the previous piece's end as overlap; its first LOOKBEHIND bytes, already
-        searched, serve only as lookbehind context). TooLarge past max_bytes(), as stream():
-        such a file is never scanned to its end."""
+        searched, serve only as lookbehind context). `bounded`: TooLarge past max_bytes(), as
+        stream(), so a file that scrub_file() would drop is never scanned to its end."""
+        limit_bytes = max_bytes() if bounded else None
         with open_regular(src) as f:
-            if os.fstat(f.fileno()).st_size > (limit_bytes := max_bytes()):
+            if limit_bytes is not None and os.fstat(f.fileno()).st_size > limit_bytes:
                 raise TooLarge(f"{src}: over {limit_bytes} bytes")
             tail, pos, read = b"", 0, 0
             while chunk := f.read(CHUNK):
                 read += len(chunk)
-                if read > limit_bytes:  # it grew while being read
+                if limit_bytes is not None and read > limit_bytes:  # it grew while being read
                     raise TooLarge(f"{src}: over {limit_bytes} bytes")
                 buf = tail + chunk
                 if self.pattern.search(buf, pos):

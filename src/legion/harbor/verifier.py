@@ -116,7 +116,7 @@ def scrub(root, values):
             if path.is_symlink() or name.endswith(TMP_SUFFIX):
                 continue
             try:
-                if not scrubber.found(path):
+                if not scrubber.found(path, bounded=True):
                     continue
             except TooLarge:  # never scanned to its end: deleted (or emptied) below
                 pass

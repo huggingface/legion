@@ -79,16 +79,18 @@ def test_a_file_too_large_to_scrub_is_never_kept(tmp_path, monkeypatch):
 
 
 def test_found_never_scans_a_file_too_large_to_scrub(tmp_path, monkeypatch):
-    """Scrubber.found raises TooLarge past max_bytes(), as stream() does, before reading on:
-    such a file is dropped, never scanned to its end."""
+    """Scrubber.found(bounded=True) raises TooLarge past max_bytes(), as stream() does, before
+    reading on: such a file is dropped, never scanned to its end. Unbounded (export's check of
+    the files it wrote itself) it scans as before."""
     monkeypatch.setenv("LEGION_REDACT_MAX_BYTES", "100")
     big, small = tmp_path / "big.log", tmp_path / "small.log"
     big.write_bytes(b"x" * 200)
     small.write_bytes(b"x" * 50 + LONG.encode())
     scrubber = redact.Scrubber.of({LONG})
     with pytest.raises(TooLarge):
-        scrubber.found(big)
-    assert scrubber.found(small)
+        scrubber.found(big, bounded=True)
+    assert scrubber.found(small, bounded=True)
+    assert not scrubber.found(big)
 
 
 def test_a_quote_escaped_inside_a_single_quoted_repr_is_replaced():
