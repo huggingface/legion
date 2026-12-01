@@ -360,6 +360,13 @@ class Inference(BaseModel):
                              "goes in the spec)")
         return v
 
+    @model_serializer(mode="wrap")
+    def _dump(self, handler):
+        data = handler(self)
+        if self.enable_thinking is None:
+            data.pop("enable_thinking", None)  # Older workers can still read these specs.
+        return data
+
     @model_validator(mode="after")
     def _one(self) -> Inference:
         given = [k for k in ("hf_router", "urls", "hf_jobs") if getattr(self, k) is not None]

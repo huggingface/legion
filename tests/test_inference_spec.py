@@ -75,6 +75,13 @@ def test_explicit_thinking_rejects_incompatible_settings(block, error):
         Inference(**({"enable_thinking": True} | block))
 
 
+def test_only_an_explicit_thinking_toggle_is_serialized():
+    legacy = Inference(**URLS, reasoning_effort="off").model_dump(mode="json")
+    assert "enable_thinking" not in legacy and legacy["reasoning_effort"] == "off"
+    explicit = Inference(**URLS, enable_thinking=False).model_dump(mode="json")
+    assert explicit["enable_thinking"] is False
+
+
 def test_explicit_thinking_is_pinned_for_managed_servers():
     s = spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B"}}, {
         "hf_jobs": {"flavor": "a100-large", "tool_call_parser": "qwen3_coder"},
