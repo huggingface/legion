@@ -611,6 +611,7 @@ def test_secret_values_follow_templates_only_under_secret_names(monkeypatch):
     monkeypatch.setenv("REAL_KEY_SOURCE", "the-real-key-value")
     found = secret_values({"LEGION_URL": "http://${CTL_HOST}:7860",
                            "JUDGE_API_KEY": "${REAL_KEY_SOURCE}",
-                           "OTHER_TOKEN": "${UNSET_NAME:-literal-default-123}"})
+                           "OTHER_TOKEN": "${UNSET_NAME:-literal-default-123}",
+                           "ENDPOINT": "https://x/?k=${API_KEY:-plain-name-default}"})
     assert "compute-node-17" not in found
-    assert {"the-real-key-value", "literal-default-123"} <= found
+    assert {"the-real-key-value", "literal-default-123", "plain-name-default"} <= found

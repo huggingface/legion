@@ -57,6 +57,7 @@ from legion.worker.harbor import (
     keep_redacted,
     keep_results,
     redact_env,
+    resource_secrets,
     results_dir,
     secret_values,
     trial_secrets,
@@ -126,8 +127,7 @@ class HarborAdapter:
         own = trial_secrets(self.trial) if self.trial is not None else set()
         if hasattr(self.host, "secrets"):
             return own | self._held | self.host.secrets()
-        resources = getattr(self.resources, "secrets", None) or ()
-        return own | self._held | secret_values(values=resources)
+        return own | self._held | secret_values(values=resource_secrets(self.resources))
 
     def _keep_result(self) -> None:
         """Keep the Trial as Harbor wrote it, in the synced harness home (`results/<trial>/`, so
@@ -143,6 +143,7 @@ class HarborAdapter:
         destination = results / trial.config.trial_name
         results.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=".legion-keep-", dir=self.home))
+        old = None
         try:
             forms = secret_forms(self.secrets())
             keep_redacted(trial.config.trials_dir / trial.config.trial_name, staging,
@@ -152,6 +153,7 @@ class HarborAdapter:
                 if path.is_file():
                     with suppress(ValueError):  # unreadable: the in-memory model instead
                         data = json.loads(path.read_text())
+                    data = data if isinstance(data, dict) else None
                 if data is None and model is not None:
                     data = json.loads(model.model_dump_json())
                 if data is None:
@@ -163,15 +165,14 @@ class HarborAdapter:
                 write_scrubbed(path, json.dumps(data, indent=2).encode(), forms)
             write_scrubbed(staging / "success.json",
                            json.dumps(self._success, indent=2).encode(), forms)
-            old = None
-            if destination.exists():  # a relaunch reuses t1 (#121): the new copy replaces it
-                old = Path(tempfile.mkdtemp(prefix=".legion-old-", dir=self.home))
+            if destination.exists() or destination.is_symlink():  # a relaunch reuses t1
+                old = Path(tempfile.mkdtemp(prefix=".legion-old-", dir=self.home))  # (#121)
                 destination.rename(old / "trial")
             staging.rename(destination)
-            if old is not None:
-                shutil.rmtree(old, ignore_errors=True)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+            if old is not None:
+                shutil.rmtree(old, ignore_errors=True)
 
     def alive(self) -> bool:
         return self._run is not None and not self._run.done()
