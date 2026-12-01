@@ -18,6 +18,7 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Literal
@@ -49,6 +50,7 @@ class SweepConfig(BaseModel):
     max_agents: int | None = Field(default=None, strict=True, ge=1)
     infrastructure_retries: int = Field(default=0, strict=True, ge=0)
     run_timeout: Duration = 3600
+    stuck_timeout: Duration = 900  # s after all loops stop before ending a run with stuck working agents
 
 
 @dataclass(frozen=True)
@@ -270,6 +272,7 @@ class Attempt(BaseModel):
     # the attempt's identity as legion.results reads it: the cell's run and this attempt's N
     run_id: str | None = None
     attempt: int | None = None
+    stuck_ended: bool = False  # ended by stuck_timeout after every loop stopped (scoreable if verified)
 
 
 class _Paused(Exception):
@@ -428,10 +431,53 @@ def _finished(status: dict, agents: int) -> bool:
         status["agents_total"] == agents and not status["pending_prompts"]
         and all(
             row["loop"] and row["loop"]["state"] == "done"
-            and row["agents_by_state"].get("idle", 0) == row["replicas"]
+            and row["agents_by_state"].get("idle", 0)
+            + row["agents_by_state"].get("stuck", 0) == row["replicas"]
             for row in status["types"].values()
         )
     )
+
+
+def _loop_stopped_at(loop: dict | None) -> float | None:
+    raw = (loop or {}).get("stopped_at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return (dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt).timestamp()
+
+
+def _stuck_after_loop(status: dict, agents: int, now: float, bound: float) -> bool:
+    """True once every type's loop has stopped (in `final` or `done`) for at least `bound` s,
+    nothing is pending, and every agent is idle, stuck or still working in a turn (no unknown or
+    dead workers): only a lingering/stuck turn is holding the run open."""
+    if status["agents_total"] != agents or status["pending_prompts"]:
+        return False
+    types = list(status["types"].values())
+    if not types:
+        return False
+    stopped_times: list[float] = []
+    any_working = False
+    any_final = False
+    for row in types:
+        loop = row.get("loop")
+        if not loop or loop.get("state") not in ("final", "done"):
+            return False
+        stopped_at = _loop_stopped_at(loop)
+        if stopped_at is None:
+            return False
+        stopped_times.append(stopped_at)
+        by_state = row["agents_by_state"]
+        idle = by_state.get("idle", 0)
+        stuck = by_state.get("stuck", 0)
+        working = by_state.get("working", 0)
+        if idle + stuck + working != row["replicas"]:
+            return False
+        any_working |= working > 0
+        any_final |= loop.get("state") == "final"
+    return (any_working or any_final) and (now - max(stopped_times)) >= bound
 
 
 def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
@@ -449,7 +495,12 @@ def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
             raise _Paused("workers are still draining; resume to check again")
 
     if not status.get("released"):
-        api.stop(run.name, release=True, interrupt=bool(attempt.failure), reason="sweep")
+        api.stop(
+            run.name,
+            release=True,
+            interrupt=bool(attempt.failure or attempt.stuck_ended),
+            reason="stuck_agent" if attempt.stuck_ended and not attempt.failure else "sweep",
+        )
     if ops.release_wait(api, run.name, progress=progress):
         attempt.failure = "unsynced_workers"
         _save(run, attempt)
@@ -543,6 +594,11 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
             status = _running_status(api, run)
             _remember(run, attempt, api)
             finished = _finished(status, cell.agents)
+            if not finished and _stuck_after_loop(
+                status, cell.agents, time.time(), plan.config.stuck_timeout
+            ):
+                attempt.stuck_ended = True
+                finished = True
             if any(t["health"] == "launch_refused" for t in status["types"].values()):
                 attempt.failure = "worker_launch_refused"
             elif any(t["health"] == "crashlooping" for t in status["types"].values()):
@@ -571,7 +627,11 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
             attempt.phase = "setup_failed"
         else:
             attempt.phase = "infrastructure_failure" if attempt.failure else "completed"
-        attempt.note = None
+        attempt.note = (
+            "ended stuck agent(s) after loop stopped"
+            if (not attempt.failure and attempt.stuck_ended)
+            else None
+        )
         _save(run, attempt)
         return True
     except (_Paused, ClientError, ops.SpecError, OSError, TypeError, ValueError) as exc:

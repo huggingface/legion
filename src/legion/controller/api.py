@@ -762,11 +762,24 @@ def create_app(
     set_token_key(store, token)
 
     def loop_send(swarm: str, type_name: str, agents: list[Row], build) -> list[str]:
-        """The loop engine's prompts: the bulk-prompt path with state=idle, skip_pending."""
-        req = BulkPromptRequest(type=type_name, state=AgentState.idle, text="", skip_pending=True)
+        """The loop engine's prompts: the bulk-prompt path with state=idle, skip_pending.
+        Final prompts also reach `stuck` agents (whose previous turn timed out and was killed)."""
+        built = {a["name"]: build(a) for a in agents}
+        final = bool(built) and all(c.loop and c.loop.kind == "final" for c in built.values())
+        if final:
+            now = clock().timestamp()
+            workers = {w["id"]: w for w in store.list_workers(swarm)}
+            agents = [
+                a for a in agents
+                if turn_state(a, workers.get(a["worker"]), now)
+                in (AgentState.idle, AgentState.stuck)
+            ]
+        req = BulkPromptRequest(
+            type=type_name, state=None if final else AgentState.idle, text="", skip_pending=True
+        )
         ack = BulkPromptAck(swarm=swarm, type=type_name, matched=0, queued=0, pending=0)
         sent: list[str] = []
-        prompt_many(swarm, agents, req, ack, build=build, sent=sent)
+        prompt_many(swarm, agents, req, ack, build=lambda a: built[a["name"]], sent=sent)
         return sent
 
     loops = LoopEngine(store, send=loop_send, clock=clock,
