@@ -548,9 +548,13 @@ async def test_pi_gets_inference_max_tokens(fakes, tmp_path, max_tokens):
     await a.close()
 
 
-async def test_pi_gets_the_resolved_thinking_template_options(fakes, tmp_path):
-    ts = endpoint_spec({"urls": ["http://model:8000/v1"], "enable_thinking": True,
-                       "reasoning_effort": "low"})
+@pytest.mark.parametrize("settings", [
+    {"enable_thinking": False},
+    {"enable_thinking": True},
+    {"enable_thinking": True, "reasoning_effort": "low"},
+])
+async def test_pi_gets_the_resolved_thinking_template_options(fakes, tmp_path, settings):
+    ts = endpoint_spec({"urls": ["http://model:8000/v1"], **settings})
     a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
     try:
         _, events = await start(a)
@@ -561,7 +565,7 @@ async def test_pi_gets_the_resolved_thinking_template_options(fakes, tmp_path):
         assert model["compat"] == {
             "supportsDeveloperRole": False,
             "thinkingFormat": "chat-template",
-            "chatTemplateKwargs": {"enable_thinking": True, "reasoning_effort": "low"},
+            "chatTemplateKwargs": settings,
         }
     finally:
         await a.close()

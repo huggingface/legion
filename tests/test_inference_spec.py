@@ -64,6 +64,7 @@ def test_max_tokens_must_leave_room_for_the_input(block, error):
 @pytest.mark.parametrize("block, error", [
     ({"hf_router": {}}, "requires vLLM-compatible Chat Completions"),
     ({"urls": ["https://api.openai.com/v1"]}, "requires vLLM-compatible Chat Completions"),
+    ({"urls": ["https://API.OPENAI.COM./v1"]}, "requires vLLM-compatible Chat Completions"),
     ({"urls": ["https://openrouter.ai/api/v1"]}, "requires vLLM-compatible Chat Completions"),
     ({**URLS, "api_format": "openai_responses"}, "requires vLLM-compatible Chat Completions"),
     ({**URLS, "reasoning_effort": "low", "enable_thinking": False},
@@ -80,6 +81,26 @@ def test_only_an_explicit_thinking_toggle_is_serialized():
     assert "enable_thinking" not in legacy and legacy["reasoning_effort"] == "off"
     explicit = Inference(**URLS, enable_thinking=False).model_dump(mode="json")
     assert explicit["enable_thinking"] is False
+
+
+@pytest.mark.parametrize("value", ["true", 1])
+def test_enable_thinking_requires_a_boolean(value):
+    with pytest.raises(ValidationError, match="valid boolean"):
+        Inference(**URLS, enable_thinking=value)
+
+
+@pytest.mark.parametrize("effort", ["medium", "xhigh"])
+def test_explicit_qwen38_fp8_thinking_accepts_supported_effort(effort):
+    settings = {"enable_thinking": True, "reasoning_effort": effort}
+    s = spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B-FP8"}}, URLS | settings)
+    assert s.types["a"].resolved_model.inference.thinking_template_kwargs() == settings
+
+
+@pytest.mark.parametrize("effort", ["minimal", "high", "max"])
+def test_explicit_qwen38_fp8_thinking_rejects_unsupported_effort(effort):
+    with pytest.raises(ValidationError, match=f"reasoning_effort {effort!r} is unsupported"):
+        spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B-FP8"}},
+             {**URLS, "enable_thinking": True, "reasoning_effort": effort})
 
 
 def test_explicit_thinking_is_pinned_for_managed_servers():

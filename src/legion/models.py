@@ -380,7 +380,8 @@ class Inference(BaseModel):
             raise ValueError("hf_router requires api_format: openai_chat_completions")
         if self.enable_thinking is not None:
             if (self.hf_router is not None or self.api_format != "openai_chat_completions"
-                    or any(urlsplit(url).hostname in _HOSTED_CHAT_ENDPOINTS for url in self.urls or [])):
+                    or any((urlsplit(url).hostname or "").rstrip(".") in _HOSTED_CHAT_ENDPOINTS
+                           for url in self.urls or [])):
                 raise ValueError("enable_thinking requires vLLM-compatible Chat Completions "
                                  "via urls or hf_jobs")
             if (self.enable_thinking and self.reasoning_effort == "off"

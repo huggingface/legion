@@ -26,6 +26,13 @@ shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `
 `AGENT_OUTPUT_TOKENS`, which counts reasoning tokens and defaults to 32,768 in `spec.yaml`
 and 65,536 in `hf-jobs-thinking.yaml`.
 
+`spec.yaml`, `solo.yaml`, and `hf-jobs-thinking.yaml` use Pi's existing effort routing.
+`REASONING_EFFORT=off` omits the effort, so a shared vLLM server can still enable
+thinking. For an explicit choice on a shared server, copy the run spec and set
+`inference.enable_thinking`. Use `false` with `REASONING_EFFORT=off`, or use `true`
+with a [supported effort](../../docs/open-models.md#reasoning).
+The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
+
 ## Launch (local)
 
 `spec.yaml` and `solo.yaml` default to `compute: local` with Podman Trials, writing each finished run bundle under `./.legion/<swarm>-<time>/` (including worker incarnation records read by `legion.results`). To start a shared vLLM server on HF Jobs first, use `legion serve` with `hf-jobs-nothink.yaml` or `hf-jobs-thinking.yaml` (or point `SERVER_URL` at any local/Slurm vLLM server; see [open models](../../docs/open-models.md)):

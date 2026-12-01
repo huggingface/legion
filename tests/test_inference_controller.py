@@ -621,6 +621,7 @@ async def test_preflight_uses_applied_spec_without_body(preflight_client):
 @pytest.mark.parametrize("thinking, expected", [
     ({}, None),
     ({"enable_thinking": False}, {"enable_thinking": False}),
+    ({"enable_thinking": True}, {"enable_thinking": True}),
     ({"enable_thinking": True, "reasoning_effort": "low"},
      {"enable_thinking": True, "reasoning_effort": "low"}),
 ])
@@ -637,7 +638,10 @@ async def test_preflight_probes_chat_completions(preflight_client, thinking, exp
     assert chat["usage_reported"] and chat["warning"] is None
     chats = [x for x in seen if x["path"] == "chat"]
     assert len(chats) == 2 and chats[0]["auth"] == "Bearer v"
-    assert [x.get("chat_template_kwargs") for x in chats] == [expected, expected]
+    if expected is None:
+        assert all("chat_template_kwargs" not in x for x in chats)
+    else:
+        assert [x["chat_template_kwargs"] for x in chats] == [expected, expected]
     assert "stream" not in chats[0] and chats[0]["model"] == "Qwen/Small"
     assert chats[0]["tools"][0]["function"]["name"] == "get_time" and chats[0]["temperature"] == 0
     m2 = chats[1]["messages"]

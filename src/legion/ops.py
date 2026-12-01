@@ -342,9 +342,11 @@ def preflight_lines(results: list[dict]) -> list[str]:
 
 def probe_targets(spec: SwarmSpec) -> set[tuple]:
     """What preflight probes per type: its model on its block, sent as `request_model` to its
-    endpoints, with the block's key and headers. An update probes again when this changes."""
+    endpoints, with the block's key, headers and explicit thinking settings. An update probes
+    again when this changes."""
     return {(r.qualified, r.request_model, tuple(r.inference.endpoints), r.inference.key_env,
-             r.inference.api_format, tuple(sorted(r.headers.items())))
+             r.inference.api_format, tuple(sorted(r.headers.items())),
+             tuple(sorted((r.inference.thinking_template_kwargs() or {}).items())))
             for ts in spec.types.values()
             if (r := ts.resolved_model) is not None and r.inference.preflight}
 
@@ -534,7 +536,7 @@ def update(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
     `check`), "kept" (live replica counts kept), "diff" (what changed), "deletes" (what the
     controller would drop, with `check`), "world_tools" (a line or None), "applied"}; raises
     SpecError with the refusal when the folder cannot be applied, and then nothing was changed. Preflight runs
-    by default only when the spec names a provider-backed model the running one does not.
+    by default when the spec adds or changes a preflight target.
     `replicas="keep"` keeps the live counts of existing types; `check` runs the controller's
     validation (dry run), stores nothing and names where each changed value came from.
     `sources` (from `read_spec`) names the origins for `check`; `source` replaces the
@@ -567,7 +569,7 @@ def update(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
             start_servers(api, spec, say, cancel=False)  # the running ones serve on
         except ClientError as e:
             raise SpecError([f"servers: error {e.status}: {e.detail}"]) from None
-    if preflight is None:  # --check probes every model; an update the ones it adds or moves
+    if preflight is None:  # --check probes every model; updates probe when targets change
         preflight = (bool(probe_targets(spec) - probe_targets(old))
                      or (check and bool(unprobed(spec))))
     probed: list[str] = []

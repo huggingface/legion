@@ -151,7 +151,11 @@ def behind_gateway(agent, harness):
 
 async def run_experiment(config: Config):
     """Return (result directory, exit code); always finalize owned resources."""
-    if config.inference.enable_thinking is not None:
+    if config.inference.enable_thinking is not None or any(
+        (inference := getattr(role, "inference", None)) is not None
+        and inference.enable_thinking is not None
+        for role in (config.agents.roles or {}).values()
+    ):
         raise ValueError("inference.enable_thinking requires legion launch")
     loop = asyncio.get_running_loop()
     current = asyncio.current_task()

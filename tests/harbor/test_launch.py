@@ -11,8 +11,21 @@ from msgboard.client import Client
 from legion.harbor import launch
 from legion.harbor.config import AgentSettings, Config
 from legion.harbor.sources import ResolvedTask
+from legion.harbor.spec import Spec
 
 EXAMPLES = Path(__file__).parent / "examples"
+
+
+async def test_embedded_experiment_rejects_role_thinking_toggle():
+    spec = Spec.model_validate({
+        "model": "Qwen/Qwen3.8-27B",
+        "task": {"repo": "https://huggingface.co/datasets/org/tasks", "selector": "test"},
+        "agents": {"roles": {"solver": {
+            "inference": {"urls": ["http://model:8000/v1"], "enable_thinking": False},
+        }}},
+    })
+    with pytest.raises(ValueError, match="inference.enable_thinking requires legion launch"):
+        await launch.run_experiment(spec)
 
 
 @pytest.mark.parametrize("effort", [None, "off", "low"])

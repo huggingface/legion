@@ -49,9 +49,9 @@ A refused update exits 1, prints the reason and applies nothing. The reasons are
 `legion launch` gives: a spec error, a tools folder error, an unknown tool name, or a 400/409
 from the controller.
 
-Preflight runs only when the update adds a model, or sends one somewhere new (other URLs, router
-provider, key or headers), compared with the running spec (`--preflight` / `--skip-preflight`
-to choose). Locally, `legion update` finds the run
+By default, an update runs preflight when it adds a model or changes a model's URLs, router
+provider, key, headers, or explicit thinking settings. Use `--preflight` or `--skip-preflight`
+to override this. Locally, `legion update` finds the run
 through `.legion/current`, like the other commands do.
 
 ## Env files and `--ref`

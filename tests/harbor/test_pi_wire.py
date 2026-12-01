@@ -67,9 +67,15 @@ def run_pi(tmp_path, provider, flags, extension=False):
         extensions = config / "extensions"
         extensions.mkdir()
         (extensions / "legion-hf.js").write_text(HF_CHAT_EXTENSION)
+    # With the sanitized environment, Node would otherwise fall back to the account's home.
+    preload = tmp_path / "isolate-home.cjs"
+    preload.write_text(
+        'require("node:os").homedir = () => __dirname;\n'
+        'require("node:module").syncBuiltinESMExports();\n'
+    )
     result = subprocess.run(
         [
-            "node", os.environ["LEGION_PI_CLI"], "--print", "--mode", "json",
+            "node", "--require", str(preload), os.environ["LEGION_PI_CLI"], "--print", "--mode", "json",
             "--no-session", "--no-tools", "--provider", "harbor-endpoint",
             "--model", provider["models"][0]["id"], *flags, "Reply OK.",
         ],
