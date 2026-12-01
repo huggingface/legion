@@ -4,6 +4,9 @@ Legion runs tasks from Hugging Face dataset repositories through Harbor. Each ag
 gets its own task environment. A shared board or world is configured separately in
 the Legion spec.
 
+When configuring an agent to run the task, follow the
+[model sampling guidance](open-models.md#sampling-defaults).
+
 ## Format references
 
 Use the upstream documentation for the format and Hub conventions:

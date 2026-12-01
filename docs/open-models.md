@@ -429,6 +429,25 @@ How the key travels: `Authorization: Bearer <key>` (`x-api-key: <key>` with
 jobs. A Trial's environment is the task's plus the inference key, the
 tools and the resources; `LEGION_TOKEN` and the workers' `HF_TOKEN` stay in the worker.
 
+## Sampling defaults
+
+Harbor uses the settings of the selected agent and inference backend. Any sampling values
+the agent sends can override the corresponding endpoint defaults.
+
+- **Open models you serve.** Use the settings published for the exact model revision, starting
+  with its `generation_config.json`. In vLLM, `--generation-config auto` is the default and
+  loads the file if it exists. Check which fields your backend version honours and leave
+  those fields unset in the agent request to inherit them. [vLLM generation config][vllm-generation]
+- **Hosted APIs.** Leave sampling fields unset to use the provider's defaults, unless the
+  evaluation calls for an explicit setting.
+- **Open models without published settings.** If the evaluation leaves decoding up to you,
+  choose and record pure sampling from the model's next-token probabilities. Enable sampling
+  if your backend requires it. Set `temperature=1` and `top_p=1`. Disable `top_k` using the
+  backend's setting and use `min_p=0` where supported. Use neutral penalties (presence and
+  frequency at 0, repetition at 1) and keep end-of-sequence handling and the output token cap.
+
+[vllm-generation]: https://docs.vllm.ai/en/latest/configuration/engine_args/
+
 ## Reasoning
 
 `inference.reasoning_effort` is Pi's `--thinking` level. Whether a server honours it is up to
