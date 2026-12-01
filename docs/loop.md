@@ -33,6 +33,7 @@ loop:                          # a Harbor spec's run loop; a role's own `agents.
     prompt: "Final round: submit your best result with submit_final."
     # or prompt_file: prompts/final.md
     reserve_usd: 0.60        # held back from limits.budget_usd for this round
+    # timeout: 15m           # optional bound on the final phase (default: max(15m, 2 * turn_timeout + 3m))
     # timeout: 15m           # bound on the final round before stopping stuck agents (default: max(15m, 2*turn_timeout + 3m))
 limits:
   budget_usd: 15                 # hard stop for the swarm (below)

@@ -664,3 +664,32 @@ def test_sweep_abandon_cancels_jobs_and_marks_attempt_abandoned(matrix, tmp_path
     receipt = json.loads((run / "attempt.json").read_text())
     assert receipt["phase"] == "infrastructure_failure" and receipt["failure"] == "abandoned"
     assert results.load(run).outcome is Outcome.WORKER_LOST
+
+
+def test_resume_draining_after_clean_down_completes_without_controller_lost(matrix, tmp_path, monkeypatch):
+    """If the driver stopped after ops.down() removed controller.host and ended the controller,
+    resuming the `draining` attempt verifies worker accounting and results instead of marking
+    it controller_lost."""
+    root = tmp_path / "runs"
+    plan, run = _record(root, matrix, "draining")
+    other = root / plan.cells[1].key / f"sweep-test-{plan.cells[1].key}-r0"
+    other.mkdir(parents=True)
+    write_json(other / "attempt.json", Attempt(phase="completed").model_dump())
+    write_json(
+        run / "attempt.json",
+        Attempt(phase="draining", workers={"worker-1": "555"}, agents=["agent-001"]).model_dump(),
+    )
+    trial = run / "results" / run.name / "agent-001" / "trials" / "t1" / "result.json"
+    trial.parent.mkdir(parents=True)
+    write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 1.0}}})
+
+    def slurm(*argv):
+        stdout = "worker-1|555|COMPLETED|0:0\n" if argv[0] == "sacct" else ""
+        return CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+    receipt = json.loads((run / "attempt.json").read_text())
+    assert receipt["phase"] == "completed" and receipt["failure"] is None
+    assert results.load(run).outcome is Outcome.COMPLETED

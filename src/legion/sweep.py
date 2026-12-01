@@ -556,6 +556,10 @@ def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
     api = _client(run)
     status = _wait_controller_status(api, run, stop)
     if status is None:
+        # ops.down() removes controller.host after a clean shutdown: if both are gone,
+        # drain already finished and only accounting / result checks remain.
+        if not _jobs_active(_control_jobs(run)) and not (run / "hosts" / "controller.host").is_file():
+            return
         attempt.failure = attempt.failure or "controller_lost"
         _save(run, attempt)
         _cancel_attempt_jobs(run, attempt)
@@ -813,8 +817,11 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event) -> str | None:
             attempt.phase = "running"
         if attempt.phase == "running":
             _running_status(_client(run), run, stop)
-        if attempt.phase == "draining" and _wait_controller_status(api, run, stop) is None:
-            raise _ControllerLost("the draining controller is no longer reachable")
+        if attempt.phase == "draining" and _probe_status(api, run) is None:
+            if (_jobs_active(_control_jobs(run)) or (run / "hosts" / "controller.host").is_file()) and (
+                _wait_controller_status(api, run, stop) is None
+            ):
+                raise _ControllerLost("the draining controller is no longer reachable")
         attempt.note = None
     except _ControllerLost:
         _cancel_attempt_jobs(run, attempt)
