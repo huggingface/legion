@@ -16,7 +16,7 @@ Each team run uses four task containers and a local board; each solo run uses on
 
 ## Judge and thinking notes
 
-The task verifier (`tests/test.sh` + `tests/grade_task.py`) runs in a dedicated verifier container (`environment_mode = "separate"`) so agents cannot inspect or tamper with verifier credentials, and reads these variables via Harbor's `[verifier.env]`; under Legion, only those listed in the spec's `task.secrets` are read from the worker, and the others keep their defaults:
+The task verifier (`tests/test.sh` + `tests/grade_task.py`) runs in a dedicated verifier container (`environment_mode = "separate"`) so agents cannot inspect or tamper with verifier credentials, and reads these variables via Harbor's `[verifier.env]`; under Legion, only those listed in the spec's `task.secrets` are read from the worker (and redacted in the Trial's output, so list only keys), and the others keep the task's defaults:
 
 - `HF_INFERENCE_TOKEN` or `JUDGE_API_KEY` (**required** for non-empty proofs; `JUDGE_API_KEY` takes precedence when both are set).
 - `JUDGE_MODEL` (default: `moonshotai/Kimi-K3.1-Pro`).

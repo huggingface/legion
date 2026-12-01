@@ -16,6 +16,9 @@ Spec changes that need you to edit a spec or a stored swarm, newest first.
   `experiments/imo-proofbench` does.
 - `task.secrets` refuses `LEGION_*` names, and `HF_TOKEN` (`E2B_API_KEY` on `backend: e2b`)
   where it is the workers' own token.
+- Every listed value is treated as a secret: redacted as `[REDACTED]` in all of the Trial's
+  output, and refused when shorter than 8 characters. Don't list settings such as
+  `JUDGE_MODEL`: change them through the task's `${NAME:-default}` or a new dataset revision.
 
 See [tasks.md](tasks.md#pass-values-to-a-task-workersenv).
 

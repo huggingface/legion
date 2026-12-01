@@ -243,8 +243,13 @@ lists in `task.secrets`:
 - Any other `${NAME}` is treated as unset, whatever the worker holds: `${NAME:-default}` gives
   its default, as written (a default that looks like `${OTHER}` is not expanded again), and a
   bare `${NAME}` fails as below. So a task never reads the worker's own tokens (`LEGION_TOKEN`,
-  `HF_TOKEN`, a sandbox key) or the inference key unless the spec lists them. To set a
-  non-secret such as `JUDGE_MODEL` from the worker, list it too.
+  `HF_TOKEN`, a sandbox key) or the inference key unless the spec lists them.
+- List only secrets (keys, tokens). Legion treats every listed value as a secret and replaces
+  it with `[REDACTED]` in all of the Trial's output, so a listed `JUDGE_MODEL` would hide the
+  model name in `judgment.json`, and a value shorter than 8 characters (`gpt`, `1`) is refused
+  before `tests/test.sh` runs (`harness_error`). Set a verifier setting such as `JUDGE_MODEL`
+  through the task's own `${JUDGE_MODEL:-default}`, or publish a dataset revision with a new
+  default and pin it.
 
 Name a verifier-only secret, such as a judge's `JUDGE_API_KEY`, in `task.secrets`:
 
