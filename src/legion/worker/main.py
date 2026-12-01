@@ -1,9 +1,9 @@
 """legion-worker: one HF Job hosting up to `agents_per_worker` agents.
 
 Tasks: command long-poll, heartbeat (random initial phase), events flusher, periodic sync,
-deadline watcher. Drain (`drain_window` before DEADLINE, or a drain command): stop starting
-harness processes, let in-flight turns finish (bounded by turn_timeout), final sync per
-agent, flush events, last heartbeat, exit 0. Controller errors are retried with backoff
+deadline watcher. Drain (`drain_window` before DEADLINE, at least the Trials' verify wait and
+headroom, or a drain command): stop starting harness processes, let in-flight turns finish
+(bounded by turn_timeout), final sync per agent, flush events, last heartbeat, exit 0. Controller errors are retried with backoff
 (429 and 5xx inside the client first, honouring Retry-After: a Space edge throttles a 1k swarm),
 except 404/409 on our own worker routes: the controller says this slot has no live job (we
 are a stale process and a replacement may already own our agents), so we kill the harness
@@ -595,7 +595,8 @@ class Worker:
             self.agents[cmd.agent] = rt
             self.record.write([cmd.agent])
             self.spec_rev = type_spec_rev(cmd.spec)
-            self.drain_window = parse_duration(cmd.spec.drain_window)
+            # at least the Trials' verify wait and headroom (TypeSpec.drain_seconds)
+            self.drain_window = timedelta(seconds=cmd.spec.drain_seconds)
             self._spawn(self._setup(rt, cmd))
         elif isinstance(cmd, PromptCommand):
             rt = self.agents.get(cmd.agent)

@@ -1,9 +1,11 @@
 """Resolve Hub tasks through Harbor's registry or repository discovery: one for every agent,
-or one per agent (pin_tasks); download them from the Hub (download_tasks)."""
+or one per agent (pin_tasks); download them from the Hub (download_tasks); read how long their
+verifiers may take (verify_wait)."""
 
 import asyncio
 import fcntl
 import glob
+import json
 import os
 import re
 import shutil
@@ -16,16 +18,18 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from harbor.constants import TASK_CACHE_DIR
+from harbor.models.task.config import TaskConfig
 from harbor.models.task.id import GitTaskId
 from harbor.registry.client.git_repo import GitRepoRegistryClient, resolve_repo_source
 from harbor.tasks.client import TaskClient
-from huggingface_hub import constants, snapshot_download
+from huggingface_hub import constants, hf_hub_download, snapshot_download
 from huggingface_hub.errors import HFValidationError
 from huggingface_hub.utils import validate_repo_id
 
 from legion.secrets_file import secret_env
 
 from .config import TaskSettings
+from .verify import verify_seconds
 
 
 @dataclass
@@ -307,3 +311,32 @@ async def _in_thread(download, *args) -> None:
         with placing:  # at most one task's copy
             pass
         raise
+
+
+def _task_toml(task_id: GitTaskId) -> TaskConfig:
+    """A pinned Hub task's task.toml, that one file (the Hub cache keeps it)."""
+    path = hf_hub_download(
+        repo_id=hub_dataset(task_id.git_url), repo_type="dataset",
+        filename=(_task_path(task_id) / "task.toml").as_posix(),
+        revision=task_id.git_commit_id or None, token=secret_env().get("HF_TOKEN") or None)
+    return TaskConfig.model_validate_toml(Path(path).read_text(encoding="utf-8"))
+
+
+async def task_config(task_id: GitTaskId) -> TaskConfig:
+    """A pinned task's task.toml: from the Hub, that one file; from another repository,
+    through Harbor's download (Git) into a scratch directory."""
+    if hub_dataset(task_id.git_url) is not None:
+        return await asyncio.to_thread(_task_toml, task_id)
+    with tempfile.TemporaryDirectory() as directory:
+        result = await TaskClient().download_tasks([task_id], output_dir=Path(directory))
+        return TaskConfig.model_validate_toml(
+            (result.paths[0] / "task.toml").read_text(encoding="utf-8"))
+
+
+async def verify_wait(manifest: dict) -> float:
+    """How long Harbor may take to grade a Trial of the manifest's task (`verify_seconds`;
+    one task per agent: the longest), for `HarborSpec.verify_wait`."""
+    ids = [manifest["task"], *(manifest.get("tasks") or {}).values()]
+    unique = list({json.dumps(t, sort_keys=True): t for t in ids}.values())
+    configs = [await task_config(GitTaskId.model_validate(t)) for t in unique]
+    return max(verify_seconds(c) for c in configs)

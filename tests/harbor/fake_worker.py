@@ -1,6 +1,7 @@
 """Harbor faked for a `legion-worker` process: its Trials are test_adapter.py's (the real LegionPi
 on a fake environment), container networks are faked at their command, the task download writes
-an empty folder, and the controller's model check asks tests/fake_models.py. Its verifiers give
+an empty folder whose task.toml reads as Harbor's defaults, and the controller's model check asks
+tests/fake_models.py. Its verifiers give
 TINY_FAKE_REWARD (default 1). `fake_harbor()` (also the task pin) is what
 tests/harbor/site/sitecustomize.py installs in every tiny run process."""
 
@@ -10,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # `tests` importable
 
+from harbor.models.task.config import TaskConfig
 from harbor.models.task.id import GitTaskId
 
 from legion.harbor import sources
@@ -29,10 +31,16 @@ async def resolve(settings):
     return sources.ResolvedTask(task, "d" * 40, "tasks@1")
 
 
+async def task_config(task_id):
+    """The pinned task's task.toml without the Hub: one that sets nothing (Harbor's defaults)."""
+    return TaskConfig()
+
+
 def fake_harbor():
     from legion.controller import inference
     from tests import fake_models
 
     install(setattr).reward = float(os.environ.get("TINY_FAKE_REWARD", "1"))
     sources.download_task, sources.resolve_task = download, resolve
+    sources.task_config = task_config
     inference.TRANSPORT = fake_models.transport()  # the controller's GET /models

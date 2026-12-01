@@ -25,7 +25,7 @@ from legion.harbor import agent as legion_agent
 from legion.harbor import launch, networking
 from legion.harbor.agent import LegionPi
 from legion.harbor.spec import Spec, compile_spec
-from legion.models import Inference
+from legion.models import VERIFY_WAIT, Inference
 from legion.worker.adapters import harbor as harbor_adapter
 from legion.worker.adapters.base import ResumeError, transient_error
 from legion.worker.adapters.harbor import HarborAdapter, make_adapter
@@ -68,6 +68,7 @@ class Fakes:
         self.route_gate = None  # set: `ip route` (a Trial network's first command) waits for it
         self.steps = False  # True: the verifier's files land as a multi-step Trial's
         self.compose = True  # the environment's Harbor docker_compose capability (sidecars)
+        self.task = None  # set: the Trials' Harbor Task (its task.toml: how long they grade)
 
     def gate(self, n):
         return self.gates.setdefault(n, asyncio.Event())
@@ -224,6 +225,8 @@ class Trial(FakeTrial):
         remote.mkdir(exist_ok=True)
         self.agent_environment = FakeEnv(remote, fakes)
         self.fakes, self.verified, self.cancelled = fakes, False, False
+        if fakes.task is not None:
+            self.task = fakes.task
 
     async def run(self):
         try:
@@ -936,9 +939,9 @@ async def test_a_sandbox_trial_gets_no_network(fakes, tmp_path, backend):
     env = fakes.trials[0].config.environment
     assert fakes.net == [] and env.extra_docker_compose == []
     if backend == "e2b":  # Harbor's own E2B environment, living as long as the Trial
-        assert env.import_path == "legion.harbor.envs:E2B"
+        assert env.import_path == "legion.harbor.envs:E2B"  # and its setup and verifier
         assert env.kwargs["sandbox_timeout_secs"] == math.ceil(
-            fakes.trials[0].config.agent.override_timeout_sec) + 600
+            fakes.trials[0].config.agent.override_timeout_sec) + 600 + VERIFY_WAIT
 
 
 async def test_close_now_cancels_unverified_and_keeps_the_sessions(fakes, tmp_path):
@@ -1142,11 +1145,12 @@ async def test_no_trial_starts_after_the_exit_path_closed_the_agent(fakes, tmp_p
 
 
 async def test_drain_cancels_a_slow_verifier(fakes, tmp_path, monkeypatch):
-    from legion.worker import agents
+    """No task config to read (here: neither the Trial's nor the spec's): VERIFY_WAIT."""
+    from legion import models
 
     from ..worker_fakes import until
 
-    monkeypatch.setattr(agents, "VERIFY_WAIT", 0.1)
+    monkeypatch.setattr(models, "VERIFY_WAIT", 0.1)
     rt, a = runtime(tmp_path)
     await rt.setup(restore=False)
     await rt.prompt("one")
@@ -1155,6 +1159,40 @@ async def test_drain_cancels_a_slow_verifier(fakes, tmp_path, monkeypatch):
     await asyncio.wait_for(rt.drain(), 3)
     trial = fakes.trials[0]
     assert not a.alive() and trial.cancelled and not trial.verified
+
+
+@pytest.mark.parametrize("how", ["drain", "unassign"])
+async def test_a_long_verifier_timeout_is_honoured(fakes, tmp_path, monkeypatch, how):
+    """The task's `[verifier] timeout_sec`, read from the Trial's task.toml, bounds the wait
+    on drain and unassign, not VERIFY_WAIT: a verifier slower than the fallback is graded,
+    one slower than its own timeout is cancelled."""
+    from harbor.models.task.task import Task
+
+    from legion import models
+    from legion.harbor import verify
+
+    from ..worker_fakes import until
+
+    monkeypatch.setattr(models, "VERIFY_WAIT", 0.1)
+    monkeypatch.setattr(verify, "VERIFY_MARGIN", 0.0)
+    task = tmp_path / "task"
+    (task / "tests").mkdir(parents=True)
+    (task / "tests" / "test.sh").write_text("exit 0\n")
+    (task / "instruction.md").write_text("Do it.\n")
+    (task / "task.toml").write_text("[verifier]\ntimeout_sec = 1.5\n")
+    fakes.task = Task(task)
+    for verify_in, graded in ((0.3, True), (None, False)):
+        fakes.verify_gate = asyncio.Event()
+        rt, _ = runtime(tmp_path / f"{verify_in}")
+        await rt.setup(restore=False)
+        await rt.prompt("one")
+        await until(lambda rt=rt: rt.state.turns == 1)
+        assert rt.verify_wait() == 1.5
+        if verify_in is not None:
+            asyncio.get_running_loop().call_later(verify_in, fakes.verify_gate.set)
+        await asyncio.wait_for(rt.drain() if how == "drain" else rt.unassign(), 5)
+        trial = fakes.trials[-1]
+        assert trial.verified is graded and trial.cancelled is not graded
 
 
 def harbor_worker(tmp_path, *texts, sync=None):

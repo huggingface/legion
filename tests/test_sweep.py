@@ -276,6 +276,7 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool) -> None:
     bucket check), the model probe, Slurm (each job up at once) and the run's controller, whose
     swarm runs one agent to a 0 reward at once. `crash`: r0's worker crashes."""
     monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(sources, "task_config", fake_worker.task_config)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
 
     async def preflight(s, secrets, client):

@@ -27,7 +27,7 @@ from legion.controller.local import LocalJobsClient
 from legion.controller.reconcile import Settings, reconcile
 from legion.controller.store import Store
 from legion.current import clear_current, read_current, write_current
-from legion.models import ComputeSpec, SwarmSpec
+from legion.models import STOP_SLACK_S, VERIFY_WAIT, ComputeSpec, SwarmSpec
 from legion.worker.main import Worker, WorkerConfig
 
 from .conftest import HB, TOKEN, make_spec
@@ -474,7 +474,7 @@ def test_launch_ends_the_local_run_it_started_on_ctrl_c(tmp_path, monkeypatch):
     run = {"pid": 1, "run_dir": "x", "url": "http://127.0.0.1:1"}
     ended = []
     monkeypatch.setattr("legion.ops.start_local", lambda *a: run)
-    monkeypatch.setattr("legion.ops.end_local", lambda r, env: ended.append(r))
+    monkeypatch.setattr("legion.ops.end_local", lambda r, env, spec: ended.append(r))
 
     def interrupted(*a, **k):
         raise KeyboardInterrupt
@@ -504,22 +504,25 @@ async def test_until_idle_stops_on_recorded_success(tmp_path):
     assert json.loads((result.run_dir / "run.json").read_text())["success"] == {"agent": "winner"}
 
 
-def test_default_grace_allows_verifier_to_finish():
-    from legion.worker.agents import VERIFY_WAIT
-
-    assert localrun.RunOptions(spec=local_spec()).grace >= VERIFY_WAIT + 30
-
-
+@pytest.mark.parametrize("verify_wait", [None, 1560.0])
 @pytest.mark.parametrize("finish_at", [200, None])
-def test_stop_waits_for_local_shutdown_and_reports_timeout(monkeypatch, finish_at):
+def test_stop_waits_for_local_shutdown_and_reports_timeout(monkeypatch, finish_at, verify_wait):
+    """`legion stop --delete` waits for the local run's drain, which gives the spec's tasks
+    their verify wait (unknown: VERIFY_WAIT; localrun's default --grace), then its cleanup."""
     from legion import ops
 
+    spec = local_spec()
+    for ts in spec.types.values():
+        ts.harbor.task["verify_wait"] = verify_wait
+    assert localrun.RunOptions(spec=spec).grace is None  # at stop: the active spec's stop_grace
+    assert spec.stop_grace == (verify_wait or VERIFY_WAIT) + STOP_SLACK_S
     now = [0.0]
     run = {"pid": 123, "swarm": "loc", "run_dir": "/tmp/local-run"}
     monkeypatch.setattr(ops.os, "kill", lambda *args: None)
     monkeypatch.setattr(ops.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(ops, "_sleep", lambda _: now.__setitem__(0, now[0] + 1))
     monkeypatch.setattr(ops, "local_run", lambda env: None if finish_at and now[0] >= finish_at else run)
+    monkeypatch.setattr(ops, "live_spec", lambda api, swarm: spec)  # its controller's
     api = Client(env={})
     if finish_at:
         assert ops.stop(api, "loc", delete=True) == {"ended": run}
@@ -527,4 +530,4 @@ def test_stop_waits_for_local_shutdown_and_reports_timeout(monkeypatch, finish_a
     else:
         with pytest.raises(ops.SpecError, match="shutdown is still in progress"):
             ops.stop(api, "loc", delete=True)
-        assert now[0] >= ops.LOCAL_STOP_S >= 330
+        assert now[0] >= spec.stop_grace + ops.LOCAL_STOP_S

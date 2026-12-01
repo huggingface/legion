@@ -22,6 +22,7 @@ EXPERIMENTS = Path(__file__).parents[2] / "experiments"
 FIXTURES = Path(__file__).parents[1] / "fixtures"
 
 from ..conftest import wire
+from . import fake_worker
 from .test_worker_host import RESOURCE, TOOL
 
 runner = CliRunner()
@@ -66,6 +67,7 @@ def pins(monkeypatch):
         return sources.ResolvedTask(task, "d" * 40, "terminal-bench-2.1@2.1.0")
 
     monkeypatch.setattr(sources, "resolve_task", resolve)
+    monkeypatch.setattr(sources, "task_config", fake_worker.task_config)
     return pins
 
 

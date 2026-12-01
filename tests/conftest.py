@@ -183,6 +183,7 @@ def tiny(tmp_path, monkeypatch):
     from .harbor import fake_worker
 
     monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(sources, "task_config", fake_worker.task_config)
     monkeypatch.chdir(tmp_path)
     for k in [k for k in os.environ if k.startswith("LEGION_")]:
         monkeypatch.delenv(k)

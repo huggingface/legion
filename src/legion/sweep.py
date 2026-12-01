@@ -29,7 +29,7 @@ from legion import ops, rundir
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
-from legion.models import load_spec_yaml
+from legion.models import DRAIN_HEADROOM_S, load_spec_yaml
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specrender import read_env_file
 
@@ -441,7 +441,10 @@ def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
         if _jobs_active(_control_jobs(run)):
             raise _Paused("controller or world is still live; resume when its API is reachable")
         return
-    deadline = time.monotonic() + _DRAIN_TIMEOUT
+    # the drain gives each Trial its task's verify wait (SwarmSpec.stop_grace) before it ends
+    spec = ops.live_spec(api, run.name)
+    wait = max(_DRAIN_TIMEOUT, spec.stop_grace + DRAIN_HEADROOM_S) if spec else _DRAIN_TIMEOUT
+    deadline = time.monotonic() + wait
 
     def progress(_):
         _check_stop(stop)

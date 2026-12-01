@@ -74,7 +74,7 @@ artifacts = ["/app/answer.md"]  # what the judge grades; top level, before any s
 environment_mode = "separate"
 network_mode = "allowlist"
 allowed_hosts = ["router.huggingface.co"]  # the judge's host, nothing else
-timeout_sec = 240  # within Legion's 300 s verify cap, below
+timeout_sec = 240  # the judge's whole run, retries included
 
 [verifier.env]
 JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
@@ -92,10 +92,13 @@ JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
   writing a reward file: Harbor then records a verifier error, which
   [`legion.results`](results.md#outcomes) reports as `harness_error`, not a graded 0. Score 0
   only when the judge actually ruled the answer wrong.
-- Fit the verifier in 300 s. Once an agent is done, Legion gives its Trial's verifier at most
-  300 s (`VERIFY_WAIT`), starting the separate container and copying artifacts included, then
-  cancels it unverified (`harness_error`). Keep `timeout_sec` and the judge's retries inside
-  that.
+- Size `timeout_sec` for the judge's retries. Legion waits as long as Harbor would: once an
+  agent is done, its Trial gets the verifier's `timeout_sec`, plus `[environment]
+  build_timeout_sec` to start the separate container, plus the `[[verifier.collect]]` hooks'
+  timeouts and a minute to move artifacts. `legion launch` reads these from the pinned
+  `task.toml`, and drains, stops and worker deadlines leave room for them. A verifier that runs
+  past its own `timeout_sec` is recorded as a verifier error (`harness_error`), as under
+  `harbor run`.
 
 Upstream judge adapters mostly use shared mode and a public network ([omnimath][h-omnimath]):
 the verifier then runs in the agent's container with open egress. We recommend separate and
