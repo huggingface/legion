@@ -1427,3 +1427,32 @@ async def test_turn_cap_is_reported_as_max_turns(fakes, tmp_path, monkeypatch, h
     ended = [e for e in await read(events, "turn_ended") if e.kind == "turn_ended"]
     assert ended[0].status == "completed" and ended[0].data["reason"] == "max_turns"
     await a.close()
+
+
+PI_SESSION = [
+    {"type": "session", "version": 3, "id": "s1", "timestamp": "2026-12-01T09:00:00.000Z",
+     "cwd": "/"},
+    *[{"type": "message", "id": f"m{i}", "parentId": f"m{i - 1}" if i > 1 else None,
+       "timestamp": f"2026-12-01T09:0{i}:00.000Z", "message": m} for i, m in enumerate([
+           {"role": "user", "content": [{"type": "text", "text": "turn 1"}]},
+           {"role": "assistant", "model": "m", "usage": {"input": 10, "output": 100},
+            "content": [{"type": "text", "text": "one"}]},
+           {"role": "user", "content": [{"type": "text", "text": "turn 2"}]},
+           {"role": "assistant", "model": "m", "usage": {"input": 20, "output": 7},
+            "content": [{"type": "text", "text": "two"}]}], 1)]]
+
+
+def test_a_trials_own_turns_are_not_copied_context(tmp_path):
+    """Harbor's Pi resets its session baseline on every `--continue` turn: without the Trial's
+    own baseline (TurnServer._trial_usage_start), every turn but the last would be marked as
+    copied context in agent/trajectory.json, and its output tokens left out."""
+    sessions = tmp_path / "pi" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "s.jsonl").write_text("".join(json.dumps(e) + "\n" for e in PI_SESSION))
+    pi = LegionPi(logs_dir=tmp_path, model_name="m")
+    pi._session_usage_start = {"s.jsonl": 3}  # Harbor's, after the second turn's resume
+    pi._trial_usage_start = {}  # a fresh Trial: nothing before its first turn
+    pi.populate_context_post_run(AgentContext())
+    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    assert not any(step.get("is_copied_context") for step in trajectory["steps"])
+    assert trajectory["final_metrics"]["total_completion_tokens"] == 107

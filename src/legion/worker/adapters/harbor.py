@@ -38,9 +38,11 @@ import os
 import random
 import shlex
 import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -122,40 +124,56 @@ class HarborAdapter:
     def secrets(self) -> set[str]:
         """Every secret to keep out of this agent's kept files: its current Trial's, those of
         every earlier Trial here (rotated gateway tokens), and the worker's (HarborHost.secrets:
-        other agents' and the resources' credentials)."""
+        other agents' and the resources' credentials; without a host, its resources' own)."""
         own = trial_secrets(self.trial) if self.trial is not None else set()
-        host = self.host.secrets() if hasattr(self.host, "secrets") else secret_values()
-        return own | self._held | host
+        if hasattr(self.host, "secrets"):
+            return own | self._held | self.host.secrets()
+        resources = getattr(self.resources, "secrets", None) or ()
+        return own | self._held | secret_values(values=resources)
 
     def _keep_result(self) -> None:
         """Keep the Trial as Harbor wrote it, in the synced harness home (`results/<trial>/`, so
         `harbor view` reads it from the bucket): result.json and config.json, the ATIF
         agent/trajectory.json, verifier/ and artifacts/ (a multi-step Trial's under steps/), with
         every form of every secret this worker holds replaced (secrets(), scrub). Harbor's own
-        result.json and config.json are kept, or the in-memory ones when Harbor wrote none; their
-        secret env values become REDACTED, never Harbor's partial masks."""
+        result.json and config.json are kept, or the in-memory ones when Harbor wrote none or an
+        unreadable one; their secret env values become REDACTED, never Harbor's partial masks.
+        The folder is built outside `results/` (a sync running meanwhile never sees it half
+        written) and then renamed into place."""
         trial = self.trial
-        destination = self.home / "results" / trial.config.trial_name
-        shutil.rmtree(destination, ignore_errors=True)  # a relaunch reuses t1 (#121)
-        destination.mkdir(parents=True, exist_ok=True)
-        forms = secret_forms(self.secrets())
-        keep_redacted(trial.config.trials_dir / trial.config.trial_name, destination,
-                      TRIAL_VIEW, forms)
-        for name, model in (("config.json", trial.config), ("result.json", self.result)):
-            path = destination / name
-            if path.is_file():
-                data = json.loads(path.read_text())
-            elif model is not None:
-                data = json.loads(model.model_dump_json())
-            else:
-                continue
-            redact_env(data.get("config") or {} if name == "result.json" else data)
-            if name == "result.json":  # what readers of the earlier summary look up
-                data.setdefault("exception_type", (data.get("exception_info") or {}).get(
-                    "exception_type"))
-            write_scrubbed(path, json.dumps(data, indent=2).encode(), forms)
-        write_scrubbed(destination / "success.json", json.dumps(self._success, indent=2).encode(),
-                       forms)
+        results = self.home / "results"
+        destination = results / trial.config.trial_name
+        results.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".legion-keep-", dir=self.home))
+        try:
+            forms = secret_forms(self.secrets())
+            keep_redacted(trial.config.trials_dir / trial.config.trial_name, staging,
+                          TRIAL_VIEW, forms)
+            for name, model in (("config.json", trial.config), ("result.json", self.result)):
+                path, data = staging / name, None
+                if path.is_file():
+                    with suppress(ValueError):  # unreadable: the in-memory model instead
+                        data = json.loads(path.read_text())
+                if data is None and model is not None:
+                    data = json.loads(model.model_dump_json())
+                if data is None:
+                    continue
+                redact_env(data.get("config") or {} if name == "result.json" else data)
+                if name == "result.json":  # what readers of the earlier summary look up
+                    data.setdefault("exception_type", (data.get("exception_info") or {}).get(
+                        "exception_type"))
+                write_scrubbed(path, json.dumps(data, indent=2).encode(), forms)
+            write_scrubbed(staging / "success.json",
+                           json.dumps(self._success, indent=2).encode(), forms)
+            old = None
+            if destination.exists():  # a relaunch reuses t1 (#121): the new copy replaces it
+                old = Path(tempfile.mkdtemp(prefix=".legion-old-", dir=self.home))
+                destination.rename(old / "trial")
+            staging.rename(destination)
+            if old is not None:
+                shutil.rmtree(old, ignore_errors=True)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
     def alive(self) -> bool:
         return self._run is not None and not self._run.done()
