@@ -6,9 +6,12 @@ the next one. The worker stops the resources when it exits.
 
 With LEGION_RESULTS_DIR set (a Slurm worker: `<run dir>/results`, on the shared disk), what a run
 is graded on outlives the worker's WORK_ROOT (node-local): each ended Trial's `result.json`,
-`config.json` and `verifier/` (a multi-step Trial's `steps/<name>/verifier/`) go to
-`<dir>/<swarm>/<agent>/trials/<trial>/` (adapters/harbor.py) and the resources' exports, at exit,
-to `<dir>/<swarm>/<worker id>/resources/`. Each worker launch also keeps an `IncarnationRecord`
+`config.json`, `agent/trajectory.json` and `verifier/` (a multi-step Trial's under
+`steps/<name>/`) go to `<dir>/<swarm>/<agent>/trials/<trial>/` (adapters/harbor.py) and the
+resources' exports, at exit, to `<dir>/<swarm>/<worker id>/resources/`. Whatever leaves the
+machine (a closed Trial in the agent's synced harness home, the exports pushed to
+`<swarm>/_workers/<worker id>/resources/` in the bucket after a drain) is read without following
+links and written with every secret the worker holds replaced (secret_values, scrub). Each worker launch also keeps an `IncarnationRecord`
 there (and in a local run's `agents/_harbor/`), which legion.results reads.
 
 Each agent is added to the resources as its Trial starts and removed when it leaves (another
@@ -30,6 +33,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import tempfile
 import time
 import urllib.parse
@@ -41,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from harbor.utils.env import is_sensitive_env_key, redact_sensitive_value
+from huggingface_hub import get_token
 
 from legion.harbor.results import write_json
 from legion.models import TypeSpec
@@ -63,70 +68,100 @@ TMP_SUFFIX = ".legion-tmp"  # a file being written; never synced (adapters/harbo
 # Harbor's mask of a secret env value it cannot template (`redact_sensitive_value`: the first 4
 # and last 3 characters around ****), as a JSON string
 MASKED = re.compile(rb'"[^"\\\s]{0,4}\*{4}[^"\\\s]{0,3}"')
-TEMPLATE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}")
-# attributes of a resource provider (or of Resources) that hold credentials
+TEMPLATE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+# attributes of a resource provider (or of Resources) that hold credentials, and nested keys of
+# theirs that do; names of ids, envs and names are not credentials
 SECRET_ATTR = re.compile(r"token|secret|key|invite|credential|password", re.IGNORECASE)
+NOT_SECRET_ATTR = re.compile(r"(_ids?|_env|_names?|_url)$", re.IGNORECASE)
+
+
+def _templated(value: str, env: Mapping[str, str]) -> set[str]:
+    """The values `${NAME}` and `${NAME:-default}` in `value` stand for: NAME's in `env`, and the
+    default written there."""
+    out = set()
+    for name, default in TEMPLATE.findall(value or ""):
+        out |= {env.get(name, ""), default}
+    return out
 
 
 def secret_values(*envs: Mapping[str, str], names: Iterable[str] = (),
                   values: Iterable[str] = ()) -> set[str]:
     """What a file that leaves the machine must not contain: in `envs` and the worker's own env,
     the value of every secret-looking name (Harbor's `is_sensitive_env_key`: KEY, SECRET, TOKEN,
-    PASSWORD, CREDENTIAL, AUTH) or name in `names`; every value of the worker's secrets file,
-    whatever its name (BOARD_INVITE); and `values`. A `${NAME}` value counts as NAME's value."""
+    PASSWORD, CREDENTIAL, AUTH) or name in `names`, and what a `${NAME}` (or its `:-default`) in
+    such a value stands for; every value of the worker's secrets file, whatever its name
+    (BOARD_INVITE); the Hub token huggingface_hub would use; and `values`. A value under a
+    non-secret name is not one, even when it names a variable (`http://${CTL_HOST}:7860`)."""
     keep, env = set(names), secret_env()
     found = set(file_secrets().values()) | set(values)
+    with suppress(Exception):  # no token configured, or an unreadable token file
+        found.add(get_token() or "")
     for source in (*envs, env):
         for k, v in source.items():
             if v and (k in keep or is_sensitive_env_key(k)):
                 found.add(v)
-            for name in TEMPLATE.findall(v or ""):
-                found.add(env.get(name, ""))
-    return {v for v in found if isinstance(v, str) and len(v) >= MIN_SECRET}
+                found |= _templated(v, env)
+    return {v for v in found if isinstance(v, str) and len(v) >= MIN_SECRET
+            and not TEMPLATE.fullmatch(v)}
+
+
+def _envs(*objects: Any) -> list[Mapping[str, str]]:
+    """The `env` of each object (an agent, verifier or environment config) that has one."""
+    return [e for o in objects if isinstance(e := getattr(o, "env", None), Mapping)]
 
 
 def trial_secrets(trial: Any, values: Iterable[str] = ()) -> set[str]:
     """secret_values() of a Harbor Trial, from the sources Harbor's own Trial._scrub_jobs_dir
-    reads and more: the agent's, verifier's and environment's env of its config (the model key
-    under whatever name it has), the task's verifier and environment env, the agent's extra env
-    and its MCP header secrets. `trial` may be a TrialConfig."""
+    reads and more: the env of its config's agent and user agent (their model keys under
+    whatever name), verifier and environment; the task's verifier env and its verifier
+    environment's, also those of each step; the agent's extra env and its MCP header secrets
+    (resolved with the worker's secrets file exposed). `trial` may be a TrialConfig."""
     config = getattr(trial, "config", trial)
-    agent = config.agent
-    envs = [agent.env, config.verifier.env, config.environment.env]
+    agents = [a for a in (config.agent, getattr(config, "user_agent", None)) if a is not None]
+    envs = _envs(*agents, config.verifier, config.environment)
     task = getattr(getattr(trial, "task", None), "config", None)
-    for part in ("verifier", "environment"):
-        envs.append(getattr(getattr(task, part, None), "env", None) or {})
+    for verifier in [getattr(task, "verifier", None),
+                     *(getattr(step, "verifier", None) for step in getattr(task, "steps", None)
+                       or [])]:
+        envs += _envs(verifier, getattr(verifier, "environment", None))
+    envs += _envs(getattr(task, "environment", None))
     runner = getattr(trial, "agent", None)
-    envs.append(getattr(runner, "extra_env", None) or {})
+    if isinstance(extra_env := getattr(runner, "extra_env", None), Mapping):
+        envs.append(extra_env)
     extra = set(values)
-    with suppress(Exception):  # a Trial (or a fake) without MCP headers, or unresolvable ones
+    with exposed(), suppress(Exception):  # a Trial (or a fake) without MCP headers
         extra |= set(runner.mcp_header_env.secrets)
-    return secret_values(*[e for e in envs if isinstance(e, Mapping)],
-                         names=[agent.model_api_key_name] if agent.model_api_key_name else [],
-                         values=extra)
+    keys = [a.model_api_key_name for a in agents if a.model_api_key_name]
+    return secret_values(*envs, names=keys, values=extra)
 
 
 def provider_secrets(*objects: Any) -> set[str]:
-    """The string values under credential-named attributes of resource providers (a board's
-    operator token, invites and agents' credentials, a world's agent tokens, the gateway's
-    tokens), nested dicts, lists and sets included."""
+    """The credentials resource providers hold: under each credential-named attribute (a board's
+    operator token and agents' `credentials`, a world's and the gateway's `tokens`), a string,
+    the strings in a list or set, a mapping's string values (never its keys: they are agent
+    names), and in a nested mapping only what sits under a credential-named key (a credential's
+    `token`, not its `identity`)."""
     found: set[str] = set()
 
-    def leaves(value: Any, depth: int = 0) -> None:
+    def take(value: Any, depth: int = 0) -> None:
         if isinstance(value, str):
             found.add(value)
-        elif depth < 4 and isinstance(value, Mapping):
-            for k, v in value.items():
-                leaves(k, depth + 1)
-                leaves(v, depth + 1)
-        elif depth < 4 and isinstance(value, list | tuple | set | frozenset):
-            for v in value:
-                leaves(v, depth + 1)
+        elif isinstance(value, list | tuple | set | frozenset):
+            found.update(v for v in value if isinstance(v, str))
+        elif isinstance(value, Mapping) and depth < 3:
+            for v in value.values():
+                if isinstance(v, str):
+                    found.add(v)
+                elif isinstance(v, Mapping):  # {agent: {"identity": ..., "token": ...}}
+                    for kk, vv in v.items():
+                        if isinstance(kk, str) and SECRET_ATTR.search(kk) and \
+                                not NOT_SECRET_ATTR.search(kk):
+                            take(vv, depth + 1)
 
     for obj in objects:
         for name, value in (vars(obj) if hasattr(obj, "__dict__") else {}).items():
-            if SECRET_ATTR.search(name):
-                leaves(value)
+            if SECRET_ATTR.search(name) and not NOT_SECRET_ATTR.search(name):
+                take(value)
     return {v for v in found if len(v) >= MIN_SECRET}
 
 
@@ -149,26 +184,48 @@ def as_forms(secrets: Iterable[str] | list[bytes]) -> list[bytes]:
     return secrets if all(isinstance(f, bytes) for f in secrets) else secret_forms(secrets)
 
 
+def matcher(forms: list[bytes]) -> re.Pattern[bytes]:
+    """One pattern for every form (longest first, so a secret that is a prefix of another never
+    cuts the longer one) and any Harbor mask."""
+    return re.compile(b"|".join([*(re.escape(f) for f in forms), MASKED.pattern]))
+
+
+def _replace(match: re.Match[bytes]) -> bytes:
+    return f'"{REDACTED}"'.encode() if match.group().startswith(b'"') and \
+        MASKED.fullmatch(match.group()) else REDACTED.encode()
+
+
 def scrub(data: bytes, secrets: Iterable[str] | list[bytes]) -> bytes:
     """`data` with every form of every secret (secret_forms) and any Harbor mask replaced by
     REDACTED. `secrets` may be secret_forms() already."""
-    forms = as_forms(secrets)
-    for form in forms:
-        data = data.replace(form, REDACTED.encode())
-    return MASKED.sub(f'"{REDACTED}"'.encode(), data)
+    return matcher(as_forms(secrets)).sub(_replace, data)
 
 
 def _scrub_stream(src: Path, out: Any, forms: list[bytes]) -> None:
-    """scrub() of a file in CHUNK pieces: the last (longest form - 1) bytes wait for the next
-    piece, so a secret across a boundary is still found."""
-    keep = max([len(f) for f in forms] + [16]) - 1
-    carry = b""
-    with src.open("rb") as f:
+    """scrub() of a regular file (opened without following a link) in CHUNK pieces. Before the
+    end, only matches starting more than the longest form from the end of what was read are
+    replaced; the rest waits, unreplaced, for the next piece, so no secret across a boundary is
+    cut, whatever prefix another secret is of it."""
+    pattern = matcher(forms)
+    keep = max([len(f) for f in forms] + [16])
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(f"{src} is not a regular file")
+        buf = b""
         while chunk := f.read(CHUNK):
-            buf = scrub(carry + chunk, forms)
-            out.write(buf[:-keep] if len(buf) > keep else b"")
-            carry = buf[-keep:] if len(buf) > keep else buf
-    out.write(scrub(carry, forms))
+            buf += chunk
+            limit, done, parts = len(buf) - keep, 0, []
+            for m in pattern.finditer(buf):
+                if m.start() >= limit:
+                    break
+                parts += [buf[done:m.start()], _replace(m)]
+                done = m.end()
+            cut = max(done, limit)
+            parts.append(buf[done:cut])
+            out.write(b"".join(parts))
+            buf = buf[cut:]
+        out.write(pattern.sub(_replace, buf))
 
 
 def write_scrubbed(path: Path, data: bytes | Path, secrets: Iterable[str] | list[bytes]) -> None:
@@ -240,15 +297,16 @@ def keep_redacted(src: Path, dest: Path, names: Iterable[str],
 
 
 def redact_env(config: dict) -> dict:
-    """A dumped TrialConfig with every secret env value (secret-looking name, or the model key)
-    that is not a `${NAME}` template replaced by REDACTED, so Harbor's masks never leave."""
-    agent = config.get("agent") or {}
-    keys = {agent.get("model_api_key_name")} - {None}
+    """A dumped TrialConfig with every secret env value (secret-looking name, or an agent's
+    model key) replaced by REDACTED, unless it is a bare `${NAME}` template; so Harbor's
+    masks, and a `${NAME:-default}`'s literal, never leave."""
+    keys = {(config.get(a) or {}).get("model_api_key_name") for a in ("agent", "user_agent")}
     for part in ("agent", "verifier", "environment", "user_agent"):
         env = (config.get(part) or {}).get("env")
         if isinstance(env, dict):
             for k, v in env.items():
-                if v and (k in keys or is_sensitive_env_key(k)) and not TEMPLATE.fullmatch(v):
+                bare = isinstance(v, str) and (m := TEMPLATE.fullmatch(v)) and not m.group(2)
+                if v and (k in keys or is_sensitive_env_key(k)) and not bare:
                     env[k] = REDACTED
     return config
 
@@ -456,8 +514,9 @@ class HarborHost:
             staged = []
             for rel, file in found:
                 write_scrubbed(Path(tmp) / rel, file, forms)
-                staged.append((Path(tmp) / rel, f"{prefix.rstrip('/')}/{rel.as_posix()}"
-                               if prefix else rel.as_posix()))
+                base_key = prefix.strip("/")
+                staged.append((Path(tmp) / rel, f"{base_key}/{rel.as_posix()}"
+                               if base_key else rel.as_posix()))
             try:
                 store.upload(staged)
             except Exception:  # noqa: BLE001 - one retry, then the caller logs it

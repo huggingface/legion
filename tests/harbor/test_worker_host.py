@@ -575,3 +575,56 @@ async def test_a_gateway_keeps_the_key_and_counts_each_call_once(world, model, t
     assert r.status_code == 401
     await a.close()
     await host.close()
+
+
+def test_only_credentials_count_as_provider_secrets(tmp_path, monkeypatch):
+    """A board's credentials and a world's or gateway's tokens, as those resources hold them:
+    only the token strings are secrets, never agent names (dict keys) or a credential's identity
+    metadata, so scrubbing never touches a trial name or a board message's fields."""
+    from legion.worker.harbor import provider_secrets, scrub
+
+    class Provider:  # the attributes the board and world resources keep
+        def __init__(self, **attrs):
+            self.__dict__.update(attrs)
+
+    board = Provider(operator_token="fbt_0123456789abcdef.operator-secret", invite_ids={"inv-123456789"},
+               credentials={"researcher-0001": {
+                   "identity": {"id": "u-123456789", "display_name": "researcher-0001",
+                                "identity_type": "agent", "created_at": "2026-12-01T09:00:00Z"},
+                   "token": "fbt_fedcba9876543210.agent-secret"}},
+               secrets=["fbt_fedcba9876543210.agent-secret"])
+    world = Provider(tokens={"researcher-0001": "world-token-abcdef"}, secret_env="WORLD_SECRET_NAME")
+    found = provider_secrets(board, world)
+    assert found == {"fbt_0123456789abcdef.operator-secret", "fbt_fedcba9876543210.agent-secret",
+                     "world-token-abcdef"}
+    text = b'{"trial_name": "sw-researcher-0001-t1", "identity_type": "agent", "created_at": 1}'
+    assert scrub(text, found) == text
+
+
+def test_a_secret_never_leaks_across_a_scrub_boundary(tmp_path, monkeypatch):
+    """A secret that is a prefix of a longer one, with the longer one across a piece boundary
+    of the streaming scrub: the whole longer one is replaced."""
+    from legion.worker import harbor as worker_harbor
+
+    monkeypatch.setattr(worker_harbor, "CHUNK", 64)
+    short, long = "sk-proj-12345678", "sk-proj-12345678-REAL-TAIL-9999"
+    for pad in range(70):
+        src = tmp_path / f"in{pad}.txt"
+        src.write_bytes(b"x" * pad + long.encode() + b" and " + short.encode() + b"\n")
+        out = tmp_path / f"out{pad}.txt"
+        worker_harbor.write_scrubbed(out, src, {short, long})
+        assert out.read_bytes() == b"x" * pad + b"[redacted] and [redacted]\n", pad
+
+
+def test_secret_values_follow_templates_only_under_secret_names(monkeypatch):
+    """`${NAME}` and `${NAME:-default}` in a secret's value stand for secrets; in a URL under a
+    plain name (Slurm's LEGION_URL) they do not, so a host name is never scrubbed."""
+    from legion.worker.harbor import secret_values
+
+    monkeypatch.setenv("CTL_HOST", "compute-node-17")
+    monkeypatch.setenv("REAL_KEY_SOURCE", "the-real-key-value")
+    found = secret_values({"LEGION_URL": "http://${CTL_HOST}:7860",
+                           "JUDGE_API_KEY": "${REAL_KEY_SOURCE}",
+                           "OTHER_TOKEN": "${UNSET_NAME:-literal-default-123}"})
+    assert "compute-node-17" not in found
+    assert {"the-real-key-value", "literal-default-123"} <= found

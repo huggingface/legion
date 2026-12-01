@@ -248,7 +248,8 @@ class TurnServer:
                 ch.restore_error = safe_error(exc)[:500]
                 raise
         if hasattr(self, "_session_positions"):  # Pi: the restored history is copied context
-            self._trial_usage_start = {}
+            # None when it cannot be read: Harbor's own (first call's) baseline is kept then
+            self._trial_usage_start = {} if not ch.restore else None
             if ch.restore:
                 with suppress(Exception):
                     self._trial_usage_start = await self._session_positions(environment)
