@@ -422,6 +422,9 @@ def sweep(
     profile: Annotated[Path | None, typer.Option(help="Cluster profile for each run.")] = None,
     secrets: Annotated[Path | None, typer.Option(help="Mode 600 secrets file for legion init.")] = None,
     plan: Annotated[bool, typer.Option("--plan", help="Print cells and task pins without submitting.")] = False,
+    abandon: Annotated[list[str] | None, typer.Option(
+        "--abandon", help="Cancel an open attempt's Slurm jobs and mark it abandoned so a resume can retry it (repeatable)."
+    )] = None,
 ) -> None:
     """Run or resume a fixed matrix of Slurm experiments."""
     # The sweep driver uses POSIX file locks. Other commands do not need them.
@@ -429,10 +432,16 @@ def sweep(
 
     if root is None and not plan:
         raise typer.BadParameter("choose a sweep output directory", param_hint="--root")
+    if abandon and plan:
+        raise typer.BadParameter("--abandon cannot be combined with --plan", param_hint="--abandon")
     try:
         planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets)
         if plan:
             typer.echo(json.dumps([cell.describe() for cell in planned.cells], indent=2))
+            return
+        if abandon:
+            sweep_runner.abandon(planned, root, abandon, say=typer.echo)
+            typer.echo(f"summary: {root / 'rows.jsonl'}")
             return
         rows = sweep_runner.execute(planned, root, profile=profile, secrets_file=secrets, say=typer.echo)
     except (OSError, TypeError, ValueError) as error:

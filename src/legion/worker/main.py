@@ -565,14 +565,20 @@ class Worker:
             rt.emit("resource", event)
 
     def _capped(self, agent: str) -> bool:
-        """The agent's cost reached its `loop.while.agent_usd` outside a final round
-        (resources.gateway then refuses its inference calls); an agent not on this worker counts
-        as capped."""
+        """The agent reached its `loop.while.agent_usd` or `agent_output_tokens` cap outside a
+        final round (resources.gateway then refuses its inference calls); an agent not on this
+        worker counts as capped."""
         rt = self.agents.get(agent)
         if rt is None:
             return True
+        if rt.in_final():
+            return False
         cap = agent_cap(rt.spec)
-        return cap is not None and rt.spend_usd() >= cap and not rt.in_final()
+        if cap is not None and rt.spend_usd() >= cap:
+            return True
+        lp = rt.spec.loop
+        max_out = lp.while_.agent_output_tokens if lp is not None else None
+        return max_out is not None and rt.output_tokens() >= max_out
 
     def working_count(self) -> int:
         return sum(1 for a in self.agents.values() if a.live)
@@ -1076,8 +1082,8 @@ class Worker:
             except TimeoutError:
                 log.warning("preempt: events/heartbeat cut at the budget")
         else:
-            # before `drained`: that heartbeat lets the controller cancel the job at once.
-            # Not in a preemption's budget: the job ends anyway
+            # before `drained`: that heartbeat lets the controller end the slot (and cancel
+            # the job after its exit grace). Not in a preemption's budget: the job ends anyway
             # the resources' exports (the board's) go to the bucket too: a run reads from it alone
             # only after a full drain: an abandoned (stale) or terminated worker must not
             # overwrite what its relaunch exports

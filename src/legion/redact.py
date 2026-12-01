@@ -4,7 +4,8 @@ a verifier's secrets).
 
 - `secret_forms(values)`: each secret as it can appear in a file: as written; JSON-escaped (ASCII
   or not), and escaped twice (a JSON string inside JSON); as `repr()` and `ascii()` write it
-  (backslashes, quotes, newlines, non-ASCII); URL-encoded; and as Harbor masks it in a config
+  (backslashes, quotes, newlines, non-ASCII), also inside a single-quoted repr (a `'` escaped)
+  and JSON-escaped (an exception's `{value!r}` in Harbor's result.json); URL-encoded; and as Harbor masks it in a config
   (`redact_sensitive_value`: 4 characters, `****`, 3 characters). Values shorter than MIN_SECRET
   are left alone: they would match ordinary text.
 - `Scrubber(forms, extra)`: one compiled pattern, longest form first, so a secret that is a
@@ -22,6 +23,7 @@ a verifier's secrets).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -40,6 +42,7 @@ REDACTED = "[redacted]"
 MIN_SECRET = 8  # shorter values are not replaced: they would match ordinary text
 CHUNK = 1 << 20  # bytes a file is scrubbed in at a time
 TMP_SUFFIX = ".legion-tmp"  # a file being written; never synced (adapters/harbor.py)
+NAME_MAX = 255  # bytes in a file name (Linux, macOS)
 MAX_BYTES = 1 << 30  # default LEGION_REDACT_MAX_BYTES
 LOOKBEHIND = 2  # bytes an extra pattern may look back (`(?<=\\n)`): kept across pieces
 # Harbor's mask of a secret env value it cannot template, as a JSON string
@@ -66,6 +69,12 @@ def secret_forms(secrets: Iterable[str]) -> list[bytes]:
         once, raw = json.dumps(s)[1:-1], json.dumps(s, ensure_ascii=False)[1:-1]
         forms |= {s, once, raw, json.dumps(once)[1:-1], json.dumps(raw, ensure_ascii=False)[1:-1],
                   repr(s)[1:-1], ascii(s)[1:-1], urllib.parse.quote(s, safe="")}
+        # as repr() writes it inside a single-quoted repr (a `'` escaped), as in an exception's
+        # repr; each also JSON-escaped (an error's {value!r} in a JSON string)
+        single = (repr('"' + s)[2:-1], ascii('"' + s)[2:-1])
+        forms |= set(single)
+        for quoted in (repr(s)[1:-1], ascii(s)[1:-1], *single):
+            forms |= {json.dumps(quoted)[1:-1], json.dumps(quoted, ensure_ascii=False)[1:-1]}
         if (masked := redact_sensitive_value(s)) != "****":  # Harbor's mask, also JSON-escaped
             forms |= {masked, json.dumps(masked)[1:-1],
                       json.dumps(masked, ensure_ascii=False)[1:-1]}
@@ -159,13 +168,20 @@ class Scrubber:
                 context, buf = text[:cut][-LOOKBEHIND:], text[cut:]
             out.write(self._sub_from(context + buf, len(context)))
 
-    def found(self, src: Path) -> bool:
+    def found(self, src: Path, bounded: bool = False) -> bool:
         """Whether the file holds anything sub() would replace (read in pieces, each searched
         with the previous piece's end as overlap; its first LOOKBEHIND bytes, already
-        searched, serve only as lookbehind context)."""
+        searched, serve only as lookbehind context). `bounded`: TooLarge past max_bytes(), as
+        stream(), so a file that scrub_file() would drop is never scanned to its end."""
+        limit_bytes = max_bytes() if bounded else None
         with open_regular(src) as f:
-            tail, pos = b"", 0
+            if limit_bytes is not None and os.fstat(f.fileno()).st_size > limit_bytes:
+                raise TooLarge(f"{src}: over {limit_bytes} bytes")
+            tail, pos, read = b"", 0, 0
             while chunk := f.read(CHUNK):
+                read += len(chunk)
+                if limit_bytes is not None and read > limit_bytes:  # it grew while being read
+                    raise TooLarge(f"{src}: over {limit_bytes} bytes")
                 buf = tail + chunk
                 if self.pattern.search(buf, pos):
                     return True
@@ -185,7 +201,7 @@ def write_scrubbed(path: Path, data: bytes | Path,
     through a TMP_SUFFIX file that is removed if the write fails (TooLarge included)."""
     scrubber = Scrubber.of(secrets)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + TMP_SUFFIX)
+    temporary = _temporary(path)
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
         with os.fdopen(fd, "wb") as out:
@@ -197,6 +213,15 @@ def write_scrubbed(path: Path, data: bytes | Path,
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _temporary(path: Path) -> Path:
+    """`path`'s TMP_SUFFIX file: its name plus the suffix, or a short name from its hash when that
+    would be longer than a file name may be (NAME_MAX)."""
+    name = path.name + TMP_SUFFIX
+    if len(os.fsencode(name)) > NAME_MAX:
+        name = f".{hashlib.sha256(os.fsencode(path.name)).hexdigest()[:16]}{TMP_SUFFIX}"
+    return path.with_name(name)
 
 
 def scrub_file(path: Path, secrets: Scrubber | Iterable[str] | Iterable[bytes]) -> None:

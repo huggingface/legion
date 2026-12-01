@@ -467,11 +467,21 @@ def test_spec_keys_never_show_a_secret_from_cluster_env():
 
 def test_spec_keys_name_a_harbor_specs_inference_and_resource_tokens():
     data = {"inference": {"api_key_env": "HF_INFERENCE_TOKEN"},
-            "resources": {"world": {"token_env": "PYBOT_WORLD_TOKEN"}, "board": {}}}
+            "resources": {"world": {"token_env": "PYBOT_WORLD_TOKEN"}, "board": {}},
+            "task": {"secrets": ["JUDGE_API_KEY"]}}
     assert rundir.spec_keys(data) == {
         "HF_TOKEN": (None, "secret: bucket sync and the Hub"),
         "HF_INFERENCE_TOKEN": (None, "secret: inference.api_key_env"),
-        "PYBOT_WORLD_TOKEN": (None, "secret: resources.world.token_env")}
+        "PYBOT_WORLD_TOKEN": (None, "secret: resources.world.token_env"),
+        "JUDGE_API_KEY": (None, "secret: task.secrets")}
+
+
+@pytest.mark.parametrize("secrets", ["JUDGE_API_KEY", 123, {"JUDGE_API_KEY": 1}])
+def test_spec_keys_skip_a_secrets_field_that_is_not_a_list(secrets):
+    """`secrets: JUDGE_API_KEY` is the spec's error (validation reports it), not one name per
+    character; a number does not crash `legion init`."""
+    data = {"task": {"secrets": secrets}, "types": {"a": {"secrets": secrets}}}
+    assert rundir.spec_keys(data) == {"HF_TOKEN": (None, "secret: bucket sync and the Hub")}
 
 
 def test_cluster_env_is_0644_whatever_the_umask_and_the_doctor_checks_it_like_the_jobs(

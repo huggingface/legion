@@ -43,6 +43,26 @@ def test_every_escaped_form_is_replaced():
     assert scrub(b"a short one: abc", {"abc"}) == b"a short one: abc"  # under MIN_SECRET
 
 
+def test_an_errors_repr_inside_json_is_replaced():
+    """An exception's `{value!r}` written into a JSON string (Harbor's result.json): repr()'s
+    escapes, then JSON's, of a value with quotes, a backslash, a newline and non-ASCII."""
+    secret = "it's \"a\" k3y\\\nwörd-0123"
+    for quoted in (repr(secret)[1:-1], ascii(secret)[1:-1]):
+        for form in (json.dumps(quoted)[1:-1], json.dumps(quoted, ensure_ascii=False)[1:-1]):
+            assert scrub(f'{{"exception_message": "bad {form}"}}'.encode(), {secret}) == (
+                b'{"exception_message": "bad [redacted]"}'), form
+    message = json.dumps({"exception_message": f"Non-numeric reward {secret!r}"})
+    assert secret not in json.loads(scrub(message.encode(), {secret}))["exception_message"]
+
+
+def test_a_name_too_long_for_its_temporary_file_is_still_scrubbed(tmp_path):
+    path = tmp_path / ("n" * 250)  # NAME_MAX is 255: plus TMP_SUFFIX it would not fit
+    path.write_text(f"key {LONG}")
+    scrub_file(path, {LONG})
+    assert path.read_text() == "key [redacted]"
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
 def test_a_file_too_large_to_scrub_is_never_kept(tmp_path, monkeypatch):
     monkeypatch.setenv("LEGION_REDACT_MAX_BYTES", "100")
     big = tmp_path / "src" / "big.log"
@@ -56,6 +76,30 @@ def test_a_file_too_large_to_scrub_is_never_kept(tmp_path, monkeypatch):
     with pytest.raises(TooLarge):
         scrub_file(big, {LONG})
     assert not big.exists() and not list(tmp_path.rglob("*.legion-tmp"))
+
+
+def test_found_never_scans_a_file_too_large_to_scrub(tmp_path, monkeypatch):
+    """Scrubber.found(bounded=True) raises TooLarge past max_bytes(), as stream() does, before
+    reading on: such a file is dropped, never scanned to its end. Unbounded (export's check of
+    the files it wrote itself) it scans as before."""
+    monkeypatch.setenv("LEGION_REDACT_MAX_BYTES", "100")
+    big, small = tmp_path / "big.log", tmp_path / "small.log"
+    big.write_bytes(b"x" * 200)
+    small.write_bytes(b"x" * 50 + LONG.encode())
+    scrubber = redact.Scrubber.of({LONG})
+    with pytest.raises(TooLarge):
+        scrubber.found(big, bounded=True)
+    assert scrubber.found(small, bounded=True)
+    assert not scrubber.found(big)
+
+
+def test_a_quote_escaped_inside_a_single_quoted_repr_is_replaced():
+    """A value with a `'` and no `"`, inside a repr that chose single quotes (`\\'`), also
+    JSON-escaped."""
+    secret = "my's3cret123"
+    said = repr(f'say "{secret}"')
+    for text in (said, json.dumps(said)):
+        assert b"s3cret" not in scrub(text.encode(), {secret}), text
 
 
 def test_scrub_file_rewrites_in_place(tmp_path):

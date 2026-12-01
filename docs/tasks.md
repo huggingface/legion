@@ -84,7 +84,7 @@ JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
 ```
 
 - Pass the key through `[verifier.env]`, never `[environment.env]` or the task files, so it
-  reaches only the verifier. Under Legion, whether the worker has it depends on `compute`
+  reaches only the verifier. Under Legion, name it in the spec's `task.secrets`
   ([Pass values to a task](#pass-values-to-a-task-workersenv)).
 - `environment_mode = "separate"` runs the verifier in a fresh container the agent never
   touched. It doesn't see the agent's files, so list what it grades in `artifacts`.
@@ -237,24 +237,55 @@ workers:
 
 `workers.env` is stored in the spec and reaches the worker job as plain environment, so names
 Harbor treats as sensitive are refused: those containing `KEY`, `TOKEN` (but not `TOKENS`),
-`SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`. A task
-secret goes in the worker host's environment instead: on Slurm add `NAME=value` to `run.env`,
-which every worker job sources ([Slurm](slurm.md)). The
-[pybot spec](../experiments/pybot/spec.yaml) is a working example.
+`SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`. An `[environment.env]` secret goes in the worker
+host's environment instead: on Slurm add `NAME=value` to `run.env`, which every worker job
+sources ([Slurm](slurm.md)). The [pybot spec](../experiments/pybot/spec.yaml) is a working
+example. `[verifier.env]` works differently: see below.
 
-`[verifier.env]` reads the worker's environment the same way, when the verifier runs. Legion
-has no spec field for a verifier-only secret such as a judge's `JUDGE_API_KEY` yet
-([#196](https://github.com/huggingface/legion/issues/196)), so today:
+`[verifier.env]` is resolved once, when the verifier runs, and only through the names the spec
+lists in `task.secrets`:
 
-- `compute: local`: export it in the shell that launches the run; local workers inherit it.
-- `compute: slurm`: add `JUDGE_API_KEY=...` to `run.env` by hand. `legion init --secrets` copies
-  only the names the spec uses. Give the judge its own name: the worker unsets the inference key
-  and the other secrets the spec names before Trials run. A verifier that reads
-  `${HF_INFERENCE_TOKEN}` then makes Harbor raise `ValueError` while resolving `[verifier.env]`,
-  before `tests/test.sh` runs (`harness_error`); `${HF_INFERENCE_TOKEN:-}` resolves to empty.
-- `compute: hf-jobs`: not possible. A worker job receives only the inference key and the
-  resources' and backend's tokens, so a verifier that needs its own key there fails to grade,
-  remote `e2b` runs included (Slurm refuses `e2b`).
+- `${NAME}` or `${NAME:-default}` with `NAME` in `task.secrets` reads the worker's value (its
+  secrets file on Slurm, its environment elsewhere), and Legion handles that value as a secret.
+- Any other `${NAME}` is treated as unset, whatever the worker holds: `${NAME:-default}` gives
+  its default, as written (a default that looks like `${OTHER}` is not expanded again), and a
+  bare `${NAME}` fails as below. So a task never reads the worker's own tokens (`LEGION_TOKEN`,
+  `HF_TOKEN`, a sandbox key) or the inference key unless the spec lists them.
+- List only secrets (keys, tokens). Legion treats every listed value as a secret and replaces
+  it with `[redacted]` in all of the Trial's output, so a listed `JUDGE_MODEL` would hide the
+  model name in `judgment.json`, and a value shorter than 8 characters (`gpt`, `1`) is refused
+  before `tests/test.sh` runs (`harness_error`). Set a verifier setting such as `JUDGE_MODEL`
+  through the task's own `${JUDGE_MODEL:-default}`, or publish a dataset revision with a new
+  default and pin it.
+
+Name a verifier-only secret, such as a judge's `JUDGE_API_KEY`, in `task.secrets`:
+
+```yaml
+task:
+  repo: https://huggingface.co/datasets/your-org/your-tasks
+  revision: <published-commit-sha>
+  selector: my-task
+  secrets: [JUDGE_API_KEY]  # read by the task's [verifier.env]
+```
+
+- Legion passes each name to the workers as it passes the inference key: from the launching
+  shell (`compute: local`), `run.env` (`compute: slurm`: `legion init --secrets` copies it
+  there) or the controller's secrets (`compute: hf-jobs`).
+- On Slurm the worker keeps it out of its environment, like its other secrets. Legion's verifier
+  resolves `${JUDGE_API_KEY}` for the verifier's command only, so the agent phase and the
+  worker's other Trials never see it.
+- The value goes on the container engine's command line by name only, and Legion replaces it
+  with `[redacted]` in the Trial's files (`verifier/`, `trial.log`, `exception.txt`,
+  `result.json`) and in the errors it reports, in every escaped form, through the same scrubber
+  as the worker's kept Trials (`legion.redact`). A file too large to scrub is deleted.
+- A verifier that should use a secret the spec already names, such as the inference key
+  (`${HF_INFERENCE_TOKEN}`), needs it listed too.
+- `task.secrets` refuses Legion's own names (`LEGION_*`), and `HF_TOKEN` (and `E2B_API_KEY` with
+  `backend: e2b`) where it is the workers' own token: with `compute: slurm` or `hf-jobs`, or a
+  sandbox backend.
+- A `${NAME}` without a default that resolves to nothing (not listed, or listed but not held
+  by the worker) raises `ValueError` before `tests/test.sh` runs (`harness_error`).
+  `${NAME:-}` resolves to empty.
 
 ## Choose a compatible environment
 

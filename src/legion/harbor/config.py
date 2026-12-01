@@ -19,7 +19,7 @@ from pydantic import (
     model_validator,
 )
 
-from legion.models import NO_KEY, Inference
+from legion.models import ENV_NAME_RE, NO_KEY, Inference
 from legion.registry import load
 
 PI_VERSION = "1.5.0"
@@ -89,6 +89,7 @@ class Settings(BaseModel):
 
 
 Selector = Annotated[str, Field(min_length=1)]
+EnvName = Annotated[str, Field(pattern=ENV_NAME_RE.pattern)]
 
 
 class TaskSettings(Settings):
@@ -97,6 +98,10 @@ class TaskSettings(Settings):
     # one task for every agent, or a list: one per agent by position (sources.pin_tasks)
     selector: Selector | Annotated[list[Selector], Field(min_length=1)]
     revision: str = Field(default="main", min_length=1)
+    # the only env names the task's `[verifier.env]` reads from the worker, each as a secret (a
+    # judge's key): passed to the workers as the inference key is, and resolved only when the
+    # verifier runs; any other `${NAME}` gets its default (legion.harbor.verifier, docs/tasks.md)
+    secrets: list[EnvName] = Field(default_factory=list, exclude_if=lambda v: not v)
 
     @field_validator("repo")
     @classmethod

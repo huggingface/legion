@@ -32,6 +32,7 @@ from legion.models import (
     LoopStartCommand,
     TokenUsage,
     TypeSpec,
+    agent_cap,
     hit_max_turns,
     parse_duration,
     type_spec_rev,
@@ -161,6 +162,8 @@ class AgentRuntime:
         self._turn_text: str | None = None  # last assistant text this turn
         self._loop_inflight: LoopMeta | None = None  # a loop prompt taken, its turn not started
         self._turn_final = False  # the running turn is a final-round prompt's
+        if set_budget := getattr(adapter, "set_output_budget", None):
+            set_budget(self.remaining_output_tokens)
 
     # ------------------------------------------------------------------ paths and state
     def purge(self) -> None:
@@ -429,17 +432,22 @@ class AgentRuntime:
         elif k == "turn_ended":
             if self.turn_id is not None:
                 tokens = {m: u.model_dump() for m, u in self._turn_tokens.items()}
+                total_tokens = {m: u.model_dump() for m, u in self.state.tokens.items()}
                 extra = {}
                 if self._usage_missing(ev.status):
                     extra["usage_missing"] = True
                 extra.update(self._pid_fields())
                 self.emit("turn_ended", {"status": ev.status, "error": ev.error, "tokens": tokens,
+                                         "total_tokens": total_tokens,
                                          "tool_calls": self._turn_tool_calls,
                                          **extra,
                                          **{k2: v for k2, v in ev.data.items() if k2 != "tokens"}})
                 summary = self._turn_summary or self._turn_text
-                if self._turn_summary is None and (hit_max_turns(ev.data)
-                                                   or ev.status not in (None, "completed")):
+                if self._turn_summary is None and (
+                    hit_max_turns(ev.data)
+                    or ev.data.get("reason") == "agent_output_tokens"
+                    or ev.status not in (None, "completed")
+                ):
                     summary = self._unfinished_summary(ev.data)  # not a stale or half-way text
                 if summary:
                     self.state.last_summary = summary
@@ -508,7 +516,9 @@ class AgentRuntime:
     def _interrupt(self, reason: str) -> None:
         if self.turn_id is not None:
             tokens = {m: u.model_dump() for m, u in self._turn_tokens.items()}  # as turn_ended
-            self.emit("turn_interrupted", {"reason": reason, "tokens": tokens})
+            total_tokens = {m: u.model_dump() for m, u in self.state.tokens.items()}
+            self.emit("turn_interrupted", {"reason": reason, "tokens": tokens,
+                                           "total_tokens": total_tokens, **self._pid_fields()})
             self._end_turn()
             self._after_turn("interrupted", reason)
         self.awaiting = False
@@ -548,6 +558,19 @@ class AgentRuntime:
         from legion.controller.prices import cost_usd, type_price_table
 
         return cost_usd(self.state.tokens, type_price_table(self.spec))
+
+    def output_tokens(self) -> int:
+        """Cumulative output tokens across every model for this agent."""
+        return sum(u.output for u in self.state.tokens.values())
+
+    def remaining_output_tokens(self) -> int | None:
+        """Remaining output tokens under `loop.while.agent_output_tokens`, or None when unset or
+        in the final round (which is exempt, matching `agent_usd`)."""
+        if self.in_final():
+            return None
+        lp = self.spec.loop
+        cap = lp.while_.agent_output_tokens if lp is not None else None
+        return None if cap is None else max(0, cap - self.output_tokens())
 
     def _loop_prompt(self, template: str, meta: LoopMeta) -> str:
         """Number and render a loop prompt; record it as a `loop_prompt` event."""
@@ -614,6 +637,9 @@ class AgentRuntime:
     def _after_turn(self, status: str, reason: str | None = None) -> None:
         if self.loop is None:
             return
+        if reason == "agent_output_tokens":
+            self._loop_end("agent_output_tokens")
+            return
         if status == "completed" or reason == "max_turns":  # max_turns: a full turn, not a failure
             self._loop_errors = self._loop_transient = 0
             self._loop_schedule(0.0, "turn_end")
@@ -653,6 +679,14 @@ class AgentRuntime:
             return
         if lp.deadline is not None and utcnow() >= lp.deadline:
             self._loop_end("deadline")
+            return
+        if (cap := agent_cap(self.spec)) is not None and self.spend_usd() >= cap:
+            self._loop_end("agent_usd")
+            return
+        if (self.spec.loop is not None
+                and (max_out := self.spec.loop.while_.agent_output_tokens) is not None
+                and self.output_tokens() >= max_out):
+            self._loop_end("agent_output_tokens")
             return
         # `loop.start_prompt`: the agent's first round of this run (again if that one was deferred)
         text = lp.start_text if lp.start_text is not None and self.state.loop_round == 0 else lp.text

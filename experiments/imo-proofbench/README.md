@@ -10,13 +10,13 @@ The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent 
 
 ## Prerequisites and cost
 
-Install Legion with `uv sync --all-extras`. Set `HF_TOKEN` to a token able to read the dataset (and run HF Jobs when using `legion serve`); set `HF_INFERENCE_TOKEN` to a separate token that can access the model endpoint and the HF Router judge (or set `JUDGE_API_KEY` on the worker environment to use a dedicated key for the verifier). Never use the infrastructure token as the agents' inference key. See [mini-swarm's token setup](../mini-swarm/README.md#tokens) and [billing](../../docs/billing.md).
+Install Legion with `uv sync --all-extras`. Set `HF_TOKEN` to a token able to read the dataset (and run HF Jobs when using `legion serve`); set `HF_INFERENCE_TOKEN` to a separate token that can access the model endpoint and the HF Router judge. The specs list it in `task.secrets`, the only names the verifier reads from the worker; to give the judge a dedicated key, set `JUDGE_API_KEY` and add it to `task.secrets` ([docs/tasks.md](../../docs/tasks.md#pass-values-to-a-task-workersenv)). Never use the infrastructure token as the agents' inference key. See [mini-swarm's token setup](../mini-swarm/README.md#tokens) and [billing](../../docs/billing.md).
 
 Each team run uses four task containers and a local board; each solo run uses one container and no board. A shared `h200` server started with `legion serve` remains billed until stopped (check current pricing before launching). Team runs stop once every agent has been idle with nothing pending for `90s` (`while.quiet: 90s`), or `30m` after the first turn (`while.until: 30m`, `while.until_from: first_turn`), plus up to `2 × turn_timeout` for an in-flight turn and the final submission round (maximum team phase: `42m` at 6m turns, `90m` at 30m thinking turns).
 
 ## Judge and thinking notes
 
-The task verifier (`tests/test.sh` + `tests/grade_task.py`) runs in a dedicated verifier container (`environment_mode = "separate"`) so agents cannot inspect or tamper with verifier credentials, and reads these host/worker environment variables via Harbor's `[verifier.env]`:
+The task verifier (`tests/test.sh` + `tests/grade_task.py`) runs in a dedicated verifier container (`environment_mode = "separate"`) so agents cannot inspect or tamper with verifier credentials, and reads these variables via Harbor's `[verifier.env]`; under Legion, only those listed in the spec's `task.secrets` are read from the worker (and redacted in the Trial's output, so list only keys), and the others keep the task's defaults:
 
 - `HF_INFERENCE_TOKEN` or `JUDGE_API_KEY` (**required** for non-empty proofs; `JUDGE_API_KEY` takes precedence when both are set).
 - `JUDGE_MODEL` (default: `moonshotai/Kimi-K3.1-Pro`).

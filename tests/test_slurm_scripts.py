@@ -253,3 +253,11 @@ def test_vllm_readiness_checks_model_and_process(tmp_path, response, server, exp
     assert (r.returncode == 0) is expected, r.stdout + r.stderr
     if not expected:
         assert "exited during startup" in r.stderr
+
+
+def test_controller_sbatch_no_requeue_skips_scontrol_requeue_on_usr1():
+    script = (GENERIC / "controller.sbatch").read_text()
+    assert 'if [ "${CTL_NO_REQUEUE:-0}" = 1 ]; then' in script
+    # Ensure the no-requeue branch returns before calling scontrol requeue.
+    usr1 = script.split("on_usr1()", 1)[1].split("on_term()", 1)[0]
+    assert usr1.index("CTL_NO_REQUEUE") < usr1.index("return") < usr1.index('\n  scontrol requeue "$SLURM_JOB_ID"')

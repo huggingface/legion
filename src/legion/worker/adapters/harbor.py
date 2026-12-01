@@ -41,7 +41,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -107,7 +107,15 @@ class HarborAdapter:
         self._resume_failed: str | None = None  # the last Trial's --continue failed: why
         self._closes = 0  # close() calls: after one, no Trial starts (the adapter is done)
         self._network: Any = None  # the latest Trial's TrialNetworks (docker, podman)
+        # trial name (unique here: self.attempt) -> its _keep_trial (_finish); never id(): a
+        # freed Trial's id may be a later one's
+        self._finishing: dict[str, asyncio.Task] = {}
         self._network_id = uuid.uuid4().hex[:8]  # names and labels this adapter's networks
+        self._output_budget: Callable[[], int | None] | None = None
+
+    def set_output_budget(self, fn: Callable[[], int | None]) -> None:
+        """Per-turn remaining output token callback supplied by AgentRuntime."""
+        self._output_budget = fn
 
     def session_files(self, session_id: str | None) -> list[Path]:
         """Every session file of the agent, at its path under the harness's session dir: one
@@ -124,10 +132,39 @@ class HarborAdapter:
         """Every secret to keep out of this agent's kept files: its current Trial's, those of
         every earlier Trial here (rotated gateway tokens), and the worker's (HarborHost.secrets:
         other agents' and the resources' credentials; without a host, its resources' own)."""
-        own = trial_secrets(self.trial) if self.trial is not None else set()
+        from legion.harbor.verifier import secret_values as verifier_values  # Harbor: lazily
+
+        own = set()
+        if self.trial is not None:  # its verifier's task.secrets values (legion.harbor.verifier)
+            own = trial_secrets(self.trial) | set(verifier_values(
+                self.trial.config.trials_dir / self.trial.config.trial_name))
         if hasattr(self.host, "secrets"):
             return own | self._held | self.host.secrets()
         return own | self._held | secret_values(values=resource_secrets(self.resources))
+
+    def _finish(self, trial: Any) -> asyncio.Task:
+        """The ended `trial`'s _keep_trial, started once: _ended and close() both wait for it,
+        so its files are scrubbed before any copy of them is kept, uploaded or returned."""
+        name = trial.config.trial_name
+        if (task := self._finishing.get(name)) is None:
+            task = self._finishing[name] = asyncio.create_task(self._keep_trial(trial))
+        return task
+
+    async def _keep_trial(self, trial: Any) -> None:
+        """An ended Trial's files without the values its verifier resolved (its log, exception,
+        result: legion.harbor.verifier, through legion.redact), run to the end even if cancelled;
+        then, only once scrubbed, kept in the results dir when there is one. The values join
+        the secrets every kept file is scrubbed of (secrets(), HarborHost.remember)."""
+        from legion.harbor.verifier import scrub_trial, shielded  # Harbor: lazily
+
+        trial_dir = trial.config.trials_dir / trial.config.trial_name
+        values = await shielded(scrub_trial, trial_dir)
+        self._held |= set(values)
+        if values and hasattr(self.host, "remember"):
+            self.host.remember(values)
+        if (results := results_dir()) is not None:
+            await shielded(keep_results, trial_dir,
+                           results / self.agent / "trials" / trial.config.trial_name, TRIAL_RESULTS)
 
     def _keep_result(self) -> None:
         """Keep the Trial as Harbor wrote it, in the synced harness home (`results/<trial>/`, so
@@ -279,6 +316,13 @@ class HarborAdapter:
                 finally:
                     self._closing = False
                     self._prompts = asyncio.Queue()
+        if run is not None and run.done():
+            # its files scrubbed before anything is kept or returned: _ended (a done callback)
+            # may not have run yet, and a cancel of close() does not cut the scrub short
+            self.result = _result(run)
+            self._finish(self.trial)
+        for name, error in await asyncio.shield(_settled(dict(self._finishing))):
+            log.warning("%s: Trial %s's files not scrubbed or kept: %s", self.agent, name, error)
         # a cancelled Trial (close(0): a preemption, an abandoned worker) is not verified: no
         # kept copy, and no time spent from the preemption budget
         if run is not None and run.done() and not run.cancelled() and timeout != 0:
@@ -503,7 +547,8 @@ class HarborAdapter:
             channel = Channel(emit=self._emit, prompts=self._prompts, home=self.home,
                               model=self.spec.harness_model, trial_seconds=trial_seconds,
                               max_turns=config.limits.agent_max_turns, restore=restore,
-                              metered=gateway is not None)
+                              metered=gateway is not None,
+                              remaining_output_tokens=self._output_budget)
             self._endpoint(channel, tc.agent.base_url)
             trial.agent.channel = channel
             self.trial = trial
@@ -629,10 +674,9 @@ class HarborAdapter:
         if self.resources is not None and (gw := self.resources.providers.get("gateway")):
             agent = trial.config.agent
             gw.end(agent.env.get(agent.model_api_key_name))  # its gateway token (gateway.route)
-        if (results := results_dir()) is not None:
-            name = trial.config.trial_name
-            keep_results(trial.config.trials_dir / name, results / self.agent / "trials" / name,
-                         TRIAL_RESULTS)
+        # its files scrubbed of its verifier's values, then kept, off the event loop (close()
+        # waits for it)
+        self._finish(trial)
         if trial is self.trial:
             self._verify_success(self.result)
         if trial is not self.trial or not trial.agent.channel.ready.is_set():
@@ -657,15 +701,26 @@ def _result(task: asyncio.Task) -> Any:
     return None if task.cancelled() or task.exception() else task.result()
 
 
+async def _settled(tasks: dict[str, asyncio.Task]) -> list[tuple[str, str]]:
+    """Wait for every task; (its name, what it raised) for those that failed."""
+    results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+    return [(name, f"{type(r).__name__}: {r}") for name, r in zip(tasks, results)
+            if isinstance(r, BaseException)]
+
+
 def _why(trial: Any, task: asyncio.Task) -> str:
-    """Why a Trial's run() ended: the turn server's reason, else Harbor's error."""
+    """Why a Trial's run() ended: the turn server's reason, else Harbor's error (without any
+    form of the values its verifier resolved from the worker's secrets)."""
+    from legion.harbor.verifier import redact, secret_values  # Harbor loads with the first Trial
+
     if task.cancelled():  # the heartbeat says why when it cancelled the Trial
         return getattr(trial.agent, "why", None) or "cancelled"
+    values = secret_values(trial.config.trials_dir / trial.config.trial_name)
     if task.exception() is not None:
-        return f"{type(task.exception()).__name__}: {task.exception()}"
+        return redact(f"{type(task.exception()).__name__}: {task.exception()}", values)
     info = task.result().exception_info
     return (getattr(trial.agent, "why", None)
-            or (info.exception_message if info is not None else None) or "ended")
+            or (redact(info.exception_message, values) if info is not None else None) or "ended")
 
 
 def make_adapter(workdir: Path, name: str, spec: TypeSpec, *, host: Any = None) -> HarborAdapter:

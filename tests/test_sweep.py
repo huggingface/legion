@@ -420,6 +420,362 @@ def test_an_attempt_keeps_shell_values_but_never_secrets(matrix, tmp_path, monke
     assert not {"QUOTED", "LINES", "RETURN", "SEPARATOR", "FROM_PROFILE", "DUPLICATE",
                 "MY_PROVIDER_BEARER"} & values.keys()
     assert read_env_file(run / "cluster.env")["FROM_PROFILE"] == "profile-value-1"
+    assert values["CTL_NO_REQUEUE"] == "1"
+
+
+def test_sweep_ends_stuck_agent_after_loop_stopped_and_scores_completed(matrix, tmp_path, monkeypatch):
+    """Once every loop has stopped past stuck_timeout and the remaining agent is still working
+    in a stuck turn (or already stuck), the sweep interrupts and drains cleanly, records a
+    completed receipt with a clear note, and legion.results scores it as completed."""
+    from datetime import UTC, datetime, timedelta
+
+    matrix.write_text(
+        "run_timeout: 2h\nstuck_timeout: 15m\nmatrix:\n  trial:\n    a:\n"
+        "      task:\n        selector: task-a\n"
+    )
+    root = tmp_path / "runs"
+    _, run = _record(root, matrix, "running")
+    host = run / "hosts" / "controller.host"
+    host.parent.mkdir()
+    host.write_text("https://controller.example")
+    trial_dir = run / "results" / run.name / "agent-001" / "trials" / f"{run.name}-agent-001-t1"
+    trial_dir.mkdir(parents=True)
+    write_json(trial_dir / "result.json", {
+        "task_name": "task-a", "exception_info": None,
+        "verifier_result": {"rewards": {"reward": 1.0}},
+    })
+    (trial_dir / "verifier").mkdir()
+    write_json(trial_dir / "verifier" / "grade.json", {"submission": "42"})
+    stopped_at = (datetime.now(UTC) - timedelta(minutes=20)).isoformat()
+    pause_calls: list[dict] = []
+    released, ended = False, False
+
+    def http(request):
+        nonlocal released
+        path = request.url.path
+        if path == "/healthz":
+            return httpx.Response(200, json={"ok": True, "process": 1})
+        if path == f"/swarms/{run.name}":
+            return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
+                "agents_total": 1, "pending_prompts": 0,
+                "released": {"unsynced": {}} if released else None,
+                "types": {"role": {
+                    "loop": {"state": "done", "stopped_at": stopped_at},
+                    "replicas": 1, "health": "ok",
+                    "agents_by_state": {"working": 1},
+                }},
+            }})
+        if path == "/workers":
+            return httpx.Response(200, json=[{
+                "id": "worker-1", "job_id": None if released else "555",
+                "agents": ["agent-001"], "crashes": 0,
+            }])
+        if path == f"/swarms/{run.name}/loop":
+            return httpx.Response(200, json=[{"per_agent": {"agent-001": {"done_reason": "until"}}}])
+        if path == f"/swarms/{run.name}/pause":
+            pause_calls.append(json.loads(request.content))
+            released = True
+            return httpx.Response(200, json={})
+        if path == "/swarms":
+            return httpx.Response(200, json=[{"swarm": run.name, "released": released}])
+        if path == "/checkpoint":
+            return httpx.Response(200, json={"files": 1})
+        pytest.fail(f"unexpected controller call {request.method} {path}")
+
+    def slurm(*argv):
+        nonlocal ended
+        controller = ops._job_name("controller", run)
+        stdout = ""
+        if argv[0] == "squeue" and controller in argv[argv.index("-n") + 1].split(",") and not ended:
+            stdout = "RUNNING\n"
+        elif argv[0] == "scancel":
+            ended = True
+        elif argv[0] == "sacct":
+            stdout = "worker-1|555|COMPLETED|0:0\n"
+        return CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(client, "connect", lambda _: httpx.Client(
+        base_url="https://controller.example", transport=httpx.MockTransport(http),
+    ))
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+    assert len(pause_calls) == 1
+    assert (pause_calls[0]["release"], pause_calls[0]["interrupt"], pause_calls[0]["reason"]) == (
+        True, True, "stuck_agent",
+    )
+    receipt = json.loads((run / "attempt.json").read_text())
+    assert receipt["phase"] == "completed" and receipt["stuck_ended"] is True
+    assert "stuck agent" in receipt["note"]
+    loaded = results.load(run)
+    assert loaded.outcome is Outcome.COMPLETED
+    vote = results.majority_vote([loaded], by="run", k=1)
+    assert vote.scored == 1 and vote.maj_at_k == 1.0
+
+
+def test_lost_controller_retries_attempt_without_pausing_other_cells(matrix, tmp_path, monkeypatch):
+    """A Spot-reclaimed controller on one cell cancels its lingering workers, marks only that
+    attempt controller_lost (infrastructure_failure), retries it as -r1, and keeps the other
+    cell running without pausing the sweep. Controllers are submitted with --no-requeue."""
+    from legion import sweep as sweep_mod
+
+    matrix.write_text(
+        "infrastructure_retries: 1\nrun_timeout: 10s\nmax_runs: 2\n"
+        "matrix:\n  trial:\n    a:\n      task:\n        selector: task-a\n"
+        "    b:\n      task:\n        selector: task-b\n"
+    )
+    root = tmp_path / "runs"
+    monkeypatch.setattr(sweep_mod, "_CONTROLLER_LOST_GRACE", 0.0)
+    monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
+
+    async def preflight(s, secrets, client):
+        return PreflightReport(swarm=s.swarm, ok=True, results=[])
+
+    monkeypatch.setattr("legion.controller.preflight.run_preflight", preflight)
+    plan = make_plan(matrix)
+    cell_a = plan.cells[0].key
+    swarms: dict[str, dict] = {}
+    jobs: set[str] = set()
+    sbatch_calls: list[tuple[str, ...]] = []
+    cancelled: list[str] = []
+
+    def http(request):
+        path, parts = request.url.path, request.url.path.split("/")
+        name = parts[2] if len(parts) > 2 and parts[1] == "swarms" else None
+        host = request.url.host
+        # Cell a's r0 controller dies right after its swarm is created and its worker is recorded.
+        if host.startswith(f"dead-{cell_a}-r0"):
+            raise httpx.ConnectError("connection refused")
+        if path == "/healthz":
+            return httpx.Response(200, json={"ok": True, "process": 1})
+        if path == f"/swarms/{name}/preflight":
+            return httpx.Response(200, json={"ok": True, "unverified": 0, "results": []})
+        if path == f"/swarms/{name}/tools":
+            return httpx.Response(200, json={"version": "0" * 16, "tools": []})
+        if request.method == "PUT" and path == f"/swarms/{name}":
+            swarms[name] = {"released": False, "polls": 0}
+            trial = Path(root, name.rsplit("-", 2)[1], name, "results", name, "agent-001",
+                         "trials", f"{name}-agent-001-t1", "result.json")
+            trial.parent.mkdir(parents=True)
+            write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 1}}})
+            jobs.add(f"{name}-worker-1")
+            return httpx.Response(200, json={})
+        if path == f"/swarms/{name}" and name in swarms:
+            swarms[name]["polls"] += 1
+            if cell_a in name and name.endswith("-r0"):
+                # Simulate Spot reclaim right after first status/worker poll: kill controller job & host.
+                if swarms[name]["polls"] >= 2:
+                    jobs.discard(f"legion-ctl-{name}")
+                    run_dir = Path(root, name.rsplit("-", 2)[1], name)
+                    (run_dir / "hosts" / "controller.host").write_text(f"dead-{cell_a}-r0:443\n")
+                    raise httpx.ConnectError("controller node reclaimed")
+                return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
+                    "agents_total": 1, "pending_prompts": 0, "released": None,
+                    "types": {"agent": {"loop": {"state": "running"}, "replicas": 1, "health": "ok",
+                                        "agents_by_state": {"working": 1}}}}})
+            return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
+                "agents_total": 1, "pending_prompts": 0,
+                "released": {"unsynced": {}} if swarms[name]["released"] else None,
+                "types": {"agent": {"loop": {"state": "done"}, "replicas": 1, "health": "ok",
+                                    "agents_by_state": {"idle": 1}}}}})
+        if path.startswith("/swarms/") and name not in swarms:
+            return httpx.Response(404, json={"detail": "no such swarm"})
+        if path == "/workers":
+            name = request.url.params["swarm"]
+            return httpx.Response(200, json=[{
+                "id": f"{name}-worker-1",
+                "job_id": None if swarms[name]["released"] else "555",
+                "agents": ["agent-001"], "crashes": 0,
+            }])
+        if path == f"/swarms/{name}/loop":
+            return httpx.Response(200, json=[{"per_agent": {"agent-001": {"done_reason": "max_rounds"}}}])
+        if path == f"/swarms/{name}/pause":
+            swarms[name]["released"] = True
+            jobs.discard(f"{name}-worker-1")
+            return httpx.Response(200, json={})
+        if path == "/swarms":
+            return httpx.Response(200, json=[
+                {"swarm": n, "released": s["released"]}
+                for n, s in swarms.items() if host.startswith(f"{n}.")
+            ])
+        if path == "/checkpoint":
+            return httpx.Response(200, json={"files": 1})
+        pytest.fail(f"unexpected controller call {request.method} {path}")
+
+    def slurm(*argv):
+        stdout = ""
+        if argv[0] == "sbatch":
+            sbatch_calls.append(argv)
+            jobs.add(argv[argv.index("-J") + 1])
+            run_dir = Path(argv[-1])
+            (run_dir / "hosts" / "controller.host").write_text(f"{run_dir.name}.controller.example:443\n")
+            stdout = "123\n"
+        elif argv[0] == "squeue" and "-n" in argv:
+            stdout = "".join("RUNNING\n" for n in argv[argv.index("-n") + 1].split(",") if n in jobs)
+        elif argv[0] == "scancel":
+            for arg in argv[1:]:
+                if arg in jobs:
+                    cancelled.append(arg)
+                    jobs.discard(arg)
+        elif argv[0] == "sacct":
+            names = argv[argv.index("--name") + 1].split(",")
+            stdout = "".join(f"{n}|555|COMPLETED|0:0\n" for n in names)
+        return CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(client, "connect", lambda env: httpx.Client(
+        base_url=env.get("LEGION_URL") or "https://controller.example",
+        transport=httpx.MockTransport(http),
+    ))
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    monkeypatch.setattr(sweep_mod, "_POLL", 0.01)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+    assert all("--no-requeue" in call for call in sbatch_calls)
+    rows = {r["cell"]: r for r in (json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines())}
+    assert rows[cell_a]["status"] == "completed"
+    assert [(a["status"], a["failure"]) for a in rows[cell_a]["attempts"]] == [
+        ("infrastructure_failure", "controller_lost"),
+        ("completed", None),
+    ]
+    r0 = root / rows[cell_a]["attempts"][0]["run"]
+    assert f"{r0.name}-worker-1" in cancelled
+    assert results.load(r0).outcome is Outcome.WORKER_LOST
+    cell_b = plan.cells[1].key
+    assert rows[cell_b]["status"] == "completed" and len(rows[cell_b]["attempts"]) == 1
+
+
+def test_sweep_abandon_cancels_jobs_and_marks_attempt_abandoned(matrix, tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    _, run = _record(root, matrix, "launching")
+    controller = ops._job_name("controller", run)
+    jobs = {controller}
+
+    def slurm(*argv):
+        stdout = ""
+        if argv[0] == "squeue" and "-n" in argv:
+            stdout = "".join("RUNNING\n" for n in argv[argv.index("-n") + 1].split(",") if n in jobs)
+        elif argv[0] == "scancel":
+            jobs.difference_update(argv[1:])
+        return CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root), "--abandon", run.name])
+    assert result.exit_code == 0, result.output
+    assert not jobs
+    receipt = json.loads((run / "attempt.json").read_text())
+    assert receipt["phase"] == "infrastructure_failure" and receipt["failure"] == "abandoned"
+    assert results.load(run).outcome is Outcome.WORKER_LOST
+
+
+def test_resume_draining_after_clean_down_completes_without_controller_lost(matrix, tmp_path, monkeypatch):
+    """If the driver stopped after ops.down() removed controller.host and ended the controller,
+    resuming the `draining` attempt verifies worker accounting and results instead of marking
+    it controller_lost."""
+    root = tmp_path / "runs"
+    plan, run = _record(root, matrix, "draining")
+    other = root / plan.cells[1].key / f"sweep-test-{plan.cells[1].key}-r0"
+    other.mkdir(parents=True)
+    write_json(other / "attempt.json", Attempt(phase="completed").model_dump())
+    write_json(
+        run / "attempt.json",
+        Attempt(phase="draining", workers={"worker-1": "555"}, agents=["agent-001"]).model_dump(),
+    )
+    trial = run / "results" / run.name / "agent-001" / "trials" / "t1" / "result.json"
+    trial.parent.mkdir(parents=True)
+    write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 1.0}}})
+
+    def slurm(*argv):
+        stdout = "worker-1|555|COMPLETED|0:0\n" if argv[0] == "sacct" else ""
+        return CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+    receipt = json.loads((run / "attempt.json").read_text())
+    assert receipt["phase"] == "completed" and receipt["failure"] is None
+    assert results.load(run).outcome is Outcome.COMPLETED
+
+
+@pytest.mark.parametrize("sacct_row, records, graded, expected_failure", [
+    # Drained then cancelled by controller (after exit grace or race): clean when Trials graded.
+    ("CANCELLED by 1000|0:15", [("inc-1", "555", "drained")], True, None),
+    ("CANCELLED+|0:0", [("inc-1", "555", "drained")], True, None),
+    ("CANCELLED by 1000|0:0", [("inc-1", "555", "drained")], False, "missing_or_failed_trials"),
+    # Cancelled before drain (no record, no exit, preempted, wrong job_id, or relaunched): infra.
+    ("CANCELLED by 1000|0:15", [], True, "worker_accounting_failed"),
+    ("CANCELLED by 1000|0:15", [("inc-1", "555", None)], True, "worker_accounting_failed"),
+    ("CANCELLED by 0|0:0", [("inc-1", "555", "preempted")], True, "worker_accounting_failed"),
+    ("CANCELLED by 1000|0:0", [("inc-1", "554", "drained")], True, "worker_accounting_failed"),
+    ("CANCELLED by 1000|0:0", [("inc-1", "554", None), ("inc-2", "555", "drained")], True,
+     "worker_accounting_failed"),
+    # Preemption, OOM, node failure and timeout stay infra failures regardless of incarnation record.
+    ("PREEMPTED|0:75", [("inc-1", "555", "preempted")], True, "worker_accounting_failed"),
+    ("OUT_OF_MEMORY|0:125", [("inc-1", "555", "drained")], True, "worker_accounting_failed"),
+    ("NODE_FAIL|0:0", [("inc-1", "555", "drained")], True, "worker_accounting_failed"),
+    ("TIMEOUT|0:0", [("inc-1", "555", "drained")], True, "worker_accounting_failed"),
+])
+def test_worker_accounting_distinguishes_drained_cancel_from_failures(
+    matrix, tmp_path, monkeypatch, sacct_row, records, graded, expected_failure,
+):
+    """A CANCELLED worker counts as clean only when its single incarnation record says
+    `exit: drained` for the same job_id (and its Trials were graded); any cancellation before
+    drain, replacement, preemption, OOM, node failure or timeout stays an infrastructure failure."""
+    matrix.write_text("run_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
+                      "      task:\n        selector: task-a\n")
+    root = tmp_path / "runs"
+    _fake_cluster(monkeypatch, root, crash=False)
+    real_slurm = ops._slurm
+
+    def slurm(*argv):
+        if argv[0] == "sacct":
+            return CompletedProcess(argv, 0, f"worker-1|555|{sacct_row}\n", "")
+        return real_slurm(*argv)
+
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    real_connect = client.connect
+
+    def connect(run_dir):
+        http_client = real_connect(run_dir)
+        transport = http_client._transport
+
+        def wrapped(request):
+            response = transport.handle_request(request)
+            if request.method == "PUT" and request.url.path.startswith("/swarms/"):
+                name = request.url.path.split("/")[2]
+                attempt_dir = root / name.rsplit("-", 2)[1] / name
+                if not graded:
+                    trial = (attempt_dir / "results" / name / "agent-001" / "trials"
+                             / f"{name}-agent-001-t1" / "result.json")
+                    write_json(trial, {"exception_info": {"exception_type": "RuntimeError"}})
+                for inc, job_id, exit_reason in records:
+                    rec_path = (attempt_dir / "results" / name / "_workers" / "worker-1"
+                                / f"{inc}.json")
+                    rec_path.parent.mkdir(parents=True, exist_ok=True)
+                    write_json(
+                        rec_path,
+                        {"worker": "worker-1", "job_id": job_id, "exit": exit_reason,
+                         "agents": ["agent-001"]},
+                    )
+            return response
+
+        return httpx.Client(base_url="https://controller.example",
+                            transport=httpx.MockTransport(wrapped))
+
+    monkeypatch.setattr(client, "connect", connect)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == int(expected_failure is not None), result.output
+    [row] = [json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines()]
+    [attempt_row] = row["attempts"]
+    assert attempt_row["failure"] == expected_failure
+    assert row["status"] == ("completed" if expected_failure is None else "infrastructure_failure")
+    run = root / attempt_row["run"]
+    loaded = results.load(run)
+    if expected_failure is None:
+        assert loaded.outcome is Outcome.COMPLETED, loaded.reasons
+    else:
+        assert not loaded.outcome.completed, loaded
 
 
 @pytest.mark.parametrize(("verify_wait", "wait"), [
@@ -431,3 +787,194 @@ def test_a_sweep_waits_out_the_runs_verifiers_before_pausing(verify_wait, wait):
     harbor = {**HARBOR, "task": {**HARBOR["task"], "verify_wait": verify_wait}}
     spec = None if verify_wait == "unreadable" else make_spec(r={"harbor": harbor})
     assert sweep.drain_wait(spec) == wait
+
+
+@pytest.mark.parametrize("mode", ["scancel_fails", "jobs_linger"])
+def test_abandon_stays_unsettled_when_teardown_fails_or_times_out(matrix, tmp_path, monkeypatch, mode):
+    """`--abandon` must never settle an attempt if `scancel` fails or its jobs stay active past
+    the teardown timeout, so a retry cannot overlap the old jobs."""
+    root = tmp_path / "runs"
+    _, run = _record(root, matrix, "running")
+    controller = ops._job_name("controller", run)
+    write_json(
+        run / "attempt.json",
+        Attempt(phase="running", workers={"worker-1": "555"}, agents=["agent-001"]).model_dump(),
+    )
+    jobs = {controller, "worker-1"}
+
+    def slurm(*argv):
+        if argv[0] == "squeue" and "-n" in argv:
+            stdout = "".join("RUNNING\n" for n in argv[argv.index("-n") + 1].split(",") if n in jobs)
+            return CompletedProcess(argv, 0, stdout, "")
+        if argv[0] == "scancel":
+            if mode == "scancel_fails":
+                return CompletedProcess(argv, 1, "", "slurmctld temporarily unavailable")
+            return CompletedProcess(argv, 0, "", "")  # jobs_linger: squeue still reports RUNNING
+        return CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    monkeypatch.setattr(sweep, "_POLL", 0.01)
+    monkeypatch.setattr(sweep, "_TEARDOWN_TIMEOUT", 0.05)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root), "--abandon", run.name])
+    assert result.exit_code != 0
+    receipt = json.loads((run / "attempt.json").read_text())
+    assert receipt["phase"] == "running" and receipt["failure"] is None and receipt["note"]
+
+
+def test_lost_controller_stays_unsettled_when_teardown_times_out(matrix, tmp_path, monkeypatch):
+    """If a lost controller's worker jobs stay active past teardown timeout, the sweep pauses
+    without settling the attempt or launching a retry that would overlap the lingering jobs."""
+    matrix.write_text(
+        "infrastructure_retries: 1\nrun_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
+        "      task:\n        selector: task-a\n"
+    )
+    root = tmp_path / "runs"
+    plan, run = _record(root, matrix, "running")
+    write_json(
+        run / "attempt.json",
+        Attempt(phase="running", workers={"worker-1": "555"}, agents=["agent-001"]).model_dump(),
+    )
+    (run / "hosts").mkdir(parents=True, exist_ok=True)
+    (run / "hosts" / "controller.host").write_text("dead-host:443\n")
+    jobs = {"worker-1"}  # controller gone, worker lingers even after scancel
+
+    def http(request):
+        raise httpx.ConnectError("connection refused")
+
+    def slurm(*argv):
+        if argv[0] == "squeue" and "-n" in argv:
+            stdout = "".join("RUNNING\n" for n in argv[argv.index("-n") + 1].split(",") if n in jobs)
+            return CompletedProcess(argv, 0, stdout, "")
+        return CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(client, "connect", lambda env: httpx.Client(
+        base_url=env.get("LEGION_URL") or "https://dead-host:443",
+        transport=httpx.MockTransport(http),
+    ))
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    monkeypatch.setattr(sweep, "_POLL", 0.01)
+    monkeypatch.setattr(sweep, "_CONTROLLER_LOST_GRACE", 0.0)
+    monkeypatch.setattr(sweep, "_TEARDOWN_TIMEOUT", 0.05)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code != 0
+    receipt = json.loads((run / "attempt.json").read_text())
+    assert receipt["phase"] == "running" and receipt["note"]
+    # No -r1 retry may be created while -r0's teardown is unconfirmed.
+    assert len(list((root / plan.cells[0].key).glob("*/attempt.json"))) == 1
+
+
+def test_controller_death_during_final_checkpoint_recovers_cell_without_stopping_others(
+    matrix, tmp_path, monkeypatch
+):
+    """If one cell's controller dies during ops.down()'s final /checkpoint call, the sweep
+    routes it into per-attempt controller_lost recovery, retries that cell, and keeps other
+    cells running to completion."""
+    matrix.write_text(
+        "infrastructure_retries: 1\nrun_timeout: 10s\nmax_runs: 2\n"
+        "matrix:\n  trial:\n    a:\n      task:\n        selector: task-a\n"
+        "    b:\n      task:\n        selector: task-b\n"
+    )
+    root = tmp_path / "runs"
+    monkeypatch.setattr(sweep, "_CONTROLLER_LOST_GRACE", 0.0)
+    monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
+
+    async def preflight(s, secrets, client):
+        return PreflightReport(swarm=s.swarm, ok=True, results=[])
+
+    monkeypatch.setattr("legion.controller.preflight.run_preflight", preflight)
+    plan = make_plan(matrix)
+    cell_a = plan.cells[0].key
+    swarms: dict[str, dict] = {}
+    jobs: set[str] = set()
+    dead_hosts: set[str] = set()
+
+    def http(request):
+        path, parts = request.url.path, request.url.path.split("/")
+        name = parts[2] if len(parts) > 2 and parts[1] == "swarms" else None
+        host = request.url.host
+        if host in dead_hosts:
+            raise httpx.ConnectError("controller node reclaimed during checkpoint")
+        if path == "/healthz":
+            return httpx.Response(200, json={"ok": True, "process": 1})
+        if path == f"/swarms/{name}/preflight":
+            return httpx.Response(200, json={"ok": True, "unverified": 0, "results": []})
+        if path == f"/swarms/{name}/tools":
+            return httpx.Response(200, json={"version": "0" * 16, "tools": []})
+        if request.method == "PUT" and path == f"/swarms/{name}":
+            swarms[name] = {"released": False}
+            trial = Path(root, name.rsplit("-", 2)[1], name, "results", name, "agent-001",
+                         "trials", f"{name}-agent-001-t1", "result.json")
+            trial.parent.mkdir(parents=True)
+            write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 1}}})
+            jobs.add(f"{name}-worker-1")
+            return httpx.Response(200, json={})
+        if path == f"/swarms/{name}" and name in swarms:
+            return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
+                "agents_total": 1, "pending_prompts": 0,
+                "released": {"unsynced": {}} if swarms[name]["released"] else None,
+                "types": {"agent": {"loop": {"state": "done"}, "replicas": 1, "health": "ok",
+                                    "agents_by_state": {"idle": 1}}}}})
+        if path.startswith("/swarms/") and name not in swarms:
+            return httpx.Response(404, json={"detail": "no such swarm"})
+        if path == "/workers":
+            name = request.url.params["swarm"]
+            return httpx.Response(200, json=[{
+                "id": f"{name}-worker-1",
+                "job_id": None if swarms[name]["released"] else "555",
+                "agents": ["agent-001"], "crashes": 0,
+            }])
+        if path == f"/swarms/{name}/loop":
+            return httpx.Response(200, json=[{"per_agent": {"agent-001": {"done_reason": "max_rounds"}}}])
+        if path == f"/swarms/{name}/pause":
+            swarms[name]["released"] = True
+            jobs.discard(f"{name}-worker-1")
+            return httpx.Response(200, json={})
+        if path == "/swarms":
+            return httpx.Response(200, json=[
+                {"swarm": n, "released": s["released"]}
+                for n, s in swarms.items() if host.startswith(f"{n}.")
+            ])
+        if path == "/checkpoint":
+            # Kill cell a's r0 controller right inside ops.down()'s final /checkpoint.
+            if f"-{cell_a}-r0." in host:
+                run_name = host.split(".", 1)[0]
+                jobs.discard(f"legion-ctl-{run_name}")
+                dead_hosts.add(host)
+                raise httpx.ConnectError("controller died during final checkpoint")
+            return httpx.Response(200, json={"files": 1})
+        pytest.fail(f"unexpected controller call {request.method} {path}")
+
+    def slurm(*argv):
+        stdout = ""
+        if argv[0] == "sbatch":
+            jobs.add(argv[argv.index("-J") + 1])
+            run_dir = Path(argv[-1])
+            (run_dir / "hosts" / "controller.host").write_text(f"{run_dir.name}.controller.example:443\n")
+            stdout = "123\n"
+        elif argv[0] == "squeue" and "-n" in argv:
+            stdout = "".join("RUNNING\n" for n in argv[argv.index("-n") + 1].split(",") if n in jobs)
+        elif argv[0] == "scancel":
+            jobs.difference_update(argv[1:])
+        elif argv[0] == "sacct":
+            names = argv[argv.index("--name") + 1].split(",")
+            stdout = "".join(f"{n}|555|COMPLETED|0:0\n" for n in names)
+        return CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(client, "connect", lambda env: httpx.Client(
+        base_url=env.get("LEGION_URL") or "https://controller.example",
+        transport=httpx.MockTransport(http),
+    ))
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    monkeypatch.setattr(sweep, "_POLL", 0.01)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+    rows = {r["cell"]: r for r in (json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines())}
+    assert rows[cell_a]["status"] == "completed"
+    assert [(a["status"], a["failure"]) for a in rows[cell_a]["attempts"]] == [
+        ("infrastructure_failure", "controller_lost"),
+        ("completed", None),
+    ]
+    cell_b = plan.cells[1].key
+    assert rows[cell_b]["status"] == "completed" and len(rows[cell_b]["attempts"]) == 1

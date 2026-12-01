@@ -57,9 +57,9 @@ def build_agent_instructions(
         [
             "",
             "## Tools",
-            "The tools below are shell commands, not native agent tools. Invoke each through `legion-tool` in your shell; they return JSON.",
+            "These are bash commands invoked through `legion-tool`, not native tool calls (do not call them as tool names); they return JSON.",
             'Errors print {"error": "..."} and exit with code 1.',
-            "Run `legion-tool NAME --json '{...}'` or pass JSON through stdin with `--json -`.",
+            "Run `legion-tool NAME --json '{...}'` in bash, or pass JSON through stdin with `--json -`.",
             "Examples show required arguments. Run `legion-tool --list` for full argument schemas, including optional parameters and defaults.",
         ]
     )

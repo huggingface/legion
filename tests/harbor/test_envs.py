@@ -105,7 +105,10 @@ async def _done():
 def test_the_copied_start_matches_the_pinned_harbor():
     """HFSandbox.start is Harbor 0.25.0's, copied: a Harbor upgrade must re-copy it (and check
     that _EnvOffArgv still sees `compose exec -e NAME=value`, and whether Podman still needs
-    `--no-TTY` rewritten). legion.harbor.podman_compose patches podman-compose 1.5's rec_subs."""
+    `--no-TTY` rewritten). legion.harbor.verifier relies on Harbor's Verifier.verify merging
+    `[verifier.env]` and resolving it through harbor.verifier.verifier.resolve_env_vars (which it
+    makes a no-op inside its verify) as 0.25.0 does, and on its factory dropping
+    `skip_tests_upload`. legion.harbor.podman_compose patches podman-compose 1.5's rec_subs."""
     assert importlib.metadata.version("harbor") == "0.25.0"
     assert importlib.metadata.version("podman-compose") == "1.5.0"
 
