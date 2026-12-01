@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import time
 from collections import Counter
 from datetime import datetime
@@ -305,6 +306,57 @@ def results_(
         else:
             loaded = [results.load(d).model_dump(mode="json") for d in run_dirs]
             typer.echo(json.dumps(loaded, indent=2))
+    except (OSError, ValueError) as e:
+        _fail([str(e)])
+
+
+@app.command(name="export")
+def export_(
+    runs: Annotated[list[str], typer.Argument(
+        metavar="RUN...", help="A run's bucket folder (hf://buckets/NS/NAME/SWARM; a glob in "
+                               "SWARM, or none for every run), a local copy of one, a Slurm run "
+                               "directory or sweep attempt, or a sweep root (rows.jsonl).")],
+    out: Annotated[Path, typer.Option("--out", help="The Harbor jobs folder to write.")],
+    bucket: str | None = typer.Option(
+        None, "--bucket", metavar="hf://buckets/NS/NAME",
+        help="Local runs: also read each run's bucket folder (sessions, trajectories, board)."),
+    secrets: Annotated[list[Path] | None, typer.Option(
+        "--secrets", metavar="FILE", help="An env file whose secret-looking values must not be "
+                                          "exported (a run's run.env is read on its own). "
+                                          "Repeatable.")] = None,
+    push_to: str | None = typer.Option(
+        None, "--push", metavar="ORG/NAME",
+        help="Upload the folder to this dataset, created private; a public one is refused."),
+) -> None:
+    """Write finished runs as a Harbor jobs folder that `harbor view` shows (docs/export.md):
+    one job per run, one trial per agent Trial with its result, ATIF trajectory, verifier files
+    and artifacts, Legion's prompts, events and board under artifacts/legion/, and index.jsonl.
+    Secret values and token shapes are replaced in every file. Offline unless it reads a
+    bucket or pushes."""
+    from legion import export  # Harbor's models and converter: only this command needs them
+
+    keep = export.Secrets()
+    for path in secrets or []:
+        keep.add_env_file(path)
+    try:
+        sources: list[export.Source] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            for run in runs:
+                if run.startswith("hf://"):
+                    sources += export.fetch(run, cache / str(len(sources)))
+                    continue
+                local = export.local_sources(Path(run))
+                if bucket:
+                    for source in local:
+                        fetched = export.fetch(f"{bucket.rstrip('/')}/{source.name}",
+                                               cache / str(len(sources)))
+                        source.bucket, source.spec = fetched[0].bucket, fetched[0].spec
+                sources += local
+            rows = export.export(sources, out, keep)
+        typer.echo(f"{len(sources)} runs, {len(rows)} trials -> {out}")
+        if push_to:
+            typer.echo(export.push(out, push_to))
     except (OSError, ValueError) as e:
         _fail([str(e)])
 
