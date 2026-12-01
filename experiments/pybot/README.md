@@ -75,7 +75,7 @@ W=$(uv run scripts/publish-wheel.sh "hf://buckets/<your-username>/legion/dist")
 uv run legion init $PWD/runs/pybot-1 --from experiments/pybot   # rerun to check
 set -a; . runs/pybot-1/run.env; set +a
 export LEGION_NETWORK_GROUP=pybot-1 PYBOT_SANDBOX_TOKEN=$(openssl rand -hex 24)
-REV=3ced113ea5823a316fe021b554d7f8a74dec60be   # the spec's task.revision
+REV=26178726c080bf8dac8fe2a5a3e7a1b65797837a   # the spec's task.revision
 # 2. the bot sidecar and the world, in the run's network group as `sandbox` and `pybot` (the
 #    spec's upstream); nothing public. The world keeps huggingface_hub at its own lock, legion's
 #    launcher gets a venv of its own.

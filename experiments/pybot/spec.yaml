@@ -24,7 +24,7 @@ inference:
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/pybot   # tasks/pybot-agent
   selector: pybot-agent
-  revision: '3ced113ea5823a316fe021b554d7f8a74dec60be'   # the world job runs the same commit (README.md)
+  revision: '26178726c080bf8dac8fe2a5a3e7a1b65797837a'   # the world job runs the same commit (README.md)
 team_file: prompts/system.md
 resources:
   message_board:
