@@ -205,9 +205,11 @@ class Resource:
         import asyncio
         await asyncio.Event().wait()
 
-    async def export(self, directory):  # a post that leaks the key it was given
-        (directory / "board.jsonl").write_text("{\\"text\\": \\"%s\\"}\\n" % self.secrets[0])
-        return {"board": "board.jsonl"}
+    async def export(self, directory):  # posts that leak the key it was given and a peer's
+        (directory / "board.jsonl").write_text(
+            "{\\"text\\": \\"%s peer-agent-token-123\\"}\\n" % self.secrets[0])
+        (directory / "link.jsonl").symlink_to(directory.parents[2] / "outside.txt")
+        return {"board": "board.jsonl", "link": "link.jsonl", "up": "../../../outside.txt"}
 
     async def stop(self):
         pass
@@ -232,6 +234,8 @@ async def test_a_trials_grading_and_the_exports_outlive_the_worker(world, tmp_pa
     await a.send("go")
     await read(events, "turn_ended")
     await a.close()
+    (tmp_path / "outside.txt").write_text("not an export")
+    host.remember({"peer-agent-token-123"})  # another agent's Trial on this worker
     store = MemoryStore()
     await host.close(store, "host/_workers/host-agent-w0000")
     shutil.rmtree(tmp_path / "work")  # the node's WORK_ROOT
@@ -241,9 +245,28 @@ async def test_a_trials_grading_and_the_exports_outlive_the_worker(world, tmp_pa
     verifier = trial / ("steps/check/verifier" if steps else "verifier")
     assert (verifier / "reward.txt").read_text() == "1"
     export = tmp_path / "results" / "host" / "host-agent-w0000" / "resources" / "exporting"
-    assert (export / "board.jsonl").read_text() == '{"text": "test-inference-secret"}\n'
+    assert (export / "board.jsonl").read_text() == (
+        '{"text": "test-inference-secret peer-agent-token-123"}\n')  # the shared disk: as is
     assert store.files == {"host/_workers/host-agent-w0000/resources/exporting/board.jsonl":
-                           b'{"text": "[redacted]"}\n'}
+                           b'{"text": "[redacted] [redacted]"}\n'}  # no link, nothing outside
+
+
+async def test_a_failed_export_push_does_not_stop_the_worker(world, tmp_path):
+    """Two failed uploads (one retry) are logged; the host still closes."""
+    (tmp_path / "resources" / "exporting.py").write_text(EXPORTING)
+    (tmp_path / "outside.txt").write_text("not an export")
+    host, (a, *_) = agents(tmp_path, resources="\n  fake:\n    mount: false\n  exporting: {}")
+    await a.start(a.workdir, None, a.spec)
+    await a.close(0)
+
+    class Down(MemoryStore):
+        def upload(self, files):
+            self.uploads.append([r for _, r in files])
+            raise OSError("bucket down")
+
+    store = Down()
+    await asyncio.wait_for(host.close(store, "host/_workers/w"), 30)
+    assert len(store.uploads) == 2 and store.files == {}
 
 
 async def test_one_task_per_agent_gives_each_trial_only_its_own(world, tmp_path, monkeypatch):
