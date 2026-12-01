@@ -5,6 +5,7 @@ naming: consecutive-id
 inference:
   urls:
     - ${SERVER_URL}
+  enable_thinking: ${ENABLE_THINKING:-false}
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench
   selector: math-${TASK_ID}

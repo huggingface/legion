@@ -314,7 +314,7 @@ class Inference(BaseModel):
     metrics: bool = False
     # Pi's `--thinking` level; None: Pi's default
     reasoning_effort: Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
-    # Explicit chat template toggle for Pi on vLLM-compatible servers; None inherits.
+    # Explicit chat template toggle for Pi on vLLM-compatible servers. None inherits.
     enable_thinking: bool | None = Field(default=None, strict=True)
     # The wire API Pi speaks to the endpoints, which the model check and preflight use too.
     # anthropic_messages: each URL is the base without `/v1` (Pi calls `<url>/v1/messages`).
@@ -404,7 +404,7 @@ class Inference(BaseModel):
                 and model.lower().removesuffix("-fp8") == "qwen/qwen3.8-27b"
                 and self.reasoning_effort not in (None, "low", "medium", "xhigh")):
             raise ValueError(f"{where}.reasoning_effort {self.reasoning_effort!r} is unsupported "
-                             f"by {model}; use low, medium or xhigh")
+                             f"by {model}. Use low, medium or xhigh.")
 
     def thinking_template_kwargs(self) -> dict[str, bool | str] | None:
         """Explicit thinking settings for a vLLM-compatible Chat Completions request."""

@@ -48,12 +48,15 @@ def test_math_spec(name, revision, filename):
     expected_loop_tokens = 65536 if filename == "hf-jobs-thinking.yaml" else 32768
     expected_tokens = 65536 if name == "smallmath" and filename == "spec.yaml" else expected_loop_tokens
     assert spec.inference.max_tokens == expected_tokens
+    enable_thinking = False if filename == "hf-jobs-nothink.yaml" else None
+    assert spec.inference.enable_thinking is enable_thinking
     assert spec.loop.while_.until_from == expected_until_from and spec.loop.while_.quiet == "90s"
     assert spec.loop.while_.agent_output_tokens == expected_loop_tokens
     artifact = "/app/proof.md" if name == "imo-proofbench" else "/app/answer.txt"
     assert artifact in spec.loop.final.prompt
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
     assert compiled.inference.max_tokens == expected_tokens
+    assert compiled.types["agent"].resolved_model.inference.enable_thinking is enable_thinking
     assert "LEGION_RESULTS_DIR" not in compiled.types["agent"].env
     assert compiled.types["agent"].loop.every == "24h"
     assert compiled.types["agent"].loop.on == spec.loop.on
@@ -113,8 +116,11 @@ def test_solo_math_spec(name, revision, filename):
     assert spec.environment.backend == ("podman" if filename == "solo.yaml" else "hf-sandbox")
     expected_tokens = 65536 if name == "smallmath" and filename == "solo.yaml" else 32768
     assert spec.inference.max_tokens == expected_tokens
+    enable_thinking = False if filename == "hf-jobs-solo-nothink.yaml" else None
+    assert spec.inference.enable_thinking is enable_thinking
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
     assert compiled.inference.max_tokens == expected_tokens
+    assert compiled.types["agent"].resolved_model.inference.enable_thinking is enable_thinking
     assert "LEGION_RESULTS_DIR" not in compiled.types["agent"].env
     assert compiled.types["agent"].replicas == 1
     assert compiled.types["agent"].turn_timeout == "30m"

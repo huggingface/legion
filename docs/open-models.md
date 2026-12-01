@@ -467,7 +467,7 @@ one is set. The controller uses the same fields for its Chat Completions preflig
 | Enable thinking at the endpoint's default effort | `enable_thinking: true` |
 | Enable thinking at low effort | `enable_thinking: true` and `reasoning_effort: low` |
 
-For a Qwen3.8-27B SmallMath validation run on a shared vLLM server:
+Use these settings for a Qwen3.8-27B SmallMath validation run on a shared vLLM server.
 
 ```yaml
 model: Qwen/Qwen3.8-27B

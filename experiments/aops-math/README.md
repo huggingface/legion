@@ -29,7 +29,8 @@ lands ([Pass values to a task](../../docs/tasks.md#pass-values-to-a-task-workers
 
 - podman or docker (`environment.backend` in the spec). On the HF cluster: a CPU node with
   `scripts/slurm/podman-node.sh` (see docs/open-models.md, "On the HF cluster").
-- An OpenAI-compatible server for `MODEL` with tool calling on. Sampling and thinking are set on the server. For
+- A vLLM-compatible server for `MODEL` with tool calling on. Sampling is set on the server. The spec disables
+  thinking by default. Set `ENABLE_THINKING=true` with a serving configuration that supports thinking. For
   Qwen3.5-9B, thinking off, on a GPU node (`VLLM_PARSER_ARGS` keeps the tool-call flags and leaves out the script's
   default `--reasoning-parser`; keep presence penalty at 0: higher values break tool calls):
 
