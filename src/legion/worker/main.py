@@ -1066,7 +1066,9 @@ class Worker:
         else:
             # before `drained`: that heartbeat lets the controller cancel the job at once.
             # Not in a preemption's budget: the job ends anyway
-            await self.harbor.close()
+            # the resources' exports (the board's) go to the bucket too: a run reads from it alone
+            await self.harbor.close(self.sync.store if self.sync else None,
+                                    f"{self.cfg.swarm}/_workers/{self.cfg.worker_id}")
             if self._drain_done:  # its Trials ended, verified and kept; terminate() and
                 self.record.write(exit="drained")  # abandon() cancel them: no exit recorded
             # the loops are stopped: the heartbeat after the events flush is the last one

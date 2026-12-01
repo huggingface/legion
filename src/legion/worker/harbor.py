@@ -24,15 +24,19 @@ cost reached its cap; its `usage` events are the agent's usage (worker/main.py).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
 import socket
-from collections.abc import Awaitable, Callable, Iterable
+import tempfile
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from harbor.utils.env import is_sensitive_env_key
 
 from legion.harbor.results import write_json
 from legion.models import TypeSpec
@@ -41,8 +45,64 @@ from legion.secrets_file import exposed, secret_env
 log = logging.getLogger(__name__)
 
 RESULTS_ENV = "LEGION_RESULTS_DIR"
-# what a Trial is graded on; Harbor 0.25.0 moves a multi-step Trial's verifier files under steps/
-TRIAL_RESULTS = ("result.json", "config.json", "verifier", "steps/*/verifier")
+# what a Trial is graded on and its ATIF trajectory (Harbor writes agent/trajectory.json when the
+# agent phase ends); Harbor 0.25.0 moves a multi-step Trial's files under steps/<name>/
+TRIAL_RESULTS = ("result.json", "config.json", "agent/trajectory.json", "verifier",
+                 "steps/*/agent/trajectory.json", "steps/*/verifier")
+# what `harbor view` shows of a Trial, kept in the agent's synced harness home (the bucket)
+TRIAL_VIEW = (*TRIAL_RESULTS, "artifacts")
+REDACTED = "[redacted]"
+MIN_SECRET = 8  # shorter values are not replaced: they would match ordinary text
+EXPORT_PUSH_TIMEOUT = 120.0  # s the resources' exports may take to reach the bucket at exit
+
+
+def secret_values(*envs: Mapping[str, str], names: Iterable[str] = (),
+                  values: Iterable[str] = ()) -> set[str]:
+    """What a file that leaves the machine must not contain: the value of every secret-looking
+    name (Harbor's `is_sensitive_env_key`: KEY, SECRET, TOKEN, PASSWORD, CREDENTIAL, AUTH) or
+    name in `names`, in `envs` and in the worker's own secrets (`secret_env()`), plus `values`."""
+    keep = set(names)
+    found = {v for env in (*envs, secret_env()) for k, v in env.items()
+             if v and (k in keep or is_sensitive_env_key(k))}
+    return {v for v in found | set(values) if v and len(v) >= MIN_SECRET}
+
+
+def trial_secrets(config: Any, values: Iterable[str] = ()) -> set[str]:
+    """secret_values() of a Harbor TrialConfig: its agent's env (the model key under whatever
+    name it has), its verifier's and its environment's."""
+    agent = config.agent
+    return secret_values(agent.env, config.verifier.env, config.environment.env,
+                         names=[agent.model_api_key_name] if agent.model_api_key_name else [],
+                         values=values)
+
+
+def scrub(data: bytes, secrets: Iterable[str]) -> bytes:
+    """`data` with every secret value, as written and JSON-escaped, replaced by REDACTED."""
+    forms = {f for s in secrets for f in (s, json.dumps(s, ensure_ascii=False)[1:-1]) if f}
+    for form in sorted(forms, key=len, reverse=True):
+        data = data.replace(form.encode(), REDACTED.encode())
+    return data
+
+
+def write_scrubbed(path: Path, data: bytes, secrets: Iterable[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_bytes(scrub(data, secrets))
+    os.replace(temporary, path)
+
+
+def keep_redacted(src: Path, dest: Path, names: Iterable[str], secrets: Iterable[str]) -> None:
+    """keep_results() for files that leave the machine: regular files only (links are skipped),
+    each one written through scrub()."""
+    secrets = set(secrets)
+    for name in names:
+        for path in sorted(src.glob(name)) if "*" in name else [src / name]:
+            if path.is_symlink():
+                continue
+            files = (sorted(p for p in path.rglob("*") if p.is_file() and not p.is_symlink())
+                     if path.is_dir() else [path] if path.is_file() else [])
+            for file in files:
+                write_scrubbed(dest / file.relative_to(src), file.read_bytes(), secrets)
 
 
 def results_dir() -> Path | None:
@@ -190,9 +250,10 @@ class HarborHost:
                 w.add_done_callback(lambda t: t.cancelled() or log.error("%s", t.exception()))
             self.resources = resources
 
-    async def close(self) -> None:
+    async def close(self, store: Any = None, prefix: str = "") -> None:
         """Export and stop the resources (the worker exits); the exports go to the results
-        dir too, when there is one."""
+        dir too, when there is one, and with a bucket `store` to `<prefix>/resources/...`
+        (the worker's `<swarm>/_workers/<worker id>`), every secret value replaced."""
         if self._prepared is not None:
             self._prepared.cancel()
             await asyncio.gather(self._prepared, return_exceptions=True)
@@ -202,3 +263,26 @@ class HarborHost:
                 worker = os.environ.get("WORKER_ID", "worker")
                 await asyncio.to_thread(keep_results, self.root, results / worker,
                                         ["resources"])
+            if store is not None:
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(self._push_exports, store, prefix),
+                                           EXPORT_PUSH_TIMEOUT)
+                except Exception as e:  # noqa: BLE001 - the worker must still exit
+                    log.warning("resource exports not pushed to the bucket: %s",
+                                type(e).__name__)
+
+    def _push_exports(self, store: Any, prefix: str) -> None:
+        """Each file a resource's export recorded (Resources.finish: the board's board.jsonl and
+        channels.json), scrubbed of secret_values() and the resources' own secrets."""
+        files = sorted({path for record in self.resources.records.values()
+                        for path in (record.get("artifacts") or {}).values()
+                        if (self.root / path).is_file()})
+        if not files:
+            return
+        secrets = secret_values(values=self.resources.secrets)
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = []
+            for rel in files:
+                write_scrubbed(Path(tmp) / rel, (self.root / rel).read_bytes(), secrets)
+                staged.append((Path(tmp) / rel, f"{prefix}/{rel}"))
+            store.upload(staged)

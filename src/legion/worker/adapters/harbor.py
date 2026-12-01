@@ -37,7 +37,6 @@ import math
 import os
 import random
 import shlex
-import shutil
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -48,7 +47,15 @@ from typing import Any
 from legion.models import DEAD_AFTER, HEARTBEAT_INTERVAL, TypeSpec, parse_duration
 from legion.secrets_file import exposed
 from legion.worker.adapters.base import AdapterEvent, EventQueue, ResumeError
-from legion.worker.harbor import TRIAL_RESULTS, keep_results, results_dir
+from legion.worker.harbor import (
+    TRIAL_RESULTS,
+    TRIAL_VIEW,
+    keep_redacted,
+    keep_results,
+    results_dir,
+    trial_secrets,
+    write_scrubbed,
+)
 
 log = logging.getLogger(__name__)
 
@@ -103,26 +110,27 @@ class HarborAdapter:
         return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()]
 
     def _keep_result(self) -> None:
-        """Keep grading evidence in the synced harness home, without credential-bearing config."""
-        from legion.harbor.results import write_json
-
+        """Keep the Trial as Harbor wrote it, in the synced harness home (`results/<trial>/`, so
+        `harbor view` reads it from the bucket): result.json and config.json, the ATIF
+        agent/trajectory.json, verifier/ and artifacts/, with every secret value the Trial or this
+        worker holds replaced (trial_secrets; Harbor itself writes secret-named env as
+        `${NAME}`)."""
         trial = self.trial
         destination = self.home / "results" / trial.config.trial_name
         destination.mkdir(parents=True, exist_ok=True)
+        secrets = trial_secrets(trial.config)
+        keep_redacted(trial.config.trials_dir / trial.config.trial_name, destination,
+                      TRIAL_VIEW, secrets)
+        write_scrubbed(destination / "config.json", trial.config.model_dump_json(indent=2).encode(),
+                       secrets)
         if self.result is not None:
-            summary = self.result.model_dump(mode="json", include={
-                "trial_name", "task_name", "task_id", "task_checksum", "verifier_result",
-                "verifier_environment_mode", "started_at", "finished_at"})
-            summary["exception_type"] = (self.result.exception_info.exception_type
-                                         if self.result.exception_info else None)
-            write_json(destination / "result.json", summary)
-        write_json(destination / "success.json", self._success)
-        source = trial.config.trials_dir / trial.config.trial_name / "artifacts"
-        for path in source.rglob("*"):
-            if path.is_file() and not path.is_symlink():
-                target = destination / "artifacts" / path.relative_to(source)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, target)
+            result = json.loads(self.result.model_dump_json())
+            result["exception_type"] = (self.result.exception_info.exception_type
+                                        if self.result.exception_info else None)
+            write_scrubbed(destination / "result.json", json.dumps(result, indent=2).encode(),
+                           secrets)
+        write_scrubbed(destination / "success.json", json.dumps(self._success, indent=2).encode(),
+                       secrets)
 
     def alive(self) -> bool:
         return self._run is not None and not self._run.done()

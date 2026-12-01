@@ -18,7 +18,8 @@ from harbor.agents.factory import AgentFactory
 from harbor.environments.base import ExecResult
 from harbor.environments.capabilities import EnvironmentCapabilities
 from harbor.models.agent.context import AgentContext
-from harbor.models.trial.result import ExceptionInfo
+from harbor.models.trial.config import TrialConfig
+from harbor.models.trial.result import ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
 from legion.harbor import agent as legion_agent
@@ -1253,7 +1254,7 @@ async def test_sidecar_success_survives_until_verification(fakes, tmp_path, body
             assert fakes.trials[0].verified
             saved = a.home / "results" / a.trial.config.trial_name / "result.json"
             assert saved in a.artifact_files()
-            assert "config" not in json.loads(saved.read_text())
+            assert "test-inference-secret" not in saved.read_text()
     finally:
         await a.close(0)
 
@@ -1336,14 +1337,35 @@ async def test_a_sandbox_that_stops_answering_mid_turn_ends_its_trial(fakes, tmp
     await a.close(0)
 
 
-async def test_close_preserves_verifier_without_success_check(fakes, tmp_path):
+async def test_close_keeps_the_trial_as_harbor_wrote_it_without_secrets(fakes, tmp_path):
+    """The synced harness home gets the Trial's files that `harbor view` reads: a valid result
+    and config, the ATIF trajectory, verifier/ and artifacts/, with no secret value in any of
+    them (the inference key, here also echoed into the trajectory and the verifier's output)."""
     a = adapter(tmp_path)
     _, events = await start(a)
     await a.send("a")
     await read(events, "turn_ended")
+    trial = a.trial.config.trials_dir / a.trial.config.trial_name
+    secret = "test-inference-secret"
+    leak = json.dumps({"steps": [{"source": "agent", "message": f"env: HF_TOKEN={secret}"}]})
+    for name, text in [("agent/trajectory.json", leak), ("verifier/test-stdout.txt", secret),
+                       ("artifacts/app/answer.txt", "42")]:
+        (trial / name).parent.mkdir(parents=True, exist_ok=True)
+        (trial / name).write_text(text)
+    (trial / "artifacts" / "link").symlink_to(trial / "verifier" / "test-stdout.txt")
     await a.close()
-    saved = a.home / "results" / a.trial.config.trial_name / "result.json"
-    assert json.loads(saved.read_text())["verifier_result"]["rewards"] == {"reward": 1.0}
+    kept = a.home / "results" / a.trial.config.trial_name
+    files = {p.relative_to(kept).as_posix() for p in kept.rglob("*") if p.is_file()}
+    assert files == {"result.json", "config.json", "success.json", "agent/trajectory.json",
+                     "verifier/reward.txt", "verifier/test-stdout.txt",
+                     "artifacts/app/answer.txt"}
+    assert not any(secret in (kept / f).read_text() for f in files)
+    result = TrialResult.model_validate_json((kept / "result.json").read_text())
+    assert result.verifier_result.rewards == {"reward": 1.0}
+    assert result.config.agent.env == TrialConfig.model_validate_json(
+        (kept / "config.json").read_text()).agent.env
+    assert json.loads((kept / "agent/trajectory.json").read_text())["steps"][0]["message"] == (
+        "env: HF_TOKEN=[redacted]")
 
 
 async def test_unmounted_failed_turn_does_not_replay_previous_output(fakes, tmp_path):

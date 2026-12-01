@@ -213,6 +213,29 @@ Records are trusted per worker:
 Spec errors are reported by field and kind only (`spec: inference.api_key_env: value_error`),
 never with the resolved value.
 
+## In the bucket
+
+A Harbor agent's Trials are also kept in the run's bucket, so a run can be read and viewed from
+the bucket alone, without the Slurm run directory:
+
+```
+<bucket>/<swarm>/<type>/<agent>/harness/results/<trial>/
+  result.json, config.json         Harbor's TrialResult and TrialConfig
+  agent/trajectory.json            the ATIF trajectory Harbor writes when the agent phase ends
+  verifier/ (steps/<name>/...)     the verifier's files: reward, grade, judgment, stdout
+  artifacts/                       collected artifacts, such as app/answer.txt
+  success.json                     the success check's last answer, if any
+<bucket>/<swarm>/<type>/<agent>/harness/sessions/   the harness's own session files
+<bucket>/<swarm>/_workers/<worker>/resources/<name>/  the resources' exports (board.jsonl, channels.json)
+```
+
+The worker writes these as the Trial closes, and pushes the exports as it drains (a preempted
+worker exports nothing). Every file is written with the secret values the Trial and the
+worker hold replaced by `[redacted]`: the agent's, verifier's and environment's env values whose
+name looks secret (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `CREDENTIAL`, `AUTH`), the model key,
+and the worker's own secrets. Harbor itself writes secret-named env in `config.json` as `${NAME}`.
+A Trial folder has Harbor's layout, so `harbor view` shows it once it sits under a job folder.
+
 Keeping Trial results across a relaunch is still open
 ([#121](https://github.com/huggingface/legion/issues/121)). Until it lands, the affected agents
 are reported as `preempted` or `worker_replaced` rather than scored.

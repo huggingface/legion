@@ -94,7 +94,7 @@ async def test_the_worker_closes_its_host_at_exit(tmp_path):
     worker, _ = make_worker(tmp_path, FakeController())
     closed = asyncio.Event()
 
-    async def close():
+    async def close(store=None, prefix=""):
         closed.set()
 
     worker.harbor.close = close
