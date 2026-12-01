@@ -11,7 +11,7 @@ answers the exact grader rejects. The tasks are in
   once every agent has been idle for 45 s (`while.quiet`) or at `until: 30m`, and every agent then gets a final
   prompt to leave just its answer in `/app/answer.txt`. The run then ends by itself. Each agent may write at most
   32,768 output tokens, reasoning included (`loop.while.agent_output_tokens`).
-- `team.md`: how to work as a team and use legion's board tools (`message_board.post`, `read`, `wait`). Agents write
+- `team.md`: how to work as a team and use the message-board bash commands (`legion-tool message_board.post`, `read`, `wait`). Agents write
   a post to `/tmp/msg.txt` with a quoted here-document and post it with `path`, so math, quotes and `$` never pass
   through the shell, and they call `read` and `wait` with `unread` and `compact` to get only unseen posts, one line
   each.
