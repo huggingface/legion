@@ -2,7 +2,6 @@
 it for every Trial: `ENVIRONMENTS`)."""
 
 import asyncio
-import collections
 import contextvars
 import dataclasses
 import functools
@@ -12,25 +11,28 @@ import shlex
 import sys
 import uuid
 
-from harbor.environments import e2b, hf_sandbox
+from harbor.environments import hf_sandbox
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.podman import PodmanEnvironment
-from harbor.environments.tar_transfer import pack_dir_to_bytes
+from harbor.environments.tar_transfer import pack_dir_to_bytes, remote_unpack_command
 from harbor.utils.env import is_sensitive_env_key
 
 from legion.secrets_file import secret_env
 
 _EXEC_ENV = contextvars.ContextVar("legion_exec_env", default=None)
+# The variable Harbor's agents (Pi, Claude Code) pass the task's instruction in
+_INSTRUCTION = re.compile(r"[A-Z][A-Z0-9_]*_INSTRUCTION_[0-9A-F]{32}")
 
 
 class _EnvOffArgv:
     """Harbor's `compose exec -e NAME=value` (the agent's env: the inference key, resource
     tokens) puts the value in an argv every user of the node reads (`ps`). For the agent's env
     names (`secret_names`, from the adapter) and every sensitive-looking one (Harbor's
-    `is_sensitive_env_key`: the key Harbor's Pi passes as OPENAI_API_KEY, a task's *_TOKEN) it
-    passes `-e NAME`, and the value goes in the compose process's own environment, which podman
-    and docker read a bare NAME from (podman-compose 1.5: `--env NAME`). Any other name (a
-    task's PATH or STORAGE_DRIVER, which would steer the host's compose there) keeps
+    `is_sensitive_env_key`: the key Harbor's Pi passes as OPENAI_API_KEY, a task's *_TOKEN), and
+    for the variable Harbor's agents pass the task instruction in (`_INSTRUCTION`), it passes
+    `-e NAME`, and the value goes in the compose process's own environment, which podman and
+    docker read a bare NAME from (podman-compose 1.5: `--env NAME`). Any other name (a task's
+    PATH or STORAGE_DRIVER, which would steer the host's compose there) keeps
     `-e NAME=value`."""
 
     def __init__(self, *args, secret_names=(), **kwargs):
@@ -44,7 +46,8 @@ class _EnvOffArgv:
         while i + 1 < len(command) and command[i] in ("-w", "-e", "-u"):  # flags, then service
             name, eq, value = command[i + 1].partition("=")
             if command[i] == "-e" and eq and (name in self._secret_names
-                                              or is_sensitive_env_key(name)):
+                                              or is_sensitive_env_key(name)
+                                              or _INSTRUCTION.fullmatch(name)):
                 values[name], command[i + 1] = value, name
             i += 2
         token = _EXEC_ENV.set(values)  # per task: concurrent execs keep their own
@@ -62,7 +65,7 @@ class Docker(_EnvOffArgv, DockerEnvironment):
 
 
 class Podman(_EnvOffArgv, PodmanEnvironment):
-    """Harbor 0.25's docker environment runs `compose exec --no-TTY` (the egress sidecar's
+    """Harbor 0.27's docker environment runs `compose exec --no-TTY` (the egress sidecar's
     `network-policy` call, for a task with a non-public network policy), which podman-compose
     rejects (it knows only `-T`), so such a task failed at start. Its exec gets `-T` instead,
     in the flags before the service only: the command run in the container is left alone.
@@ -98,20 +101,16 @@ def sandbox_name(session_id: str, image: str) -> str:
 
 
 class HFSandbox(hf_sandbox.HFSandboxEnvironment):
-    """Harbor 0.25.0's hf-sandbox, whose `Sandbox.create` also gets
-    - `namespace` (`environment.kwargs.namespace`): the user or org the sandboxes run and bill
-      under; unset, the token's owner, as in Harbor;
+    """Harbor 0.27.0's hf-sandbox, whose `Sandbox.create` also gets
+    - a short job name (`sandbox_name`);
     - the HF token through `secret_env()`: a Slurm worker has it in its secrets file, not in
       os.environ; unset, huggingface_hub's own lookup, as in Harbor.
-    The sandbox keeps both for its later calls (kill cancels the job in its owner's namespace).
-    `upload_dir` does not keep the files' owner (below)."""
-
-    def __init__(self, *args, namespace: str | None = None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._namespace = namespace
+    The sandbox keeps the token for its later calls (kill cancels the job in its owner's
+    namespace, Harbor's `namespace` option). `upload_dir` does not keep the files' owner
+    (below)."""
 
     async def start(self, force_build: bool) -> None:
-        # Harbor 0.25.0's HFSandboxEnvironment.start, with `namespace` and `token` added
+        # Harbor 0.27.0's HFSandboxEnvironment.start, with `labels` and `token` added
         image = self.task_env_config.docker_image
         if image is None:
             raise ValueError(
@@ -123,8 +122,8 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
             image=image,
             flavor=self._flavor,
             idle_timeout=self._idle_timeout,
-            forward_hf_token=self._forward_hf_token,
             namespace=self._namespace,
+            forward_hf_token=self._forward_hf_token,
             labels={"name": sandbox_name(self.session_id, image)},
             token=secret_env().get("HF_TOKEN") or None,
         )
@@ -143,7 +142,7 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
 
 
     async def upload_dir(self, source_dir, target_dir: str) -> None:
-        """Harbor 0.25.0's, extracting with `--no-same-owner`. The archive carries the files'
+        """Harbor 0.27.0's, extracting with `--no-same-owner`. The archive carries the files'
         owner on this host, and root in the sandbox cannot take a uid over 65535 (a cluster
         user's, e.g. 150017), so the verifier's tests (and restored sessions) failed to
         upload."""
@@ -151,30 +150,16 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
         remote_tar = f"/tmp/.hb-upload-{uuid.uuid4().hex[:8]}.tar.gz"
         buffer = await asyncio.to_thread(pack_dir_to_bytes, source_dir, compress=True)
         await asyncio.to_thread(sandbox.files.write, remote_tar, buffer.getvalue())
-        tar, target = shlex.quote(remote_tar), shlex.quote(target_dir)
-        result = await self.exec(f"mkdir -p {target} && tar --no-same-owner -xzf {tar} -C {target}"
-                                 f" && rm -f {tar}", timeout_sec=120)
+        result = await self.exec(
+            f"{remote_unpack_command(remote_tar, target_dir, no_same_owner=True)}"
+            f" && rm -f {shlex.quote(remote_tar)}", timeout_sec=120)
         if result.return_code != 0:
             raise RuntimeError(f"Failed to extract upload archive into {target_dir!r}: "
                                f"{result.stderr or result.stdout}")
 
 
-_E2B_BUILDS = collections.defaultdict(asyncio.Lock)  # template -> lock, in this worker
-
-
-class E2B(e2b.E2BEnvironment):
-    """Harbor 0.25.0's E2B, whose Trials of one task build its template once. Each Trial that
-    finds no template builds it, and E2B cancels a build when another of the same template
-    starts ("build was cancelled"); a sandbox started before the build ends gets a 404."""
-    async def start(self, force_build: bool) -> None:
-        # shortcut: one worker's Trials wait for each other; workers that start one new task's
-        # Trials at once still race (prebuild the template, or lock on E2B, if that matters)
-        async with _E2B_BUILDS[self._template_name]:
-            if force_build or not await self._does_template_exist():
-                await self._create_template()
-        await super().start(force_build=False)
-
-
 ENVIRONMENTS = {"docker": "legion.harbor.envs:Docker", "podman": "legion.harbor.envs:Podman",
                 "hf-sandbox": "legion.harbor.envs:HFSandbox",
-                "e2b": "legion.harbor.envs:E2B"}  # backend -> import_path
+                # Harbor's own: since 0.27 one process's Trials of a template build it once
+                "e2b": "harbor.environments.e2b:E2BEnvironment",
+                "boxd": "harbor.environments.boxd:BoxdEnvironment"}  # backend -> import_path
