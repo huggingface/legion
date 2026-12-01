@@ -8,7 +8,7 @@ inference:
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench
   selector: math-${TASK_ID}
-  revision: 63795a85c546a540f268976ef707d440d1266c76   # agents' network blocked except the model server
+  revision: f23430e30973caa81e9ade628136ee39c376da49   # agents' network blocked except the model server
 agents:
   count: 4
 team_file: team.md
