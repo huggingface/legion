@@ -6,7 +6,7 @@ expression. The task's verifier grades it in a separate container: an exact grad
 answers the exact grader rejects. The tasks are in
 `HuggingFaceSwarms/aops-math-bench` (private): 200 problems with a numeric answer and 200 with a structured one.
 
-- `spec.yaml`: the team of 4, the board rules (posts up to 1000 characters, at least 5 s apart, 40 per agent) and the
+- `spec.yaml`: the team of 4, the board rules (posts up to 2000 characters, at least 5 s apart, 40 per agent) and the
   loop. Each agent is prompted once and woken by its teammates' posts (at most one wake every 20 s). The loop stops
   once every agent has been idle for 45 s (`while.quiet`) or at `until: 30m`, and every agent then gets a final
   prompt to leave just its answer in `/app/answer.txt`. The run then ends by itself. Each agent may write at most
