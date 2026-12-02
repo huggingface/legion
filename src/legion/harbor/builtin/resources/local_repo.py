@@ -360,8 +360,10 @@ class Resource:
                 current = refs(self.repository)
                 git(self.repository, "bundle", "create", str(directory / "repository.bundle"), "--all")
                 if self.options.workspace is not None:  # the team's one submission: final main
+                    # The tree, not the commit: a commit archive starts with a pax comment header, and
+                    # the archive of an empty tree is then not a readable tar (the commit is in commit.json).
                     git(self.repository, "archive", "--format=tar", "-o", str(directory / "program.tar"),
-                        current["refs/heads/main"])
+                        current["refs/heads/main"] + "^{tree}")
                     write_json(directory / "commit.json", {"commit": current["refs/heads/main"],
                                                            "branch": "main",
                                                            "workspace": self.options.workspace,
