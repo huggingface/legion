@@ -1103,6 +1103,15 @@ async def test_keep_sessions_copies_changed_files_only(fakes, tmp_path):
         out.write("{}\n")
     a.trial.agent.keep_sessions()
     assert kept.stat().st_ino != inode and lines(a) == 2
+    # mounted: a link the agent planted (to the worker's /proc/self/environ, say) is not copied
+    (tmp_path / "environ").write_text("SECRET=dummy\n")
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "x.jsonl").write_text("SECRET=dummy\n")
+    sessions = a.trial.logs_dir / "pi" / "sessions"
+    (sessions / "leak.jsonl").symlink_to(tmp_path / "environ")
+    (sessions / "linked").symlink_to(tmp_path / "outside")
+    a.trial.agent.keep_sessions()
+    assert sorted(p.name for p in (a.home / "sessions").rglob("*")) == ["s.jsonl"]
 
 
 async def test_each_trial_gets_its_own_network_removed_after_it(fakes, tmp_path, clock):
@@ -1266,6 +1275,15 @@ def test_read_turn_counts_compaction(tmp_path):
     ]))
     messages, usage = legion_agent.read_turn(path)
     assert len(messages) == 1 and (usage.input, usage.output) == (110, 21)
+    # mounted: a pi.txt the agent replaced with a link (here, to a host file) is not read
+    with path.open("a") as out:
+        out.write("\n" + json.dumps({"type": "message_end", "message": {
+            "role": "assistant", "errorMessage": "host file"}}))
+    assert legion_agent.terminal_pi_error(path) == "host file"
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "pi.txt").symlink_to(path)
+    assert legion_agent.read_turn(tmp_path / "logs" / "pi.txt")[0] == []
+    assert legion_agent.terminal_pi_error(tmp_path / "logs" / "pi.txt") is None
 
 
 DONE = {"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 1}}

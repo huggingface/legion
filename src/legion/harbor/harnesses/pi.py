@@ -1,10 +1,13 @@
 """Compatibility setup for native Pi against Hugging Face's chat API."""
 
+import io
 import json
 import shlex
 from pathlib import Path
 
 from harbor.trial.hooks import TrialEvent
+
+from ..results import read_agent_text
 
 # Harbor 0.25 writes models.json after AGENT_START and does not expose Pi's
 # supportsDeveloperRole setting. Use Pi's native extension hook instead.
@@ -169,7 +172,7 @@ def terminal_pi_error(
 ) -> str | None:
     """Read native Pi events without treating recovered errors or expected budget aborts
     (Harbor's max_turns or Legion's output-budget extension) as failures."""
-    if not path.is_file():
+    if (text := read_agent_text(path)) is None:  # never a link the agent planted (mounted)
         return None
     last = None
     completed_turns = 0
@@ -179,7 +182,7 @@ def terminal_pi_error(
     accounted_failed_compactions = 0
     failed_compactions = 0
     compaction_after_last = False
-    with path.open(encoding="utf-8", errors="replace") as stream:
+    with io.StringIO(text) as stream:
         for line in stream:
             try:
                 event = json.loads(line)

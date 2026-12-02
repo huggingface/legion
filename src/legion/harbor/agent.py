@@ -29,6 +29,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -52,7 +53,7 @@ from .harnesses.pi import (
     pi_output_capped,
     terminal_pi_error,
 )
-from .results import safe_error
+from .results import open_agent_file, read_agent_text, safe_error
 
 PROBE = 60  # seconds between idle probes (`exec true`); also hf-sandbox activity
 MAX_ERRORS = 3  # failed turns in a row before the Trial ends
@@ -112,11 +113,7 @@ class Channel:
 
 def _events(path):
     """The JSON objects of a turn's JSON-lines output (none if it is missing)."""
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return
-    for line in lines:
+    for line in (read_agent_text(path) or "").splitlines():
         try:
             event = json.loads(line)
         except ValueError:
@@ -471,15 +468,22 @@ class TurnServer:
         home.mkdir(parents=True, exist_ok=True)
         root = self.logs_dir / self.SESSIONS
         for path in root.glob(self.SESSION_GLOB):
-            kept, now = home / path.relative_to(root), path.stat()
-            kept.parent.mkdir(parents=True, exist_ok=True)
-            with suppress(FileNotFoundError):
-                old = kept.stat()
-                if (old.st_size, old.st_mtime_ns) == (now.st_size, now.st_mtime_ns):
-                    continue  # unchanged since the last copy (copy2 keeps the mtime)
-            temporary = kept.with_name(f".{kept.name}.tmp")  # BucketSync never sees half a file
-            shutil.copy2(path, temporary)
-            os.replace(temporary, kept)
+            # a regular file of the logs dir only: never a link the agent planted (mounted)
+            if (source := open_agent_file(path, self.logs_dir)) is None:
+                continue
+            with source:
+                kept, now = home / path.relative_to(root), os.fstat(source.fileno())
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                with suppress(FileNotFoundError):
+                    old = kept.stat()
+                    if (old.st_size, old.st_mtime_ns) == (now.st_size, now.st_mtime_ns):
+                        continue  # unchanged since the last copy (which keeps the mtime)
+                temporary = kept.with_name(f".{kept.name}.tmp")  # BucketSync never sees half
+                with temporary.open("wb") as out:
+                    shutil.copyfileobj(source, out)
+                    os.fchmod(out.fileno(), stat.S_IMODE(now.st_mode))
+                os.utime(temporary, ns=(now.st_atime_ns, now.st_mtime_ns))
+                os.replace(temporary, kept)
 
     async def _restore(self, environment):
         """Upload the saved sessions, so the first turn continues them."""
