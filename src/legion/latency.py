@@ -1,29 +1,14 @@
-"""Derived latency of a run (docs/export.md "Derived latency"): the agents' raw harness sessions
-replayed under the five rules of Avalon-M1, Appendix C.2 (https://www.gr.inc/avalonm1.pdf):
-time at reference serving speeds, so queueing and batching do not change it.
-
-1. Each agent has its own clock. A model call adds n_in / prefill_rate + n_out / decode_rate:
-   n_out is its output (reasoning included), n_in the prompt tokens new to its context (the
-   prompt minus the previous call's in the same session file; the whole prompt on the file's
-   first call, after a compaction, or when the prompt shrank). A compaction call is charged in
-   full.
-2. A tool call adds its measured execution time; overlapping tools add the union of their
-   intervals.
-3. Waiting is free: idle time between turns and `message_board.wait` calls add nothing.
-4. A spawned agent starts at its parent's clock at the spawn. An agent shown a board message (in
-   a tool result, or named by a loop prompt's notices) or prompted with `spawn.prompt` moves its
-   clock to the sender's clock at the send, if that is later.
-5. The run's latency is the largest clock; the agent that holds it is the critical one.
+"""Derived latency of a run: the agents' raw harness sessions replayed under the five rules of
+Avalon-M1, Appendix C.2. The rules, what each harness records and the summary format
+(`legion-latency/1`) are in docs/export.md, "Derived latency".
 
 Two passes, so a run of many large sessions fits in memory:
-- pass 1, per agent: stream its session files and keep only a summary (format below), never
-  their text. The worker records it after every burst (`Recorder`, reading only new lines);
-  `summarize` reads a finished agent's sessions, and `summarize_all` runs agents in a process
-  pool.
+- pass 1 (`summarize`), per agent: stream its session files and keep only a summary, never
+  their text. The worker records it after every burst (`Recorder`, reading only new lines), and
+  `summarize` uses that record while it still matches the sessions. `summarize_all` runs agents
+  in a process pool.
 - pass 2 (`derive`): index the board once, merge the summaries in wall-clock order, and apply
   the rules at the given rates.
-
-The summary's format, `legion-latency/1`, is specified in docs/export.md ("How it is computed").
 """
 
 from __future__ import annotations
@@ -228,7 +213,7 @@ class _Pass1:
                     start, kind = self.called.pop(b.get("tool_use_id"), (ts, None))
                     self.tool(start, ts, kind, _text(b.get("content")))
 
-    def summary(self, agent: str, harness: str, parent: str | None) -> list[dict]:
+    def summary(self, agent: str, harness: str) -> list[dict]:
         records, prev = [], {}
         calls = sorted([*self.calls, *self.merged.values()], key=lambda c: c[0])
         for ts, prompt, out, full, chain in calls:
@@ -248,7 +233,7 @@ class _Pass1:
         records += [{"type": "tool", "ts": end, "start": start} for start, end in blocks]
         records += self.events
         records.sort(key=lambda r: r["ts"])
-        return [{"format": FORMAT, "agent": agent, "harness": harness, "parent": parent,
+        return [{"format": FORMAT, "agent": agent, "harness": harness, "parent": None,
                  "skipped": self.bad[0]}, *records]
 
 
@@ -262,7 +247,7 @@ class Recorder:
         self.state = _Pass1(harness)
         self.read: dict[Path, int] = {}  # bytes read of each session file (whole lines)
 
-    def update(self, parent: str | None = None) -> list[dict]:
+    def update(self) -> list[dict]:
         """The summary, after reading what the session files gained (never through a link out of
         their folder). The header's `sources` gives the bytes read of each file, so a reader can
         tell whether the summary still matches the sessions. A file that shrank or went away
@@ -276,7 +261,7 @@ class Recorder:
                 f.seek(self.read.setdefault(path, 0))
                 for e in entries(self._lines(path, f), self.state.bad):
                     self.state.entry(path, e)
-        summary = self.state.summary(self.agent, self.harness, parent)
+        summary = self.state.summary(self.agent, self.harness)
         summary[0]["sources"] = {p.relative_to(root).as_posix(): n for p, n in sorted(self.read.items())}
         return summary
 
@@ -290,12 +275,14 @@ class Recorder:
             yield raw.decode("utf-8", errors="replace")
 
 
-def summarize(agent: str, harness: str, sessions: Path, glob: str,
-              events: Path | None = None) -> list[dict]:
+def summarize(agent: str, harness: str, sessions: Path, glob: str) -> list[dict]:
     """Pass 1: an agent's summary from its `harness/sessions` folder (the session files `glob`
-    names) and, for its parent, legion's event log. A last line without its newline is
-    counted in `skipped`."""
-    summary = Recorder(agent, harness, sessions, glob).update(parent_of(events) if events else None)
+    names, never through a link out of it): the worker's record while it still matches them
+    (`recorded`), else read from them, with a last line that lacks its newline counted in
+    `skipped`. Its `parent` is left to the caller (`parent_of`)."""
+    if (summary := recorded(sessions.parent, glob)) is not None:
+        return summary
+    summary = Recorder(agent, harness, sessions, glob).update()
     summary[0]["skipped"] += sum(
         (sessions / name).stat().st_size > n for name, n in summary[0]["sources"].items())
     return summary

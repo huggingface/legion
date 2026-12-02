@@ -20,7 +20,6 @@ from legion import ops, results, rundir
 from legion import status as legion_status
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error
-from legion.latency import DECODE_RATE, PREFILL_RATE
 from legion.models import SwarmSpec
 from legion.ops import SpecError, check_spec, read_spec, source_header
 from legion.specrender import at_ref
@@ -329,10 +328,6 @@ def export_(
     push_to: str | None = typer.Option(
         None, "--push", metavar="ORG/NAME",
         help="Upload the folder to this dataset, created private; a public one is refused."),
-    prefill_rate: float = typer.Option(
-        PREFILL_RATE, "--prefill-rate", help="Derived latency: prompt tokens per second."),
-    decode_rate: float = typer.Option(
-        DECODE_RATE, "--decode-rate", help="Derived latency: output tokens per second."),
 ) -> None:
     """Write finished runs as a Harbor jobs folder that `harbor view` shows (docs/export.md):
     one job per run, one trial per agent Trial with its result, ATIF trajectory, verifier files
@@ -362,7 +357,7 @@ def export_(
                     fetched = side.fetch(source.name, cache / str(n))
                     source.bucket, source.spec = fetched.bucket, fetched.spec
                 sources += local
-            rows = export.export(sources, out, keep, (prefill_rate, decode_rate))
+            rows = export.export(sources, out, keep)
         trials = sum(r['trial'] is not None for r in rows)
         typer.echo(f"{len(sources)} runs, {trials} trials -> {out}")
         if push_to:
