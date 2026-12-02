@@ -237,7 +237,7 @@ def safe_dir(root: Path, rel: str | Path) -> Path | None:
 
 # what legion.results reads in a run dir: a local run's run.json, .legion/ and agents/ too
 RUN_PARTS = ("results", "attempt.json", "experiment", "launch", "hosts", "run.json", ".legion",
-             "agents", *ENV_FILES)
+             "agents", "events", *ENV_FILES)
 
 
 def check_run_dir(run_dir: Path) -> None:
@@ -687,7 +687,13 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     rows, trial_results, pairs = [], [], set()
     found = agents(source, run)
     harnesses = {}
-    usage_by_agent = {a.name: a.tokens for a in run.agents} if run else {}
+    # Only local controller evidence outranks the bucket's worker events; run.agents may
+    # otherwise contain Harbor fallback from a Slurm run directory.
+    local_doc = results._bundle(run.root) if run and run.compute == "local" else None
+    recorded = {a.get("name"): a for a in (local_doc or {}).get("agents", [])
+                + (local_doc or {}).get("removed_agents", []) if isinstance(a, dict)}
+    usage_by_agent = {a.name: results.local_agent_tokens(run.root, a.name, recorded.get(a.name, {}))
+                      for a in run.agents} if local_doc else {}
     trial_usage = {}
     for agent in found.values():
         if agent.home is not None:
@@ -704,7 +710,9 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         if not usage_by_agent.get(agent.name):
             usage_by_agent[agent.name] = token_accounting.add(
                 [trial_usage[agent.name, trial] for trial in agent.trials])
-    run_usage = token_accounting.add(list(usage_by_agent.values()))
+    removed = results.local_removed_tokens(run.root, local_doc, set(found)) if local_doc else []
+    run_usage = (None if run and results._missing_agents(run) else
+                 token_accounting.add(list(usage_by_agent.values()) + removed))
     for agent in found.values():
         harness, model = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))
         harnesses[agent.name] = harness

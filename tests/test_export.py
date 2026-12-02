@@ -690,18 +690,78 @@ def test_the_workers_record_matches_reading_the_sessions_and_export_prefers_it(r
     assert json.loads((out / RUN / "latency.json").read_text())["agents"]["agent-001"] == 10.0
 
 
-def test_index_token_snapshots_across_trials_and_final(run, tmp_path):
-    home = run / 'agent/agent-001'
+def test_index_token_snapshots_across_trials_and_final(tmp_path, monkeypatch):
+    run = tmp_path / 'slurm'
+    write(run / 'experiment/spec.yaml', """name: r
+model: m
+task:
+  repo: https://huggingface.co/datasets/ns/t
+  selector: y
+compute: slurm
+naming: words
+agents:
+  count: 1
+""")
+    first = run / 'results/r/agent-001/trials/r-agent-001-t1'
+    trial_result(first, 'r-agent-001-t1')
+    data = json.loads((first / 'result.json').read_text())
+    data['agent_result'] = {'n_input_tokens': 8, 'n_output_tokens': 2, 'n_cache_tokens': 3}
+    write(first / 'result.json', json.dumps(data))
+    bucket = tmp_path / 'bucket'
+    home = bucket / 'agent/agent-001'
+    second = home / 'harness/results/r-agent-001-t2'
+    trial_result(second, 'r-agent-001-t2')
+    data = json.loads((second / 'result.json').read_text())
+    data['agent_result'] = {'n_input_tokens': 5, 'n_output_tokens': 3, 'n_cache_tokens': 1}
+    write(second / 'result.json', json.dumps(data))
     usage = {'input': 10, 'output': 9, 'cache_read': 4, 'cache_write': 2, 'reasoning': 3}
-    events = [{'type': 'custom', 'customType': 'turn_ended', 'data': {
+    events = [{'type': 'custom', 'customType': 'turn_ended', 'id': 'a', 'data': {
         'total_tokens': {'m': {**usage, 'output': 5}}}},
-        {'type': 'custom', 'customType': 'turn_ended', 'data': {
+        {'type': 'custom', 'customType': 'turn_ended', 'id': 'b', 'data': {
             'total_tokens': {'m': usage}, 'reason': 'final'}}]
     write(home / 'sessions/agent-001.jsonl', ''.join(json.dumps(e) + '\n' for e in events))
+
+    # Fake only the remote bucket; exercise the actual CLI --bucket merging path.
+    class Bucket:
+        prefix = ''
+        def __init__(self, url):
+            pass
+        def fetch(self, name, cache):
+            return export.Source(name, bucket=bucket)
+    monkeypatch.setattr(export, 'Bucket', Bucket)
     out = tmp_path / 'exported'
-    assert CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out)]).exit_code == 0
+    res = CliRunner().invoke(cli.app, ['export', str(run), '--bucket',
+                                       'hf://buckets/ns/test', '--out', str(out)])
+    assert res.exit_code == 0, res.output
     rows = [json.loads(x) for x in (out / 'index.jsonl').read_text().splitlines()]
-    row = next(x for x in rows if x.get('agent') == 'agent-001')
-    assert row['agent_tokens']['output'] == 9
-    assert row['agent_tokens']['total_input'] == 16
-    assert row['tokens'] is None  # other agents have no token evidence
+    assert len(rows) == 2
+    assert [row['trial_tokens']['output'] for row in rows] == [2, 3]
+    assert all(row['agent_tokens']['output'] == 9 and row['tokens']['output'] == 9 for row in rows)
+    assert all(row['agent_tokens']['total_input'] == 16 for row in rows)
+
+    # Without events, fallback includes the bucket-only second Trial.
+    (home / 'sessions/agent-001.jsonl').unlink()
+    fallback = tmp_path / 'fallback'
+    res = CliRunner().invoke(cli.app, ['export', str(run), '--bucket',
+                                       'hf://buckets/ns/test', '--out', str(fallback)])
+    assert res.exit_code == 0, res.output
+    row = json.loads((fallback / 'index.jsonl').read_text().splitlines()[0])
+    assert row['agent_tokens']['output'] == 5 and row['tokens']['output'] == 5
+
+    # A planned agent with no directory makes the run total unknown.
+    spec = (run / 'experiment/spec.yaml').read_text().replace('count: 1', 'count: 2')
+    write(run / 'experiment/spec.yaml', spec)
+    missing = tmp_path / 'missing'
+    res = CliRunner().invoke(cli.app, ['export', str(run), '--bucket',
+                                       'hf://buckets/ns/test', '--out', str(missing)])
+    assert res.exit_code == 0, res.output
+    assert json.loads((missing / 'index.jsonl').read_text().splitlines()[0])['tokens'] is None
+
+
+def test_export_rejects_symlinked_events_directory(sweep, tmp_path):
+    run = sweep / 'c1/sweep-abc-c1-r0'
+    outside = tmp_path / 'outside-events'
+    outside.mkdir()
+    (run / 'events').symlink_to(outside, target_is_directory=True)
+    res = CliRunner().invoke(cli.app, ['export', str(run), '--out', str(tmp_path / 'out')])
+    assert res.exit_code != 0 and 'symlink' in res.output

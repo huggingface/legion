@@ -344,10 +344,48 @@ def _receipt(root: Path, workers: list[WorkerResult]) -> tuple[Outcome, str] | N
     return (Outcome.HARNESS_ERROR if phase == "setup_failed" else Outcome.UNKNOWN), why
 
 
-def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]]) -> RunResult:
+def _missing_agents(result: RunResult) -> bool:
+    return result.planned_agents is not None and len(result.agents) < result.planned_agents
+
+
+def local_agent_tokens(root: Path, name: str, row: dict) -> accounting.TokenSummary | None:
+    """Controller usage, then a contained worker event log; never follow symlinks."""
+    if usage := accounting.models(row.get("tokens")):
+        return usage
+    if not isinstance(name, str) or Path(name).name != name:
+        return None
+    folder = root / "events"
+    path = folder / f"{name}.jsonl"
+    try:
+        if folder.is_symlink() or path.is_symlink() or not path.resolve(strict=True).is_relative_to(
+                root.resolve(strict=True)):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return accounting.events(path)
+
+
+def local_removed_tokens(root: Path, run: dict, included: set[str]) -> list[accounting.TokenSummary | None]:
+    """Removed agents contribute to spend, but do not become voters or affect outcomes."""
+    out = []
+    for row in run.get("removed_agents") or []:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str) or row["name"] in included:
+            continue
+        usage = local_agent_tokens(root, row["name"], row)
+        # An empty controller token map means this removed agent used no reported tokens.
+        if usage is not None:
+            out.append(usage)
+        elif row.get("tokens") != {}:
+            out.append(None)
+    return out
+
+
+def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]],
+            extra_tokens: list[accounting.TokenSummary | None] | None = None) -> RunResult:
     """The run's outcome: completed only when every agent is and nothing else is wrong. A sweep
     receipt's failure is evidence too: an agent without any of its own takes it."""
-    result.tokens = accounting.add([a.tokens for a in result.agents])
+    result.tokens = (None if _missing_agents(result) else
+                     accounting.add([a.tokens for a in result.agents] + (extra_tokens or [])))
     own = list(run_reasons)  # the run's own, not one agent's
     if (receipt := _receipt(result.root, result.workers)) is not None:
         own.append(receipt)
@@ -438,7 +476,7 @@ def _local(root: Path, run: dict) -> RunResult:
             workers[wid].agents.append(name)
     for w in workers.values():  # the records name agents a run.json may have moved since
         w.agents = sorted(set(w.agents) | {a for i in w.incarnations for a in i.agents})
-    names = sorted(set(placed) | set(trials) | {a["name"] for a in run.get("removed_agents") or []})
+    names = sorted(set(placed) | set(trials))
     replicas = [int(t.get("replicas") or 0) for t in types.values()]
     planned = sum(replicas) if replicas and all(replicas) else None  # 0: a spawned type
     started, ended = _time(run.get("started_at")), _time(run.get("ended_at"))
@@ -453,21 +491,18 @@ def _local(root: Path, run: dict) -> RunResult:
         agents=[_agent(n, trials.get(n, []), list(workers.values())) for n in names],
         workers=sorted(workers.values(), key=lambda w: w.id),
         exports=_exports(root, harbor / "_worker" / "resources", None))  # legion.worker.harbor
-    recorded = {a.get("name"): a for a in (run.get("agents") or []) + (run.get("removed_agents") or [])}
+    recorded = {a.get("name"): a for a in (run.get("agents") or []) + (run.get("removed_agents") or [])
+                if isinstance(a, dict)}
     for agent in result.agents:
-        row = recorded.get(agent.name, {})
-        agent.tokens = (accounting.models(row.get("tokens"))
-                        or (accounting.events(root / "events" / f"{agent.name}.jsonl")
-                            if Path(agent.name).name == agent.name
-                            and not (root / "events" / f"{agent.name}.jsonl").is_symlink() else None)
-                        or agent.tokens)
+        agent.tokens = local_agent_tokens(root, agent.name, recorded.get(agent.name, {})) or agent.tokens
+    removed_tokens = local_removed_tokens(root, run, set(names))
     reasons = []
     if ended is None:
         reasons.append((Outcome.UNKNOWN, "the run has not ended"))
     if run.get("stop_reason") in LOCAL_FAILURES:
         reasons.append((Outcome.UNKNOWN, f"the run stopped on an error ({run['stop_reason']})"))
     reasons += _unattributed(workers.values())
-    return _settle(result, reasons)
+    return _settle(result, reasons, removed_tokens)
 
 
 # --------------------------------------------------------------------------- slurm
@@ -678,7 +713,8 @@ def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", 
             outcome=next((o for o in _ORDER[1:] if any(r.outcome is o for r in voting)),
                          Outcome.COMPLETED),
             groups=groups, votes=votes,
-            output_tokens=(usage.output if (usage := accounting.add([
+            output_tokens=(usage.output if not any(_missing_agents(r) for r in voting)
+                           and (usage := accounting.add([
                 r.agent(v.agent).tokens if v is not None else None for _, r, v in pool])) else None)))
     scored = [v for v in out if v.score is not None]
     k_counts = dict(sorted(Counter(v.k for v in scored).items(), reverse=True))

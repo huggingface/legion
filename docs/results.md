@@ -102,13 +102,13 @@ with a note in `attempt.json` and loads as `completed` (scoreable).
   - `started_at`, `ended_at`, `duration_s`, and a local run's `stop_reason`.
   - `limits`: the spec's limits, `task` (repo, dataset, revision, selector) and
     `planned_agents`.
-  - `agents`, `workers` and `exports`.
+  - `agents`, `workers`, `exports` and `tokens` (including removed agents).
 - `AgentResult`: `name`, `workers` (every worker it was placed on), `outcome`, `reward` and
-  `trials`, oldest first.
+  `trials`, oldest first, and `tokens`.
 - `TrialResult`: `name`, `outcome`, `task` (Harbor's `task_name`), `reward` (`rewards["reward"]`,
   or the only reward), `rewards`,
   `exception_type`, `started_at`, `finished_at`, `result_path`, `result_sha256` and
-  `verifier_dir`. A multi-step Trial's verifier files are under `steps/<name>/verifier/`, next to
+  `verifier_dir` and `tokens`. A multi-step Trial's verifier files are under `steps/<name>/verifier/`, next to
   `result_path`.
 - `WorkerResult`: `id`, `agents`, `crashes` (local runs) and `incarnations`. Each incarnation
   has `job_id`, `host`, `started_at`, `ended_at`, `exit` (`drained`, `preempted`, or `None`
@@ -123,7 +123,7 @@ A local `run.json` records the compiled spec, so its `limits` are those of the c
 its `experiment/spec.yaml`, resolved with `cluster.env` and `run.env`, and include
 `run_timeout_seconds`. Secret values are never part of the result.
 
-Token summaries on each Trial, agent and run are described in [Token accounting](export.md#token-accounting). Vote rows report the participating agents’ `output_tokens` when all are known.
+Token summaries on each Trial, agent and run are described in [Token accounting](export.md#token-accounting). Vote rows report the participating agents' `output_tokens` when all are known.
 
 ## Majority vote
 
@@ -196,7 +196,7 @@ solo.maj_at_k, solo.accuracy                     # means over the scored votes
 
 Each vote (`MajorityVote`) has `task`, `runs`, `k`, `score`, `accuracy` (the voters' mean
 correctness), `reason` (why it is unscored), `outcome`, `groups` (`<correct>` or the wrong
-answer: its votes) and `votes` (each agent's `reward`, `correct` and `answer`). The summary adds
+answer: its votes), `output_tokens` and `votes` (each agent's `reward`, `correct` and `answer`). The summary adds
 `maj_at_k` and `accuracy`, the means over the scored votes, with `k` (the k asked for, else the
 scored votes' when they share one), `k_counts`, `scored` and `unscored`.
 

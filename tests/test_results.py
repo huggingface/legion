@@ -585,25 +585,31 @@ def test_the_run_directory_is_not_a_trial_directory(tmp_path):
 
 def test_token_accounting_rollovers_final_and_votes(tmp_path):
     bundle = local_bundle(tmp_path, [(1, ['a', 'b'], 'drained')], workers={'w0': 0})
-    path = bundle / 'run.json'
-    doc = json.loads(path.read_text())
-    usage = {'input': 10, 'output': 7, 'cache_read': 3, 'cache_write': 2, 'reasoning': 4}
-    doc['agents'][0]['tokens'] = {'m': usage}
-    doc['agents'][1]['tokens'] = {'m': usage}
-    write(path, doc)
+    one = {'input': 10, 'output': 5, 'cache_read': 3, 'cache_write': 2, 'reasoning': 2}
+    final = {'input': 4, 'output': 2, 'cache_read': 1, 'cache_write': 0, 'reasoning': 1}
+    total = {k: one[k] + final[k] for k in one}
+    def event(id, kind, timestamp, tokens, snapshot):
+        return {'type': kind, 'data': {'type': 'custom', 'customType': kind, 'id': id,
+                'timestamp': timestamp, 'data': {'tokens': {'m': tokens},
+                                                 'total_tokens': {'m': snapshot}}}}
+    first = event('one', 'turn_interrupted', '2026-01-01T00:00:01Z', one, one)
+    last = event('final', 'turn_ended', '2026-01-01T00:00:02Z', final, total)
+    last['data']['data']['reason'] = 'final'
+    write(bundle / 'events/a.jsonl', '\n'.join(map(json.dumps, [first, last, first])) + '\n')
+    write(bundle / 'events/b.jsonl', json.dumps(first) + '\n')
     harbor = {'agent_result': {'n_input_tokens': 15, 'n_output_tokens': 2, 'n_cache_tokens': 3}}
     write(bundle / 'agents/_harbor/a/trials/t2/result.json', {**DONE, **harbor})
     r = results.load(bundle)
-    assert r.tokens.output == 14 and r.tokens.total_input == 30
-    assert r.agent('a').tokens.reasoning == 4
+    assert r.tokens.output == 12 and r.tokens.total_input == 35
+    assert r.agent('a').tokens.reasoning == 3
     assert r.agent('a').trials[-1].tokens.input is None
     assert r.agent('a').trials[-1].tokens.total_input == 15
     for mode in ('run', 'task'):
         response = CliRunner().invoke(cli.app, ['results', str(bundle), '--vote', mode])
         assert response.exit_code == 0, response.output
-        assert json.loads(response.output)['votes'][0]['output_tokens'] == 14
+        assert json.loads(response.output)['votes'][0]['output_tokens'] == 12
     response = CliRunner().invoke(cli.app, ['results', str(bundle)])
-    assert json.loads(response.output)['tokens']['output'] == 14
+    assert json.loads(response.output)['tokens']['output'] == 12
 
 
 def test_token_harbor_fallback_and_missing(tmp_path):
@@ -615,3 +621,40 @@ def test_token_harbor_fallback_and_missing(tmp_path):
     assert r.agent('agent-001').tokens.total_input == 40
     assert r.agent('agent-001').tokens.input is None
     assert r.tokens is None and r.agent('agent-002').tokens is None
+    assert results.majority_vote([r]).votes[0].output_tokens is None
+
+
+def test_removed_agents_contribute_without_voting(tmp_path):
+    bundle = local_bundle(tmp_path, [(1, ['a', 'b'], 'drained')], workers={'w0': 0})
+    doc = json.loads((bundle / 'run.json').read_text())
+    usage = {'input': 1, 'output': 2, 'cache_read': 3, 'cache_write': 4, 'reasoning': 1}
+    for agent in doc['agents']:
+        agent['tokens'] = {'m': usage}
+    doc['removed_agents'] = [{'name': 'child', 'tokens': {'m': usage}},
+                             {'name': 'empty', 'tokens': {}}, {}]
+    write(bundle / 'run.json', doc)
+    r = results.load(bundle)
+    assert [a.name for a in r.agents] == ['a', 'b']
+    assert r.outcome is Outcome.COMPLETED and r.tokens.output == 6
+    vote = results.majority_vote([r]).votes[0]
+    assert vote.k == 2 and vote.output_tokens == 4
+
+
+def test_missing_planned_agent_makes_run_and_vote_tokens_unknown(tmp_path):
+    usage = {'agent_result': {'n_input_tokens': 20, 'n_output_tokens': 5, 'n_cache_tokens': 8}}
+    run = slurm_run(tmp_path, {'agent-001': {**DONE, **usage}})
+    spec = (run / 'experiment/spec.yaml').read_text().replace('naming: consecutive-id', 'naming: words')
+    write(run / 'experiment/spec.yaml', spec)
+    r = results.load(run)
+    assert len(r.agents) == 1 and r.planned_agents == 2 and r.tokens is None
+    assert results.majority_vote([r]).votes[0].output_tokens is None
+
+
+def test_local_event_directory_symlink_is_not_read(tmp_path):
+    bundle = local_bundle(tmp_path, [(1, ['a', 'b'], 'drained')], workers={'w0': 0})
+    outside = tmp_path / 'outside'
+    usage = {'input': 1, 'output': 2, 'cache_read': 0, 'cache_write': 0, 'reasoning': 0}
+    write(outside / 'a.jsonl', json.dumps({'customType': 'turn_ended', 'data': {
+        'total_tokens': {'m': usage}}}))
+    (bundle / 'events').symlink_to(outside, target_is_directory=True)
+    assert results.load(bundle).agent('a').tokens is None

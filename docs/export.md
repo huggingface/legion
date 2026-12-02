@@ -54,7 +54,8 @@ files and the board export are then only in the Slurm run directory: export the 
 <out>/index.jsonl                             one row per Trial: job, run, status (the sweep's),
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
-                                              exception_type, steps, latency_s, agent_latency_s
+                                              exception_type, steps, tokens, agent_tokens, trial_tokens,
+                                              latency_s, agent_latency_s
                                               (null without sessions; seconds at the rates);
                                               an empty job's row has trial: null
 ```
@@ -191,19 +192,23 @@ hf repos create HuggingFaceSwarms/legion-run-viewer --repo-type space --space-sd
 hf upload HuggingFaceSwarms/legion-run-viewer scripts/viewer-space . --repo-type space
 ```
 
-### Token accounting
+## Token accounting
 
 Each index row carries `tokens` (run total), `agent_tokens` (all of that agent's
 Trials), and `trial_tokens` (that Trial), or null when unavailable. Run and agent
 totals repeat on each Trial row and must not be summed across rows. The same
 summaries appear in `legion results` JSON; vote rows include `output_tokens`.
 
-Legion's cumulative per-agent `run.json` tokens take precedence over the last
-worker event snapshot, followed by the sum of Harbor Trial results. The worker
-snapshot includes final turns and spans Trial rollovers; snapshots are never
-summed. Harbor's `n_input_tokens` includes cache reads and writes, so its
-`total_input` is known but `input` and `cache_write` are unknown. Any total
-with a missing contributor or field is null. `input` is uncached input, `cache_read`
+Legion's cumulative per-agent `run.json` tokens take precedence over worker
+events, followed by the sum of Harbor Trial results. Events include final turns
+and span Trial rollovers: duplicate event IDs are ignored, per-turn deltas are
+summed, and cumulative snapshots establish a baseline or fill gaps. A counter
+reset is accounted for when it is observed; snapshot-only logs without a worker
+incarnation marker cannot always distinguish a reset from an out-of-order event.
+For older events without snapshots, deduplicated per-turn deltas are used. Harbor's `n_input_tokens` includes cache reads and writes, so its
+`total_input` is known but `input`, `cache_write`, and `reasoning` are unknown. Any total
+with a missing contributor or field is null. Removed agents contribute to the run
+total but do not become result agents or voters. `input` is uncached input, `cache_read`
 and `cache_write` are separate input categories, and `total_input` is their
 sum. `output` includes `reasoning`; never add reasoning to output. These are
 provider-reported usage totals, not unique context tokens. Latency's incremental
