@@ -61,18 +61,23 @@ async def test_namespace_and_token_reach_sandbox_create(
     assert kw["labels"]["name"].startswith("s-")
 
 
+RUN = """runuser -u "$(id -nu {})" -- bash -c "ulimit -Sn $(ulimit -Sn); "'echo "$HOME"'"""
+
+
 @pytest.mark.parametrize("user, default, wrapped", [
-    ("ant", None, """runuser -u "$(id -nu ant)" -- bash -c 'echo "$HOME"'"""),
-    (1001, None, """runuser -u "$(id -nu 1001)" -- bash -c 'echo "$HOME"'"""),
-    (None, "ant", """runuser -u "$(id -nu ant)" -- bash -c 'echo "$HOME"'"""),
+    ("ant", None, RUN.format("ant")),
+    (1001, None, RUN.format(1001)),
+    (None, "ant", RUN.format("ant")),
     ("root", "ant", 'echo "$HOME"'), (0, None, 'echo "$HOME"'), (None, None, 'echo "$HOME"'),
 ])
 async def test_exec_runs_as_the_requested_user(monkeypatch, tmp_path, user, default, wrapped):
-    """Harbor 0.25.0's hf-sandbox runs every command as root: legion's wraps a user's."""
+    """Harbor 0.25.0's hf-sandbox runs every command as root: legion's wraps a user's. The
+    upload extracts as root, Harbor's download packs as the default user."""
     calls = []
 
     async def exec(self, command, **kw):
         calls.append((command, kw))
+        return ExecResult(stdout="", stderr="", return_code=0)
 
     monkeypatch.setattr(hf_sandbox.HFSandboxEnvironment, "exec", exec)
     (tmp_path / "environment").mkdir()
@@ -85,6 +90,14 @@ async def test_exec_runs_as_the_requested_user(monkeypatch, tmp_path, user, defa
         await env.exec('echo "$HOME"', cwd="/w", env={"A": "1"}, timeout_sec=5, user=user)
     assert calls == [(wrapped, {"cwd": "/w", "env": {"A": "1"}, "timeout_sec": 5,
                                 "user": "root"})]
+    calls.clear()
+    env._sandbox = SimpleNamespace(files=SimpleNamespace(write=lambda *a: None,
+                                                         read=lambda *a: b""))
+    monkeypatch.setattr(hf_sandbox, "extract_dir_from_bytes", lambda *a: None)
+    with env.with_default_user("ant"):
+        await env.upload_dir(tmp_path / "environment", "/tests")
+        await env.download_dir("/logs/agent", tmp_path / "down")
+    assert [c.split()[0] for c, _ in calls] == ["mkdir", "runuser", "runuser"]
 
 
 def test_sandbox_name_is_short_for_a_digest_image():
@@ -134,7 +147,8 @@ def test_the_copied_start_matches_the_pinned_harbor():
     `--no-TTY` rewritten). legion.harbor.verifier relies on Harbor's Verifier.verify merging
     `[verifier.env]` and resolving it through harbor.verifier.verifier.resolve_env_vars (which it
     makes a no-op inside its verify) as 0.25.0 does, and on its factory dropping
-    `skip_tests_upload`. legion.harbor.podman_compose patches podman-compose 1.5's rec_subs."""
+    `skip_tests_upload`. HFSandbox.exec relies on Harbor's ignoring `user` (and
+    HFSandbox.upload_dir is Harbor's, copied). legion.harbor.podman_compose patches podman-compose 1.5's rec_subs."""
     assert importlib.metadata.version("harbor") == "0.25.0"
     assert importlib.metadata.version("podman-compose") == "1.5.0"
 
