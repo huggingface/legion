@@ -9,6 +9,7 @@ picks a whole side of a conflict.
 """
 
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -27,8 +28,8 @@ def _workspace():
 
 
 def _shell():
-    return (f"git --git-dir={os.environ['LEGION_LOCAL_REPO_GIT_DIR']} "
-            f"--work-tree={_workspace()} <command>")
+    git_dir = shlex.quote("--git-dir=" + os.environ["LEGION_LOCAL_REPO_GIT_DIR"])
+    return f"git {git_dir} {shlex.quote('--work-tree=' + str(_workspace()))} <command>"
 
 
 def _git(*args, check=True):
