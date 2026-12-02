@@ -593,7 +593,7 @@ def test_unreadable_lines_and_rows_are_skipped_and_counted(tmp_path):
 
 def test_a_large_run_summarizes_in_bounded_memory(tmp_path):
     """30 MB of session: pass 1 keeps no text (a few MB at most); 1,000 notice prompts resolve
-    against a 10,000-message board."""
+    against a 10,000-message board; many agents go through a process pool, same summaries."""
     import tracemalloc
     text = "x" * 30_000
     entries = []
@@ -614,6 +614,8 @@ def test_a_large_run_summarizes_in_bounded_memory(tmp_path):
     derived = latency.derive([summary, b], latency.Board(board))
     assert peak < 20_000_000
     assert derived["agents"]["a"] > derived["agents"]["b"] == 1000  # a caught up with b's posts
+    jobs = [(f"a{n}", "pi", tmp_path / "a", PI_GLOB) for n in range(latency.POOL_MIN)]
+    assert [s[1:] for s in latency.summarize_all(jobs)] == [summary[1:]] * latency.POOL_MIN
 
 
 def test_an_unreadable_session_or_board_never_stops_the_export(run, tmp_path, monkeypatch):
