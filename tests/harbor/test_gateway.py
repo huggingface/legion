@@ -342,15 +342,16 @@ def test_the_env_launcher_hands_each_seat_the_gateways_credential(tmp_path):
 
 
 async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
-    model, tmp_path, caplog
+    model, tmp_path, caplog, monkeypatch
 ):
     caplog.set_level(logging.DEBUG)
     gw, events, watching = await started(tmp_path)
-    agent = AgentConfig(name="pi", model_name=MODEL, base_url=f"{model}/v1/",
+    # the Trial's URL as a podman container reaches the model; the gateway calls it as written
+    agent = AgentConfig(name="pi", model_name=MODEL, base_url="http://host.containers.internal:9/v1",
                         model_api_key_name="HF_INFERENCE_TOKEN", env={"HF_INFERENCE_TOKEN": KEY})
     try:
         gw.bind("agent-001")
-        gw.route("agent-001", agent, KEY, {"X-HF-Bill-To": "ns"})
+        gw.route("agent-001", agent, KEY, {"X-HF-Bill-To": "ns"}, f"{model}/v1/")
         token = agent.env["HF_INFERENCE_TOKEN"]
         assert token != KEY and agent.base_url == f"{gw.url}/inference"
         headers = {"Authorization": f"Bearer {token}", "X-Legion-Agent": "agent-002"}
@@ -360,7 +361,7 @@ async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
             async with client.stream("POST", "/chat/completions", json=ask) as r:
                 assert await asyncio.wait_for(anext(r.aiter_raw()), 5) == CHUNKS[0]
             # the agent went away mid-answer: the upstream call ends too, and its slot is free
-            await until(lambda: gw.inflight["agent-001"] == 0)
+            await until(lambda: gw.inferring["agent-001"] == 0)
             assert not Model.go.is_set() and events == [] and "broken off" in caplog.text
             Model.seen.clear()
             async with client.stream("POST", "/chat/completions", json=ask) as r:
@@ -380,7 +381,9 @@ async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
                                                       "cache_read": 500, "cache_write": 0,
                                                       "reasoning": 40})]
 
+            gw.inflight["agent-001"] = gateway_module.CALLS_MAX  # world and board: all taken
             r = await client.post("/chat/completions?stray=1", json={**ask, "stream": False})
+            gw.inflight["agent-001"] = 0  # inference has calls in flight of its own
             answers.append(r.content)
             assert Model.seen[-1]["path"] == "/v1/chat/completions"  # the query stays here
             assert r.json()["usage"]["prompt_tokens"] == 10
@@ -398,12 +401,22 @@ async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
         assert not [a for a in answers if KEY.encode() in a] and KEY not in caplog.text
         # the agent hung up after the usage line, before [DONE]: answered, not broken off
         done = SimpleNamespace(status_code=200, headers={}, aclose=lambda: asyncio.sleep(0))
-        relay, gw.inflight["agent-001"] = gateway_module.Relay(gw, "agent-001", done, True, 0.0), 1
+        relay, gw.inferring["agent-001"] = gateway_module.Relay(gw, "agent-001", done, True, 0.0), 1
         relay.last = TokenUsage(input=1)
         await relay.close()
         assert "agent-001 /inference/chat/completions: 200, 1 in, 0 out" in caplog.text
     finally:
         watching.cancel()
+        await gw.stop()
+    # a container's gateway (docker, podman): any free port off an HF Job, at its host alias
+    monkeypatch.delenv("JOB_ID", raising=False)
+    gw = Gateway({"host": "host.containers.internal"}, state_dir=tmp_path, agents=[], secrets=[])
+    await gw.start()
+    try:
+        port = int(gw.url.rsplit(":", 1)[1])
+        assert gw.url == f"http://host.containers.internal:{port}" and port != gateway_module.PORT
+        assert gw.bind("agent-001")["allowed_hosts"] == ["host.containers.internal"]
+    finally:
         await gw.stop()
 
 

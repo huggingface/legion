@@ -177,6 +177,10 @@ class AgentSettings(Settings):
 
 # Backends whose Trials run in a remote VM: no mounts, no local network, no private URLs.
 SANDBOXES = ("hf-sandbox", "e2b")
+# The name a docker or podman container reaches the machine it runs on by (a server there must
+# listen on the host's address, not only on 127.0.0.1). Podman puts its name in every
+# container's /etc/hosts; legion's docker environment maps docker's to the host's gateway.
+HOST_ALIASES = {"docker": "host.docker.internal", "podman": "host.containers.internal"}
 # An e2b sandbox's lifetime is fixed at creation: it also covers the Trial's setup (Pi's install,
 # the session's restore), which runs before LegionPi's trial_hours clock starts.
 E2B_SETUP_S = 600

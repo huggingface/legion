@@ -528,7 +528,8 @@ class HarborAdapter:
                 raise RuntimeError("agent closed")
             bound = self.resources.bind(self.agent, tc)
             if gateway is not None:  # the inference key stays on this worker
-                gateway.route(self.agent, tc.agent, key, self.spec.resolved_model.headers)
+                gateway.route(self.agent, tc.agent, key, self.spec.resolved_model.headers,
+                              inference.endpoint_for(swarm or "", self.agent))  # as written
                 launch.behind_gateway(tc.agent, config.harness)
             if tc.environment.mounts and config.environment.backend in SANDBOXES:
                 raise RuntimeError(f"{config.environment.backend} has no mounts: use the "
@@ -542,6 +543,8 @@ class HarborAdapter:
         if config.environment.backend not in SANDBOXES:  # a remote VM: no local network
             # the agent's env (inference key, resource tokens): kept out of every exec's argv
             tc.environment.kwargs["secret_names"] = sorted(tc.agent.env)
+            if gateway is not None and config.environment.backend == "docker":
+                tc.environment.kwargs["host_alias"] = True  # the gateway's host (podman has it)
             # one network per Trial, outside host and VPN routes: docker's default pools run
             # out after about 30 compose projects on a host
             self._network = networks = launch.TrialNetworks(

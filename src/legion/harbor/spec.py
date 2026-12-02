@@ -312,10 +312,12 @@ class Spec(Config):
             raise ValueError("resources.spawn needs a mount: use backend docker or podman "
                              f"(role {next(iter(sandboxed))} runs on a sandbox)")
         gateway = "gateway" in self.resources
-        if gateway and (len(sandboxed) != len(backends) or self.compute.kind != "hf-jobs"):
-            # checked per role: a role outside a sandbox would not reach it
-            raise ValueError("resources.gateway needs a sandbox backend (e2b, hf-sandbox) on compute "
-                             "hf-jobs: sandboxes reach it on the worker job's public port")
+        if gateway and sandboxed and (len(sandboxed) != len(backends)
+                                      or self.compute.kind != "hf-jobs"):
+            # docker and podman reach it on their host; a sandbox only on an HF Job's public port
+            raise ValueError("resources.gateway with a sandbox backend (e2b, hf-sandbox) needs "
+                             "compute hf-jobs and every role on a sandbox: sandboxes reach it on "
+                             "the worker job's public port")
         if (self.resources.get("world") or {}).get("transport") == "gateway" and not gateway:
             raise ValueError("resources.world transport gateway needs resources.gateway")
         if (self.resources.get("message_board") or {}).get("transport") == "gateway" and \

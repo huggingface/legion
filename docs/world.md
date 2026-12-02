@@ -341,10 +341,12 @@ python -m legion.world set <swarm> pr.open_floor=10 --reason "hub 429s"
 
 **In any other language:** serve the three routes above. A world without hooks needs only two.
 
-## Gateway (e2b, hf-sandbox)
+## Gateway
 
-On e2b and hf-sandbox, `resources.gateway` keeps every service key on the worker: a Trial's
-sandbox holds only a random token of its own and the gateway's URL, and the gateway adds the keys.
+`resources.gateway` keeps every service key on the worker: a Trial's sandbox or container holds
+only a random token of its own and the gateway's URL, and the gateway adds the keys. It is an
+option on every backend; without it, docker and podman agents call their model directly with the
+role's key in their environment.
 
 ```yaml
 compute: hf-jobs
@@ -360,9 +362,16 @@ resources:
     transport: gateway
 ```
 
-- It runs in each worker job, at `https://<job id>--8790.hf.jobs`. The spec allows it only with
-  a sandbox backend (`e2b`, `hf-sandbox`) and `compute: hf-jobs`, and `transport: gateway`
-  (world, board) only with a gateway.
+- On sandboxes (`e2b`, `hf-sandbox`) it runs in each worker job, at
+  `https://<job id>--8790.hf.jobs`: the spec allows it with a sandbox role only on
+  `compute: hf-jobs`, every role on a sandbox. A sandbox cannot reach a Slurm node or your
+  machine, so hf-sandbox roles on `compute: slurm` or `local` run without it and hold their key.
+- On docker and podman (any compute) it runs in each worker process on a free port of its machine
+  (all interfaces, so only the tokens keep others out), which the containers reach at
+  `host.docker.internal` (legion maps it to the host's gateway in every Trial) or
+  `host.containers.internal` (podman's own). A model server on `localhost` is called from the
+  worker as written.
+- `transport: gateway` (world, board) needs a gateway.
 - Each Trial gets a new token when it starts; its end, the next Trial's token and the agent
   leaving the worker revoke it. The gateway names the agent from the token, never from its headers. Agents
   send it as `X-World-Token` (Pi through its models.json headers, Codex through its provider's
@@ -384,7 +393,7 @@ resources:
   the agent's name, after the socket proxy's checks (no `/hooks`, `/metrics`, `/admin`, dot
   segments or queries; the same size cap), or to an env world ("Env worlds" below).
 - Any other path is 404, a call without a live token 401, a ninth call in flight 429
-  (inference, world and board calls together). One log line per call (refusals at WARNING); the
+  (inference calls count apart from world and board calls). One log line per call (refusals at WARNING); the
   export `resources/gateway/usage.json` has each agent's calls and tokens.
 - `/board/v1/...` goes to the board (`message_board.transport: gateway`) through the socket
   proxy's checks: only the board tools' routes, the comms `rules`, at most 1 MiB. The gateway
@@ -392,7 +401,8 @@ resources:
   agent's board tools send its gateway token (`MSGBOARD_TOKEN_HEADER: X-World-Token`). So a
   private Space board works for sandbox roles. Without it the board stays on `transport: http`:
   the agent holds its board token, a private Space is refused and `rules` are not enforced.
-- Sandboxes keep the open web.
+- Sandboxes keep the open web, and containers their task's network policy: a model server
+  they reach without a key is not behind the gateway.
 - The gateway counts tokens only, and only what a call reports. A stream cut mid-way is
   under-counted: Messages counts only its input, Responses nothing if cut before its terminal
   event. Costs outside the token counts are not tracked: server tools such as web search,

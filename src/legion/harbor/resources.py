@@ -4,14 +4,18 @@ import asyncio
 import importlib.util
 import re
 
-from .config import SANDBOXES
+from .config import HOST_ALIASES, SANDBOXES
 from .results import safe_error
 
 
 def for_backend(options, backend):
-    """The run's `resources:` options for agents on `backend`: a sandbox has no socket to mount,
-    so its agents call the board over http (and a private Space is refused at start), or
-    through the worker's gateway (transport gateway)."""
+    """The run's `resources:` options for agents on `backend`: a docker or podman container
+    reaches the worker's gateway by its host alias; a sandbox has no socket to mount, so its
+    agents call the board over http (and a private Space is refused at start), or through the
+    worker's gateway (transport gateway)."""
+    if backend in HOST_ALIASES and "gateway" in options:
+        options = {**options, "gateway": {**(options["gateway"] or {}),
+                                          "host": HOST_ALIASES[backend]}}
     if backend not in SANDBOXES or "message_board" not in options:
         return options
     board = options["message_board"] or {}

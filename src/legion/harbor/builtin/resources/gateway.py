@@ -1,6 +1,8 @@
-"""The worker's gateway (docs/world.md "Gateway"): a sandbox (e2b, hf-sandbox) calls it instead of holding
-service keys. It listens on a port of the worker job, which the controller exposes publicly
-(`https://<JOB_ID>--<port>.hf.jobs`).
+"""The worker's gateway (docs/world.md "Gateway"): an agent's sandbox (e2b, hf-sandbox) or container
+(docker, podman) calls it instead of holding service keys. On an HF Job it listens on a port of
+the worker job, which the controller exposes publicly (`https://<JOB_ID>--<port>.hf.jobs`);
+elsewhere on any free port, which containers reach at their host alias (`host`, set per backend
+by legion.harbor.resources.for_backend).
 
 - Each Trial gets a random token at `bind`, its only credential; the Trial's end (`end`), the
   next bind and `remove` revoke it. The gateway names the agent itself, never trusting its
@@ -22,7 +24,8 @@ service keys. It listens on a port of the worker job, which the controller expos
   proxy's checks (its routes, the comms rules) and adds the agent's board token and a private
   Space's gate token. The agent's board client sends its gateway token as `X-World-Token`
   (`MSGBOARD_TOKEN_HEADER`).
-Every other path is 404, a call without a live token 401. One log line per call; refusals at
+Every other path is 404, a call without a live token 401, a call past CALLS_MAX in flight 429
+(inference and the world and board calls each have their own). One log line per call; refusals at
 WARNING. `export` writes each agent's calls and tokens.
 """
 
@@ -49,7 +52,7 @@ from legion.models import TokenUsage
 from legion.world.protocol import TOKEN_HEADER
 
 PORT = 8790
-CALLS_MAX = 8  # calls one agent has in flight; more are refused with 429
+CALLS_MAX = 8  # inference calls, and world and board calls, one agent has in flight; more: 429
 INFERENCE_MAX = 16 << 20  # a chat request's body; a world call's is resources.world's cap
 FORWARD_IN = ("content-type", "accept", "anthropic-version", "anthropic-beta")
 # `inference.api_format` -> its path, under /inference here and after the upstream's URL
@@ -62,7 +65,9 @@ log = logging.getLogger("legion.gateway")
 
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    port: int = Field(default=PORT, ge=0, le=65535)  # 0: any free port (tests)
+    # None: PORT on an HF Job (the port the controller exposes), any free port elsewhere
+    port: int | None = Field(default=None, ge=0, le=65535)
+    host: str | None = None  # the name containers reach this machine by (resources.for_backend)
 
 
 @dataclass
@@ -175,7 +180,7 @@ class Resource:
         self.capped = lambda name: False  # the worker's: the agent's cost reached its cap
         self.emit = None  # watch()'s
         self.tokens, self.names, self.upstreams = {}, {}, {}  # name -> token, token -> name
-        self.inflight = Counter()
+        self.inflight, self.inferring = Counter(), Counter()  # world and board; inference
         self.totals = {}  # name -> {"calls", "tokens"}
         self.metadata, self.url = {}, None
         self.client = self.server = self.task = None
@@ -187,18 +192,20 @@ class Resource:
 
     async def start(self):
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(1800, connect=10))
-        self.server = Server(uvicorn.Config(self.app, host="0.0.0.0", port=self.options.port,
+        job = os.environ.get("JOB_ID")  # an HF Job's; its exposed port as sandboxes reach it
+        port = self.options.port if self.options.port is not None else PORT if job else 0
+        self.server = Server(uvicorn.Config(self.app, host="0.0.0.0", port=port,
                                             interface="asgi3", lifespan="off", log_level="warning",
                                             timeout_graceful_shutdown=5))
         self.task = asyncio.create_task(self.server.serve())
         while not self.server.started:
             if self.task.done():
                 self.task.result()
-                raise RuntimeError(f"the gateway did not start on port {self.options.port}")
+                raise RuntimeError(f"the gateway did not start on port {port}")
             await asyncio.sleep(0.02)
         port = self.server.servers[0].sockets[0].getsockname()[1]
-        job = os.environ.get("JOB_ID")  # an HF Job's; its exposed port as sandboxes reach it
-        self.url = f"https://{job}--{port}.hf.jobs" if job else f"http://127.0.0.1:{port}"
+        self.url = (f"https://{job}--{port}.hf.jobs" if job
+                    else f"http://{self.options.host or '127.0.0.1'}:{port}")
         self.metadata = {"url": self.url}
         print(f"Gateway: {self.url}", flush=True)
 
@@ -217,12 +224,13 @@ class Resource:
         return {"env": env, "allowed_hosts": [urlsplit(self.url).hostname],
                 "metadata": {"agent": name}}
 
-    def route(self, name, agent, key, headers):
+    def route(self, name, agent, key, headers, url=None):
         """The agent's inference through here: keep its upstream (`agent`, its Trial's Harbor
         AgentConfig after the bind, and `key`) and give the Trial this URL and its token in place
-        of the key. `headers`: the upstream's own (the router's bill-to)."""
+        of the key. `headers`: the upstream's own (the router's bill-to). `url`: the upstream as
+        this machine reaches it, when the Trial's differs (podman's host alias for localhost)."""
         api = getattr(agent.model_api_format, "value", agent.model_api_format)
-        self.upstreams[name] = Upstream(agent.base_url.rstrip("/"), key, agent.model_name,
+        self.upstreams[name] = Upstream((url or agent.base_url).rstrip("/"), key, agent.model_name,
                                         dict(headers), api or "openai_chat_completions")
         agent.env[agent.model_api_key_name] = self.tokens[name]
         agent.base_url = f"{self.url}/inference"
@@ -288,9 +296,10 @@ class Resource:
                  and self.board.options.transport == "gateway")
         if not (inference or world or board):
             return self._refuse(name, path, 404, "not a gateway route")
-        if self.inflight[name] >= CALLS_MAX:
+        calls = self.inferring if inference else self.inflight
+        if calls[name] >= CALLS_MAX:
             return self._refuse(name, path, 429, f"more than {CALLS_MAX} calls in flight")
-        self.inflight[name] += 1
+        calls[name] += 1
         relay = None
         try:
             body = await _body(request, self.world.upload_max if world
@@ -315,7 +324,7 @@ class Resource:
             return relay
         finally:
             if not isinstance(relay, Relay):
-                self.inflight[name] -= 1
+                calls[name] -= 1
 
     async def _inference(self, name, request, body, started):
         path = request.scope["path"]  # without the query (Claude Code's `?beta=true`)
@@ -406,7 +415,7 @@ class Relay(StreamingResponse):
         if self.closed:
             return
         self.closed = True
-        self.gateway.inflight[self.name] -= 1
+        self.gateway.inferring[self.name] -= 1
         answered = self.done or (self.stream and self.last is not None)
         self.gateway._count(self.name, self.last, self.status_code if answered else "broken off",
                             self.started, self.path)

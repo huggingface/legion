@@ -85,8 +85,9 @@ Legion tools stay shell commands, so every harness calls them the same way.
 
 ## Behind the gateway
 
-On e2b and hf-sandbox with `compute: hf-jobs`, `resources.gateway` keeps every role's model key
-on the worker, Codex's and Claude Code's too ([gateway](world.md#gateway-e2b-hf-sandbox)).
+With `resources.gateway` (docker and podman on any compute; e2b and hf-sandbox on
+`compute: hf-jobs`), every role's model key stays on the worker, Codex's and Claude Code's too
+([gateway](world.md#gateway)).
 The agent's key variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) holds its gateway token, which
 the harness also sends as `X-World-Token`. The gateway relays each harness's own API (Responses,
 Anthropic Messages) to the role's upstream, still `api.openai.com` or `api.anthropic.com`, and
@@ -151,4 +152,4 @@ without the gateway). `legion launch` warns when that happens.
   sandboxes.
 - Behind the gateway, a Codex or Claude Code call cut mid-stream is under-counted, and costs
   outside the token counts (web search, Claude betas such as 1M context or fast mode, Responses'
-  background mode) are not tracked ([gateway](world.md#gateway-e2b-hf-sandbox)).
+  background mode) are not tracked ([gateway](world.md#gateway)).

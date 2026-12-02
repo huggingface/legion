@@ -8,13 +8,17 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+import json
 import logging
 import re
 import shlex
 import sys
+import tempfile
 import threading
 import uuid
+from pathlib import Path
 
+from harbor.constants import MAIN_SERVICE_NAME
 from harbor.environments import e2b, hf_sandbox
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.podman import PodmanEnvironment
@@ -23,6 +27,8 @@ from harbor.utils.env import is_sensitive_env_key
 
 from legion.secrets_file import secret_env
 from legion.worker.adapters.base import InfraError
+
+from .config import HOST_ALIASES
 
 log = logging.getLogger(__name__)
 
@@ -193,7 +199,30 @@ async def pull_probe_image(backend: str) -> bool:
 
 
 class Docker(EgressProbe, _EnvOffArgv, DockerEnvironment):
-    pass
+    """With `host_alias` (resources.gateway), `host.docker.internal` names this machine in the
+    Trial, as podman's own host.containers.internal does (config.HOST_ALIASES). It goes on the
+    service that owns `main`'s network: docker refuses extra_hosts on a container that shares
+    another's (Harbor's egress sidecar), which then uses that one's /etc/hosts."""
+
+    _host_alias = None
+
+    def __init__(self, *args, host_alias=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._wants_host_alias = host_alias
+
+    @property
+    def _docker_compose_paths(self):
+        if not self._wants_host_alias:
+            return super()._docker_compose_paths
+        if self._host_alias is None:
+            owner = (self._EGRESS_CONTROL_SERVICE_NAME if self._enable_egress_control
+                     and MAIN_SERVICE_NAME in self._egress_controlled_service_names()
+                     else MAIN_SERVICE_NAME)
+            self._host_alias_dir = tempfile.TemporaryDirectory(prefix="legion-host-alias-")
+            self._host_alias = Path(self._host_alias_dir.name) / "host-alias.json"
+            self._host_alias.write_text(json.dumps({"services": {owner: {
+                "extra_hosts": [f"{HOST_ALIASES['docker']}:host-gateway"]}}}))
+        return [*super()._docker_compose_paths, self._host_alias]
 
 
 class Podman(EgressProbe, _EnvOffArgv, PodmanEnvironment):

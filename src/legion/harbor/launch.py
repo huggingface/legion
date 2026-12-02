@@ -27,7 +27,15 @@ from harbor.trial.trial import Trial
 from legion.models import NO_KEY_ENV, loopback_url, wire_api_format
 from legion.world.protocol import TOKEN_HEADER
 
-from .config import HARNESSES, PI_VERSION, SANDBOXES, Config, api_format, reasoning_effort
+from .config import (
+    HARNESSES,
+    HOST_ALIASES,
+    PI_VERSION,
+    SANDBOXES,
+    Config,
+    api_format,
+    reasoning_effort,
+)
 from .envs import ENVIRONMENTS
 from .harnesses.pi import attach_pi_setup, terminal_pi_error
 from .instructions import build_agent_instructions
@@ -70,9 +78,7 @@ def environment_config(config):
                              import_path=ENVIRONMENTS.get(backend))
 
 
-# Where a podman container reaches the machine it runs on: podman puts the name in every
-# container's /etc/hosts (the host's address; a server must listen there, not only on 127.0.0.1)
-PODMAN_HOST = "host.containers.internal"
+PODMAN_HOST = HOST_ALIASES["podman"]
 
 
 def agent_url(url, backend):

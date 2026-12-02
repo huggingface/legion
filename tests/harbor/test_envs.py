@@ -6,6 +6,7 @@ in an argv)."""
 import asyncio
 import collections
 import importlib.metadata
+import json
 import os
 import re
 from pathlib import Path
@@ -156,9 +157,11 @@ def test_the_copied_start_matches_the_pinned_harbor():
     assert importlib.metadata.version("podman-compose") == "1.5.0"
 
 
-def compose(monkeypatch, tmp_path, backend, secret_names, config=None, **env_kwargs):
-    """legion's docker or podman environment, as a worker's Trial builds it (or from `config`),
-    on a fake subprocess; the list gets each compose call's (argv, env)."""
+def compose(monkeypatch, tmp_path, backend, secret_names, config=None, host_alias=False,
+            **env_kwargs):
+    """legion's docker or podman environment, as a worker's Trial builds it (or from `config`;
+    `host_alias`: docker's behind a gateway), on a fake subprocess; the list gets each compose
+    call's (argv, env)."""
     runs = []
 
     async def spawn(*argv, env=None, **kw):
@@ -175,7 +178,8 @@ def compose(monkeypatch, tmp_path, backend, secret_names, config=None, **env_kwa
     (tmp_path / "environment").mkdir()
     return runs, EnvironmentFactory.create_environment_from_config(
         config or TrialEnvironmentConfig(type=backend, import_path=ENVIRONMENTS[backend],
-                                         kwargs={"secret_names": secret_names}),
+                                         kwargs={"secret_names": secret_names}
+                                         | ({"host_alias": True} if host_alias else {})),
         environment_dir=tmp_path / "environment", environment_name="t", session_id="s",
         trial_paths=TrialPaths(tmp_path / "trial"),
         task_env_config=EnvironmentConfig(docker_image="python:3.12"), **env_kwargs)
@@ -204,6 +208,12 @@ async def test_no_secret_value_in_any_argv(monkeypatch, tmp_path, backend):
     # only the agent's own names move: a task's PATH or STORAGE_DRIVER never steers the host
     assert env_a.get("PATH") != "/t/bin" and "STORAGE_DRIVER" not in env_a
     assert "-e" in b and "PLAIN" not in env_b and "HF_TOKEN" not in env_ps
+    assert not any("host-alias" in arg for arg in ps)  # docker's, only behind a gateway:
+    if backend == "docker":  # on main, when no egress sidecar owns its network
+        (tmp_path / "gw").mkdir()
+        _, env = compose(monkeypatch, tmp_path / "gw", backend, [], host_alias=True)
+        assert json.loads(env._docker_compose_paths[-1].read_text()) == {
+            "services": {"main": {"extra_hosts": ["host.docker.internal:host-gateway"]}}}
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["worker", "standalone"])
@@ -221,12 +231,16 @@ async def test_network_policy_exec_flag(monkeypatch, tmp_path, backend, flag, st
         spec.environment.backend = backend
         config = launch.environment_config(spec)
     runs, env = compose(monkeypatch, tmp_path, backend, [], config,
+                        host_alias=backend == "docker" and not standalone,
                         network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
     await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.ALLOWLIST,
                                                allowed_hosts=["example.com"]))
     (argv, _), = runs
     assert argv[argv.index("exec"):] == ("exec", flag, "harbor-docker-egress-control-sidecar",
                                          "network-policy", "allow", "example.com")
+    if backend == "docker" and not standalone:  # on the sidecar, whose /etc/hosts main shares
+        services = json.loads(env._docker_compose_paths[-1].read_text())["services"]
+        assert list(services) == ["harbor-docker-egress-control-sidecar"]
 
 
 async def test_a_bare_exec_secret_interpolates_in_podman_compose(monkeypatch, tmp_path):
