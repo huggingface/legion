@@ -112,3 +112,109 @@ async def test_portable_tools_exchange_code_and_preserve_a_stale_publisher(tmp_p
         assert restored["commit"] == final["commit"]
     finally:
         await resource.stop()
+
+
+SEED_ENV = {"GIT_AUTHOR_NAME": "seed", "GIT_AUTHOR_EMAIL": "seed@x.invalid", "GIT_COMMITTER_NAME": "seed",
+            "GIT_COMMITTER_EMAIL": "seed@x.invalid", "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00"}
+
+
+def git_out(*args, env=None):
+    return subprocess.run(["git", *args], env={**os.environ, **SEED_ENV, **(env or {})},
+                          capture_output=True, text=True, check=True, timeout=15).stdout.strip()
+
+
+async def workspace_tool(bundle, env, name, **args):
+    proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-S", str(bundle / "bin/legion-tool"), "local_workspace." + name, "--json", json.dumps(args)],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return json.loads(proc.stdout)
+
+
+async def test_shared_workspace_edits_the_task_folder_and_exports_one_program(tmp_path):
+    source = {"app.py": "def run(): return 0\n", "data.txt": "a\n"}
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    for name, text in source.items():
+        (seed / name).write_text(text)
+    git_out("-C", str(seed), "init", "-q", "-b", "main")
+    git_out("-C", str(seed), "add", "-A")
+    git_out("-C", str(seed), "commit", "-q", "-m", "Task source")
+    seed_commit = git_out("-C", str(seed), "rev-parse", "HEAD")
+    options = {"seed_repository": str(seed), "seed_commit": seed_commit, "workspace": "/app"}
+    for bad in ({"workspace": "/app"}, {**options, "workspace": "app"}, {**options, "seed_commit": "abc"}):
+        try:
+            local_repo.Resource(bad, state_dir=tmp_path / "bad", agents=[], secrets=[])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted {bad}")
+    wrong = local_repo.Resource({**options, "seed_commit": "0" * 40}, state_dir=tmp_path / "wrong",
+                                agents=["agent-001"], secrets=[])
+    try:
+        await wrong.start()
+    except ValueError as error:
+        assert "not the prepared seed_commit" in str(error)
+    else:
+        raise AssertionError("a seed that differs from seed_commit was accepted")
+    finally:
+        await wrong.stop()
+
+    resource = local_repo.Resource(options, state_dir=tmp_path / "state",
+                                   agents=["agent-001", "agent-002"], secrets=[])
+    await resource.start()
+    try:
+        tools_dir = Path(local_repo.__file__).parents[1] / "tools"
+        bundle = build_tool_bundle(tools_dir, ["local_workspace.*"], tmp_path / "tools.tar.gz")
+        assert bundle.manifest["setup"] == ["local_workspace.attach"]
+        assert "setup" not in build_tool_bundle(tools_dir, ["local_repo.*"], tmp_path / "plain.tar.gz").manifest
+        portable = tmp_path / "portable"
+        with tarfile.open(bundle.archive) as archive:
+            archive.extractall(portable, filter="data")
+        envs, folders = {}, {}
+        for name in ["agent-001", "agent-002"]:
+            folder = tmp_path / name / "app"  # each agent's own untouched task folder ("/app")
+            folder.mkdir(parents=True)
+            for file, text in source.items():
+                (folder / file).write_text(text)
+            env = agent_env(resource, name, portable)
+            assert env["GIT_WORK_TREE"] == "/app" and env["GIT_DIR"] == local_repo.GIT_DIR_TARGET
+            env.update(GIT_WORK_TREE=str(folder), LEGION_LOCAL_REPO_WORKSPACE=str(folder),
+                       GIT_DIR=str(tmp_path / name / "team-git"))
+            envs[name], folders[name] = env, folder
+        a, b = folders["agent-001"], folders["agent-002"]
+        ea, eb = envs["agent-001"], envs["agent-002"]
+        git_out("-C", str(a), "init", "-q", "-b", "task")  # a task-owned .git the verifier may rely on
+        git_out("-C", str(a), "commit", "-q", "--allow-empty", "-m", "task-owned")
+        task_head = git_out("-C", str(a), "rev-parse", "HEAD")
+        for env in (ea, eb):
+            attached = await workspace_tool(portable, env, "attach")
+            assert attached["head"] == seed_commit and not attached["kept"]
+        assert (await workspace_tool(portable, ea, "attach"))["kept"]
+        assert "##" in (await workspace_tool(portable, ea, "status"))["status"]
+
+        (a / "app.py").write_text("def run(): return 1\n")  # edited in place, in the task folder
+        await workspace_tool(portable, ea, "commit", files=["app.py"], message="Fix run")
+        assert (await workspace_tool(portable, ea, "publish"))["ok"]
+        (b / "data.txt").write_text("b\n")
+        await workspace_tool(portable, eb, "commit", files=["data.txt"], message="Data")
+        published = await workspace_tool(portable, eb, "publish")  # merges A's work first
+        assert published["ok"]
+        assert (b / "app.py").read_text() == "def run(): return 1\n"
+        assert (await workspace_tool(portable, ea, "sync"))["ok"]
+        assert (a / "data.txt").read_text() == "b\n"
+        assert git_out("-C", str(a), "rev-parse", "HEAD") == task_head  # task-owned .git untouched
+
+        (a / "app.py").write_text("broken = True\n")  # an individual workspace that differs from main
+        await resource.export(tmp_path / "export")
+        commit = json.loads((tmp_path / "export/commit.json").read_text())
+        assert commit["commit"] == published["head"] and commit["seed_commit"] == seed_commit
+        with tarfile.open(tmp_path / "export/program.tar") as program:
+            files = {m.name: program.extractfile(m).read().decode() for m in program.getmembers() if m.isfile()}
+        assert files == {"app.py": "def run(): return 1\n", "data.txt": "b\n"}
+        assert not any(is_sensitive_env_key(k) for k in ea)
+    finally:
+        await resource.stop()

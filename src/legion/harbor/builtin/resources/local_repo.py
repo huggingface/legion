@@ -1,9 +1,10 @@
 """A worker-local Git repository where a team's agents exchange code (`resources: {local_repo: {}}`).
 
-The repository is a bare repo on the worker, outside every container. It starts with one commit on
-`main` holding a README and knows nothing about the task: no task seed, no workspace mapping, no
-freeze and no grading. Each agent's Trial still submits its own workspace to the task's verifier;
-the repository is only a place to push and fetch commits.
+The repository is a bare repo on the worker, outside every container. By default it starts with one
+commit on `main` holding a README and knows nothing about the task: no task seed, no workspace
+mapping, no freeze and no grading. Each agent's Trial still submits its own workspace to the task's
+verifier; the repository is only a place to push and fetch commits. Shared-workspace mode (below)
+instead seeds it with the task source and makes each agent's task folder a checkout of it.
 
 Access is a Unix socket per agent, bind-mounted read-only into that agent's container with a
 small SSH-style transport (`local_repo_transport.py`, run by Git as `GIT_SSH_COMMAND`). The
@@ -30,6 +31,17 @@ Requires the `podman` or `docker` backend (bind mounts; HF Sandboxes and E2B hav
 3.9+ in the task image for the transport. Tool setup installs `git` when the image lacks it.
 Export: `repository.bundle` (all refs) and `repository.json` (refs, the recorded initial commit, push log),
 taken in one cut under the push lock.
+
+Shared-workspace mode (`seed_repository`, `seed_commit` and `workspace`, all three or none): the
+repository starts as a clone of a prepared seed repository whose `main` must be exactly
+`seed_commit` (the untouched task source, prepared model-free before the run), instead of the
+README commit. Each agent's task folder `workspace` (an absolute container path, e.g. `/app`) is
+its checkout: the container also gets `GIT_DIR=/tmp/legion-team-git` and
+`GIT_WORK_TREE=<workspace>`, so Git in the container acts on the team repository and the task's
+own `.git` is never touched, and the `local_repo.attach` setup tool prepares that checkout at the
+seed commit before model work (files are left as they are). Agents then edit, merge and publish
+in place. The export adds `program.tar` (`git archive` of final `main`) and `commit.json`, the
+team's single submission, for grading once outside the agents' Trials.
 """
 
 import asyncio
@@ -43,7 +55,7 @@ import sys
 import tempfile
 import threading
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, ConfigDict
 
@@ -85,8 +97,27 @@ INITIAL_ENV = {"GIT_AUTHOR_NAME": "legion", "GIT_AUTHOR_EMAIL": "legion@legion.i
                "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00"}
 
 
+GIT_DIR_TARGET = "/tmp/legion-team-git"
+
+
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    seed_repository: str | None = None  # host path of a prepared seed repository (shared-workspace mode)
+    seed_commit: str | None = None  # the exact commit its main must hold
+    workspace: str | None = None  # absolute container path of each agent's task folder
+
+    def model_post_init(self, _context):
+        given = [self.seed_repository, self.seed_commit, self.workspace]
+        if any(given) and not all(given):
+            raise ValueError("local_repo needs seed_repository, seed_commit and workspace together")
+        if self.seed_commit is not None and not (
+                len(self.seed_commit) in (40, 64) and all(c in "0123456789abcdef" for c in self.seed_commit)):
+            raise ValueError("seed_commit must be a full lowercase commit SHA")
+        if self.workspace is not None:
+            path = PurePosixPath(self.workspace)
+            if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
+                raise ValueError("workspace must be an absolute container directory below /")
 
 
 def _git_env(extra=None):
@@ -185,12 +216,15 @@ class Request(socketserver.BaseRequestHandler):
 
 class Resource:
     def __init__(self, options, *, state_dir, agents, secrets):
-        Options.model_validate(options or {})
+        self.options = Options.model_validate(options or {})
         self.state_dir = Path(state_dir)
         self.repository = self.state_dir / "repo.git"
         self.log = self.state_dir / "pushes.jsonl"
         self.agents = list(agents)
         self.metadata = {"url": URL, "branch": "main"}
+        if self.options.workspace is not None:
+            self.metadata.update(mode="shared_workspace", workspace=self.options.workspace,
+                                 seed_commit=self.options.seed_commit)
         self.shared = None
         self.servers, self.threads = {}, {}
         self.directory = None
@@ -221,11 +255,21 @@ class Resource:
         reused = initial.is_file()
         if not reused:
             shutil.rmtree(self.repository, ignore_errors=True)
-            git(self.state_dir, "init", "--quiet", "--bare", "--initial-branch=main", str(self.repository))
-            blob = git(self.repository, "hash-object", "-w", "--stdin", input=README, text=True).stdout.strip()
-            tree = git(self.repository, "mktree", input=f"100644 blob {blob}\tREADME.md\n", text=True).stdout.strip()
-            commit = git(self.repository, "commit-tree", tree, "-m", "Start the team code exchange",
-                         env=INITIAL_ENV, text=True).stdout.strip()
+            if self.options.seed_repository is not None:
+                seed = Path(self.options.seed_repository).resolve(strict=True)
+                git(self.state_dir, "clone", "--quiet", "--bare", "--no-hardlinks", "--single-branch",
+                    "--branch", "main", "--", str(seed), str(self.repository))
+                git(self.repository, "remote", "remove", "origin")  # no path back to the host seed
+                commit = git(self.repository, "rev-parse", "--verify", "refs/heads/main^{commit}",
+                             text=True).stdout.strip()
+                if commit != self.options.seed_commit:
+                    raise ValueError(f"Seed main is {commit}, not the prepared seed_commit {self.options.seed_commit}")
+            else:
+                git(self.state_dir, "init", "--quiet", "--bare", "--initial-branch=main", str(self.repository))
+                blob = git(self.repository, "hash-object", "-w", "--stdin", input=README, text=True).stdout.strip()
+                tree = git(self.repository, "mktree", input=f"100644 blob {blob}\tREADME.md\n", text=True).stdout.strip()
+                commit = git(self.repository, "commit-tree", tree, "-m", "Start the team code exchange",
+                             env=INITIAL_ENV, text=True).stdout.strip()
             git(self.repository, "update-ref", "refs/heads/main", commit)
             temporary = initial.with_suffix(".tmp")
             temporary.write_text(json.dumps({"initial_commit": commit}) + "\n")
@@ -271,6 +315,14 @@ class Resource:
     def bind(self, name):
         if name not in self.servers:
             raise ValueError(f"local_repo has no socket for {name}")
+        workspace = {} if self.options.workspace is None else {
+            "LEGION_LOCAL_REPO_WORKSPACE": self.options.workspace,
+            "LEGION_LOCAL_REPO_SEED": self.options.seed_commit,
+            # Git in the container acts on the team checkout of the task folder; the task's own
+            # .git (if any) stays untouched for its verifier.
+            "GIT_DIR": GIT_DIR_TARGET,
+            "GIT_WORK_TREE": self.options.workspace,
+        }
         return {
             "env": {
                 "LEGION_LOCAL_REPO_URL": URL,
@@ -278,6 +330,7 @@ class Resource:
                 "GIT_SSH_COMMAND": f"python3 {TRANSPORT_TARGET}",
                 "GIT_SSH_VARIANT": "ssh",
                 "LEGION_LOCAL_REPO_AGENT": name,
+                **workspace,
             },
             "mounts": [
                 {"type": "bind", "source": str(self.servers[name].server_address),
@@ -303,12 +356,22 @@ class Resource:
             with lock:  # one consistent cut of refs, bundle and push log: no push in progress
                 current = refs(self.repository)
                 git(self.repository, "bundle", "create", str(directory / "repository.bundle"), "--all")
+                if self.options.workspace is not None:  # the team's one submission: final main
+                    git(self.repository, "archive", "--format=tar", "-o", str(directory / "program.tar"),
+                        current["refs/heads/main"])
+                    write_json(directory / "commit.json", {"commit": current["refs/heads/main"],
+                                                           "branch": "main",
+                                                           "workspace": self.options.workspace,
+                                                           "seed_commit": self.options.seed_commit})
                 pushes = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.is_file() else []
             return {**self.metadata, "refs": current, "main": current.get("refs/heads/main"),
                     "pushes": pushes}
 
         write_json(directory / "repository.json", await asyncio.to_thread(snapshot))
-        return {"repository": "repository.bundle", "metadata": "repository.json"}
+        files = {"repository": "repository.bundle", "metadata": "repository.json"}
+        if self.options.workspace is not None:
+            files.update(program="program.tar", submission="commit.json")
+        return files
 
     async def stop(self):
         if self.shared is not None:

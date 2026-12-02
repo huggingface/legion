@@ -1,6 +1,7 @@
 """Install the same selected tool bundle for any native installed Harbor agent."""
 
 import asyncio
+import shlex
 
 from harbor.trial.hooks import TrialEvent
 
@@ -31,6 +32,13 @@ def attach_tool_setup(trial, bundle):
             await agent.exec_as_agent(
                 environment, "legion-tool --list", env=agent.extra_env, timeout_sec=30
             )
+            # Tools that declare SETUP (e.g. local_repo.attach) prepare the agent's
+            # environment once, before any model work; a failure fails the Trial start.
+            for tool in bundle.manifest.get("setup", ()):
+                await agent.exec_as_agent(
+                    environment, f"legion-tool {shlex.quote(tool)} --json '{{}}'",
+                    env=agent.extra_env, timeout_sec=120,
+                )
         prepared = True
 
     trial.add_hook(TrialEvent.AGENT_START, prepare_tools)

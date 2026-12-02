@@ -58,3 +58,29 @@ checkouts, tests and reference solutions are not automatically copied into it.
 
 The resource configures Git's SSH transport for its local remote inside each
 agent's environment. Other SSH remotes are not available through that transport.
+
+## Shared workspace
+
+To have the whole team edit one program, seed the repository with the task source and make
+each agent's task folder its checkout:
+
+```yaml
+resources:
+  local_repo:
+    seed_repository: /path/to/prepared/seed   # a Git repo whose main is the untouched task source
+    seed_commit: 0123abcd...                   # the exact commit that main must be
+    workspace: /app                            # the task folder inside each container
+  message_board: {}
+tools: [local_workspace.*, message_board.*]
+```
+
+Prepare the seed model-free from the task's own environment, so it matches what agents start
+with. Before the first model call, `local_workspace.attach` turns each agent's task folder into a
+checkout of `main` at `seed_commit`, without changing its files. Git in the container then acts on
+that checkout (`GIT_DIR=/tmp/legion-team-git`, `GIT_WORK_TREE=<workspace>`); the task's own `.git`,
+if any, is never touched. Agents commit, `sync` (fetch and merge, never reset or rebase) and
+`publish` (merge, then fast-forward `main`) in place. The push policy is the same as above.
+
+The team's final `main` is its submission: the export adds `program.tar` (`git archive` of `main`)
+and `commit.json`. Each agent's Trial still grades its own folder; grade `program.tar` once with
+the task's verifier for the team result.
