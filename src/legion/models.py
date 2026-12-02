@@ -270,8 +270,20 @@ def max_tokens_error(max_tokens: int | None, window: int | None) -> str | None:
             f"it at most {room} (the window minus {OUTPUT_MARGIN_TOKENS} tokens for the input)")
 
 
-# Pi's wire APIs (Harbor's ModelApiFormat), as `inference.api_format` names them
+# Pi's wire APIs (Harbor's ModelApiFormat) and the endpoint formats Legion accepts.
 ApiFormat = Literal["openai_chat_completions", "openai_responses", "anthropic_messages"]
+EndpointFormat = Literal[ApiFormat, "vllm_chat_completions"]
+
+
+def wire_api_format(api: EndpointFormat) -> ApiFormat:
+    return "openai_chat_completions" if api == "vllm_chat_completions" else api
+
+
+# These hosted routes use their own reasoning controls.
+_HOSTED_CHAT_ENDPOINTS = frozenset({
+    "api.openai.com", "api.anthropic.com", "router.huggingface.co", "openrouter.ai",
+    "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
+})
 
 
 class Inference(BaseModel):
@@ -305,11 +317,12 @@ class Inference(BaseModel):
     `loop.while.agent_output_tokens` (a cumulative per-agent budget across turns)."""
     # urls only: scrape each server's vLLM `/metrics` into the health snapshots (docs/health.md)
     metrics: bool = False
-    # Pi's `--thinking` level; None: Pi's default
-    reasoning_effort: Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
+    # On vLLM Chat Completions: None inherits, off disables and on enables at the model's effort.
+    # Other routes use the harness's own reasoning controls.
+    reasoning_effort: Literal["off", "on", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     # The wire API Pi speaks to the endpoints, which the model check and preflight use too.
     # anthropic_messages: each URL is the base without `/v1` (Pi calls `<url>/v1/messages`).
-    api_format: ApiFormat = "openai_chat_completions"
+    api_format: EndpointFormat = "openai_chat_completions"
     # False: the controller never calls the endpoints (no model check, no preflight), for
     # endpoints that exist only inside the Trial, such as a task's own model gateway
     preflight: bool = True
@@ -351,6 +364,11 @@ class Inference(BaseModel):
                              "goes in the spec)")
         return v
 
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _empty_effort(cls, v: Any) -> Any:
+        return None if v == "" else v  # `${REASONING_EFFORT:-}` left unset
+
     @model_validator(mode="after")
     def _one(self) -> Inference:
         given = [k for k in ("hf_router", "urls", "hf_jobs") if getattr(self, k) is not None]
@@ -362,6 +380,13 @@ class Inference(BaseModel):
             self.hf_router = HFRouter()
         if self.hf_router is not None and self.api_format != "openai_chat_completions":
             raise ValueError("hf_router requires api_format: openai_chat_completions")
+        if self.api_format == "vllm_chat_completions" and any(
+            (urlsplit(url).hostname or "").rstrip(".") in _HOSTED_CHAT_ENDPOINTS
+            for url in self.urls or []
+        ):
+            raise ValueError("api_format vllm_chat_completions requires a vLLM-compatible endpoint")
+        if self.reasoning_effort == "on" and not self.uses_vllm_chat:
+            raise ValueError("reasoning_effort: on requires vLLM Chat Completions")
         if self.metrics and self.urls is None:
             raise ValueError("metrics scrapes your servers' vLLM metrics: it needs urls")
         if error := max_tokens_error(self.max_tokens, self.context_window):
@@ -370,6 +395,32 @@ class Inference(BaseModel):
             raise ValueError("metrics is scraped by the controller, which preflight: false "
                              "keeps off these endpoints")
         return self
+
+    @property
+    def uses_vllm_chat(self) -> bool:
+        return self.api_format == "vllm_chat_completions" or (
+            self.hf_jobs is not None and self.api_format == "openai_chat_completions"
+        )
+
+    def check_reasoning(self, harness: str, model: str, where: str) -> None:
+        if not self.uses_vllm_chat:
+            return
+        if harness != "pi":
+            raise ValueError(f"{where}.api_format: vLLM Chat Completions requires the Pi harness")
+        if (model.lower().removesuffix("-fp8") == "qwen/qwen3.8-27b"
+                and self.reasoning_effort not in (None, "off", "on", "low", "medium", "xhigh")):
+            raise ValueError(f"{where}.reasoning_effort {self.reasoning_effort!r} is unsupported "
+                             f"by {model}. Use low, medium or xhigh.")
+
+    def thinking_template_kwargs(self) -> dict[str, bool | str] | None:
+        """Explicit thinking settings for a vLLM-compatible Chat Completions request."""
+        effort = self.reasoning_effort
+        if not self.uses_vllm_chat or effort is None:
+            return None
+        kwargs: dict[str, bool | str] = {"enable_thinking": effort != "off"}
+        if effort not in ("off", "on"):
+            kwargs["reasoning_effort"] = effort
+        return kwargs
 
     def held(self) -> Inference:
         """The block as workers (its key) and Trials (endpoints, Pi's config) hold it: without
@@ -1423,16 +1474,17 @@ def resolve_model(spec: SwarmSpec, type_spec: TypeSpec, *, type_name: str = "?")
     (`pricing`, else $0). Raises ValueError for a model id the HF router cannot take."""
     inference = type_spec.inference or spec.inference
     model = type_spec.model
+    where = f"types.{type_name}.inference" if type_spec.inference else "inference"
     if inference.hf_jobs is not None and inference.urls is not None:
-        where = f"types.{type_name}.inference" if type_spec.inference else "inference"
         raise ValueError(f"{where}: set one of hf_router, urls or hf_jobs, not urls and hf_jobs "
                          "(legion pins the started servers' urls itself)")
     if inference.hf_router is not None and (model.startswith("huggingface/") or ":" in model):
         raise ValueError(f"types.{type_name}.model: {model!r}: the HF router takes a plain Hub id "
                          "(e.g. Qwen/Qwen3.8-27B); name the provider in "
                          "inference.hf_router.provider")
+    inference.check_reasoning(type_spec.harbor.config.get("harness", "pi"), model, where)
     return ResolvedModel(
-        provider_name=f"types.{type_name}.inference" if type_spec.inference else "inference",
+        provider_name=where,
         inference=inference,
         headers={"X-HF-Bill-To": spec.namespace}
         if inference.hf_router is not None and spec.namespace else {},
@@ -1808,6 +1860,13 @@ class LoopSpec(BaseModel):
         if self.every == "turn_end":
             return None
         return parse_duration(self.every).total_seconds()
+
+
+# `loop_stopped` reasons that are the worker's infrastructure's fault, not the agent's: the same
+# failed harness start several times in a row, no turn between them (legion.worker.agents,
+# START_FAILURE_LIMIT). The controller takes the agent out of its loop; legion sweep ends the
+# attempt as an infrastructure failure of that name, which `infrastructure_retries` retries.
+INFRA_STOP_REASONS = frozenset({"egress_probe_failed"})
 
 
 def hit_max_turns(turn_ended: dict) -> bool:

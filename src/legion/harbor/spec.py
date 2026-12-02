@@ -355,6 +355,9 @@ class Spec(Config):
         if budgets and self.pricing is None:
             raise ValueError("budgets need pricing: [input, output, cached] USD per 1M tokens")
         for name, role in self.roles().items():
+            inference = role.inference or self.inference
+            where = f"agents.roles.{name}.inference" if role.inference else "inference"
+            inference.check_reasoning(self.harness_of(role), role.model or self.model, where)
             if budgets and role.model not in (None, self.model) and role.pricing is None:
                 raise ValueError(f"agents.roles.{name} has its own model: budgets need its pricing")
         if self.compute.kind == "hf-jobs" and kinds - set(SANDBOXES):

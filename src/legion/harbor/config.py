@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-import yaml
 from huggingface_hub import get_token
 from pydantic import (
     BaseModel,
@@ -19,7 +18,7 @@ from pydantic import (
     model_validator,
 )
 
-from legion.models import ENV_NAME_RE, NO_KEY, Inference
+from legion.models import ENV_NAME_RE, NO_KEY, Inference, load_spec_yaml, wire_api_format
 from legion.registry import load
 
 PI_VERSION = "1.5.0"
@@ -54,8 +53,8 @@ HarnessName = Literal["pi", "codex", "claude-code"]
 
 
 def api_format(harness, inference, where="inference"):
-    """The wire API a role of `harness` speaks on `inference`: Pi's is the block's; Codex's and
-    Claude Code's, left unset, the one their Harbor class speaks. ValueError: one it does not."""
+    """Resolve the endpoint format. Pi keeps the declared format; an unset format for Codex
+    or Claude Code takes its Harbor class's one wire API."""
     if harness == "pi":
         return inference.api_format
     speaks = [f.value for f in load(HARNESSES[harness].agent).MODEL_CONNECTION.supported_api_formats]
@@ -71,6 +70,8 @@ def reasoning_effort(harness, inference, where="inference"):
     """`inference.reasoning_effort` (Pi's levels) as the harness takes it, Codex's "none" for
     "off". ValueError: a level its Harbor class does not take."""
     value = inference.reasoning_effort
+    if harness == "pi" and inference.uses_vllm_chat:
+        return None  # LegionPi sends the effort in its chat template arguments.
     if value is None or harness == "pi":
         return value
     value = "none" if harness == "codex" and value == "off" else value
@@ -264,7 +265,7 @@ class Config(Settings):
         """Paths set in the YAML resolve relative to it. By default, resources and
         tools are Legion's built-in ones and results go to ./results."""
         path = path.resolve()
-        spec = cls.model_validate(yaml.safe_load(path.read_text()))
+        spec = cls.model_validate(load_spec_yaml(path.read_text()))
         for field in ("output_dir", "tools_dir", "resources_dir"):
             value = getattr(spec, field)
             if field in spec.model_fields_set:
@@ -301,5 +302,5 @@ class Config(Settings):
             skip_model_parsing=True,
             base_url=self.inference.endpoints[0],
             model_api_key_name=name,
-            model_api_format=self.inference.api_format,
+            model_api_format=wire_api_format(self.inference.api_format),
         )

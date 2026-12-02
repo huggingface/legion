@@ -207,9 +207,14 @@ bucket's initialization or its credentials check.
 (`Inference`) says where it runs: the HF router (`hf_router`, the default; legion sends
 `<model>:<provider>`), OpenAI-compatible servers you run (`urls`, each agent calling one by
 rendezvous hashing on its swarm and name) or vLLM servers legion starts on HF Jobs (`hf_jobs`).
-`api_format` is the wire API Pi speaks to them (Chat Completions by default, Responses or
-Anthropic Messages), and `preflight: false` keeps the controller's model check and preflight off
-endpoints only a Trial reaches (a task's own model gateway).
+`api_format` selects the endpoint format (`openai_chat_completions` by default,
+`vllm_chat_completions`, `openai_responses`, or `anthropic_messages`). With `preflight: false`,
+the controller skips the model check and preflight for endpoints only a Trial reaches,
+such as a task's own model gateway.
+On Pi's vLLM Chat Completions route, the worker translates the resolved inference block's
+`reasoning_effort` to `chat_template_kwargs` in Pi's model compat. The arguments carry
+`enable_thinking` and a named effort if selected. The controller uses the same arguments
+in preflight.
 The swarm's block serves every type that does not set its own. For `hf_jobs` the controller
 starts one group of jobs per model before preflight (`POST /swarms/{swarm}/servers`,
 `controller/servers.py`), waits until each answers, pins their URLs into the resolved block as

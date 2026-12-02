@@ -8,10 +8,13 @@ import json
 import textwrap
 from pathlib import Path
 
+import httpx
+import pytest
 import yaml
 from typer.testing import CliRunner
 
 from legion import cli
+from legion.controller.api import create_app
 from legion.live import (
     diff_specs,
     keep_replicas,
@@ -24,7 +27,8 @@ from legion.models import (
 )
 from legion.tools.bundle import pack
 
-from .conftest import HB, make_spec, wire
+from . import fake_models
+from .conftest import HB, TOKEN, make_spec, wire
 
 runner = CliRunner()
 
@@ -277,6 +281,50 @@ def test_cli_update_probes_a_model_sent_somewhere_new(tmp_path, monkeypatch, app
     f.write_text(yaml.safe_dump(d))
     r = runner.invoke(cli.app, ["update", str(exp), "--check", "--strict"])
     assert r.exit_code == 1 and "preflight inference:m: unverified" in r.output, r.output
+
+
+@pytest.mark.parametrize(("before", "after", "expected"), [
+    (None, "off", {"enable_thinking": False}),
+    ("off", "on", {"enable_thinking": True}),
+    ("off", None, None),
+    ("low", "medium", {"enable_thinking": True, "reasoning_effort": "medium"}),
+])
+def test_cli_update_probes_changed_thinking_settings(
+    tmp_path, monkeypatch, store, clock, tick, before, after, expected,
+):
+    requests = []
+
+    def provider(request):
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json=fake_models.listing())
+        assert (request.method, request.url.path) == ("POST", "/v1/chat/completions")
+        requests.append(json.loads(request.content))
+        return httpx.Response(400, json={"error": {"message": "probe rejected by fake server"}})
+
+    app = create_app(store, TOKEN, clock=clock, secret_source={"K": "test"},
+                     preflight_transport=httpx.MockTransport(provider))
+    wire(monkeypatch, app)
+    exp = tmp_path / "exp"
+    f = _experiment(exp)
+    d = yaml.safe_load(f.read_text())
+    d["inference"] = {**GPU, "api_format": "vllm_chat_completions", "reasoning_effort": before}
+    f.write_text(yaml.safe_dump(d))
+    assert runner.invoke(cli.app, ["launch", str(f), "--skip-preflight"]).exit_code == 0
+    tick()
+    applied = store.get_swarm("demo")["spec"]
+
+    r = runner.invoke(cli.app, ["update", str(exp)])
+    assert r.exit_code == 0 and not requests, r.output
+    d["inference"]["reasoning_effort"] = after
+    f.write_text(yaml.safe_dump(d))
+    r = runner.invoke(cli.app, ["update", str(exp)])
+    assert r.exit_code == 1 and "probe rejected by fake server" in r.output, r.output
+    [request] = requests
+    if expected is not None:
+        assert request["chat_template_kwargs"] == expected
+    else:
+        assert "chat_template_kwargs" not in request
+    assert store.get_swarm("demo")["spec"] == applied
 
 
 def test_cli_update_keeps_live_replicas_and_checks(tmp_path, monkeypatch, app, store, tick):

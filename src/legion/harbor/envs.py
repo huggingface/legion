@@ -3,13 +3,16 @@ it for every Trial: `ENVIRONMENTS`)."""
 
 import asyncio
 import collections
+import contextlib
 import contextvars
 import dataclasses
 import functools
 import hashlib
+import logging
 import re
 import shlex
 import sys
+import threading
 import uuid
 
 from harbor.environments import e2b, hf_sandbox
@@ -19,8 +22,20 @@ from harbor.environments.tar_transfer import pack_dir_to_bytes
 from harbor.utils.env import is_sensitive_env_key
 
 from legion.secrets_file import secret_env
+from legion.worker.adapters.base import InfraError
+
+log = logging.getLogger(__name__)
 
 _EXEC_ENV = contextvars.ContextVar("legion_exec_env", default=None)
+# Harbor's egress kernel probe (EgressProbe): its image pulled at the worker's Harbor setup,
+# PULL_TRIES times at most, PULL_BACKOFF s before the second (doubling), each pull bounded by
+# PULL_TIMEOUT s; a failed probe run again up to PROBE_RETRIES times, PROBE_BACKOFF s first
+PULL_TRIES, PULL_BACKOFF, PULL_TIMEOUT = 3, 10.0, 120.0
+PROBE_RETRIES, PROBE_BACKOFF = 3, 5.0
+# One probe at a time in this process (Trial starts run it on the event loop, rechecks in
+# threads), and the classes whose probe passed: never probed or cleared again (EgressProbe)
+_PROBE_LOCK = threading.Lock()
+_EGRESS_OK: set[type] = set()
 
 
 class _EnvOffArgv:
@@ -61,11 +76,127 @@ class _EnvOffArgv:
         return {**super()._compose_env_vars(*args, **kwargs), **(_EXEC_ENV.get() or {})}
 
 
-class Docker(_EnvOffArgv, DockerEnvironment):
+class EgressProbeFailed(InfraError):
+    """Harbor's egress kernel probe failed on this worker: a task with a non-public network
+    policy cannot start here (legion.models.INFRA_STOP_REASONS)."""
+
+    reason = "egress_probe_failed"
+
+
+class EgressProbe:
+    """Harbor 0.25 runs a container of `_EGRESS_CONTROL_KERNEL_PROBE_IMAGE` when it builds the
+    environment of a task with a non-public network policy (allowlist, no network), caches the
+    answer for the process (`functools.cache`) and takes any failure, a pull that timed out on a
+    busy node included, for a kernel without egress control. Every such Trial on the worker then
+    failed at start until run_timeout (#218). Here a cached False raises EgressProbeFailed
+    instead, which the adapter answers with `recheck_egress` (the cache cleared, the probe run
+    again with backoff) before the Trial fails. Probes and clears take turns (_PROBE_LOCK), and
+    once a probe passes the class is kept as passed (_EGRESS_OK): a concurrent start's slower
+    False can neither clear nor overwrite it. The worker pulls the image once at its Harbor
+    setup (`pull_probe_image`)."""
+
+    @classmethod
+    def egress_supported(cls, again: bool = False) -> bool:
+        """Harbor's probe, cached as Harbor caches it; `again`: its cached False cleared first.
+        True for good once any probe of this class passed."""
+        if cls in _EGRESS_OK:
+            return True
+        with _PROBE_LOCK:
+            if cls in _EGRESS_OK:  # passed while this call waited
+                return True
+            if again:
+                DockerEnvironment._egress_control_kernel_support.cache_clear()  # every class's
+            if super()._egress_control_kernel_support():
+                _EGRESS_OK.add(cls)
+                return True
+            return False
+
+    @classmethod
+    def _egress_control_kernel_support(cls) -> bool:
+        if cls.egress_supported():
+            return True
+        raise EgressProbeFailed(
+            f"{cls.__name__}: Harbor's egress kernel probe ({cls._EGRESS_CONTROL_KERNEL_PROBE_IMAGE}) "
+            "failed on this worker, so a task with a non-public network policy cannot start")
+
+
+async def recheck_egress(cls: type[EgressProbe]) -> bool:
+    """After EgressProbeFailed: clear Harbor's cached answer and run its probe again (in a
+    thread: it blocks up to 30 s), up to PROBE_RETRIES times with backoff. True once it passes,
+    here or in a concurrent start (then kept); False leaves the False cached, for the next
+    Trial start to recheck."""
+    for n in range(PROBE_RETRIES + 1):
+        if await asyncio.to_thread(cls.egress_supported, n > 0):
+            if n:
+                log.info("%s: egress kernel probe passed on retry %d", cls.__name__, n)
+            return True
+        if n == PROBE_RETRIES:
+            log.error("%s: egress kernel probe failed %d times", cls.__name__, n + 1)
+            return False
+        delay = PROBE_BACKOFF * 2 ** n
+        log.warning("%s: egress kernel probe failed; retry %d of %d in %.0f s, its cached "
+                    "answer cleared", cls.__name__, n + 1, PROBE_RETRIES, delay)
+        await asyncio.sleep(delay)
+    return False
+
+
+async def _engine(cls: type[DockerEnvironment], *args: str, timeout: float) -> tuple[int, str]:
+    """Run the engine of `cls` (docker, podman): its exit status and the end of its stderr."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *cls._engine_cmd(*args), stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE)
+    except OSError as e:
+        return -1, str(e)
+    try:
+        async with asyncio.timeout(timeout):
+            _, err = await process.communicate()
+    except TimeoutError:
+        return -1, f"timed out after {timeout:.0f} s"
+    finally:  # timed out or cancelled (the worker exits): no engine process left behind
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await asyncio.shield(process.wait())
+    return process.returncode, err.decode(errors="replace").strip()[-300:]
+
+
+async def pull_probe_image(backend: str) -> bool:
+    """Pull Harbor's egress probe image (`_EGRESS_CONTROL_KERNEL_PROBE_IMAGE`) into the engine
+    of `backend` once, as the worker's Harbor setup starts, so the probe does not pull it under
+    load within its 30 s. Up to PULL_TRIES pulls with backoff; the result is logged, and a
+    failure only leaves the pull to the probe. True when the image is there; a backend with no
+    local engine (hf-sandbox, e2b) has nothing to pull."""
+    cls = ENGINES.get(backend)
+    if cls is None:
+        return True
+    image = cls._EGRESS_CONTROL_KERNEL_PROBE_IMAGE
+    if (await _engine(cls, "image", "inspect", image, timeout=60))[0] == 0:
+        log.info("egress probe image %s already on this %s engine", image, backend)
+        return True
+    for n in range(PULL_TRIES):
+        start = asyncio.get_running_loop().time()
+        code, err = await _engine(cls, "pull", image, timeout=PULL_TIMEOUT)
+        if code == 0:
+            log.info("pulled the egress probe image %s (%s, try %d, %.1f s)", image, backend,
+                     n + 1, asyncio.get_running_loop().time() - start)
+            return True
+        if n + 1 < PULL_TRIES:
+            delay = PULL_BACKOFF * 2 ** n
+            log.warning("pull of the egress probe image %s failed (%s, try %d of %d): %s; "
+                        "again in %.0f s", image, backend, n + 1, PULL_TRIES, err, delay)
+            await asyncio.sleep(delay)
+        else:
+            log.error("pull of the egress probe image %s failed %d times (%s): %s; the probe "
+                      "pulls it itself", image, PULL_TRIES, backend, err)
+    return False
+
+
+class Docker(EgressProbe, _EnvOffArgv, DockerEnvironment):
     pass
 
 
-class Podman(_EnvOffArgv, PodmanEnvironment):
+class Podman(EgressProbe, _EnvOffArgv, PodmanEnvironment):
     """Harbor 0.25's docker environment runs `compose exec --no-TTY` (the egress sidecar's
     `network-policy` call, for a task with a non-public network policy), which podman-compose
     rejects (it knows only `-T`), so such a task failed at start. Its exec gets `-T` instead,
@@ -179,6 +310,7 @@ class E2B(e2b.E2BEnvironment):
         await super().start(force_build=False)
 
 
+ENGINES = {"docker": Docker, "podman": Podman}  # backend -> the class, on a local engine
 ENVIRONMENTS = {"docker": "legion.harbor.envs:Docker", "podman": "legion.harbor.envs:Podman",
                 "hf-sandbox": "legion.harbor.envs:HFSandbox",
                 "e2b": "legion.harbor.envs:E2B"}  # backend -> import_path

@@ -64,6 +64,14 @@ class ResumeError(RuntimeError):
     """The harness could not resume the requested session; start fresh instead."""
 
 
+class InfraError(RuntimeError):
+    """The harness did not start because of this worker's infrastructure, not the agent's work.
+    `reason` is one of legion.models.INFRA_STOP_REASONS: after START_FAILURE_LIMIT such starts
+    in a row the worker takes the agent out of its loop with it (legion.worker.agents)."""
+
+    reason = "infra"
+
+
 @runtime_checkable
 class HarnessAdapter(Protocol):
     harness: str

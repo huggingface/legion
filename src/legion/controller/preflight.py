@@ -35,6 +35,7 @@ from legion.models import (
     PreflightResult,
     ResolvedModel,
     SwarmSpec,
+    wire_api_format,
 )
 
 DEFAULT_TIMEOUT_S = 60.0
@@ -54,7 +55,7 @@ TOOL_SCHEMA: dict[str, Any] = {
 
 def chat_request(r: ResolvedModel) -> dict[str, Any]:
     """Turn one: non-streamed, temperature 0."""
-    return {
+    body = {
         "model": r.request_model,
         "messages": [{"role": "user", "content": PROMPT}],
         "tools": [{"type": "function", "function": {"name": "get_time", "description": TOOL_DESCRIPTION,
@@ -63,6 +64,9 @@ def chat_request(r: ResolvedModel) -> dict[str, Any]:
         "temperature": 0,
         "max_tokens": MAX_OUTPUT_TOKENS,
     }
+    if (kwargs := r.inference.thinking_template_kwargs()) is not None:
+        body["chat_template_kwargs"] = kwargs
+    return body
 
 
 class ProbeError(Exception):
@@ -121,7 +125,7 @@ async def _probe_all(client, r: ResolvedModel, key: str | None, result: Prefligh
     ProbeError (NoToolCall: a server made no tool call). With several `urls`, the error names
     the server that failed."""
     urls, total = r.inference.endpoints, 0
-    at = PROBES[r.inference.api_format]
+    at = PROBES[wire_api_format(r.inference.api_format)]
     for base in urls:
         try:
             total += await at(client, base, r, key, result, timeout)
@@ -259,7 +263,7 @@ async def probe(
     streamed). `key` None with a key named: not probed (unverified)."""
     p = r.inference
     result = PreflightResult(model=r.qualified, provider=r.provider_name, types=types,
-                             api=APIS[p.api_format], ok=False)
+                             api=APIS[wire_api_format(p.api_format)], ok=False)
     if not p.preflight:
         result.unverified = True
         result.warning = "unverified: inference.preflight is disabled for this block"

@@ -108,6 +108,13 @@ every turn is admitted under the provider's `max_working` like any other prompt.
   after 30 s. Turns that failed on the model transport do not count toward the 3 failed turns
   for 30 min after the first of them in a row; after that each one counts.
 
+In either mode, an agent whose harness fails to start 3 times in a row for the same reason on
+its worker's infrastructure, with no turn between, leaves the loop with that reason. The worker
+sends `loop_stopped {reason, round, active, start_failures}`. Today the only such reason is
+`egress_probe_failed`, when Harbor's egress kernel probe keeps failing on a docker or podman
+worker ([Slurm](slurm.md#containers-enrootpyxis)). `legion sweep` ends the attempt as an
+infrastructure failure with that reason and retries it ([sweeps](sweeps.md)).
+
 **Rounds.** A round is one loop prompt to one agent. The counter is per agent; `max_rounds`
 counts loop prompts (not the final prompt, and wake prompts only with
 `wake.counts_as_round: true`). In controller mode
@@ -118,7 +125,7 @@ count.
 
 **Stopping.** The loop stops when a type-wide condition fails (`until`, `budget_usd`, `quiet`, the
 budget threshold), when every agent has left it (`max_rounds`, `agent_usd`, `agent_output_tokens`,
-`errors`; the reason is theirs if they agree, else `agents_done`), on `legion stop --final`, or
+`errors`, `egress_probe_failed`; the reason is theirs if they agree, else `agents_done`), on `legion stop --final`, or
 when `loop:` is removed from the spec (no final round then). Stopping drops the type's
 undelivered loop prompts and sends `loop_stop` to worker-side loops.
 

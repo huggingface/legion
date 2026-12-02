@@ -369,6 +369,26 @@ reads `HF_TOKEN` from a 0600 file there. At exit the job's containers are stoppe
 KillWait. With `--cgroup-manager cgroupfs` and no user systemd, conmon and the containers should
 stay in the job's cgroup (Slurm's `Contain` kills them, the memory ladder sees them): unverified
 on compute nodes so far.
+
+For a task whose network policy is narrower than public (`allowlist`, `no_network`), Harbor
+0.25 first runs a kernel probe in a small container (`_EGRESS_CONTROL_KERNEL_PROBE_IMAGE`,
+a pinned `alpine`). It caches the answer for the whole process and treats any failure, such
+as a pull that times out while many workers start at once, as "no egress control". After
+that, every such Trial on the worker would fail at start
+([#218](https://github.com/huggingface/legion/issues/218)). Legion works around this in
+three steps, on docker and podman alike:
+
+- The worker's Harbor setup pulls that image once, alongside the task download. It reads the
+  image name from Harbor, retries a failed pull with backoff, and logs the result. A pull that
+  still fails is not fatal, since the probe pulls the image itself.
+- A failed probe is not kept. Legion's environment raises `EgressProbeFailed` for it. The
+  adapter clears Harbor's cache and runs the probe again, up to 3 times with backoff, before
+  the Trial fails. Probes on a worker run one at a time, and once one passes it stays passed:
+  a slower failing retry of another Trial start cannot undo it.
+- If the probe still fails on 3 Trial starts in a row, the agent leaves its loop as
+  `egress_probe_failed` ([loop](loop.md)). `legion sweep` then retries the attempt as an
+  infrastructure failure.
+
 Every user of a node can read a process's command line (`ps`): a Trial's `compose exec` passes
 the agent's env (its inference key, resource tokens) and sensitive-looking names (`*_TOKEN`,
 `*_API_KEY`, `*SECRET*`, `*PASSWORD*`) by name only. So does the verifier's exec for every

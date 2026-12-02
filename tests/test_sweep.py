@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 from subprocess import CompletedProcess, check_output
 
@@ -272,10 +273,12 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     assert [a["attempt_id"] for a in row["attempts"]] == [run.name]
 
 
-def _fake_cluster(monkeypatch, root: Path, *, crash: bool) -> None:
+def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False) -> None:
     """A fresh sweep attempt's world, faked where tests cannot reach: the Hub (the task pin, the
     bucket check), the model probe, Slurm (each job up at once) and the run's controller, whose
-    swarm runs one agent to a 0 reward at once. `crash`: r0's worker crashes."""
+    swarm runs one agent to a 0 reward at once. `crash`: r0's worker crashes. `egress`: r0's
+    worker cannot start a Trial (Harbor's egress probe keeps failing), so its agent leaves the
+    loop as `egress_probe_failed` with no Trial, and the loop keeps running."""
     monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
     monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
@@ -298,16 +301,20 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool) -> None:
             return httpx.Response(200, json={"version": "0" * 16, "tools": []})
         if request.method == "PUT" and path == f"/swarms/{name}":  # created: its worker ran
             swarms[name] = {"released": False}
+            if egress and name.endswith("-r0"):
+                return httpx.Response(200, json={})
             trial = Path(root, name.rsplit("-", 2)[1], name, "results", name, "agent-001",
                          "trials", f"{name}-agent-001-t1", "result.json")
             trial.parent.mkdir(parents=True)
             write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 0}}})
             return httpx.Response(200, json={})
+        stuck = egress and name is not None and name.endswith("-r0")  # its Trial never starts
         if path == f"/swarms/{name}" and name in swarms:
+            loop = {"state": "running", "agents_done": 1} if stuck else {"state": "done"}
             return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
                 "agents_total": 1, "pending_prompts": 0,
                 "released": {"unsynced": {}} if swarms[name]["released"] else None,
-                "types": {"agent": {"loop": {"state": "done"}, "replicas": 1, "health": "ok",
+                "types": {"agent": {"loop": loop, "replicas": 1, "health": "ok",
                                     "agents_by_state": {"idle": 1}}}}})
         if path.startswith("/swarms/") and name not in swarms:
             return httpx.Response(404, json={"detail": "no such swarm"})
@@ -317,7 +324,8 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool) -> None:
                 "id": "worker-1", "job_id": None if swarms[name]["released"] else "555",
                 "agents": ["agent-001"], "crashes": int(crash and name.endswith("-r0"))}])
         if path == f"/swarms/{name}/loop":
-            return httpx.Response(200, json=[{"per_agent": {"agent-001": {"done_reason": "max_rounds"}}}])
+            reason = "egress_probe_failed" if stuck else "max_rounds"
+            return httpx.Response(200, json=[{"per_agent": {"agent-001": {"done_reason": reason}}}])
         if path == f"/swarms/{name}/pause":
             swarms[name]["released"] = True
             return httpx.Response(200, json={})
@@ -377,6 +385,36 @@ def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_pat
         assert (r.task.get("selector"), r.planned_agents) == ("task-a", 1), r.reasons  # offline
         assert "VLLM_URL=http://model.example/v1" in (run / "run.env").read_text().splitlines()
     assert row["status"] == "completed" and results.load(runs[1]).agent("agent-001").reward == 0.0
+
+
+def test_a_worker_that_cannot_start_trials_ends_its_attempt_for_a_retry(matrix, tmp_path,
+                                                                       monkeypatch):
+    """r0's worker cannot start a Trial (its egress probe keeps failing): its agent leaves the
+    loop as `egress_probe_failed` and the sweep ends the attempt at once as that infrastructure
+    failure, well inside run_timeout, rather than wait for it. r1, on a fresh worker, completes.
+    The reason reads the same in attempt.json, rows.jsonl and legion results."""
+    matrix.write_text("infrastructure_retries: 1\nrun_timeout: 1h\nmatrix:\n  trial:\n    a:\n"
+                      "      task:\n        selector: task-a\n")
+    root = tmp_path / "runs"
+    _fake_cluster(monkeypatch, root, crash=False, egress=True)
+    started = time.monotonic()
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+    assert time.monotonic() - started < 120
+
+    [row] = [json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines()]
+    assert [(a["status"], a["failure"]) for a in row["attempts"]] == [
+        ("infrastructure_failure", "egress_probe_failed"), ("completed", None)]
+    assert row["status"] == "completed" and row["selected_attempt"] == row["attempts"][1]["run"]
+    r0, r1 = (root / a["run"] for a in row["attempts"])
+    receipt = json.loads((r0 / "attempt.json").read_text())
+    assert (receipt["phase"], receipt["failure"]) == ("infrastructure_failure", "egress_probe_failed")
+    first = results.load(r0)
+    assert first.outcome is Outcome.WORKER_LOST
+    assert "attempt.json: infrastructure_failure, egress_probe_failed" in first.reasons
+    assert results.load(r1).outcome is Outcome.COMPLETED
+    shown = CliRunner().invoke(app, ["results", str(r0)])
+    assert shown.exit_code == 0 and "egress_probe_failed" in shown.output, shown.output
 
 
 def test_an_attempt_keeps_shell_values_but_never_secrets(matrix, tmp_path, monkeypatch):

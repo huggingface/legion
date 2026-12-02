@@ -6,7 +6,7 @@ expression. The task's verifier grades it in a separate container: an exact grad
 answers the exact grader rejects. The tasks are in
 `HuggingFaceSwarms/aops-math-bench` (private): 200 problems with a numeric answer and 200 with a structured one.
 
-- `spec.yaml`: the team of 4, the board rules (posts up to 1000 characters, at least 5 s apart, 40 per agent) and the
+- `spec.yaml`: the team of 4, the board rules (posts up to 4000 characters, at least 5 s apart, 40 per agent) and the
   loop. Each agent is prompted once and woken by its teammates' posts (at most one wake every 20 s). The loop stops
   once every agent has been idle for 45 s (`while.quiet`) or at `until: 30m`, and every agent then gets a final
   prompt to leave just its answer in `/app/answer.txt`. The run then ends by itself. Each agent may write at most
@@ -27,7 +27,8 @@ verifier is the exact grader alone, offline, so they need no key. A structured t
 
 - podman or docker (`environment.backend` in the spec). On the HF cluster: a CPU node with
   `scripts/slurm/podman-node.sh` (see docs/open-models.md, "On the HF cluster").
-- An OpenAI-compatible server for `MODEL` with tool calling on. Sampling and thinking are set on the server. For
+- A vLLM-compatible server for `MODEL` with tool calling on. Sampling is set on the server. The spec disables
+  thinking by default. Set `REASONING_EFFORT=on` with a serving configuration that supports thinking. For
   Qwen3.5-9B, thinking off, on a GPU node (`VLLM_PARSER_ARGS` keeps the tool-call flags and leaves out the script's
   default `--reasoning-parser`; keep presence penalty at 0: higher values break tool calls):
 

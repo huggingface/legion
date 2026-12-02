@@ -45,15 +45,22 @@ def test_math_spec(name, revision, filename):
     assert spec.loop.wake.min_gap == "20s" and spec.loop.wake.max is None
     assert spec.loop.while_.until == "30m" and spec.loop.while_.max_rounds == 100
     expected_until_from = "first_turn" if filename == "spec.yaml" else "launch"
-    expected_loop_tokens = 65536 if filename == "hf-jobs-thinking.yaml" else 32768
-    expected_tokens = 65536 if name == "smallmath" and filename == "spec.yaml" else expected_loop_tokens
+    budget_65k = filename == "hf-jobs-thinking.yaml" or (name == "smallmath" and filename == "spec.yaml")
+    expected_loop_tokens = expected_tokens = 65536 if budget_65k else 32768
     assert spec.inference.max_tokens == expected_tokens
+    effort, template = {
+        "spec.yaml": (None, None),
+        "hf-jobs-nothink.yaml": ("off", {"enable_thinking": False}),
+        "hf-jobs-thinking.yaml": ("xhigh", {"enable_thinking": True, "reasoning_effort": "xhigh"}),
+    }[filename]
+    assert spec.inference.reasoning_effort == effort
     assert spec.loop.while_.until_from == expected_until_from and spec.loop.while_.quiet == "90s"
     assert spec.loop.while_.agent_output_tokens == expected_loop_tokens
     artifact = "/app/proof.md" if name == "imo-proofbench" else "/app/answer.txt"
     assert artifact in spec.loop.final.prompt
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
     assert compiled.inference.max_tokens == expected_tokens
+    assert compiled.types["agent"].resolved_model.inference.thinking_template_kwargs() == template
     assert "LEGION_RESULTS_DIR" not in compiled.types["agent"].env
     assert compiled.types["agent"].loop.every == "24h"
     assert compiled.types["agent"].loop.on == spec.loop.on
@@ -63,6 +70,7 @@ def test_math_spec(name, revision, filename):
     assert compiled.types["agent"].loop.final.prompt == spec.loop.final.prompt
     if filename == "spec.yaml":
         assert spec.inference.urls == ["https://example.com/v1"]
+        assert spec.inference.api_format == "vllm_chat_completions"
         return
     command = vllm_command(spec.model, spec.inference.hf_jobs, spec.inference.max_working, 1)
     expected = ["vllm", "serve", "Qwen/Qwen3.8-27B", "--host", "0.0.0.0", "--port", "8000",
@@ -98,6 +106,9 @@ def test_shared_server_for_different_tasks(name):
                                     "revision": BENCHMARKS[name]})
         assert swarm.inference.urls == ["https://example.com/v1"]
         assert swarm.inference.reasoning_effort == "xhigh"
+        assert swarm.types["agent"].resolved_model.inference.thinking_template_kwargs() == {
+            "enable_thinking": True, "reasoning_effort": "xhigh",
+        }
 
 
 @pytest.mark.parametrize("name,revision", BENCHMARKS.items())
@@ -113,8 +124,12 @@ def test_solo_math_spec(name, revision, filename):
     assert spec.environment.backend == ("podman" if filename == "solo.yaml" else "hf-sandbox")
     expected_tokens = 65536 if name == "smallmath" and filename == "solo.yaml" else 32768
     assert spec.inference.max_tokens == expected_tokens
+    effort = "off" if filename == "hf-jobs-solo-nothink.yaml" else None
+    assert spec.inference.reasoning_effort == effort
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
     assert compiled.inference.max_tokens == expected_tokens
+    template = {"enable_thinking": False} if effort is not None else None
+    assert compiled.types["agent"].resolved_model.inference.thinking_template_kwargs() == template
     assert "LEGION_RESULTS_DIR" not in compiled.types["agent"].env
     assert compiled.types["agent"].replicas == 1
     assert compiled.types["agent"].turn_timeout == "30m"
@@ -122,7 +137,7 @@ def test_solo_math_spec(name, revision, filename):
     if filename == "solo.yaml":
         assert spec.inference.urls == ["https://example.com/v1"]
         assert compiled.inference.hf_jobs is None
-        assert spec.inference.reasoning_effort == "off"
+        assert compiled.inference.api_format == "vllm_chat_completions"
     else:
         assert spec.inference.max_working == 1
         job_timeout = parse_duration(compiled.inference.hf_jobs.timeout).total_seconds()
@@ -138,6 +153,17 @@ def test_solo_math_spec(name, revision, filename):
             "--max-num-seqs", "1", "--max-model-len", "131072",
             "--default-chat-template-kwargs", '{"enable_thinking": false}',
         ]
+
+
+@pytest.mark.parametrize("effort,expected", [
+    ({}, {"enable_thinking": False}),
+    ({"REASONING_EFFORT": "on"}, {"enable_thinking": True}),
+])
+def test_aops_reasoning_policy(effort, expected):
+    env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1", **effort}
+    spec = Spec.load(ROOT / "aops-math/spec.yaml", env=env)
+    swarm = compile_spec(spec, {"repo": "example", "selector": "example", "revision": spec.task.revision})
+    assert swarm.types["agent"].resolved_model.inference.thinking_template_kwargs() == expected
 
 
 @pytest.mark.parametrize("name,revision", BENCHMARKS.items())

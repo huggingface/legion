@@ -3,10 +3,12 @@ task pinned once, the tool bundle's sha recorded), a resume keeps the run's pin 
 (a moved folder, `--ref`), and a running type's Trial inputs are fixed; links inside the shipped
 folders are refused, and `legion init` warns of them and writes the compiled secrets."""
 
+import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 from harbor.models.task.id import GitTaskId
@@ -16,12 +18,15 @@ import legion.harbor
 from legion import cli, rundir
 from legion.harbor import env as env_world
 from legion.harbor import sources
+from legion.harbor.config import Config
+from legion.harbor.spec import Spec
+from legion.models import Inference, load_spec_yaml
 from legion.ops import UNENFORCED, SpecError, check_spec, read_spec
 
 EXPERIMENTS = Path(__file__).parents[2] / "experiments"
 FIXTURES = Path(__file__).parents[1] / "fixtures"
 
-from ..conftest import wire
+from ..conftest import HB, wire
 from . import fake_worker
 from .test_worker_host import RESOURCE, TOOL
 
@@ -69,6 +74,45 @@ def pins(monkeypatch):
     monkeypatch.setattr(sources, "resolve_task", resolve)
     monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
     return pins
+
+
+@pytest.mark.parametrize("syntax", ["plain", "quoted", "env"])
+@pytest.mark.parametrize("mode", ["on", "off"])
+def test_reasoning_mode_yaml_entry_points(tmp_path, pins, syntax, mode):
+    text = {"plain": mode, "quoted": f'"{mode}"', "env": "${REASONING_EFFORT:-}"}[syntax]
+    env = {"REASONING_EFFORT": mode} if syntax == "env" else {}
+    env_files = []
+    if env:
+        env_file = tmp_path / "run.env"
+        env_file.write_text(f"REASONING_EFFORT={mode}\n")
+        env_files.append(env_file)
+    block = (
+        "inference:\n"
+        "  urls: [http://model.invalid/v1]\n"
+        "  api_format: vllm_chat_completions\n"
+        "  max_tokens: 8192\n"
+        "  preflight: false\n"
+        f"  reasoning_effort: {text}\n"
+    )
+    harbor = tmp_path / "harbor.yaml"
+    harbor.write_text("model: m\n"
+                      "task: {repo: https://huggingface.co/datasets/org/tasks, selector: regex-log}\n"
+                      + block)
+    swarm = tmp_path / "swarm.yaml"
+    swarm.write_text("swarm: crew\ncompute: {kind: local}\n"
+                     f"types:\n  agent: {json.dumps({**HB, 'model': 'm'})}\n"
+                     + block)
+
+    blocks = [Spec.load(harbor, env=env).inference]
+    if syntax != "env":  # Config.load reads YAML directly and has no env-file input.
+        blocks.append(Config.load(harbor).inference)
+    for path in (harbor, swarm):
+        resolved = read_spec(str(path), env_files).types["agent"].resolved_model
+        blocks.append(resolved.inference)
+    for inference in blocks:
+        assert inference.reasoning_effort == mode
+        assert inference.thinking_template_kwargs() == {"enable_thinking": mode == "on"}
+        assert inference.preflight is False and inference.max_tokens == 8192
 
 
 def test_launch_resume_and_update_on_a_harbor_spec(tmp_path, monkeypatch, app, store, tick,
@@ -312,3 +356,17 @@ def test_serve_takes_the_run_dirs_environment(tmp_path, monkeypatch, pins):
                                 str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml"), "--stop"])
     assert r.exit_code == 0, r.output
     assert "no running servers of from-run-env" in r.output and tokens == ["run-env-token"]
+
+    url = "https://fake--8000.hf.jobs/v1"
+    monkeypatch.setattr(cli.ops, "wait_servers", lambda spec, rows, poll, say: [
+        {**row, "url": url} for row in rows
+    ])
+    r = runner.invoke(cli.app, ["--run", str(run), "serve",
+                                str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml")])
+    assert r.exit_code == 0, r.output
+    snippet = r.output.split("in its spec:\n", 1)[1].split("Stop them:", 1)[0]
+    block = load_spec_yaml(dedent(snippet))["inference"]
+    inference = Inference(**block, reasoning_effort="off")
+    assert inference.urls == [url] and inference.key_env == "HF_INFERENCE_TOKEN"
+    assert inference.api_format == "vllm_chat_completions"
+    assert inference.thinking_template_kwargs() == {"enable_thinking": False}

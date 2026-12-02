@@ -618,9 +618,18 @@ async def test_preflight_uses_applied_spec_without_body(preflight_client):
         assert (await c.post("/swarms/p/preflight", json=other)).status_code == 400
 
 
-async def test_preflight_probes_chat_completions(preflight_client):
+@pytest.mark.parametrize("thinking, expected", [
+    ({}, None),
+    ({"api_format": "vllm_chat_completions"}, None),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": "off"}, {"enable_thinking": False}),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": "on"}, {"enable_thinking": True}),
+    ({"api_format": "vllm_chat_completions", "reasoning_effort": "low"},
+     {"enable_thinking": True, "reasoning_effort": "low"}),
+])
+async def test_preflight_probes_chat_completions(preflight_client, thinking, expected):
     fake, seen = fake_provider()
-    spec = pspec(FAKE_GPU, pixel={**HB, "model": "Qwen/Small"}, pixel2={**HB, "model": "Qwen/Small"})
+    spec = pspec(FAKE_GPU | thinking,
+                 pixel={**HB, "model": "Qwen/Small"}, pixel2={**HB, "model": "Qwen/Small"})
     async with await preflight_client(fake, SECRETS) as c:
         rep = (await c.post("/swarms/p/preflight", json=spec.model_dump(mode="json"))).json()
     assert rep["ok"] is True
@@ -630,6 +639,10 @@ async def test_preflight_probes_chat_completions(preflight_client):
     assert chat["usage_reported"] and chat["warning"] is None
     chats = [x for x in seen if x["path"] == "chat"]
     assert len(chats) == 2 and chats[0]["auth"] == "Bearer v"
+    if expected is None:
+        assert all("chat_template_kwargs" not in x for x in chats)
+    else:
+        assert [x["chat_template_kwargs"] for x in chats] == [expected, expected]
     assert "stream" not in chats[0] and chats[0]["model"] == "Qwen/Small"
     assert chats[0]["tools"][0]["function"]["name"] == "get_time" and chats[0]["temperature"] == 0
     m2 = chats[1]["messages"]

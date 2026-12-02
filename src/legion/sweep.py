@@ -30,7 +30,7 @@ from legion import ops, results, rundir
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
-from legion.models import DRAIN_HEADROOM_S, SwarmSpec, load_spec_yaml
+from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, SwarmSpec, load_spec_yaml
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specrender import read_env_file
 
@@ -523,6 +523,19 @@ def _finished(status: dict, agents: int) -> bool:
     )
 
 
+def _infra_stopped(api: Client, run: Path, status: dict) -> str | None:
+    """The reason an agent was taken out of its loop for its worker's infrastructure
+    (INFRA_STOP_REASONS: its Trials kept failing to start, e.g. `egress_probe_failed`), if one
+    was. The per-agent rows are read only once a type reports an agent out of its loop."""
+    if not any((t.get("loop") or {}).get("agents_done") for t in status["types"].values()):
+        return None
+    for loop in api.loops(run.name):
+        for agent in (loop.get("per_agent") or {}).values():
+            if agent.get("done_reason") in INFRA_STOP_REASONS:
+                return agent["done_reason"]
+    return None
+
+
 def _loop_stopped_at(loop: dict | None) -> float | None:
     raw = (loop or {}).get("stopped_at")
     if not isinstance(raw, str) or not raw:
@@ -798,6 +811,8 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     attempt.failure = "worker_launch_refused"
                 elif any(t["health"] == "crashlooping" for t in status["types"].values()):
                     attempt.failure = "worker_unavailable"
+                elif infra := _infra_stopped(api, run, status):
+                    attempt.failure = infra
                 elif not finished and time.time() - attempt.started > plan.config.run_timeout:
                     attempt.failure = "run_timeout"
                 elif status.get("released") and not finished:

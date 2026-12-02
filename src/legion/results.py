@@ -89,6 +89,7 @@ RECEIPT_FAILURES = {
     "worker_accounting_failed": Outcome.WORKER_LOST,
     "controller_lost": Outcome.WORKER_LOST,
     "abandoned": Outcome.WORKER_LOST,
+    "egress_probe_failed": Outcome.WORKER_LOST,  # its worker's Trials could not start (INFRA_STOP_REASONS)
     "run_timeout": Outcome.TIMEOUT,
     "agent_execution_error": Outcome.HARNESS_ERROR,
 }

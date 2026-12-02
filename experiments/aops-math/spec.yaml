@@ -3,8 +3,10 @@ name: ${RUN_NAME:-team-4}
 model: ${MODEL:-Qwen/Qwen3.5-9B}
 naming: consecutive-id
 inference:
+  api_format: vllm_chat_completions
   urls:
     - ${SERVER_URL}
+  reasoning_effort: ${REASONING_EFFORT:-off}
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench
   selector: math-${TASK_ID}
@@ -17,7 +19,7 @@ resources:
     channels: [general]
     wake: ["mention", "thread", "channel"]
     rules:
-      max_len: 1000
+      max_len: 4000
       min_post_gap: 5s
       max_posts: 40
       max_channels: 1

@@ -2,12 +2,13 @@ name: ${RUN_NAME:-smallmath-solo}
 model: ${MODEL:-Qwen/Qwen3.8-27B}
 naming: consecutive-id
 inference:
+  api_format: vllm_chat_completions
   urls:
     - ${SERVER_URL}
   api_key_env: HF_INFERENCE_TOKEN
   max_tokens: ${MAX_TOKENS:-65536}
   # For Qwen3.8 thinking use xhigh (not high); its template accepts xhigh, medium, low.
-  reasoning_effort: ${REASONING_EFFORT:-off}
+  reasoning_effort: ${REASONING_EFFORT:-}
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/SmallMath
   selector: ${TASK_ID}

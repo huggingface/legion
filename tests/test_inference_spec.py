@@ -14,6 +14,7 @@ from legion.models import HF_ROUTER_URL, Inference, SwarmSpec, TypeSpec
 from .conftest import HB
 
 URLS = {"urls": ["http://vllm-a.example:8000/v1", "http://vllm-b.example:8000/v1"], "max_working": 3}
+VLLM = {**URLS, "api_format": "vllm_chat_completions"}
 
 
 def spec(types: dict, inference: dict | None = None, **extra) -> SwarmSpec:
@@ -59,6 +60,75 @@ def test_max_tokens_must_leave_room_for_the_input(block, error):
     with pytest.raises(ValidationError, match=error):
         Inference(**block)
     assert Inference(max_tokens=77824, context_window=81920).max_tokens == 77824
+
+
+@pytest.mark.parametrize("block, error", [
+    ({"hf_router": {}}, "hf_router requires api_format: openai_chat_completions"),
+    ({"urls": ["https://api.openai.com/v1"]}, "requires a vLLM-compatible endpoint"),
+    ({"urls": ["https://API.OPENAI.COM./v1"]}, "requires a vLLM-compatible endpoint"),
+    ({"urls": ["https://openrouter.ai/api/v1"]}, "requires a vLLM-compatible endpoint"),
+])
+def test_vllm_format_rejects_conflicting_hosted_endpoints(block, error):
+    with pytest.raises(ValidationError, match=error):
+        Inference(**block, api_format="vllm_chat_completions")
+
+
+@pytest.mark.parametrize("block", [URLS, {"hf_router": {}}, {
+    **URLS, "api_format": "openai_responses",
+}])
+def test_reasoning_on_is_specific_to_vllm_chat(block):
+    with pytest.raises(ValidationError, match="reasoning_effort: on requires vLLM Chat Completions"):
+        Inference(**block, reasoning_effort="on")
+
+
+@pytest.mark.parametrize("effort,expected", [
+    (None, None), ("", None),
+    ("off", {"enable_thinking": False}),
+    ("on", {"enable_thinking": True}),
+    ("low", {"enable_thinking": True, "reasoning_effort": "low"}),
+])
+def test_vllm_reasoning_effort_round_trip(effort, expected):
+    inference = Inference(**VLLM, reasoning_effort=effort)
+    restored = Inference.model_validate_json(inference.model_dump_json())
+    assert restored.api_format == "vllm_chat_completions"
+    assert restored.reasoning_effort == (effort or None)
+    assert restored.thinking_template_kwargs() == expected
+
+
+@pytest.mark.parametrize("effort", ["medium", "xhigh"])
+def test_explicit_qwen38_fp8_thinking_accepts_supported_effort(effort):
+    settings = {"enable_thinking": True, "reasoning_effort": effort}
+    s = spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B-FP8"}}, {**VLLM, "reasoning_effort": effort})
+    assert s.types["a"].resolved_model.inference.thinking_template_kwargs() == settings
+
+
+@pytest.mark.parametrize("effort", ["minimal", "high", "max"])
+def test_explicit_qwen38_fp8_thinking_rejects_unsupported_effort(effort):
+    with pytest.raises(ValidationError, match=f"reasoning_effort {effort!r} is unsupported"):
+        spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B-FP8"}},
+             {**VLLM, "reasoning_effort": effort})
+
+
+def test_managed_server_reasoning_uses_vllm_after_url_pinning():
+    s = spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B"}}, {
+        "hf_jobs": {"flavor": "a100-large", "tool_call_parser": "qwen3_coder"},
+        "reasoning_effort": "low",
+    })
+    r = s.types["a"].resolved_model
+    r.inference = r.inference.model_copy(update={"urls": URLS["urls"]})
+    stored = SwarmSpec.model_validate(s.model_dump(mode="json")).types["a"].resolved_model
+    assert stored.inference.urls == URLS["urls"]
+    assert stored.inference.thinking_template_kwargs() == {
+        "enable_thinking": True, "reasoning_effort": "low",
+    }
+
+
+def test_vllm_chat_checks_the_swarm_type_harness():
+    worker = {**HB, "model": "example-model", "harbor": {**HB["harbor"], "config": {
+        **HB["harbor"]["config"], "harness": "codex",
+    }}}
+    with pytest.raises(ValidationError, match="vLLM Chat Completions requires the Pi harness"):
+        spec({"worker": worker}, VLLM)
 
 
 @pytest.mark.parametrize("namespace", [" ", "my org", "org\n", "org\r\nX-HF-Bill-To: other",

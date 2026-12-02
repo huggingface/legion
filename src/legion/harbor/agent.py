@@ -102,6 +102,7 @@ class Channel:
     base_url: str | None = None
     context_window: int | None = None
     max_tokens: int | None = None  # Pi's maxTokens (inference.max_tokens; None -> DEFAULT_PI_MAX_TOKENS)
+    chat_template_kwargs: dict[str, bool | str] | None = None
     headers: dict[str, str] = field(default_factory=dict)
     metered: bool = False  # the gateway counts each call (resources.gateway): no turn usage
     # Per-turn remaining output token budget (`loop.while.agent_output_tokens`, None when unset
@@ -574,6 +575,15 @@ class LegionPi(TurnServer, Pi):
                 provider["headers"] = {**provider.get("headers", {}),
                                        TOKEN_HEADER: provider["apiKey"]}
             for model in provider["models"]:
+                if ch.chat_template_kwargs is not None:
+                    # Pi uses the same model compat for regular requests and compaction.
+                    # Qwen's template expects system instructions in the system role.
+                    model["reasoning"] = True
+                    model.setdefault("compat", {}).update(
+                        supportsDeveloperRole=False,
+                        thinkingFormat="chat-template",
+                        chatTemplateKwargs=ch.chat_template_kwargs,
+                    )
                 if ch.context_window:
                     model["contextWindow"] = ch.context_window
                 if ch.max_tokens is not None:

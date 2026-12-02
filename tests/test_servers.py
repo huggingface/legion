@@ -15,6 +15,7 @@ from legion import ops
 from legion.client import Client
 from legion.controller.api import create_app
 from legion.controller.hf_jobs_servers import HFJobsServers
+from legion.controller.reconcile import inference_rev
 from legion.controller.servers import Servers
 from legion.models import DEFAULT_VLLM_IMAGE, SwarmSpec
 
@@ -82,7 +83,7 @@ def spec(inference=None, **types) -> dict:
 @pytest.mark.parametrize("namespace", ["", "org"])
 def test_launch_wait_pin_reattach_and_cancel(controller, hub, proxy, store, clock, namespace):
     app, c = controller()
-    body = spec()
+    body = spec({"hf_jobs": HF_JOBS, "max_working": 3, "reasoning_effort": "low"})
     body["namespace"] = namespace
     r = c.put("/swarms/s", json=body)
     assert r.status_code == 400 and "hf_jobs servers are not started" in r.text
@@ -115,17 +116,33 @@ def test_launch_wait_pin_reattach_and_cancel(controller, hub, proxy, store, cloc
     assert c.put("/swarms/s", json=body).status_code == 200  # the rest is the `urls` path
     pinned = store.get_swarm("s")["spec"].types["agent"].resolved_model
     assert (pinned.inference.urls, pinned.context_window) == ([row["url"]], 131072)
+    assert pinned.inference.thinking_template_kwargs() == {
+        "enable_thinking": True, "reasoning_effort": "low",
+    }
     status = c.get("/swarms/s").json()["status"]
     assert status["providers"]["inference"]["models"] == {MODEL: 131072}
     assert [(s["job_id"], s["state"], s["flavor"]) for s in status["servers"]] == [
         (job, "ready", "a100-large")]
     assert c.put("/swarms/s", json=body).status_code == 200  # a re-apply keeps them
 
+    previous_rev = inference_rev(store.get_swarm("s")["spec"].types["agent"])
+    changed = spec({"hf_jobs": HF_JOBS, "max_working": 3, "reasoning_effort": "off"})
+    changed["namespace"] = namespace
+    reply = c.post("/swarms/s/servers", json=changed)
+    assert reply.status_code == 200 and reply.json()[0]["job_id"] == job
+    reply = c.put("/swarms/s", json=changed)
+    assert reply.status_code == 200, reply.text
+    worker = store.get_swarm("s")["spec"].types["agent"]
+    assert inference_rev(worker) != previous_rev
+    assert worker.resolved_model.inference.urls == [row["url"]]
+    assert worker.resolved_model.inference.thinking_template_kwargs() == {"enable_thinking": False}
+    assert len(hub.runs) == 1
+
     app, c = controller()  # a restarted controller: its first tick finds the job by its labels
     app.state.servers.tick()
     assert [(s["job_id"], s["state"]) for s in c.get("/swarms/s/servers").json()] == [
         (job, "ready")]
-    c.post("/swarms/s/servers", json=body)  # `legion launch` again: nothing new starts
+    c.post("/swarms/s/servers", json=changed)  # `legion launch` again: nothing new starts
     assert len(hub.runs) == 1 and hub.cancelled == []
     assert c.delete("/swarms/s").json()["cancelled"] == [job]  # the run ends: cancelled
     assert hub.jobs[job]["status"]["stage"] == "CANCELED"
@@ -177,8 +194,6 @@ def test_a_changed_block_moves_the_type_to_new_servers(controller, hub, proxy, s
         r = c.put("/swarms/s", json=body)
         assert r.status_code == 200, r.text
         return job
-
-    from legion.controller.reconcile import inference_rev
 
     old = up(spec())
     rev = inference_rev(store.get_swarm("s")["spec"].types["agent"])

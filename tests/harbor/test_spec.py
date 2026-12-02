@@ -231,6 +231,39 @@ def test_compile_refuses_other_harness_pairings(tmp_path, edit, error):
         compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
 
 
+def test_explicit_thinking_follows_the_roles_inference_block(tmp_path):
+    path = tmp_path / "spec.yaml"
+    path.write_text("""
+model: Qwen/Qwen3.8-27B
+inference:
+  urls: [http://server:8000/v1]
+  api_format: vllm_chat_completions
+  reasoning_effort: low
+task:
+  repo: https://huggingface.co/datasets/org/tasks
+  selector: test
+agents:
+  roles:
+    solver:
+      count: 1
+    checker:
+      inference:
+        urls: [http://server:8000/v1]
+        api_format: vllm_chat_completions
+        reasoning_effort: off
+""")
+    swarm = compile_spec(Spec.load(path, env={}), TASK)
+    assert swarm.types["solver"].resolved_model.inference.thinking_template_kwargs() == {
+        "enable_thinking": True, "reasoning_effort": "low",
+    }
+    assert swarm.types["checker"].resolved_model.inference.thinking_template_kwargs() == {
+        "enable_thinking": False,
+    }
+    path.write_text(path.read_text().replace("reasoning_effort: low", "reasoning_effort: high"))
+    with pytest.raises(ValidationError, match="reasoning_effort 'high' is unsupported"):
+        Spec.load(path, env={})
+
+
 def test_a_slurm_spec_without_a_backend_runs_podman(tmp_path):
     data = load_spec_yaml(LANES)
     data.pop("environment")

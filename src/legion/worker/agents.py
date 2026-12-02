@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from legion.models import (
+    INFRA_STOP_REASONS,
     VERIFY_WAIT,
     AgentHeartbeat,
     Event,
@@ -38,7 +39,7 @@ from legion.models import (
     type_spec_rev,
 )
 from legion.secrets_file import secret_env
-from legion.worker.adapters.base import AdapterEvent, HarnessAdapter, ResumeError
+from legion.worker.adapters.base import AdapterEvent, HarnessAdapter, InfraError, ResumeError
 from legion.worker.events import Outbox, SessionLog, utcnow
 from legion.worker.loop import render
 from legion.worker.sync import WorkdirStats, reset_ephemeral
@@ -57,6 +58,10 @@ LOOP_ERROR_BACKOFF = 2.0  # s before re-sending the loop prompt after a failed t
 LOOP_TRANSIENT_BACKOFF = 2.0  # s, first retry; doubles per consecutive transient failure
 LOOP_TRANSIENT_BACKOFF_CAP = 120.0  # s
 LOOP_TRANSIENT_LIMIT = 20  # consecutive transient retries before they count as errors
+# A harness start that failed on the worker's infrastructure (InfraError, e.g. Harbor's egress
+# probe) this many times in a row with the same reason, no turn between them, takes the agent out
+# of its loop with that reason: legion sweep retries the attempt instead of waiting run_timeout.
+START_FAILURE_LIMIT = 3
 
 
 def transient_backoff(n: int, rng: Callable[[], float] = random.random) -> float:
@@ -155,6 +160,7 @@ class AgentRuntime:
         self.loop: LoopStartCommand | None = None
         self._loop_errors = 0
         self._loop_transient = 0  # consecutive timeout / model_transport turns
+        self._start_failures: tuple[str | None, int] = (None, 0)  # InfraError reason, in a row
         self._loop_task: asyncio.Task | None = None
         self._turn_tool_calls = 0  # tool calls this turn, `done` excluded
         self._turn_call_names: list[str] = []  # their tool names, in order
@@ -370,6 +376,8 @@ class AgentRuntime:
             log.exception("%s: burst failed", self.name)
             self.emit("error", {"error": f"{type(e).__name__}: {e}", "dropped_prompts": len(self.buffer)})
             self._defer_buffer("start_failed")
+            if isinstance(e, InfraError):
+                self._infra_start_failed(e.reason)
         finally:
             self.phase = "stopping"
             await self.adapter.stop()
@@ -482,7 +490,26 @@ class AgentRuntime:
                         "cost is unknown", self.name, self.spec.resolved_model.provider_name)
         return True
 
+    def _infra_start_failed(self, reason: str) -> None:
+        """A start failed on the worker's infrastructure (InfraError). START_FAILURE_LIMIT of the
+        same reason in a row, with no turn between them: `loop_stopped` with that reason, which
+        takes the agent out of its loop (controller) and ends a sweep attempt as an
+        infrastructure failure. A reason outside INFRA_STOP_REASONS is only counted."""
+        last, n = self._start_failures
+        n = n + 1 if reason == last else 1
+        self._start_failures = (reason, n)
+        if n < START_FAILURE_LIMIT or reason not in INFRA_STOP_REASONS:
+            return
+        log.error("%s: harness start failed %d times in a row (%s); out of the loop",
+                  self.name, n, reason)
+        if self._loop_task is not None and not self._loop_task.done():
+            self._loop_task.cancel()
+        active, self.loop = self.loop is not None, None
+        self.emit("loop_stopped", {"reason": reason, "round": self.state.loop_round,
+                                   "active": active, "start_failures": n})
+
     def _begin_turn(self, data: dict[str, Any]) -> None:
+        self._start_failures = (None, 0)
         self.state.turn_seq += 1
         self.turn_id = f"t-{self.state.turn_seq}"
         self.stuck = False

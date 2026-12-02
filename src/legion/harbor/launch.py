@@ -24,7 +24,7 @@ from harbor.models.trial.config import (
 )
 from harbor.trial.trial import Trial
 
-from legion.models import NO_KEY_ENV, loopback_url
+from legion.models import NO_KEY_ENV, loopback_url, wire_api_format
 from legion.world.protocol import TOKEN_HEADER
 
 from .config import HARNESSES, PI_VERSION, SANDBOXES, Config, api_format, reasoning_effort
@@ -123,7 +123,7 @@ def build_trial_config(
             skip_model_parsing=True,
             base_url=url,  # always explicit, so no *_BASE_URL in the worker's env moves it
             model_api_key_name=key_name,
-            model_api_format=api_format(config.harness, inference),
+            model_api_format=wire_api_format(api_format(config.harness, inference)),
             env={
                 **harness.mask,
                 key_name: api_key,
@@ -158,6 +158,12 @@ def behind_gateway(agent, harness):
 
 async def run_experiment(config: Config):
     """Return (result directory, exit code); always finalize owned resources."""
+    if config.inference.thinking_template_kwargs() is not None or any(
+        (inference := getattr(role, "inference", None)) is not None
+        and inference.thinking_template_kwargs() is not None
+        for role in (config.agents.roles or {}).values()
+    ):
+        raise ValueError("inference.reasoning_effort on vLLM requires legion launch")
     loop = asyncio.get_running_loop()
     current = asyncio.current_task()
     # Embedded callers retain ownership of any existing signal handler.

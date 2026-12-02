@@ -45,7 +45,7 @@ inference:
   max_working: 3                   # agents of the swarm in a turn at once on these endpoints
   context_window: 131072           # used only when the servers report none
   max_tokens: 65536                # output cap per model call, Pi's maxTokens (default 32768)
-  reasoning_effort: low            # Pi's --thinking level
+  reasoning_effort: low            # see Reasoning below
   metrics: true                    # urls only: scrape each server's vLLM /metrics (docs/health.md)
   api_format: openai_chat_completions  # Pi's wire API (default)
   preflight: true                     # check the models and probe tool calling (default)
@@ -67,9 +67,9 @@ inference:
 | `max_working` | See [`max_working`](#max_working). |
 | `context_window` | The model's context window in tokens, for servers that do not report one. |
 | `max_tokens` | The output cap per model call (request), passed to Pi as `maxTokens`. Unset: 32768, clamped to `context_window - 4096` when a smaller context window is known. Pi harness only ([below](#output-tokens)). Not `loop.while.agent_output_tokens`, the agent's budget across turns. |
-| `reasoning_effort` | Pi's `--thinking` level (`off` ... `max`). |
+| `reasoning_effort` | Reasoning mode or effort. Unset inherits on vLLM Chat Completions. See [Reasoning](#reasoning). |
 | `metrics` | `urls` only: scrape each server's vLLM `/metrics` into the health snapshots. |
-| `api_format` | The API Pi speaks to the endpoints: `openai_chat_completions` (the default), `openai_responses` or `anthropic_messages` ([below](#api-format)). |
+| `api_format` | The endpoint's [API format](#api-format). The default is `openai_chat_completions`. |
 | `preflight` | `false`: the controller never calls the endpoints, for ones that exist only inside the Trial ([below](#endpoints-inside-the-trial)). Default `true`. |
 
 A spec sets one of `hf_router`, `urls` and `hf_jobs`. A role (Harbor spec) or a type (swarm spec) may set its own `model`, on the run's endpoints, and
@@ -96,12 +96,15 @@ use the same one:
 | `api_format` | Pi calls | `urls` look like | key header |
 |---|---|---|---|
 | `openai_chat_completions` (default) | `POST {url}/chat/completions` | `https://api.example.com/v1` | `Authorization: Bearer` |
+| `vllm_chat_completions` (Pi) | `POST {url}/chat/completions` | `http://localhost:8000/v1` | `Authorization: Bearer` |
 | `openai_responses` | `POST {url}/responses` | `https://api.openai.com/v1` | `Authorization: Bearer` |
 | `anthropic_messages` | `POST {url}/v1/messages` | `https://api.anthropic.com` (no `/v1`) | `x-api-key` |
 
-Legion's `hf_router` block supports Chat Completions. With `urls`, select the format the
-endpoint serves. If the endpoint's model metadata omits the context window, set
-`context_window`.
+Legion's `hf_router` block supports `openai_chat_completions`. With `urls`, select
+`vllm_chat_completions` for a vLLM-compatible endpoint that supports `chat_template_kwargs`,
+or select the API the endpoint serves. `hf_jobs` already starts vLLM, so its Chat
+Completions API uses the vLLM controls. If the endpoint's model metadata omits the
+context window, set `context_window`.
 
 ```yaml
 model: claude-opus-5-5
@@ -450,9 +453,35 @@ the agent sends can override the corresponding endpoint defaults.
 
 ## Reasoning
 
-`inference.reasoning_effort` is Pi's `--thinking` level. Whether a server honours it is up to
-the server; Qwen3 on vLLM turns thinking off through the chat template, not the effort, so set
-such defaults on the server (vLLM can set default chat-template arguments at startup).
+On Pi's vLLM Chat Completions route, `inference.reasoning_effort` controls the request's
+`chat_template_kwargs`. The controller tests the same settings in preflight. The model's
+chat template determines which effort levels it accepts.
+
+| Desired behaviour | Settings in `inference` |
+|---|---|
+| Inherit the endpoint's default | Omit `reasoning_effort` or set it to `null` |
+| Disable thinking | `reasoning_effort: off` |
+| Enable thinking at the endpoint's default effort | `reasoning_effort: on` |
+| Enable thinking at low effort | `reasoning_effort: low` |
+
+Use these settings to run Qwen3.8-27B with thinking enabled at low effort on a shared vLLM server.
+
+```yaml
+model: Qwen/Qwen3.8-27B
+inference:
+  urls: [http://localhost:8000/v1]
+  api_format: vllm_chat_completions
+  reasoning_effort: low
+  max_tokens: 65536
+```
+
+Qwen3.8-27B accepts `low`, `medium`, and `xhigh`. A role with its own inference block
+sets its own reasoning effort.
+
+Hosted and generic endpoints keep the harness's provider-specific reasoning controls.
+On generic Chat Completions, Pi omits the effort for `off` or when it is unset, so a server
+can still think by default. On vLLM, use `reasoning_effort: ${REASONING_EFFORT:-}` for
+an environment override. Leave the variable unset or empty to inherit.
 
 ## Output tokens
 

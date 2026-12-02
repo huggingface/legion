@@ -2,6 +2,22 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-01 · Thinking on vLLM Chat Completions
+
+[huggingface/legion#215](https://github.com/huggingface/legion/pull/215)
+
+- For Pi with Chat Completions on `hf_jobs`, `reasoning_effort: off` now sends
+  `chat_template_kwargs.enable_thinking: false`. Omit the field or set it to `null` in YAML
+  to keep inheriting the server's thinking policy.
+- The same rules apply when moving an existing `urls` block to
+  `api_format: vllm_chat_completions`. `reasoning_effort: on` enables thinking at the
+  model's default effort.
+- For Qwen3.8-27B and its FP8 variant, replace an unsupported named effort such as `high`
+  with `low`, `medium`, or `xhigh`. A named effort enables thinking and passes the effort
+  to the model's chat template.
+
+See [Reasoning](open-models.md#reasoning).
+
 ## 2026-12-01: `[verifier.env]` reads only `task.secrets`
 
 [huggingface/legion#199](https://github.com/huggingface/legion/pull/199)

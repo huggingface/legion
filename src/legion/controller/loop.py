@@ -41,6 +41,7 @@ from typing import Any
 from legion.controller.reconcile import agent_state, can_resume, swarm_stream
 from legion.controller.store import Row, Store, agent_tokens
 from legion.models import (
+    INFRA_STOP_REASONS,
     AgentState,
     Event,
     LoopMeta,
@@ -617,8 +618,11 @@ class LoopEngine:
                 elif ev.type == "loop_stopped":
                     st["acked"] = True
                     st["wstarted"] = None
+                    # an infrastructure reason (a worker whose Trials cannot start) ends a
+                    # controller-side loop's agent too: nothing would start its turns
                     if (d.get("reason") in ("max_rounds", "errors", "deadline",
-                                            "agent_output_tokens", "agent_usd")
+                                            "agent_output_tokens", "agent_usd",
+                                            *INFRA_STOP_REASONS)
                             and st["phase"] == "looping"):
                         st["phase"], st["done_reason"] = "done", d["reason"]
                 elif ev.type in ("turn_ended", "turn_interrupted"):

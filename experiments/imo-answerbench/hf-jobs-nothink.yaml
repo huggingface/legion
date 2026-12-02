@@ -12,6 +12,7 @@ inference:
   api_key_env: HF_INFERENCE_TOKEN
   max_working: 4
   max_tokens: 32768
+  reasoning_effort: off
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/IMO-AnswerBench
   selector: ${TASK_ID}

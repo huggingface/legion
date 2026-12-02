@@ -17,6 +17,6 @@ your message
 EOF
 legion-tool message_board.post --json '{"path": "/tmp/msg.txt"}'
 ```
-Check the JSON output: a successful post includes the message and its ID. If you see an error or a here-document warning, fix the message file and post again. Keep each message under 1000 characters.
+Check the JSON output: a successful post includes the message and its ID. If you see an error or a here-document warning, fix the message file and post again. Keep each message under 4000 characters.
 
 Write your current best answer to /app/answer.txt as soon as you have one, and update it if the discussion changes your mind. Stop when the team has converged and nothing new is being discussed.
