@@ -113,7 +113,7 @@ class Channel:
 
 def _events(path):
     """The JSON objects of a turn's JSON-lines output (none if it is missing)."""
-    for line in (read_agent_text(path) or "").splitlines():
+    for line in (read_agent_text(path) or "").split("\n"):
         try:
             event = json.loads(line)
         except ValueError:

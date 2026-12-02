@@ -1105,11 +1105,14 @@ async def test_keep_sessions_copies_changed_files_only(fakes, tmp_path):
     assert kept.stat().st_ino != inode and lines(a) == 2
     # mounted: a link the agent planted (to the worker's /proc/self/environ, say) is not copied
     (tmp_path / "environ").write_text("SECRET=dummy\n")
-    (tmp_path / "outside").mkdir()
-    (tmp_path / "outside" / "x.jsonl").write_text("SECRET=dummy\n")
     sessions = a.trial.logs_dir / "pi" / "sessions"
     (sessions / "leak.jsonl").symlink_to(tmp_path / "environ")
-    (sessions / "linked").symlink_to(tmp_path / "outside")
+    a.trial.agent.keep_sessions()
+    assert sorted(p.name for p in (a.home / "sessions").rglob("*")) == ["s.jsonl"]
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "x.jsonl").write_text("SECRET=dummy\n")
+    shutil.rmtree(sessions)  # and a link in place of the sessions dir itself
+    sessions.symlink_to(tmp_path / "outside")
     a.trial.agent.keep_sessions()
     assert sorted(p.name for p in (a.home / "sessions").rglob("*")) == ["s.jsonl"]
 

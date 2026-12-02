@@ -1,10 +1,13 @@
 """Atomic manifests, redacted errors and the agent's files read on the host."""
 
 import json
+import logging
 import os
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 def now():
@@ -23,21 +26,29 @@ OUTPUT_CAP = 64 << 20  # bytes of a turn's output file read (hf-sandbox's own ou
 def open_agent_file(path: Path, root: Path):
     """`path` opened for reading (binary) when it is a regular file inside `root`, else None.
     The agent writes `root` (its logs dir, mounted from the sandbox), and a link it plants
-    there (to /proc/self/environ, say) resolves on this host: no link is followed (O_NOFOLLOW,
-    and the opened file's own path where /proc has it, close the race after the checks), and
-    no FIFO or device is read."""
+    there (to /proc/self/environ, say) resolves on this host: the path is opened one component
+    at a time from `root`, each with O_NOFOLLOW, so no link is followed at any level (nor
+    swapped in between a check and the open), and no FIFO or device is read."""
     try:
-        if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
-            return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None
-    opened = Path(f"/proc/self/fd/{fd}")
-    if not stat.S_ISREG(os.fstat(fd).st_mode) or (
-            opened.exists() and not opened.resolve().is_relative_to(root.resolve())):
+        *folders, name = path.relative_to(root).parts
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        for part in folders:
+            parent, fd = fd, -1
+            try:
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            finally:
+                os.close(parent)
+        parent, fd = fd, -1
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        finally:
+            os.close(parent)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            return os.fdopen(fd, "rb")
         os.close(fd)
-        return None
-    return os.fdopen(fd, "rb")
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def read_agent_text(path: Path) -> str | None:
@@ -46,6 +57,8 @@ def read_agent_text(path: Path) -> str | None:
     if (file := open_agent_file(path, path.parent)) is None:
         return None
     with file:
+        if (size := os.fstat(file.fileno()).st_size) > OUTPUT_CAP:
+            log.warning("%s: %d bytes, read only the first %d", path, size, OUTPUT_CAP)
         return file.read(OUTPUT_CAP).decode("utf-8", errors="replace")
 
 
