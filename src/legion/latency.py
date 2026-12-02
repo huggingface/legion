@@ -1,27 +1,12 @@
-"""Derived latency of a run (docs/export.md "Derived latency"): the agents' raw harness sessions
-replayed under the five rules of Avalon-M1, Appendix C.2 (https://www.gr.inc/avalonm1.pdf):
-time at reference serving speeds, so queueing and batching do not change it.
-
-1. Each agent has its own clock. A model call adds n_in / prefill_rate + n_out / decode_rate:
-   n_out is its output (reasoning included), n_in the prompt tokens new to its context (the
-   prompt minus the previous call's in the same session file; the whole prompt on the file's
-   first call, after a compaction, or when the prompt shrank). A compaction call is charged in
-   full.
-2. A tool call adds its measured execution time; overlapping tools add the union of their
-   intervals.
-3. Waiting is free: idle time between turns and `message_board.wait` calls add nothing.
-4. A spawned agent starts at its parent's clock at the spawn. An agent shown a board message (in
-   a tool result, or named by a loop prompt's notices) or prompted with `spawn.prompt` moves its
-   clock to the sender's clock at the send, if that is later.
-5. The run's latency is the largest clock; the agent that holds it is the critical one.
+"""Derived latency of a run: the agents' raw harness sessions replayed under the five rules of
+Avalon-M1, Appendix C.2. The rules, what each harness records and the summary format
+(`legion-latency/1`) are in docs/export.md, "Derived latency".
 
 Two passes, so a run of many large sessions fits in memory:
-- pass 1 (`summarize`), per agent: stream its session files and keep only a summary (format
-  below), never their text. `summarize_all` runs agents in a process pool.
+- pass 1 (`summarize`), per agent: stream its session files and keep only a summary, never
+  their text. `summarize_all` runs agents in a process pool.
 - pass 2 (`derive`): index the board once, merge the summaries in wall-clock order, and apply
   the rules at the given rates.
-
-The summary's format, `legion-latency/1`, is specified in docs/export.md ("How it is computed").
 """
 
 from __future__ import annotations
@@ -264,17 +249,19 @@ def claude_code(paths: list[Path], s: _Pass1) -> None:
 PARSERS = {"pi": pi, "codex": codex, "claude-code": claude_code}
 
 
-def summarize(agent: str, harness: str, sessions: Path, glob: str,
-              events: Path | None = None) -> list[dict]:
+def summarize(agent: str, harness: str, sessions: Path, glob: str) -> list[dict]:
     """Pass 1: an agent's summary from its `harness/sessions` folder (the session files `glob`
-    names, never through a link out of it) and, for its parent, legion's event log."""
+    names, never through a link out of it). Its `parent` is left to the caller (`parent_of`)."""
     s = _Pass1()
     paths = sorted(p for p in sessions.glob(glob) if safe_file(sessions, p.relative_to(sessions)))
     PARSERS[harness](paths, s)
-    parent = next((e["data"]["parent"] for e in entries(events)
-                   if isinstance(e.get("data"), dict) and e["data"].get("parent")),
-                  None) if events else None
-    return s.summary(agent, harness, parent)
+    return s.summary(agent, harness, None)
+
+
+def parent_of(events: Path) -> str | None:
+    """The spawning agent, from legion's event log (`session_started`)."""
+    return next((e["data"]["parent"] for e in entries(events)
+                 if isinstance(e.get("data"), dict) and e["data"].get("parent")), None)
 
 
 def _summarize(job: tuple) -> list[dict]:
