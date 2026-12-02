@@ -36,10 +36,10 @@ Shared-workspace mode (`seed_repository`, `seed_commit` and `workspace`, all thr
 repository starts as a clone of a prepared seed repository whose `main` must be exactly
 `seed_commit` (the untouched task source, prepared model-free before the run), instead of the
 README commit. Each agent's task folder `workspace` (an absolute container path, e.g. `/app`) is
-its checkout: the container also gets `GIT_DIR=/tmp/legion-team-git` and
-`GIT_WORK_TREE=<workspace>`, so Git in the container acts on the team repository and the task's
-own `.git` is never touched, and the `local_repo.attach` setup tool prepares that checkout at the
-seed commit before model work (files are left as they are). Agents then edit, merge and publish
+its checkout, with Git metadata at `/tmp/legion-team-git` (outside the folder, so the task's own
+`.git` is never touched). Only the `local_workspace` tools point Git there; plain `git` in the
+container keeps its normal behaviour everywhere else. The `local_workspace.attach` setup tool
+prepares that checkout at the seed commit before model work (files are left as they are). Agents then edit, merge and publish
 in place. The export adds `program.tar` (`git archive` of final `main`) and `commit.json`, the
 team's single submission, for grading once outside the agents' Trials.
 """
@@ -278,8 +278,12 @@ class Resource:
                            ("receive.fsckObjects", "true")):
             git(self.repository, "config", key, value)
         # The recorded first commit, not a root of main: merging imported history can add other roots.
-        self.metadata.update(reused_repository=reused,
-                             initial_commit=json.loads(initial.read_text())["initial_commit"])
+        recorded = json.loads(initial.read_text())["initial_commit"]
+        if self.options.seed_commit is not None and recorded != self.options.seed_commit:
+            # A reused state from another seed (or the README mode) is refused, never reset.
+            raise ValueError(f"State directory holds a repository started at {recorded}, "
+                             f"not seed_commit {self.options.seed_commit}")
+        self.metadata.update(reused_repository=reused, initial_commit=recorded)
 
     def _serve(self, name):
         if name in self.servers:
@@ -318,10 +322,9 @@ class Resource:
         workspace = {} if self.options.workspace is None else {
             "LEGION_LOCAL_REPO_WORKSPACE": self.options.workspace,
             "LEGION_LOCAL_REPO_SEED": self.options.seed_commit,
-            # Git in the container acts on the team checkout of the task folder; the task's own
-            # .git (if any) stays untouched for its verifier.
-            "GIT_DIR": GIT_DIR_TARGET,
-            "GIT_WORK_TREE": self.options.workspace,
+            # Only the local_workspace tools use it: exporting GIT_DIR/GIT_WORK_TREE agent-wide would
+            # redirect every unrelated `git` the agent or the task's own tests run.
+            "LEGION_LOCAL_REPO_GIT_DIR": GIT_DIR_TARGET,
         }
         return {
             "env": {

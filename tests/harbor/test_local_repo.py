@@ -163,6 +163,19 @@ async def test_shared_workspace_edits_the_task_folder_and_exports_one_program(tm
     finally:
         await wrong.stop()
 
+    readme = local_repo.Resource({}, state_dir=tmp_path / "reused", agents=["agent-001"], secrets=[])
+    await readme.start()
+    await readme.stop()
+    reused = local_repo.Resource(options, state_dir=tmp_path / "reused", agents=["agent-001"], secrets=[])
+    try:
+        await reused.start()
+    except ValueError as error:
+        assert "not seed_commit" in str(error)
+    else:
+        raise AssertionError("a reused state from another start was accepted")
+    finally:
+        await reused.stop()
+
     resource = local_repo.Resource(options, state_dir=tmp_path / "state",
                                    agents=["agent-001", "agent-002"], secrets=[])
     await resource.start()
@@ -171,6 +184,12 @@ async def test_shared_workspace_edits_the_task_folder_and_exports_one_program(tm
         bundle = build_tool_bundle(tools_dir, ["local_workspace.*"], tmp_path / "tools.tar.gz")
         assert bundle.manifest["setup"] == ["local_workspace.attach"]
         assert "setup" not in build_tool_bundle(tools_dir, ["local_repo.*"], tmp_path / "plain.tar.gz").manifest
+        try:
+            build_tool_bundle(tools_dir, ["local_workspace.status"], tmp_path / "narrow.tar.gz")
+        except ValueError as error:
+            assert "local_workspace.attach" in str(error)
+        else:
+            raise AssertionError("a selection without its setup tool was accepted")
         portable = tmp_path / "portable"
         with tarfile.open(bundle.archive) as archive:
             archive.extractall(portable, filter="data")
@@ -181,9 +200,11 @@ async def test_shared_workspace_edits_the_task_folder_and_exports_one_program(tm
             for file, text in source.items():
                 (folder / file).write_text(text)
             env = agent_env(resource, name, portable)
-            assert env["GIT_WORK_TREE"] == "/app" and env["GIT_DIR"] == local_repo.GIT_DIR_TARGET
-            env.update(GIT_WORK_TREE=str(folder), LEGION_LOCAL_REPO_WORKSPACE=str(folder),
-                       GIT_DIR=str(tmp_path / name / "team-git"))
+            assert env["LEGION_LOCAL_REPO_WORKSPACE"] == "/app"
+            assert env["LEGION_LOCAL_REPO_GIT_DIR"] == local_repo.GIT_DIR_TARGET
+            assert not {"GIT_DIR", "GIT_WORK_TREE"} & env.keys()  # plain git stays normal
+            env.update(LEGION_LOCAL_REPO_WORKSPACE=str(folder),
+                       LEGION_LOCAL_REPO_GIT_DIR=str(tmp_path / name / "team-git"))
             envs[name], folders[name] = env, folder
         a, b = folders["agent-001"], folders["agent-002"]
         ea, eb = envs["agent-001"], envs["agent-002"]
@@ -207,6 +228,24 @@ async def test_shared_workspace_edits_the_task_folder_and_exports_one_program(tm
         assert (await workspace_tool(portable, ea, "sync"))["ok"]
         assert (a / "data.txt").read_text() == "b\n"
         assert git_out("-C", str(a), "rev-parse", "HEAD") == task_head  # task-owned .git untouched
+        other = tmp_path / "unrelated"  # e.g. a repo the task's own tests create
+        other.mkdir()
+        await asyncio.to_thread(subprocess.run, ["git", "-C", str(other), "init", "-q"], env=ea, check=True, timeout=15)
+        assert (other / ".git").is_dir()
+        assert (await workspace_tool(portable, ea, "status"))["log"]  # team checkout unaffected
+
+        (a / "data.txt").write_text("from a\n")  # both edit the same line: a real conflict
+        await workspace_tool(portable, ea, "commit", files=["data.txt"], message="A data")
+        assert (await workspace_tool(portable, ea, "publish"))["ok"]
+        (b / "data.txt").write_text("from b\n")
+        await workspace_tool(portable, eb, "commit", files=["data.txt"], message="B data")
+        conflict = await workspace_tool(portable, eb, "publish")
+        assert not conflict["ok"] and conflict["stage"] == "merge"
+        assert "<<<<<<<" in (b / "data.txt").read_text()
+        (b / "data.txt").write_text("from a and b\n")
+        await workspace_tool(portable, eb, "commit", files=["data.txt"], message="Merge both")
+        published = await workspace_tool(portable, eb, "publish")
+        assert published["ok"]
 
         (a / "app.py").write_text("broken = True\n")  # an individual workspace that differs from main
         await resource.export(tmp_path / "export")
@@ -214,7 +253,7 @@ async def test_shared_workspace_edits_the_task_folder_and_exports_one_program(tm
         assert commit["commit"] == published["head"] and commit["seed_commit"] == seed_commit
         with tarfile.open(tmp_path / "export/program.tar") as program:
             files = {m.name: program.extractfile(m).read().decode() for m in program.getmembers() if m.isfile()}
-        assert files == {"app.py": "def run(): return 1\n", "data.txt": "b\n"}
+        assert files == {"app.py": "def run(): return 1\n", "data.txt": "from a and b\n"}
         assert not any(is_sensitive_env_key(k) for k in ea)
     finally:
         await resource.stop()

@@ -2,9 +2,10 @@
 
 For `local_repo` in shared-workspace mode (seed_repository/seed_commit/workspace): every agent's
 task folder is a checkout of one team repository that started as the task source, and the team's
-final `main` is its single submission. Git runs with the GIT_DIR/GIT_WORK_TREE the resource sets,
-so the task's own `.git` is never touched. Nothing here resets, rebases, force-pushes or picks a
-whole side of a conflict.
+final `main` is its single submission. The team's Git metadata lives outside the task folder
+(LEGION_LOCAL_REPO_GIT_DIR), so the task's own `.git` is never touched, and only these tools point
+Git at it: plain `git` elsewhere behaves normally. Nothing here resets, rebases, force-pushes or
+picks a whole side of a conflict.
 """
 
 import os
@@ -25,16 +26,22 @@ def _workspace():
     return Path(workspace)
 
 
+def _shell():
+    return (f"git --git-dir={os.environ['LEGION_LOCAL_REPO_GIT_DIR']} "
+            f"--work-tree={_workspace()} <command>")
+
+
 def _git(*args, check=True):
     workspace = _workspace()
     agent = os.environ["LEGION_LOCAL_REPO_AGENT"]
+    env = {**os.environ, "LC_ALL": "C", "GIT_DIR": os.environ["LEGION_LOCAL_REPO_GIT_DIR"],
+           "GIT_WORK_TREE": str(workspace)}
     try:
         proc = subprocess.run(
             ["git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=never",
              "-c", "protocol.ext.allow=never", "-c", f"user.name={agent}",
              "-c", f"user.email={agent}@legion.invalid", *args],
-            cwd=workspace, capture_output=True, text=True, timeout=120, check=False,
-            env={**os.environ, "LC_ALL": "C"},
+            cwd=workspace, capture_output=True, text=True, timeout=120, check=False, env=env,
         )
     except FileNotFoundError:
         raise RuntimeError("Git is not installed in this task environment") from None
@@ -62,20 +69,24 @@ def attach() -> dict:
     original task source on main; your files are not changed.
     """
     if _attached():
-        return {"attached": True, "kept": True, "head": _out("rev-parse", "HEAD")}
+        return {"attached": True, "kept": True, "head": _out("rev-parse", "HEAD"), "shell_git": _shell()}
     _out("init", "-q")
     _out("symbolic-ref", "HEAD", "refs/heads/main")
     _out("remote", "add", REMOTE, os.environ["LEGION_LOCAL_REPO_URL"])
     _out("fetch", "-q", REMOTE, "main")
     _out("reset", "-q", "--mixed", os.environ["LEGION_LOCAL_REPO_SEED"])
     return {"attached": True, "kept": False, "head": _out("rev-parse", "HEAD"),
-            "workspace": str(_workspace())}
+            "workspace": str(_workspace()), "shell_git": _shell()}
 
 
 def status() -> dict:
-    """Show your branch, edits not yet committed, and recent team commits."""
+    """Show your branch, edits not yet committed, and recent team commits.
+
+    For other Git commands on the team checkout, use the shell_git form it returns (explicit
+    --git-dir/--work-tree); plain git in other directories is unaffected.
+    """
     return {"status": _out("status", "--short", "--branch"),
-            "log": _out("log", "-8", "--oneline", "--decorate")}
+            "log": _out("log", "-8", "--oneline", "--decorate"), "shell_git": _shell()}
 
 
 def diff() -> dict:
@@ -86,7 +97,8 @@ def diff() -> dict:
 
 
 def commit(files: list[str], message: str) -> dict:
-    """Commit explicitly named files of the task folder.
+    """Commit explicitly named files of the task folder. After a conflicted sync, this also
+    completes the merge once every conflicted file is resolved and named.
 
     Args:
         files: individual paths relative to the task folder, including tracked deletions
@@ -95,7 +107,8 @@ def commit(files: list[str], message: str) -> dict:
     root = _workspace().resolve()
     if not files or not message.strip():
         raise ValueError("Provide files and a nonempty commit message")
-    if _out("diff", "--cached", "--name-only"):
+    merging = _git("rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0
+    if not merging and _out("diff", "--cached", "--name-only"):
         raise ValueError("The index already has staged changes; inspect it before committing")
     for name in files:
         item = Path(name)
@@ -105,6 +118,9 @@ def commit(files: list[str], message: str) -> dict:
         if (root / item).is_symlink() or not (root / item).resolve().is_relative_to(root):
             raise ValueError("Files must remain inside the task folder")
     _out("add", "--", *files)
+    unresolved = _out("diff", "--name-only", "--diff-filter=U")
+    if unresolved:
+        raise ValueError("Still conflicted (edit, then name them too): " + ", ".join(unresolved.splitlines()))
     _out("commit", "--no-gpg-sign", "-m", message)
     return {"commit": _out("rev-parse", "HEAD")}
 

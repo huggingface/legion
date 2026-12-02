@@ -86,6 +86,8 @@ def build_tool_bundle(directory: Path, names: list[str], destination: Path):
         for name in getattr(module, "SETUP", ()):
             if name not in getattr(module, "TOOLS", {}):
                 raise ValueError(f"SETUP names an unknown tool in {module_name}: {name}")
+            if f"{module_name}.{name}" not in definitions:  # the runner only serves selected tools
+                raise ValueError(f"{module_name} tools need {module_name}.{name}: select {module_name}.*")
             setup.append(f"{module_name}.{name}")
         for name in getattr(module, "REQUIRES", []):
             if not isinstance(name, str) or not re.fullmatch(

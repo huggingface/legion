@@ -76,9 +76,10 @@ tools: [local_workspace.*, message_board.*]
 
 Prepare the seed model-free from the task's own environment, so it matches what agents start
 with. Before the first model call, `local_workspace.attach` turns each agent's task folder into a
-checkout of `main` at `seed_commit`, without changing its files. Git in the container then acts on
-that checkout (`GIT_DIR=/tmp/legion-team-git`, `GIT_WORK_TREE=<workspace>`); the task's own `.git`,
-if any, is never touched. Agents commit, `sync` (fetch and merge, never reset or rebase) and
+checkout of `main` at `seed_commit`, without changing its files. Its Git metadata stays outside the
+folder (`/tmp/legion-team-git`), so the task's own `.git`, if any, is never touched, and only the
+`local_workspace` tools use it: plain `git` elsewhere in the container is unaffected. Agents
+`commit`, `sync` (fetch and merge, never reset or rebase; `commit` completes a resolved merge) and
 `publish` (merge, then fast-forward `main`) in place. The push policy is the same as above.
 
 The team's final `main` is its submission: the export adds `program.tar` (`git archive` of `main`)
