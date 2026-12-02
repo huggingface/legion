@@ -985,6 +985,11 @@ async def test_a_prompt_sent_while_the_verifier_runs_ends_as_a_failed_turn(fakes
         await a.send(prompt)
         await read(events, "turn_ended")
     await until(lambda: a.trial.agent.why is not None)  # LegionPi returned; Harbor verifies
+    fakes.mounted, pulls = False, []  # unmounted: a pull now would run as the verifier's user
+    a.trial.agent_environment.download_dir = lambda *args: pulls.append(args)
+    await a.trial.agent.pull_sessions()  # what the burst's stop() calls
+    fakes.mounted = True
+    assert pulls == []
     await a.send("late")
     fakes.verify_gate.set()
     evs = await read(events, "exited")

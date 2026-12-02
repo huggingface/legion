@@ -278,56 +278,62 @@ class TurnServer:
         # resume() sets this private flag around run(); that call is one --continue turn.
         if self._resume:
             return await super().run(instruction, environment, context)
-        ch, self._env = self.channel, environment
-        self.idle = asyncio.Event()
-        self.idle.set()
-        self._synced = float("-inf")  # unmounted: the first turn's sessions are pulled at once
-        self._totals = totals = AgentContext(n_input_tokens=0, n_output_tokens=0,
-                                             n_cache_tokens=0)
-        deadline = time.monotonic() + ch.trial_seconds
-        fresh = not ch.restore  # no Pi session in this environment yet
-        if ch.restore:
-            try:
-                await self._restore(environment)
-            except Exception as exc:
-                ch.restore_error = safe_error(exc)[:500]
-                raise
-        if hasattr(self, "_session_positions"):  # Pi: the restored history is copied context
-            # None when it cannot be read: the first call's own baseline is latched then (_turn)
-            self._trial_usage_start = {} if not ch.restore else None
+        # cleared as it returns: a later stop() must not pull the sessions as the verifier's
+        # user (root), so the last ones come with Harbor's download of /logs/agent (_ended)
+        try:
+            ch, self._env = self.channel, environment
+            self.idle = asyncio.Event()
+            self.idle.set()
+            self._synced = float("-inf")  # unmounted: the first turn's sessions are pulled at once
+            self._totals = totals = AgentContext(n_input_tokens=0, n_output_tokens=0,
+                                                 n_cache_tokens=0)
+            deadline = time.monotonic() + ch.trial_seconds
+            fresh = not ch.restore  # no Pi session in this environment yet
             if ch.restore:
-                with suppress(Exception):
-                    self._trial_usage_start = await self._session_positions(environment)
-        ch.ready.set()
-        errors = 0
-        check = ch.restore  # until a turn runs on the restored sessions
-        while errors < MAX_ERRORS:
-            prompt = await self._next_prompt(environment, deadline)
-            if prompt is None:
-                return
-            # an empty first prompt (`loop.prompt: ""`): the task's instruction alone, as
-            # the upstream launcher sends it
-            text = (f"{instruction}\n\n{prompt}" if prompt else instruction) if fresh else prompt
-            ended, used, model_error = await self._turn(text, fresh, environment, totals)
-            transient = ended.data.get("reason") == "model_transport"
-            # the model's own error (a 500) says nothing about the restored sessions
-            if check and ended.status == "error" and not model_error and not used:
-                ch.restore_error = f"--continue failed: {ended.error}"[:500]
-                self.why = "resume failed"  # the adapter's next start raises ResumeError
-                return
-            check = check and ended.status != "completed" and not used
-            # A first turn that failed before using tokens left nothing to --continue.
-            fresh = fresh and ended.status != "completed" and not used
-            if ended.status != "error":
-                errors = 0
-            elif not transient:  # a 429 storm is the loop's to back off, not a failure
-                errors += 1
-        self.why = f"{MAX_ERRORS} failed turns in a row"
-        # none worked on the restored sessions, and the model refused the history itself (a
-        # 500 or 401 outage over two Trial starts must not wipe every agent's context): the
-        # next start begins a fresh one
-        if check and re.search(r"\b(400|413|422)\b", ended.error or ""):
-            ch.restore_error = f"{self.why} on the restored sessions: {ended.error}"[:500]
+                try:
+                    await self._restore(environment)
+                except Exception as exc:
+                    ch.restore_error = safe_error(exc)[:500]
+                    raise
+            if hasattr(self, "_session_positions"):  # Pi: the restored history is copied context
+                # None when it cannot be read: the first call's own baseline is latched then (_turn)
+                self._trial_usage_start = {} if not ch.restore else None
+                if ch.restore:
+                    with suppress(Exception):
+                        self._trial_usage_start = await self._session_positions(environment)
+            ch.ready.set()
+            errors = 0
+            check = ch.restore  # until a turn runs on the restored sessions
+            while errors < MAX_ERRORS:
+                prompt = await self._next_prompt(environment, deadline)
+                if prompt is None:
+                    return
+                # an empty first prompt (`loop.prompt: ""`): the task's instruction alone, as
+                # the upstream launcher sends it
+                text = ((f"{instruction}\n\n{prompt}" if prompt else instruction) if fresh
+                        else prompt)
+                ended, used, model_error = await self._turn(text, fresh, environment, totals)
+                transient = ended.data.get("reason") == "model_transport"
+                # the model's own error (a 500) says nothing about the restored sessions
+                if check and ended.status == "error" and not model_error and not used:
+                    ch.restore_error = f"--continue failed: {ended.error}"[:500]
+                    self.why = "resume failed"  # the adapter's next start raises ResumeError
+                    return
+                check = check and ended.status != "completed" and not used
+                # A first turn that failed before using tokens left nothing to --continue.
+                fresh = fresh and ended.status != "completed" and not used
+                if ended.status != "error":
+                    errors = 0
+                elif not transient:  # a 429 storm is the loop's to back off, not a failure
+                    errors += 1
+            self.why = f"{MAX_ERRORS} failed turns in a row"
+            # none worked on the restored sessions, and the model refused the history itself (a
+            # 500 or 401 outage over two Trial starts must not wipe every agent's context): the
+            # next start begins a fresh one
+            if check and re.search(r"\b(400|413|422)\b", ended.error or ""):
+                ch.restore_error = f"{self.why} on the restored sessions: {ended.error}"[:500]
+        finally:
+            self._env = None
 
     async def _next_prompt(self, environment, deadline):
         """The next prompt, every queued one joined; None when the channel closes or, while

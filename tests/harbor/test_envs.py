@@ -90,7 +90,9 @@ async def test_exec_runs_as_the_requested_user(monkeypatch, tmp_path, user, defa
         await env.exec('echo "$HOME"', cwd="/w", env={"A": "1"}, timeout_sec=5, user=user)
     assert calls == [(wrapped, {"cwd": "/w", "env": {"A": "1"}, "timeout_sec": 5,
                                 "user": "root"})]
-    calls.clear()
+    if (user, default) != ("ant", None):
+        return
+    calls.clear()  # once: the transfers' user
     env._sandbox = SimpleNamespace(files=SimpleNamespace(write=lambda *a: None,
                                                          read=lambda *a: b""))
     monkeypatch.setattr(hf_sandbox, "extract_dir_from_bytes", lambda *a: None)
@@ -148,7 +150,8 @@ def test_the_copied_start_matches_the_pinned_harbor():
     `[verifier.env]` and resolving it through harbor.verifier.verifier.resolve_env_vars (which it
     makes a no-op inside its verify) as 0.25.0 does, and on its factory dropping
     `skip_tests_upload`. HFSandbox.exec relies on Harbor's ignoring `user` (and
-    HFSandbox.upload_dir is Harbor's, copied). legion.harbor.podman_compose patches podman-compose 1.5's rec_subs."""
+    HFSandbox.upload_dir is Harbor's, copied). legion.harbor.podman_compose patches
+    podman-compose 1.5's rec_subs."""
     assert importlib.metadata.version("harbor") == "0.25.0"
     assert importlib.metadata.version("podman-compose") == "1.5.0"
 
