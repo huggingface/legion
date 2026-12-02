@@ -190,3 +190,22 @@ page switches datasets (a cookie the Space's iframe may keep).
 hf repos create HuggingFaceSwarms/legion-run-viewer --repo-type space --space-sdk docker --private
 hf upload HuggingFaceSwarms/legion-run-viewer scripts/viewer-space . --repo-type space
 ```
+
+### Token accounting
+
+Each index row carries `tokens` (run total), `agent_tokens` (all of that agent's
+Trials), and `trial_tokens` (that Trial), or null when unavailable. Run and agent
+totals repeat on each Trial row and must not be summed across rows. The same
+summaries appear in `legion results` JSON; vote rows include `output_tokens`.
+
+Legion's cumulative per-agent `run.json` tokens take precedence over the last
+worker event snapshot, followed by the sum of Harbor Trial results. The worker
+snapshot includes final turns and spans Trial rollovers; snapshots are never
+summed. Harbor's `n_input_tokens` includes cache reads and writes, so its
+`total_input` is known but `input` and `cache_write` are unknown. Any total
+with a missing contributor or field is null. `input` is uncached input, `cache_read`
+and `cache_write` are separate input categories, and `total_input` is their
+sum. `output` includes `reasoning`; never add reasoning to output. These are
+provider-reported usage totals, not unique context tokens. Latency's incremental
+prefill instead estimates changes in full prompt length across calls and is not
+interchangeable with uncached input.

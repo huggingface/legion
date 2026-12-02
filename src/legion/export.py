@@ -58,7 +58,7 @@ from harbor.models.trial.result import ExceptionInfo, TrialResult
 from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub import BucketFolder, HfApi
 
-from legion import latency, results
+from legion import latency, results, token_accounting
 from legion.harbor.config import HARNESSES
 from legion.redact import (
     MIN_SECRET,
@@ -687,6 +687,24 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     rows, trial_results, pairs = [], [], set()
     found = agents(source, run)
     harnesses = {}
+    usage_by_agent = {a.name: a.tokens for a in run.agents} if run else {}
+    trial_usage = {}
+    for agent in found.values():
+        if agent.home is not None:
+            event_path = safe_file(agent.home, f"sessions/{agent.name}.jsonl")
+            if event_path and not usage_by_agent.get(agent.name):
+                usage_by_agent[agent.name] = token_accounting.events(event_path)
+        for trial, folders in agent.trials.items():
+            evidence = None
+            for folder in folders:
+                path = safe_file(folder, "result.json")
+                if path:
+                    evidence = token_accounting.harbor(load_json(path)) or evidence
+            trial_usage[agent.name, trial] = evidence
+        if not usage_by_agent.get(agent.name):
+            usage_by_agent[agent.name] = token_accounting.add(
+                [trial_usage[agent.name, trial] for trial in agent.trials])
+    run_usage = token_accounting.add(list(usage_by_agent.values()))
     for agent in found.values():
         harness, model = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))
         harnesses[agent.name] = harness
@@ -762,7 +780,10 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     if derived is not None:
         put(job / "latency.json", json.dumps(derived, indent=2), secrets)
     for row in rows:
-        row |= {"latency_s": (derived or {}).get("latency_s"),
+        row |= {"tokens": run_usage.model_dump() if run_usage else None,
+                "agent_tokens": (u.model_dump() if (u := usage_by_agent.get(row.get("agent"))) else None),
+                "trial_tokens": (t.model_dump() if (t := trial_usage.get((row.get("agent"), row.get("trial")))) else None),
+                "latency_s": (derived or {}).get("latency_s"),
                 "agent_latency_s": (derived or {}).get("agents", {}).get(row.get("agent"))}
     started = min((r.started_at for r in trial_results if r.started_at), default=None) or (
         run.started_at if run else None)

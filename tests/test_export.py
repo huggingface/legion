@@ -688,3 +688,20 @@ def test_the_workers_record_matches_reading_the_sessions_and_export_prefers_it(r
     out = tmp_path / "out"
     assert CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out)]).exit_code == 0
     assert json.loads((out / RUN / "latency.json").read_text())["agents"]["agent-001"] == 10.0
+
+
+def test_index_token_snapshots_across_trials_and_final(run, tmp_path):
+    home = run / 'agent/agent-001'
+    usage = {'input': 10, 'output': 9, 'cache_read': 4, 'cache_write': 2, 'reasoning': 3}
+    events = [{'type': 'custom', 'customType': 'turn_ended', 'data': {
+        'total_tokens': {'m': {**usage, 'output': 5}}}},
+        {'type': 'custom', 'customType': 'turn_ended', 'data': {
+            'total_tokens': {'m': usage}, 'reason': 'final'}}]
+    write(home / 'sessions/agent-001.jsonl', ''.join(json.dumps(e) + '\n' for e in events))
+    out = tmp_path / 'exported'
+    assert CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out)]).exit_code == 0
+    rows = [json.loads(x) for x in (out / 'index.jsonl').read_text().splitlines()]
+    row = next(x for x in rows if x.get('agent') == 'agent-001')
+    assert row['agent_tokens']['output'] == 9
+    assert row['agent_tokens']['total_input'] == 16
+    assert row['tokens'] is None  # other agents have no token evidence

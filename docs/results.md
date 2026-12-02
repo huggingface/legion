@@ -123,6 +123,8 @@ A local `run.json` records the compiled spec, so its `limits` are those of the c
 its `experiment/spec.yaml`, resolved with `cluster.env` and `run.env`, and include
 `run_timeout_seconds`. Secret values are never part of the result.
 
+Token summaries on each Trial, agent and run are described in [Token accounting](export.md#token-accounting). Vote rows report the participating agents’ `output_tokens` when all are known.
+
 ## Majority vote
 
 `legion.results.majority_vote(runs)` scores maj@k from each agent's latest Trial: its reward

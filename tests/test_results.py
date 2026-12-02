@@ -581,3 +581,37 @@ def test_the_run_directory_is_not_a_trial_directory(tmp_path):
     r.agents[0].trials[-1].result_path = Path("result.json")
     [vote] = results.majority_vote([r], answer="run.env").votes
     assert vote.votes[0].answer is None and "secret" not in vote.model_dump_json()
+
+
+def test_token_accounting_rollovers_final_and_votes(tmp_path):
+    bundle = local_bundle(tmp_path, [(1, ['a', 'b'], 'drained')], workers={'w0': 0})
+    path = bundle / 'run.json'
+    doc = json.loads(path.read_text())
+    usage = {'input': 10, 'output': 7, 'cache_read': 3, 'cache_write': 2, 'reasoning': 4}
+    doc['agents'][0]['tokens'] = {'m': usage}
+    doc['agents'][1]['tokens'] = {'m': usage}
+    write(path, doc)
+    harbor = {'agent_result': {'n_input_tokens': 15, 'n_output_tokens': 2, 'n_cache_tokens': 3}}
+    write(bundle / 'agents/_harbor/a/trials/t2/result.json', {**DONE, **harbor})
+    r = results.load(bundle)
+    assert r.tokens.output == 14 and r.tokens.total_input == 30
+    assert r.agent('a').tokens.reasoning == 4
+    assert r.agent('a').trials[-1].tokens.input is None
+    assert r.agent('a').trials[-1].tokens.total_input == 15
+    for mode in ('run', 'task'):
+        response = CliRunner().invoke(cli.app, ['results', str(bundle), '--vote', mode])
+        assert response.exit_code == 0, response.output
+        assert json.loads(response.output)['votes'][0]['output_tokens'] == 14
+    response = CliRunner().invoke(cli.app, ['results', str(bundle)])
+    assert json.loads(response.output)['tokens']['output'] == 14
+
+
+def test_token_harbor_fallback_and_missing(tmp_path):
+    usage = {'agent_result': {'n_input_tokens': 20, 'n_output_tokens': 5, 'n_cache_tokens': 8}}
+    run = slurm_run(tmp_path, {'agent-001': {**DONE, **usage}, 'agent-002': DONE})
+    write(run / 'results/r/agent-001/trials/t2/result.json', {**DONE, **usage})
+    r = results.load(run)
+    assert r.agent('agent-001').tokens.output == 10
+    assert r.agent('agent-001').tokens.total_input == 40
+    assert r.agent('agent-001').tokens.input is None
+    assert r.tokens is None and r.agent('agent-002').tokens is None
