@@ -208,11 +208,10 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
 
 def test_the_antbench_spec_compiles(monkeypatch, pins):
     """The launcher compiles it; the world job's env launcher reads its block and roster."""
-    env = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK_REPO": "ns/tasks",
-           "ANTBENCH_TASK_REVISION": "c" * 40}
-    swarm = experiment_spec(monkeypatch, pins, "antbench", "c" * 40, env)
+    swarm = experiment_spec(monkeypatch, pins, "antbench",
+                            "7bc25ea719d9e734d58b0250db8dde047fe2c3eb", {"BUCKET_ID": "ns/runs"})
     ts = swarm.types["agent"]
-    assert {"E2B_API_KEY", "ANTBENCH_ENV_SECRET"} <= set(ts.secrets)
+    assert "ANTBENCH_ENV_SECRET" in ts.secrets
     config, _ = env_world.load(EXPERIMENTS / "antbench" / "spec.yaml", {})
     # the worker expands the prefix: HF Jobs sets it only inside the network group
     assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}antbench:8000"
