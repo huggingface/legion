@@ -45,8 +45,8 @@ def test_math_spec(name, revision, filename):
     assert spec.loop.wake.min_gap == "20s" and spec.loop.wake.max is None
     assert spec.loop.while_.until == "30m" and spec.loop.while_.max_rounds == 100
     expected_until_from = "first_turn" if filename == "spec.yaml" else "launch"
-    expected_loop_tokens = 65536 if filename == "hf-jobs-thinking.yaml" else 32768
-    expected_tokens = 65536 if name == "smallmath" and filename == "spec.yaml" else expected_loop_tokens
+    budget_65k = filename == "hf-jobs-thinking.yaml" or (name == "smallmath" and filename == "spec.yaml")
+    expected_loop_tokens = expected_tokens = 65536 if budget_65k else 32768
     assert spec.inference.max_tokens == expected_tokens
     effort, template = {
         "spec.yaml": (None, None),

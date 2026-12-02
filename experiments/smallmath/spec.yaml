@@ -44,7 +44,7 @@ loop:
     until_from: first_turn
     quiet: 90s
     max_rounds: 100
-    agent_output_tokens: ${AGENT_OUTPUT_TOKENS:-32768}
+    agent_output_tokens: ${AGENT_OUTPUT_TOKENS:-65536}
   final:
     prompt: "The run is ending. Make sure /app/answer.txt holds just your final answer, then stop."
 limits:

@@ -20,11 +20,20 @@ Pi's per-request cap defaults to 65,536 tokens in `spec.yaml`, `solo.yaml`, and
 `hf-jobs-thinking.yaml`. Set `MAX_TOKENS` to override it in those specs. The standalone
 non-thinking HF Jobs specs use a 32,768-token cap.
 
+Team specs also cap each agent's output across all its turns with
+`loop.while.agent_output_tokens`, which counts reasoning tokens. It defaults to 65,536 in
+`spec.yaml` and `hf-jobs-thinking.yaml` (set `AGENT_OUTPUT_TOKENS` to override it) and is
+32,768 in `hf-jobs-nothink.yaml`. Pi clamps each model call to the remaining loop budget, so
+a call gets the smaller of the per-request cap and what is left: with the defaults, one call
+can spend the whole budget. Once the budget is spent, the turn ends cleanly and the agent
+leaves the loop; the final submission round is exempt from the budget
+([loop budgets](../../docs/loop.md)). `solo.yaml` runs a single kickoff with no loop, so it
+has no cumulative budget and only the per-request cap applies.
+
 Solo and thinking variants allow `30m` per turn. Thinking-off teams default to `6m`. For a
 shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or
 `low`) and `TURN_TIMEOUT=30m`. For multi-round thinking teams, consider raising
-`AGENT_OUTPUT_TOKENS`, which counts reasoning tokens and defaults to 32,768 in `spec.yaml`
-and 65,536 in `hf-jobs-thinking.yaml`.
+`AGENT_OUTPUT_TOKENS`.
 
 `spec.yaml` and `solo.yaml` inherit the shared vLLM server's thinking defaults when
 `REASONING_EFFORT` is unset. Set `REASONING_EFFORT=off` to disable thinking, `on`
@@ -48,7 +57,7 @@ uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --timeout 4h
 export SERVER_URL='https://<job-id>--8000.hf.jobs/v1'
 
 # Launch a 4-agent local team run. For thinking, set REASONING_EFFORT=xhigh
-# and export TURN_TIMEOUT=30m AGENT_OUTPUT_TOKENS=65536.
+# and export TURN_TIMEOUT=30m.
 export REASONING_EFFORT=off
 uv run legion launch experiments/smallmath/spec.yaml
 uv run legion status "$RUN_NAME"
@@ -63,7 +72,7 @@ RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/smallmath/hf-jobs-no
 
 ## Solo versus team evaluation
 
-`solo.yaml` is a single-kickoff, loop-less baseline: it waits for one explicit prompt, has `turn_timeout: 30m`, has no `32,768` loop output-token cap or final reminder prompt, and does not self-terminate. Team runs (`spec.yaml`) use a loop with a local board, wakes, `quiet: 90s`, `until: 30m` (`until_from: first_turn`), `agent_output_tokens`, and a final reminder. (For a matched-loop N=1 cell, use `spec.yaml` with the `solo-s1` override pattern described above.)
+`solo.yaml` is a single-kickoff, loop-less baseline: it waits for one explicit prompt, has `turn_timeout: 30m`, has no loop output-token budget or final reminder prompt, and does not self-terminate. Team runs (`spec.yaml`) use a loop with a local board, wakes, `quiet: 90s`, `until: 30m` (`until_from: first_turn`), `agent_output_tokens`, and a final reminder. (For a matched-loop N=1 cell, use `spec.yaml` with the `solo-s1` override pattern described above.)
 
 For a local 4× solo vs. 4-agent team comparison on one task (each run writes its own bundle under `./.legion/`):
 
