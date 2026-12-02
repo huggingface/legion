@@ -127,8 +127,10 @@ loop:
     line and stop.
   every: turn_end
   while:
-    until: 75m                                # the start (sandboxes, ready) and a 1-hour game
-    max_rounds: 4                             # rounds after done cost tokens
+    until: 70m                                # from the first turn: the ready wait (up to ~5
+    until_from: first_turn                    # min) and a 1-hour game, however long the start
+    max_rounds: 4                             # loop prompts per agent (mid-game restarts too);
+                                              # after done each is a one-line turn
 limits:
   run_timeout_seconds: 7200
   agent_max_turns: 1000                       # per round: a 1-hour game is hundreds of tool calls

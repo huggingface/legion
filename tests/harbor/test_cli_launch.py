@@ -208,9 +208,8 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
 
 def test_the_antbench_spec_compiles(monkeypatch, pins):
     """The launcher compiles it; the world job's env launcher reads its block and roster."""
-    env = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK": "antbench-ant-boulder"}
     swarm = experiment_spec(monkeypatch, pins, "antbench",
-                            "7bc25ea719d9e734d58b0250db8dde047fe2c3eb", env)
+                            "7bc25ea719d9e734d58b0250db8dde047fe2c3eb", {"BUCKET_ID": "ns/runs"})
     ts = swarm.types["agent"]
     assert "ANTBENCH_ENV_SECRET" in ts.secrets
     config, _ = env_world.load(EXPERIMENTS / "antbench" / "spec.yaml", {})

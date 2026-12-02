@@ -7,11 +7,13 @@ that runs in real time and does not wait for them. A game lasts at most one hour
 
 The dataset `HuggingFaceSwarms/antbench` (private) holds both halves, pinned by commit in the
 spec (`task.revision`): the world (`world/`: AntBench's service and `entrypoint.sh`) and 18
-tasks (`tasks/<task>/`): the maze `antbench-ant`, the tunnel `antbench-ant-tunnel`, the boulder
-`antbench-ant-boulder`, and five seeded variants of each. `ANTBENCH_TASK` (`task.selector`) picks
-the task; each task's `world.env` holds the game's settings (layout, seed, comms), which the
-world reads and the agents never see. The task text names no harness: legion adds how to call
-the tools.
+tasks (`tasks/<task>/`): the gates `antbench-ant`, the tunnel `antbench-ant-tunnel`, the boulder
+`antbench-ant-boulder`, and five seeded variants of each (`antbench-ant-gates-spread-<seed>`,
+`antbench-ant-tunnel-spread-<seed>`, `antbench-ant-boulder-random-<seed>`, seeds 881, 3834, 4065,
+6751 and 9378). `ANTBENCH_TASK` (`task.selector`) picks the task; each task's `world.env` holds
+the game's settings (layout, seed, comms), which the world reads: agents never read the file
+(`observe` shows some settings, not the seed). The task text names no harness: legion adds how
+to call the tools.
 
 Each agent is a Trial of the task in its own HF Sandbox (`python:3.12-slim`), with one worker
 and the controller on HF Jobs (`compute: hf-jobs`). Agents call AntBench's four routes
@@ -58,7 +60,7 @@ spec sets one): a network group belongs to one namespace.
 
 - Tokens: a few dollars for ten agents at the spec's prices: almost all input is cached, at
   $0.003 per 1M tokens against $0.15 uncached. Re-read the router's `/v1/models` before a run.
-  `limits.budget_usd` (10) stops the run; after `done`, each extra loop round is a short turn per
+  `limits.budget_usd` (10) stops the agents; after `done`, each extra loop round is a short turn per
   agent, bounded by `loop.while.max_rounds` (4).
 - HF Jobs: the world job and the worker on `cpu-basic`, the controller on `cpu-upgrade`, ten
   `cpu-basic` sandboxes, and a small hourly rate per exposed port (the worker's gateway).
@@ -73,6 +75,7 @@ Use an `hf` CLI whose `hf jobs run` has `--network-group` and `--network-alias`
 W=$(uv run scripts/publish-wheel.sh "hf://buckets/<your-username>/legion/dist")
 uv run legion init $PWD/runs/antbench-1 --from experiments/antbench
 set -a; . runs/antbench-1/run.env; set +a
+hf buckets create "$BUCKET_ID" --private --exist-ok   # the world job mounts it before launch
 export LEGION_NETWORK_GROUP=antbench-1
 REV=7bc25ea719d9e734d58b0250db8dde047fe2c3eb   # the spec's task.revision
 # 2. the world, in the run's network group as `antbench` (the spec's upstream); nothing public.
