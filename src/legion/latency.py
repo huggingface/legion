@@ -22,7 +22,7 @@ import os
 import re
 from array import array
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
@@ -335,14 +335,21 @@ def cpus() -> int:
 
 def summarize_all(jobs: list[tuple]):
     """Every agent's summary, yielded in `jobs` order (`summarize`'s arguments) so a caller
-    need not hold them all; a process pool for many."""
+    need not hold them all; a process pool for many, at most two summaries per worker ahead
+    of the caller."""
     if len(jobs) < POOL_MIN:
         yield from map(_summarize, jobs)
         return
+    workers = min(len(jobs), cpus(), POOL_MAX)
     # forkserver: the export's process has threads (Hub clients), which fork() can deadlock
-    with ProcessPoolExecutor(min(len(jobs), cpus(), POOL_MAX),
-                             mp_context=multiprocessing.get_context("forkserver")) as pool:
-        yield from pool.map(_summarize, jobs, chunksize=4)
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("forkserver")) as pool:
+        window: deque = deque()
+        for job in jobs:
+            window.append(pool.submit(_summarize, job))
+            if len(window) > 2 * workers:
+                yield window.popleft().result()
+        while window:
+            yield window.popleft().result()
 
 
 def dumps(summary: list[dict]) -> str:

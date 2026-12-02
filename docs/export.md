@@ -135,10 +135,9 @@ matches the sessions (its header's `sources` gives the bytes read of each file),
 reads the session files line by line itself (a process pool for many agents, at most as many as
 its CPU quota allows and 16): older runs, or sessions that changed after the agent's last burst.
 Both give the same summary. The export writes every agent's summary one after another to
-`<job>/latency.jsonl` (each starts with its header line) as it comes, scrubbed like any other
-file, so a file over `LEGION_REDACT_MAX_BYTES` is left out. Pass 2 indexes the board once,
-reduces each summary to flat arrays as it comes (no summary is kept in memory), and replays
-them in wall-clock order at the given rates. The summary format, `legion-latency/1`, one JSON
+`<job>/latency.jsonl` (each starts with its header line), scrubbed as it comes. Pass 2 indexes
+the board once, reduces each summary to flat arrays as it comes (no summary is kept in memory),
+and replays them in wall-clock order at the given rates. The summary format, `legion-latency/1`, one JSON
 object per line, times in epoch seconds and tokens (not seconds); pass 2 refuses another
 format:
 

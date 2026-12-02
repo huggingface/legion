@@ -799,19 +799,20 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
     if not jobs:
         return None
     index, heads = latency.Board(board), []
-    part = job / "latency.jsonl.part"  # the summaries as they stream by, scrubbed below
+    part = job / "latency.jsonl.part"  # each summary scrubbed as it streams by
 
     def summaries(f):
         for summary in latency.summarize_all(jobs):
             summary[0]["parent"] = parents[summary[0]["agent"]]
-            f.write(latency.dumps(summary))
+            f.write(secrets.clean(latency.dumps(summary).encode()))  # whole lines: no secret spans two
             heads.append(summary[0])
             yield summary
     try:
         job.mkdir(parents=True, exist_ok=True)
-        with part.open("w", encoding="utf-8") as f:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW  # as put(): never a link
+        with os.fdopen(os.open(part, flags, 0o644), "wb") as f:
             derived = latency.derive(summaries(f), index)
-        put_or_drop(job / "latency.jsonl", part, secrets)
+        part.replace(job / "latency.jsonl")
     finally:
         part.unlink(missing_ok=True)
     skipped = {h["agent"]: h["skipped"] for h in heads if h["skipped"]}
