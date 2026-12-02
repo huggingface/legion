@@ -69,8 +69,7 @@ A run's wall-clock time depends on serving load (queueing, batching, a slow lane
 also gives a derived latency: each agent's raw harness sessions (`harness/sessions`) replayed under
 the five rules of Appendix C.2 of the Avalon-M1 report (https://www.gr.inc/avalonm1.pdf), which
 follows the Claude Opus 5.5 system card. It is time at reference serving speeds, not wall clock:
-it can exceed the run's real duration (a fast endpoint) or fall short of it (a slow one), and two
-exports compare only at the same rates.
+it can exceed the run's real duration (a fast endpoint) or fall short of it (a slow one).
 
 `latency.json` holds `latency_s` (the run's), each agent's clock under `agents`, the
 `critical_agent`, the rates, and what the value lacks: `missing_sessions` (agents that kept no
@@ -96,8 +95,8 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    (a child's report to its parent, or a parent's prompt to a child).
 5. **Latency.** The run's is the largest clock over its agents.
 
-`--prefill-rate` and `--decode-rate` set the rates (positive): by default the report's 15,000 and
-50 tokens per second.
+The rates are the report's 15,000 (prefill) and 50 (decode) tokens per second. Each agent's
+summary in `<job>/latency.jsonl` counts tokens, so `legion.latency.derive` re-rates a run.
 
 What each harness records, and what is approximated:
 

@@ -632,8 +632,7 @@ def job_name(source: Source) -> str:
     return "__".join(segment(p) for p in [*(source.axes[k] for k in keys), source.name])
 
 
-def export_run(source: Source, out: Path, secrets: Secrets,
-               rates: tuple[float, float] = (latency.PREFILL_RATE, latency.DECODE_RATE)) -> list[dict]:
+def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
     """One run as one Harbor job, built in a staging folder under `out`, checked, then moved to
     `out/<job>`; its index rows. ValueError when the check finds something to replace."""
     run = None
@@ -652,7 +651,7 @@ def export_run(source: Source, out: Path, secrets: Secrets,
     stage = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=out))
     try:
         rows = [json.loads(secrets.clean(json.dumps(r, default=str).encode()))
-                for r in build_job(source, run, stage, name, secrets, rates)]
+                for r in build_job(source, run, stage, name, secrets)]
         dirty = [str(p.relative_to(stage)) for p in stage.rglob("*")
                  if p.is_file() and secrets.scrubber.found(p)]
         if secrets.scrubber.pattern.search(json.dumps(rows).encode()):
@@ -666,8 +665,7 @@ def export_run(source: Source, out: Path, secrets: Secrets,
 
 
 def build_job(source: Source, run: results.RunResult | None, job: Path, name: str,
-              secrets: Secrets,
-              rates: tuple[float, float] = (latency.PREFILL_RATE, latency.DECODE_RATE)) -> list[dict]:
+              secrets: Secrets) -> list[dict]:
     kind = kinds(source)
     board = board_files(source, run)
     board_bytes = None
@@ -757,7 +755,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
     try:
-        derived = run_latency(found, harnesses, board.get("board.jsonl"), rates, job, secrets)
+        derived = run_latency(found, harnesses, board.get("board.jsonl"), job, secrets)
     except Exception as exc:  # noqa: BLE001 - a side result: never the export's failure
         log.warning("%s: no derived latency: %s", name, exc)
         derived = {"latency_s": None, "error": f"{type(exc).__name__}: {exc}"}
@@ -785,23 +783,26 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
 
 
 def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path | None,
-                rates: tuple[float, float], job: Path, secrets: Secrets) -> dict | None:
+                job: Path, secrets: Secrets) -> dict | None:
     """The run's derived latency (legion.latency), with what it is missing; each agent's
     summary goes to `<job>/latency.jsonl`, one after another. None when no agent kept sessions."""
-    jobs, missing = [], []
+    jobs, missing, parents = [], [], {}
     for agent in found.values():
         sessions = safe_dir(agent.home, "harness/sessions") if agent.home else None
         if sessions is None:
             missing.append(agent.name)
             continue
         harness = harnesses[agent.name]
-        jobs.append((agent.name, harness, sessions, load(HARNESSES[harness].agent).SESSION_GLOB,
-                     safe_file(agent.home, f"sessions/{agent.name}.jsonl")))
+        jobs.append((agent.name, harness, sessions, load(HARNESSES[harness].agent).SESSION_GLOB))
+        events = safe_file(agent.home, f"sessions/{agent.name}.jsonl")
+        parents[agent.name] = latency.parent_of(events) if events else None
     if not jobs:
         return None
     summaries = latency.summarize_all(jobs)
+    for summary in summaries:
+        summary[0]["parent"] = parents[summary[0]["agent"]]
     index = latency.Board(board)
-    derived = latency.derive(summaries, index, *rates)
+    derived = latency.derive(summaries, index)
     skipped = {s[0]["agent"]: s[0]["skipped"] for s in summaries if s[0]["skipped"]}
     if index.skipped:
         skipped["board.jsonl"] = index.skipped
@@ -811,17 +812,14 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
                       "skipped": skipped}
 
 
-def export(sources: list[Source], out: Path, secrets: Secrets,
-           rates: tuple[float, float] = (latency.PREFILL_RATE, latency.DECODE_RATE)) -> list[dict]:
+def export(sources: list[Source], out: Path, secrets: Secrets) -> list[dict]:
     """Every source as a job under `out` (an empty or new folder), then `index.jsonl`."""
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError(f"{out}: not an empty folder")
-    if not min(rates) > 0:
-        raise ValueError("--prefill-rate and --decode-rate must be positive")
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     for source in sources:
-        rows += export_run(source, out, secrets, rates)
+        rows += export_run(source, out, secrets)
     index = out / "index.jsonl"
     put(index, "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)
     if secrets.scrubber.found(index):  # every row was cleaned with its run's secrets already
