@@ -14,13 +14,16 @@ Two passes, so a run of many large sessions fits in memory:
 from __future__ import annotations
 
 import contextlib
+import heapq
 import json
 import math
 import multiprocessing
 import os
 import re
+from array import array
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -330,14 +333,16 @@ def cpus() -> int:
     return max(n, 1)
 
 
-def summarize_all(jobs: list[tuple]) -> list[list[dict]]:
-    """Every agent's summary: `jobs` are `summarize`'s arguments; a process pool for many."""
+def summarize_all(jobs: list[tuple]):
+    """Every agent's summary, yielded in `jobs` order (`summarize`'s arguments) so a caller
+    need not hold them all; a process pool for many."""
     if len(jobs) < POOL_MIN:
-        return [_summarize(job) for job in jobs]
+        yield from map(_summarize, jobs)
+        return
     # forkserver: the export's process has threads (Hub clients), which fork() can deadlock
     with ProcessPoolExecutor(min(len(jobs), cpus(), POOL_MAX),
                              mp_context=multiprocessing.get_context("forkserver")) as pool:
-        return list(pool.map(_summarize, jobs, chunksize=4))
+        yield from pool.map(_summarize, jobs, chunksize=4)
 
 
 def dumps(summary: list[dict]) -> str:
@@ -394,64 +399,113 @@ class Board:
                     yield key[-1], at
 
 
-def _newest(ts: float, me: str, hits) -> list[tuple]:
+def _newest(hits) -> list[tuple[str, float]]:
     """One catch-up per sender, to its newest message: a clock never goes back, so older ones
     from the same sender cannot raise it."""
-    return [(ts, me, hit) for hit in dict(sorted(hits, key=lambda h: h[1])).items()]
+    return list(dict(sorted(hits, key=lambda h: h[1])).items())
 
 
-def derive(summaries: list[list[dict]], board: Board | None = None,
+class _Items:
+    """One agent's replay steps as flat arrays: wall time, seconds to add or the send time to
+    catch up with, the sender (an index into derive's names; -1: seconds to add) and the order
+    the steps were made in, which breaks ties."""
+
+    __slots__ = ("order", "sender", "ts", "value")
+
+    def __init__(self) -> None:
+        self.ts, self.value, self.sender, self.order = array("d"), array("d"), array("i"), array("q")
+
+    def add(self, ts: float, value: float, sender: int, order: int) -> None:
+        self.ts.append(ts)
+        self.value.append(value)
+        self.sender.append(sender)
+        self.order.append(order)
+
+    def sort(self) -> None:
+        """By wall time, seconds before catch-ups, then the order made."""
+        keys = sorted(range(len(self.ts)), key=lambda k: (self.ts[k], self.sender[k] >= 0,
+                                                          self.order[k]))
+        for name in self.__slots__:
+            column = getattr(self, name)
+            setattr(self, name, array(column.typecode, (column[k] for k in keys)))
+
+    def steps(self, name: str):
+        for k in range(len(self.ts)):
+            yield self.ts[k], self.sender[k] >= 0, self.order[k], name, k
+
+
+def derive(summaries: Iterable[list[dict]], board: Board | None = None,
            prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE) -> dict:
     """Pass 2: merge the summaries in wall-clock order under the five rules. Returns the
-    latency, each agent's clock and the critical agent."""
+    latency, each agent's clock and the critical agent. `summaries` may be a generator: each
+    summary is reduced to flat arrays (`_Items`) as it comes and not kept."""
     if not (prefill_rate > 0 and decode_rate > 0):
         raise ValueError("the prefill and decode rates must be positive")
-    if formats := {s[0].get("format") for s in summaries} - {FORMAT}:
-        raise ValueError(f"unknown summary format {sorted(map(str, formats))}, not {FORMAT}")
     board = board or Board(None)
-    heads = {s[0]["agent"]: s[0] for s in summaries}
-    prompts = {s[0]["agent"]: [r["ts"] for r in s[1:] if r["type"] == "prompt"] for s in summaries}
-    spawned = {}  # child -> spawn time, from its parent's spawn result
-    # (wall ts, agent, seconds to add, or (sender, sent at) to catch up with)
-    items: list[tuple[float, str, float | tuple[str, float]]] = []
+    heads, prompts, first, items = {}, {}, {}, {}
+    names: dict[str, int] = {}  # every sender a step refers to -> its index
+    spawns, sends = [], []  # resolved once every agent's header and prompts are known
+    order = 0
     for summary in summaries:
+        if summary[0].get("format") != FORMAT:
+            raise ValueError(f"unknown summary format {summary[0].get('format')!s}, not {FORMAT}")
         me = summary[0]["agent"]
+        heads[me], own = summary[0], items.setdefault(me, _Items())
+        prompts[me] = array("d", (r["ts"] for r in summary[1:] if r["type"] == "prompt"))
+        if len(summary) > 1:
+            first[me] = summary[1]["ts"]
         for r in summary[1:]:
-            ts, kind = r["ts"], r["type"]
+            ts, kind, hits = r["ts"], r["type"], ()
             if kind == "call":
-                items.append((ts, me, r["new"] / prefill_rate + r["out"] / decode_rate))
+                own.add(ts, r["new"] / prefill_rate + r["out"] / decode_rate, -1, order)
+                order += 1
             elif kind == "tool":
-                items.append((ts, me, ts - r["start"]))
+                own.add(ts, ts - r["start"], -1, order)
+                order += 1
             elif kind == "prompt" and r.get("notice"):
-                items += _newest(ts, me, board.notice(r["notice"], ts, me))
+                hits = board.notice(r["notice"], ts, me)
             elif kind == "seen":
                 found = [board.messages.get(i) for i in r["ids"]]
                 found += [m for i, who in r["refs"] if (m := board.messages.get(i)) and m[0] == who]
-                items += _newest(ts, me, (m for m in found if m and m[0] != me))
-            elif kind == "spawned" and heads.get(r["child"], {}).get("parent") == me:
-                spawned.setdefault(r["child"], ts)
-            elif kind == "sent" and r["to"] in prompts:
-                times = prompts[r["to"]]  # it arrives as the target's next prompt
-                if (n := bisect_left(times, ts)) < len(times):
-                    items.append((times[n], r["to"], (me, ts)))
-    for summary in summaries:
-        child, parent = summary[0]["agent"], summary[0].get("parent")
+                hits = (m for m in found if m and m[0] != me)
+            elif kind == "spawned":
+                spawns.append((me, r["child"], ts))
+            elif kind == "sent":
+                sends.append((me, ts, r["to"], order))
+                order += 1
+            for who, at in _newest(hits):
+                own.add(ts, at, names.setdefault(who, len(names)), order)
+                order += 1
+    spawned = {}  # child -> spawn time, from its parent's spawn result
+    for parent, child, ts in spawns:
+        if heads.get(child, {}).get("parent") == parent:
+            spawned.setdefault(child, ts)
+    for me, ts, to, made in sends:  # it arrives as the target's next prompt
+        if (times := prompts.get(to)) is not None and (n := bisect_left(times, ts)) < len(times):
+            items[to].add(times[n], ts, names.setdefault(me, len(names)), made)
+    for child, head in heads.items():
         start = spawned.get(child, math.inf)
-        if len(summary) > 1:  # no spawn result, or one after the child began: its first event
-            start = min(start, summary[1]["ts"] - 1e-6)
-        if parent in heads and start < math.inf:
-            items.append((start, child, (parent, start)))
+        if child in first:  # no spawn result, or one after the child began: its first event
+            start = min(start, first[child] - 1e-6)
+        if head.get("parent") in heads and start < math.inf:
+            items[child].add(start, start, names.setdefault(head["parent"], len(names)), order)
+            order += 1
+    for steps in items.values():
+        steps.sort()
+    senders = list(names)
     clock = dict.fromkeys(heads, 0.0)
-    history: dict[str, tuple[list[float], list[float]]] = {n: ([], []) for n in heads}
-    for ts, name, step in sorted(items, key=lambda i: (i[0], isinstance(i[2], tuple))):
-        if isinstance(step, tuple):
-            walls, clocks = history.get(step[0], ((), ()))
-            n = bisect_right(walls, step[1])
-            clock[name] = max(clock[name], clocks[n - 1] if n else 0.0)
+    walls = {n: array("d") for n in heads}
+    clocks = {n: array("d") for n in heads}
+    for ts, catch_up, _, name, k in heapq.merge(*(s.steps(n) for n, s in items.items())):
+        steps = items[name]
+        if catch_up:
+            sender = senders[steps.sender[k]]
+            n = bisect_right(walls.get(sender, ()), steps.value[k])
+            clock[name] = max(clock[name], clocks[sender][n - 1] if n else 0.0)
         else:
-            clock[name] += step
-        history[name][0].append(ts)
-        history[name][1].append(clock[name])
+            clock[name] += steps.value[k]
+        walls[name].append(ts)
+        clocks[name].append(clock[name])
     critical = max(clock, key=clock.get, default=None)
     return {"latency_s": round(clock[critical], 3) if critical else None,
             "critical_agent": critical,
