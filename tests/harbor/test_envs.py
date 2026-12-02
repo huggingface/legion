@@ -61,6 +61,32 @@ async def test_namespace_and_token_reach_sandbox_create(
     assert kw["labels"]["name"].startswith("s-")
 
 
+@pytest.mark.parametrize("user, default, wrapped", [
+    ("ant", None, """runuser -u "$(id -nu ant)" -- bash -c 'echo "$HOME"'"""),
+    (1001, None, """runuser -u "$(id -nu 1001)" -- bash -c 'echo "$HOME"'"""),
+    (None, "ant", """runuser -u "$(id -nu ant)" -- bash -c 'echo "$HOME"'"""),
+    ("root", "ant", 'echo "$HOME"'), (0, None, 'echo "$HOME"'), (None, None, 'echo "$HOME"'),
+])
+async def test_exec_runs_as_the_requested_user(monkeypatch, tmp_path, user, default, wrapped):
+    """Harbor 0.25.0's hf-sandbox runs every command as root: legion's wraps a user's."""
+    calls = []
+
+    async def exec(self, command, **kw):
+        calls.append((command, kw))
+
+    monkeypatch.setattr(hf_sandbox.HFSandboxEnvironment, "exec", exec)
+    (tmp_path / "environment").mkdir()
+    env = EnvironmentFactory.create_environment_from_config(
+        TrialEnvironmentConfig(type="hf-sandbox", import_path=ENVIRONMENTS["hf-sandbox"]),
+        environment_dir=tmp_path / "environment", environment_name="t", session_id="s",
+        trial_paths=TrialPaths(tmp_path / "trial"),
+        task_env_config=EnvironmentConfig(docker_image="python:3.12"))
+    with env.with_default_user(default):
+        await env.exec('echo "$HOME"', cwd="/w", env={"A": "1"}, timeout_sec=5, user=user)
+    assert calls == [(wrapped, {"cwd": "/w", "env": {"A": "1"}, "timeout_sec": 5,
+                                "user": "root"})]
+
+
 def test_sandbox_name_is_short_for_a_digest_image():
     image = "ghcr.io/org/img@sha256:" + "a" * 64
     name = sandbox_name("trial/x" * 30, image)

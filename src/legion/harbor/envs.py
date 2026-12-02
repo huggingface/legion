@@ -18,7 +18,11 @@ import uuid
 from harbor.environments import e2b, hf_sandbox
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.podman import PodmanEnvironment
-from harbor.environments.tar_transfer import pack_dir_to_bytes
+from harbor.environments.tar_transfer import (
+    extract_dir_from_bytes,
+    pack_dir_to_bytes,
+    remote_pack_command,
+)
 from harbor.utils.env import is_sensitive_env_key
 
 from legion.secrets_file import secret_env
@@ -239,7 +243,8 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
     - the HF token through `secret_env()`: a Slurm worker has it in its secrets file, not in
       os.environ; unset, huggingface_hub's own lookup, as in Harbor.
     The sandbox keeps both for its later calls (kill cancels the job in its owner's namespace).
-    `upload_dir` does not keep the files' owner (below)."""
+    `exec` runs as the requested user, and `upload_dir` does not keep the files' owner (below);
+    both transfers run as root, as on docker."""
 
     def __init__(self, *args, namespace: str | None = None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -276,6 +281,17 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
             self._sandbox = None
             raise
 
+    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+        """Harbor 0.25.0's hf-sandbox ignores `user` and runs every command as root (a task's
+        `[agent] user` too), so a non-root user's command runs under util-linux `runuser`
+        (no login: Harbor's env kept, HOME/USER/LOGNAME/SHELL the user's). An image without
+        `runuser` (or without the user) fails the command: never root in its place."""
+        user = self._resolve_user(user)
+        if user is not None and str(user) not in ("root", "0"):
+            command = (f"runuser -u \"$(id -nu {shlex.quote(str(user))})\" -- "
+                       f"bash -c {shlex.quote(command)}")
+        return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec,
+                                  user="root")  # resolved here: Harbor's default_user not again
 
     async def upload_dir(self, source_dir, target_dir: str) -> None:
         """Harbor 0.25.0's, extracting with `--no-same-owner`. The archive carries the files'
@@ -288,10 +304,24 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
         await asyncio.to_thread(sandbox.files.write, remote_tar, buffer.getvalue())
         tar, target = shlex.quote(remote_tar), shlex.quote(target_dir)
         result = await self.exec(f"mkdir -p {target} && tar --no-same-owner -xzf {tar} -C {target}"
-                                 f" && rm -f {tar}", timeout_sec=120)
+                                 f" && rm -f {tar}", timeout_sec=120, user="root")
         if result.return_code != 0:
             raise RuntimeError(f"Failed to extract upload archive into {target_dir!r}: "
                                f"{result.stderr or result.stdout}")
+
+    async def download_dir(self, source_dir: str, target_dir) -> None:
+        """Harbor 0.25.0's, run as root (it passed no user, so with `exec` honouring the
+        agent's user it would pack as that user)."""
+        sandbox = self._require_sandbox()
+        remote_tar = f"/tmp/.hb-download-{uuid.uuid4().hex[:8]}.tar.gz"
+        result = await self.exec(remote_pack_command(source_dir, remote_tar),
+                                 timeout_sec=120, user="root")
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to create download archive for {source_dir!r}: "
+                               f"{result.stderr or result.stdout}")
+        data = await asyncio.to_thread(sandbox.files.read, remote_tar)
+        await asyncio.to_thread(extract_dir_from_bytes, data, target_dir)
+        await self.exec(f"rm -f {shlex.quote(remote_tar)}", timeout_sec=30, user="root")
 
 
 _E2B_BUILDS = collections.defaultdict(asyncio.Lock)  # template -> lock, in this worker
