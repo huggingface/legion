@@ -30,6 +30,7 @@ import re
 import shlex
 import shutil
 import stat
+import tempfile
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -40,6 +41,7 @@ from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
 from harbor.agents.installed.pi import Pi
 from harbor.models.agent.context import AgentContext
+from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
 
 from legion.models import DEFAULT_PI_MAX_TOKENS, OUTPUT_MARGIN_TOKENS, TokenUsage
 from legion.worker.adapters.base import AdapterEvent, pi_tokens, transient_error
@@ -59,6 +61,7 @@ PROBE = 60  # seconds between idle probes (`exec true`); also hf-sandbox activit
 MAX_ERRORS = 3  # failed turns in a row before the Trial ends
 SYNC = 600  # seconds between session downloads when /logs/agent is not mounted (hf-sandbox)
 PULL_WAIT = 15  # seconds pull_sessions() may take
+SESSION_CAP = 1 << 30  # bytes of one session file kept or converted on the host
 STOP_GRACE = 30  # seconds stop() waits for a killed turn to report
 # a harness's own error that came from the model's API (an HTTP status, an API error, an SDK's
 # connection error), not a local failure
@@ -266,8 +269,30 @@ class TurnServer:
             # Harbor's Pi resets this on every resumed turn, which would mark every turn but
             # the last as copied context: the Trial's own turns start where it started
             self._session_usage_start = start
-        with suppress(Exception):  # a trajectory that fails to convert never fails the Trial
-            super().populate_context_post_run(AgentContext())
+        # Harbor's converter reads a private copy of the output and the sessions, never the
+        # agent's logs dir itself: no link the agent planted, FIFO or endless file there
+        private = Path(tempfile.mkdtemp(prefix=".agent-logs-", dir=self.logs_dir.parent))
+        logs_dir, self.logs_dir = self.logs_dir, private
+        try:
+            for path in [logs_dir / self.OUTPUT,
+                         *(logs_dir / self.SESSIONS).glob(self.SESSION_GLOB)]:
+                if (source := open_agent_file(path, logs_dir)) is not None:
+                    with source:
+                        target = private / path.relative_to(logs_dir)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        self._copy_agent_file(path, source, os.fstat(source.fileno()), target)
+            with suppress(Exception):  # a trajectory that fails to convert never fails the Trial
+                super().populate_context_post_run(AgentContext())
+            # its usage, so Harbor does not read trajectory.json in the agent's logs dir again
+            context.model_usage = load_model_usage_from_trajectory(private / "trajectory.json")
+            with suppress(OSError):  # a stale one (or a link, a FIFO) is not read in its place
+                (logs_dir / "trajectory.json").unlink()
+            for name in ("trajectory.json", "images"):  # a rename replaces a planted link
+                with suppress(OSError):
+                    os.replace(private / name, logs_dir / name)
+        finally:
+            self.logs_dir = logs_dir
+            shutil.rmtree(private, ignore_errors=True)
         for name, value in (self._totals or AgentContext()).model_dump(exclude_none=True).items():
             setattr(context, name, value)
 
@@ -478,12 +503,24 @@ class TurnServer:
                     old = kept.stat()
                     if (old.st_size, old.st_mtime_ns) == (now.st_size, now.st_mtime_ns):
                         continue  # unchanged since the last copy (which keeps the mtime)
-                temporary = kept.with_name(f".{kept.name}.tmp")  # BucketSync never sees half
-                with temporary.open("wb") as out:
-                    shutil.copyfileobj(source, out)
-                    os.fchmod(out.fileno(), stat.S_IMODE(now.st_mode))
-                os.utime(temporary, ns=(now.st_atime_ns, now.st_mtime_ns))
-                os.replace(temporary, kept)
+                self._copy_agent_file(path, source, now, kept)
+
+    def _copy_agent_file(self, path, source, now, target):
+        """Copy the agent's file `path` (open as `source`, its fstat `now`) to `target` with its
+        mode and mtime, through a temporary (BucketSync never sees half a file). One over
+        SESSION_CAP bytes is skipped: a sparse file costs the agent nothing to make."""
+        if now.st_size > SESSION_CAP:
+            self.logger.warning(f"{path}: {now.st_size} bytes, over {SESSION_CAP}: not copied")
+            return
+        temporary = target.with_name(f".{target.name}.tmp")
+        with temporary.open("wb") as out:
+            left = SESSION_CAP  # it may grow after the fstat
+            while left > 0 and (chunk := source.read(min(1 << 20, left))):
+                out.write(chunk)
+                left -= len(chunk)
+            os.fchmod(out.fileno(), stat.S_IMODE(now.st_mode))
+        os.utime(temporary, ns=(now.st_atime_ns, now.st_mtime_ns))
+        os.replace(temporary, target)
 
     async def _restore(self, environment):
         """Upload the saved sessions, so the first turn continues them."""
