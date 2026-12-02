@@ -38,7 +38,8 @@ def pi_session(leak: str) -> str:
         {"type": "session", "version": 3, "id": "s1", "timestamp": "2026-11-30T01:00:00.000Z",
          "cwd": "/"},
         {"type": "message", "id": "m1", "parentId": None, "timestamp": "2026-11-30T01:00:01.000Z",
-         "message": {"role": "user", "content": [{"type": "text", "text": "Solve 1+1."}]}},
+         "message": {"role": "user", "content": [{"type": "text", "text": (  # a notice: kept
+             f"Solve 1+1.\nNew for you since your last round: {leak}")}]}},  # in latency.jsonl
         {"type": "message", "id": "m2", "parentId": "m1", "timestamp": "2026-11-30T01:00:02.000Z",
          "message": {"role": "assistant", "model": "m", "usage": {"input": 10, "output": 5},
                      "content": [{"type": "thinking", "thinking": "easy"},
@@ -171,7 +172,7 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     heads = [r for r in records if "format" in r]  # every agent's, also the child without a Trial
     assert [(h["agent"], h["format"]) for h in heads] == [
         (a, latency.FORMAT) for a in derived["agents"]]
-    assert not list(job.glob("*.part"))  # the unscrubbed stream is gone
+    assert not list(job.glob("*.part"))  # the stream's file is renamed, none left
     scan(out)
 
 
