@@ -7,7 +7,9 @@ import pytest
 from typer.testing import CliRunner
 
 from legion import cli, export, latency
+from legion.worker import sync
 from tests.test_export import trial_result, write
+from tests.worker_fakes import MemoryStore
 
 
 def test_fetch_overlaps_and_preserves_order(tmp_path, monkeypatch):
@@ -134,21 +136,52 @@ def test_error_cancels_pending_work(monkeypatch):
     assert any(f.cancelled() for f in results)
 
 
+def test_cli_scrubs_before_truncation_on_parallel_fetch_failure(tmp_path, monkeypatch):
+    token = 'hf_' + 'a' * 34
+    sweep = tmp_path / 'sweep'
+    for name in ('first', 'second'):
+        (sweep / name).mkdir(parents=True)
+    attempts = [{'run': name, 'attempt_id': name} for name in ('first', 'second')]
+    write(sweep / 'rows.jsonl', json.dumps({'attempts': attempts}) + '\n')
+    barrier = threading.Barrier(2, timeout=10)
+
+    class Bucket:
+        prefix = ''
+
+        def __init__(self, url):
+            pass
+
+        def fetch(self, name, cache, *, threads=None):
+            barrier.wait()
+            if name == 'second':
+                raise ValueError('x' * 1975 + ' ' + token)
+            return export.Source(name)
+
+    monkeypatch.setattr(export, 'Bucket', Bucket)
+    out = tmp_path / 'out'
+    result = CliRunner().invoke(cli.app, ['export', str(sweep), '--out', str(out), '--bucket',
+                                          'hf://buckets/ns/b', '--workers', '2'])
+    assert result.exit_code != 0 and token not in result.output
+    assert 'hf_' not in result.output and '[redacted]' in result.output
+    assert not (out / 'index.jsonl').exists()
+
+
 def test_cli_redacts_parallel_failure(tmp_path):
-    secret = 'secret-value-123456'
-    env = tmp_path / 'secrets.env'
-    env.write_text(f'KEY={secret}\n')
-    run = tmp_path / 'sweep'
-    (run / secret).mkdir(parents=True)
-    (run / 'rows.jsonl').write_text(json.dumps({'attempts': [
-        {'run': secret, 'attempt_id': 'first'}, {'run': secret, 'attempt_id': 'first'}]}) + '\n')
-    output = tmp_path / secret / 'out'
-    write(output / 'occupied', 'x')
-    # export() reports the non-empty output path, which contains the secret.
-    result = CliRunner().invoke(cli.app, ['export', str(run), '--out', str(output),
-                                          '--secrets', str(env)])
-    assert result.exit_code != 0 and secret not in result.output
-    assert '[redacted]' in result.output
+    token = 'hf_' + 'a' * 34
+    sweep = tmp_path / 'sweep'
+    good = sweep / 'good'
+    bad = sweep / token
+    good.mkdir(parents=True)
+    bad.mkdir()
+    (bad / 'events').symlink_to(tmp_path / 'outside', target_is_directory=True)
+    attempts = [{'run': 'good', 'attempt_id': 'first'},
+                {'run': token, 'attempt_id': 'second'}]
+    write(sweep / 'rows.jsonl', json.dumps({'attempts': attempts}) + '\n')
+    result = CliRunner().invoke(cli.app, ['export', str(sweep), '--out', str(tmp_path / 'out'),
+                                          '--workers', '2'])
+    assert result.exit_code != 0 and token not in result.output
+    assert '[redacted]' in result.output and 'symlink' in result.output
+    assert not (tmp_path / 'out/index.jsonl').exists()
 
 
 def test_job_name_cannot_leak_secrets(tmp_path):
@@ -173,11 +206,18 @@ def test_cli_fetches_multiple_local_runs_concurrently(tmp_path, monkeypatch):
     sweep = tmp_path / 'sweep'
     sweep.mkdir()
     attempts = []
+    buckets = {}
     for name in ('first', 'second'):
         (sweep / name).mkdir()
         attempts.append({'run': name, 'attempt_id': name})
+        bucket = tmp_path / 'buckets' / name
+        trial = bucket / 'agent/agent-001/harness/results' / f'{name}-agent-001-t1'
+        trial_result(trial, trial.name)
+        write(trial / 'verifier/test-stdout.txt', f'bucket-{name}')
+        buckets[name] = bucket
     write(sweep / 'rows.jsonl', json.dumps({'attempts': attempts}) + '\n')
     barrier = threading.Barrier(2, timeout=10)
+    second_finished = threading.Event()
     seen = []
 
     class Bucket:
@@ -189,17 +229,28 @@ def test_cli_fetches_multiple_local_runs_concurrently(tmp_path, monkeypatch):
         def fetch(self, name, cache, *, threads=None):
             assert threads == 1
             barrier.wait()
+            if name == 'first':
+                assert second_finished.wait(10)
             seen.append((name, cache))
-            return export.Source(name, spec={'types': {}})
+            result = export.Source(name, bucket=buckets[name],
+                                   spec={'types': {'lead': {'harbor': {'team': f'prompt-{name}'}}}})
+            if name == 'second':
+                second_finished.set()
+            return result
 
     monkeypatch.setattr(export, 'Bucket', Bucket)
     out = tmp_path / 'out'
     result = CliRunner().invoke(cli.app, ['export', str(sweep), '--out', str(out), '--bucket',
                                           'hf://buckets/ns/b', '--workers', '2'])
     assert result.exit_code == 0, result.output
-    assert len(seen) == 2 and len({cache for _, cache in seen}) == 2
+    assert [name for name, _ in seen] == ['second', 'first']
+    assert len({cache for _, cache in seen}) == 2
     assert [json.loads(line)['run'] for line in (out / 'index.jsonl').read_text().splitlines()] == [
         'first', 'second']
+    for name in ('first', 'second'):
+        trial = out / name / f'{name}-agent-001-t1'
+        assert f'prompt-{name}' in (trial / 'artifacts/legion/prompts.md').read_text()
+        assert (trial / 'verifier/test-stdout.txt').read_text() == f'bucket-{name}'
 
 
 def test_multi_run_failure_cleans_stages_and_leaves_no_index(tmp_path, monkeypatch):
@@ -259,9 +310,6 @@ def test_latency_pool_follows_run_concurrency(tmp_path, monkeypatch, count, work
 
 
 def test_serial_download_batches_do_not_create_a_pool(tmp_path, monkeypatch):
-    from legion.worker import sync
-    from tests.worker_fakes import MemoryStore
-
     def no_pool(*args, **kwargs):
         raise AssertionError('unexpected thread pool')
 
@@ -273,3 +321,47 @@ def test_serial_download_batches_do_not_create_a_pool(tmp_path, monkeypatch):
     done, failed = sync.download_resilient(store, files, threads=1)
     assert done == files and not failed
     assert [(tmp_path / name).read_bytes() for name in ('a', 'b')] == [b'a', b'b']
+
+
+@pytest.mark.parametrize('field', ['name', 'axis'])
+def test_run_secret_raw_job_input_rejected(tmp_path, field):
+    secret = 'private/value with spaces'
+    root = tmp_path / 'run'
+    write(root / 'run.env', f'API_KEY={secret}\n')
+    source = export.Source(secret if field == 'name' else 'run', run_dir=root,
+                           axes={'arm': secret} if field == 'axis' else {})
+    with pytest.raises(ValueError, match='job name contains a secret'):
+        export.export([source], tmp_path / 'out', export.Secrets(shell=False))
+    assert not list((tmp_path / 'out').iterdir())
+
+
+def test_duplicate_job_name_checks_run_secrets_before_error(tmp_path):
+    secret = 'private-name-12345'
+    roots = [tmp_path / 'a', tmp_path / 'b']
+    write(roots[0] / 'run.env', f'API_KEY={secret}\n')
+    roots[1].mkdir()
+    sources = [export.Source(secret, run_dir=root) for root in roots]
+    with pytest.raises(ValueError) as exc:
+        export.export(sources, tmp_path / 'out', export.Secrets(shell=False))
+    assert secret not in str(exc.value)
+    assert not (tmp_path / 'out').exists()
+
+
+@pytest.mark.parametrize('threads', [0, -1, True, 1.5, '2'])
+def test_download_threads_validation(tmp_path, threads):
+    with pytest.raises(ValueError, match='threads must be a positive integer'):
+        sync.download_resilient(MemoryStore(), [], threads=threads)
+
+
+def test_duplicate_check_does_not_read_secrets_through_run_root_symlink(tmp_path):
+    name = 'private-run-name'
+    outside = tmp_path / 'outside'
+    write(outside / 'run.env', f'API_KEY={name}\n')
+    link = tmp_path / 'linked'
+    link.symlink_to(outside, target_is_directory=True)
+    other = tmp_path / 'other'
+    other.mkdir()
+    with pytest.raises(ValueError, match='two runs make the same job'):
+        export.export([export.Source(name, run_dir=link), export.Source(name, run_dir=other)],
+                      tmp_path / 'out', export.Secrets(shell=False))
+    assert not (tmp_path / 'out').exists()

@@ -62,7 +62,7 @@ def read_agent_text(path: Path) -> str | None:
         return file.read(OUTPUT_CAP).decode("utf-8", errors="replace")
 
 
-def safe_error(exc: BaseException, secrets=()):
+def safe_error(exc: BaseException, secrets=(), *, limit: int | None = 2000):
     env_secrets = {
         value
         for key, value in os.environ.items()
@@ -80,4 +80,5 @@ def safe_error(exc: BaseException, secrets=()):
     message = str(exc)
     for secret in sorted(redactions, key=len, reverse=True):
         message = message.replace(secret, "[redacted]")
-    return f"{type(exc).__name__}: {message}"[:2000]
+    result = f"{type(exc).__name__}: {message}"
+    return result if limit is None else result[:limit]

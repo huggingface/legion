@@ -633,8 +633,8 @@ def export_(
         if push_to:
             typer.echo(export.push(out, push_to))
     except (OSError, ValueError) as e:
-        message = (keep or export.Secrets(values)).clean(safe_error(e, values).encode())
-        _fail([message.decode(errors="replace")])
+        message = (keep or export.Secrets(values)).clean(safe_error(e, values, limit=None).encode())
+        _fail([message.decode(errors="replace")[:2000]])
 
 
 @app.command(cls=_SpecCommand)

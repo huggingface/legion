@@ -657,6 +657,13 @@ def job_name(source: Source) -> str:
     return "__".join(segment(p) for p in [*(source.axes[k] for k in keys), source.name])
 
 
+def _check_job_name(source: Source, secrets: Secrets) -> None:
+    for value in (*source.axes.values(), source.name, job_name(source)):
+        raw = str(value).encode()
+        if secrets.clean(raw) != raw:
+            raise ValueError("job name contains a secret")
+
+
 def export_run(source: Source, out: Path, secrets: Secrets, *,
                parallel_latency: bool = True) -> list[dict]:
     """Export a run, redacting errors with its own secrets as well as the shared ones."""
@@ -684,9 +691,8 @@ def _export_run(source: Source, out: Path, secrets: Secrets, *,
             if run.root.is_symlink() or not run.root.resolve().is_relative_to(
                     source.run_dir.resolve()):
                 raise ValueError(f"{source.run_dir}: its run lies outside it, not exported")
+    _check_job_name(source, secrets)
     name = job_name(source)
-    if secrets.clean(name.encode()) != name.encode():
-        raise ValueError("job name contains a secret")
     job = out / name
     if job.exists() or job.is_symlink():
         raise ValueError(f"two runs make the same job {name}")
@@ -911,17 +917,17 @@ def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int =
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError(f"{out}: not an empty folder")
     for source in sources:
-        for value in (*source.axes.values(), source.name, job_name(source)):
-            raw = str(value).encode()
-            if secrets.clean(raw) != raw:
-                raise ValueError("job name contains a secret")
+        _check_job_name(source, secrets)
     names = [job_name(source) for source in sources]
     if len(set(names)) != len(names):
-        seen: set[str] = set()
-        for name in names:
+        seen: dict[str, Source] = {}
+        for name, source in zip(names, sources, strict=True):
             if name in seen:
+                for collision in (seen[name], source):
+                    if collision.run_dir is None or not collision.run_dir.is_symlink():
+                        _check_job_name(collision, run_secrets(collision, secrets))
                 raise ValueError(f"two runs make the same job {name}")
-            seen.add(name)
+            seen[name] = source
     out.mkdir(parents=True, exist_ok=True)
     parallel_latency = workers == 1 or len(sources) <= 1
     groups = parallel_map(lambda source: export_run(

@@ -739,8 +739,8 @@ def download_resilient(store: BucketStore, files: list[tuple[str, Path]], *,
     # the first pass runs `restore_threads()` batches at once (per-request latency, not
     # bandwidth, bounds a restore); the per-file retry rounds below stay sequential
     count = restore_threads() if threads is None else threads
-    if count < 1:
-        raise ValueError("threads must be at least 1")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError("threads must be a positive integer")
     if count == 1 or len(batches) <= 1:
         results = map(attempt, batches)
         for ok, bad in results:
