@@ -31,19 +31,39 @@ def interpolate(n: float, m: int, fn) -> float:
 
 def canonical(answer: str | None) -> str:
     text = (answer or '').strip()
-    while len(text) >= 2 and text.startswith('$') and text.endswith('$'):
-        text = text[1:-1].strip()
+    # Unwrap only a balanced wrapper around the entire expression, repeatedly.
+    while True:
+        old = text
+        text = text.rstrip('.').strip()
+        if text.startswith('$') and text.endswith('$') and len(text) > 1:
+            # An escaped dollar is content, not a math delimiter.
+            inner = text[1:-1]
+            if not re.search(r'(?<!\\)\$', inner):
+                text = inner.strip()
+        wrapper = re.match(r'^\\(?:boxed|text)\s*\{', text)
+        if wrapper:
+            depth = 0
+            for i in range(wrapper.end() - 1, len(text)):
+                if text[i] == '{' and (i == 0 or text[i - 1] != '\\'):
+                    depth += 1
+                elif text[i] == '}' and (i == 0 or text[i - 1] != '\\'):
+                    depth -= 1
+                    if depth == 0:
+                        if i == len(text) - 1:
+                            text = text[wrapper.end():i].strip()
+                        break
+        if text == old:
+            break
     text = text.replace('\\left', '').replace('\\right', '')
     text = re.sub(r'\\(?:dfrac|tfrac)', r'\\frac', text)
-    match = re.fullmatch(r'\\(?:boxed|text)\{(.*)\}', text, re.DOTALL)
-    if match:
-        text = match.group(1).strip()
-    text = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', text).rstrip('.').strip()
-    frac = re.fullmatch(r'\\frac\s*\{([+-]?\d+)\}\s*\{([+-]?\d+)\}', text)
+    text = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', text)
+    frac = re.fullmatch(r'([+-]?)\s*\\frac\s*\{\s*([+-]?\d+)\s*\}\s*\{\s*([+-]?\d+)\s*\}', text)
     if frac:
-        text = f'{frac.group(1)}/{frac.group(2)}'
+        sign = '-' if frac.group(1) == '-' else ''
+        text = f'{sign}{frac.group(2)}/{frac.group(3)}'
+    text = re.sub(r'(?<=\d)\s*/\s*(?=[+-]?\d)', '/', text)
     try:
-        if re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\d+/[+-]?\d+)', text):
+        if re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+|\d+/[+-]?\d+)', text):
             return str(Fraction(text))
     except (ValueError, ZeroDivisionError):
         pass
@@ -125,6 +145,10 @@ def _beta_fraction(a: float, b: float, x: float) -> float:
             if abs(delta - 1) < 1e-14:
                 break
         return h
+    if x <= 0:
+        return 0.0
+    if x >= 1:
+        return 1.0
     factor = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
                       + a * math.log(x) + b * math.log1p(-x))
     return (factor * cf(a, b, x) / a if x < (a + 1) / (a + b + 2)
@@ -135,14 +159,20 @@ def paired(differences: list[float], seed: int = 0, draws: int = 10000) -> dict:
     n = len(differences)
     if not n:
         raise ValueError('paired test needs at least one task')
+    if any(type(d) not in (int, float) or not math.isfinite(d) for d in differences):
+        raise ValueError('paired differences must be finite numbers')
+    if type(draws) is not int or draws < 1:
+        raise ValueError('paired draws must be a positive integer')
     mean = statistics.fmean(differences)
     se = statistics.stdev(differences) / math.sqrt(n) if n > 1 else None
-    if se:
+    scale = max(abs(d) for d in differences)
+    if se is not None and se > 1e-12 * scale:
         t = mean / se
         x = (n - 1) / (n - 1 + t * t)
         tail = .5 * _beta_fraction((n - 1) / 2, .5, x) if x < 1 else .5
         p = tail if t >= 0 else 1 - tail
     else:
+        se = 0.0 if n > 1 else None
         p = .5 ** n if n > 1 and mean > 0 else 1.0
     ci = None
     if n > 1:
@@ -156,7 +186,49 @@ def _rows(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def load_paths(paths: list[Path]) -> list[dict]:
+def _sweep_sources(root: Path) -> list[export.Source]:
+    """Fail closed on incomplete or malformed sweep cells before reading any attempts."""
+    index = root / 'rows.jsonl'
+    if index.is_symlink():
+        raise ValueError(f'{index}: symlink is not allowed')
+    sources = []
+    for number, line in enumerate(index.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f'{index}:{number}: invalid JSON') from exc
+        if not isinstance(row, dict) or not isinstance(row.get('attempts'), list) or not all(
+                isinstance(a, dict) for a in row['attempts']):
+            raise ValueError(f'{index}:{number}: malformed sweep row')
+        selected = row.get('selected_attempt')
+        if not isinstance(row.get('status'), str) or not row.get('status'):
+            raise ValueError(f'{index}:{number}: missing sweep status')
+        if row.get('status') in export.UNSETTLED or not isinstance(selected, str) or not selected:
+            raise ValueError(f'{index}:{number}: unsettled or unselected sweep cell')
+        matches = [a for a in row['attempts'] if a.get('run') == selected]
+        if len(matches) != 1:
+            raise ValueError(f'{index}:{number}: selected attempt missing or duplicated')
+        attempt = matches[0]
+        if not isinstance(attempt.get('status'), str) or not attempt.get('status'):
+            raise ValueError(f'{index}:{number}: missing attempt status')
+        if attempt.get('status') in export.UNSETTLED:
+            raise ValueError(f'{index}:{number}: unsettled selected attempt')
+        directory = export.safe_dir(root, selected)
+        if directory is None:
+            raise ValueError(f'{index}:{number}: selected attempt path is missing or unsafe')
+        name = attempt.get('attempt_id')
+        if not isinstance(name, str) or not name:
+            raise ValueError(f'{index}:{number}: missing attempt ID')
+        sources.append(export.Source(export.check_name(name), run_dir=directory,
+                                     selected=True, status=attempt.get('status')))
+    if not sources:
+        raise ValueError(f'{index}: no selected sweep cells')
+    return sources
+
+
+def load_paths(paths: list[Path], *, threshold: float = 1.0) -> list[dict]:
     """Load exports and raw runs, rejecting overlapping inputs."""
     rows = []
     seen = set()
@@ -168,10 +240,10 @@ def load_paths(paths: list[Path]) -> list[dict]:
         elif path.is_dir() and (path.parent / 'index.jsonl').is_file():
             batch = _read_index(path.parent / 'index.jsonl', path.name)
         elif not (path / 'rows.jsonl').is_file() and (results._bundle(path) or
-                len(list(path.glob('.legion/*/run.json'))) == 1):
-            batch = _local_rows(path)
+                len([p for p in path.glob('.legion/*/run.json') if results._bundle(p.parent)]) == 1):
+            batch = _local_rows(path, threshold=threshold)
         else:
-            sources = export.local_sources(path)
+            sources = _sweep_sources(path) if (path / 'rows.jsonl').is_file() else export.local_sources(path)
             batch = []
             for source in sources:
                 if source.selected is False:
@@ -179,7 +251,7 @@ def load_paths(paths: list[Path]) -> list[dict]:
                 if source.status in export.UNSETTLED:
                     raise ValueError(f'{source.name}: unsettled attempt')
                 if source.run_dir is not None:
-                    batch.extend(_local_rows(source.run_dir))
+                    batch.extend(_local_rows(source.run_dir, threshold=threshold))
                 else:
                     with tempfile.TemporaryDirectory() as tmp:
                         out = Path(tmp) / 'export'
@@ -202,16 +274,18 @@ def _number(value, name):
     return value
 
 
-def _local_rows(path: Path) -> list[dict]:
+def _local_rows(path: Path, *, threshold: float = 1.0) -> list[dict]:
     run = results.load(path)
     if not run.outcome.completed or run.run_reasons or not run.agents:
         raise ValueError(f'{path}: incomplete or failed run: {run.reasons}')
-    summary = results.majority_vote([run], by='run')
+    summary = results.majority_vote([run], by='run', threshold=threshold)
     if any(group.reason for group in summary.votes):
         raise ValueError(f'{path}: unscored run: ' + '; '.join(g.reason for g in summary.votes if g.reason))
     derived, new = None, None
+    has_removed = False
     if run.compute == 'local':
         doc = json.loads((run.root / 'run.json').read_text())
+        has_removed = bool(doc.get('removed_agents'))
         types = (doc.get('spec') or {}).get('types') or {}
         agent_types = {a.get('name'): a.get('type') for a in doc.get('agents', [])}
         summaries = []
@@ -230,7 +304,7 @@ def _local_rows(path: Path) -> list[dict]:
             item[0]['parent'] = latency_module.parent_of(event) if event.is_file() else None
             summaries.append(item)
         boards = [run.root / e.path for e in run.exports if e.path.name == 'board.jsonl']
-        if (len(summaries) == len(run.agents) and not any(x[0].get('skipped') or not x[0].get('sources') for x in summaries)
+        if (not has_removed and len(summaries) == len(run.agents) and not any(x[0].get('skipped') or not x[0].get('sources') for x in summaries)
                 and (len(run.agents) == 1 or len(boards) == 1)):
             calls = [r for group in summaries for r in group[1:] if r.get('type') == 'call']
             if calls and all(_number(r.get('new'), 'prefill') is not None for r in calls):
@@ -241,11 +315,13 @@ def _local_rows(path: Path) -> list[dict]:
                     derived = latency_module.derive(summaries, board)['latency_s']
     # A run may also carry the same complete derived files as an export job.
     meta_path, record = run.root / 'latency.json', run.root / 'latency.jsonl'
-    if meta_path.is_file() and record.is_file():
+    if not has_removed and meta_path.is_file() and record.is_file():
         meta, lines = json.loads(meta_path.read_text()), _rows(record)
+        if not isinstance(meta, dict):
+            raise ValueError(f'{meta_path}: latency metadata must be an object')
         headers = [line for line in lines if line.get('format') == latency_module.FORMAT]
-        complete = (headers and {a.name for a in run.agents} <= {h.get('agent') for h in headers}
-                    and not any(h.get('skipped') for h in headers)
+        complete = (headers and {a.name for a in run.agents} == {h.get('agent') for h in headers}
+                    and all(h.get('sources') and not h.get('skipped') for h in headers)
                     and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error'))
                     and (len(run.agents) == 1 or meta.get('board') is True))
         if complete:
@@ -283,12 +359,15 @@ def _read_index(index: Path, job: str | None = None) -> list[dict]:
             folder = index.parent / name
             meta_path, summary_path = folder / 'latency.json', folder / 'latency.jsonl'
             meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+            if not isinstance(meta, dict):
+                raise ValueError(f'{meta_path}: latency metadata must be an object')
             lines = _rows(summary_path) if summary_path.is_file() else []
             headers = [line for line in lines if line.get('format') == latency_module.FORMAT]
             agents = {r.get('agent') for r in rows if r.get('job') == name and r.get('agent')}
-            complete = bool(meta and headers and (len(agents) == 1 or meta.get('board') is True)
-                            and agents <= {h.get('agent') for h in headers}
-                            and not any(h.get('skipped') for h in headers)
+            header_agents = {h.get('agent') for h in headers}
+            complete = bool(meta and headers and (len(header_agents) == 1 or meta.get('board') is True)
+                            and agents == header_agents
+                            and all(h.get('sources') and not h.get('skipped') for h in headers)
                             and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error')))
             calls = [line for line in lines if line.get('type') == 'call']
             new = sum(_number(line.get('new'), 'prefill') for line in calls) if complete and calls and all(
@@ -384,7 +463,8 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
     details = []
     for task in tasks:
         all_votes = [r['votes'][0] for r in solos[task]]
-        _validate_votes(all_votes + [v for r in teams[task] for v in r['votes']])
+        _validate_votes(all_votes + [v for r in teams[task] for v in r['votes']]
+                        + [v for r in serials.get(task, ()) for v in r['votes']])
         pool = all_votes
         m = len(pool)
         y = statistics.fmean(vote_score(r['votes']) for r in teams[task])
@@ -403,7 +483,7 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
                         'pass_n_B': interpolate(nb, m, lambda n, m=m, pool=pool: pass_at(m, sum(v[1] for v in pool), n)) if m else 0.0,
                         'capped': nb > m, 'team_latency': statistics.fmean(team_latencies) if all(x is not None for x in team_latencies) else None,
                         'solo_latency': statistics.fmean(latencies) if all(x is not None for x in latencies) else None,
-                        'straggler_latency': parallel, 'straggler_capped': nb > m})
+                        'straggler_latency': parallel, 'straggler_capped': parallel is not None and nb > m})
     tests = {name: paired([d['team'] - d[name] for d in details], seed) for name in ('v1', 'vote_n_B', 'pass_n_B')}
     capped = any(d['capped'] for d in details)
     level = 0
@@ -426,6 +506,8 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
               'tests': tests, 'latency': {k: latency_summary(k) for k in ('team_latency', 'solo_latency', 'straggler_latency')},
               'per_task': details, 'unmatched_team_tasks': sorted(teams.keys() - solos.keys()),
               'unmatched_solo_tasks': sorted(solos.keys() - teams.keys())}
+    if result['latency']['straggler_latency'] is not None:
+        result['latency']['straggler_latency']['capped'] = any(d['straggler_capped'] for d in details)
     paired_serial = [d for d in details if d['task'] in serials]
     if paired_serial:
         s = [statistics.fmean(vote_score(r['votes']) for r in serials[d['task']]) for d in paired_serial]

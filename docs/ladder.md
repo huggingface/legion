@@ -9,7 +9,9 @@ legion ladder --team team/index.jsonl --solo solo/index.jsonl --serial serial/in
 Repeat path options for additional exports or runs. `--serial` is optional; `--size N` requests
 Vote@N from all solo rollouts, including abstentions. Vote@N is null when any task has fewer than
 N rollouts. The reward threshold defaults to 1; `--seed` controls Monte Carlo and bootstrap draws.
-Sweep roots discard unselected retries and reject unsettled selected attempts. Inputs with failed
+Sweep roots discard unselected retries and reject unsettled or unselected cells. Each sweep root
+must contain a single arm: for mixed-arm sweeps, pass individual attempt paths or separate per-arm
+exports to `--team` and `--solo`. Inputs with failed
 infrastructure or missing verified rewards are rejected. Run totals cannot be assigned across
 multiple tasks in one run.
 

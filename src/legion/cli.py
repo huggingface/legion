@@ -324,8 +324,8 @@ def ladder_(
     from legion import ladder  # Only this offline command needs the export and scoring stack.
 
     try:
-        data = ladder.score(ladder.load_paths(team), ladder.load_paths(solo),
-                            ladder.load_paths(serial) if serial is not None else None, size=size, seed=seed, threshold=threshold)
+        data = ladder.score(ladder.load_paths(team, threshold=threshold), ladder.load_paths(solo, threshold=threshold),
+                            ladder.load_paths(serial, threshold=threshold) if serial is not None else None, size=size, seed=seed, threshold=threshold)
         encoded = json.dumps(data, indent=2, allow_nan=False)
     except (OSError, ValueError) as e:
         _fail([str(e)])
@@ -339,13 +339,38 @@ def ladder_(
         for name, value in data['latency'].items():
             if value is not None:
                 typer.echo(f"{name}: mean={value['mean']:.3f}s median={value['median']:.3f}s")
+        def number(value: float | None) -> str:
+            return f"{value:.4f}" if value is not None else "-"
+
+        def interval(value: list[float] | None) -> str:
+            return f"[{number(value[0])}, {number(value[1])}]" if value is not None else "-"
+
         for axis, values in data['axes'].items():
-            typer.echo(f"{axis}: c1={values['c1']} n_B={values['n_B']}; missing team tasks={values['missing_team_tasks']}; missing solo rollouts={values['missing_solo_rollouts']}")
+            typer.echo(f"{axis}: c1={number(values['c1'])} n_B={number(values['n_B'])}")
+            if values['missing_team_tasks']:
+                typer.echo(f"  missing team telemetry: {', '.join(values['missing_team_tasks'])}")
+            if values['missing_solo_rollouts']:
+                typer.echo(f"  missing solo rollouts: {values['missing_solo_rollouts']}")
         for name, test in data['tests'].items():
-            typer.echo(f"{name}: delta={test['delta']:.4f} p={test['p_one_sided']:.4f} CI95={test['ci95']}")
+            typer.echo(f"{name}: delta={number(test['delta'])} p={number(test['p_one_sided'])} "
+                       f"CI95={interval(test['ci95'])}")
         if 'serial' in data:
-            typer.echo(f"serial: {data['serial']}")
-        typer.echo(f"unmatched team tasks: {data['unmatched_team_tasks']}; unmatched solo tasks: {data['unmatched_solo_tasks']}")
+            serial_data = data['serial']
+            if serial_data['tasks']:
+                delta = serial_data['accuracy_delta_vs_team']
+                typer.echo(f"serial: tasks={serial_data['tasks']} accuracy={number(serial_data['accuracy'])} "
+                           f"output tokens={number(serial_data['output_tokens_mean'])} "
+                           f"latency mean={number(serial_data['latency_mean'])}s "
+                           f"median={number(serial_data['latency_median'])}s "
+                           f"speedup={number(serial_data['latency_speedup'])}")
+                typer.echo(f"  delta vs team={number(delta['delta'])} p={number(delta['p_one_sided'])} "
+                           f"CI95={interval(delta['ci95'])}")
+            else:
+                typer.echo(f"serial: {serial_data['status']}")
+        for arm in ('team', 'solo'):
+            missing = data[f'unmatched_{arm}_tasks']
+            if missing:
+                typer.echo(f"unmatched {arm} tasks: {', '.join(missing)}")
         if not data['level_2_gradable']:
             typer.echo("Levels 2 and 3 are not gradable: n_B exceeds at least one solo pool.")
 
