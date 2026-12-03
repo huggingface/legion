@@ -955,3 +955,8 @@ def test_a_gateway_runs_on_sandbox_hf_jobs_workers(tmp_path):
     (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError, match="gateway with inference preflight: false"):
         Spec.load(tmp_path / "spec.yaml", env={})
+    # the team's repository is reached only through the gateway, on every backend
+    data["resources"]["local_repo"] = data["resources"].pop("gateway")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="resources.local_repo needs resources.gateway"):
+        Spec.load(tmp_path / "spec.yaml", env={})

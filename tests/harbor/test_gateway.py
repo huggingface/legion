@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -206,6 +207,81 @@ async def test_board_long_polls_never_starve_other_agents_calls(tmp_path):
         release.set()
         await gw.stop()
         pool.shutdown()
+
+
+async def test_git_goes_to_the_repository_as_the_tokens_agent(tmp_path, monkeypatch):
+    """Git's smart HTTP reaches the repository of resources.local_repo (a stand-in here, with
+    the attributes the gateway uses) through `git http-backend`; its hooks see the agent the
+    token names as REMOTE_USER. Nothing else under /git, no call without a token, and no body
+    above the repository's upload_max gets through."""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "pre-receive").write_text(  # the core's policy: fast-forward only
+        '#!/bin/sh\necho "$REMOTE_USER" >> "$GIT_DIR/../pushers"\n'
+        '[ -e "$GIT_DIR/../slow" ] && echo $$ > "$GIT_DIR/../slow" && exec sleep 30\n'
+        "while read old new ref; do\n"
+        '  [ "$old" = 0000000000000000000000000000000000000000 ] && continue\n'
+        '  git merge-base --is-ancestor "$old" "$new" || { echo "fast-forward only"; exit 1; }\n'
+        "done\n")
+    (hooks / "pre-receive").chmod(0o755)
+    base = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    gw = Gateway({"port": 0}, state_dir=tmp_path, agents=[], secrets=[])
+    gw.git = SimpleNamespace(repository=tmp_path / "repo.git", hooks=hooks, upload_max=1 << 16,
+                             git_env=lambda: base)
+    await gw.start()
+    env = gw.bind("agent-001")["env"]
+    url, token = env["LEGION_LOCAL_REPO_URL"], env["LEGION_LOCAL_REPO_TOKEN"]
+    assert url == f"{gw.url}/git/repo.git"
+
+    async def git(*args, cwd=tmp_path, token=token):
+        process = await asyncio.create_subprocess_exec(
+            "git", *args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env={**base, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
+                 "GIT_CONFIG_KEY_0": "http.extraHeader",
+                 "GIT_CONFIG_VALUE_0": f"X-World-Token: {token}", "GIT_AUTHOR_NAME": "a",
+                 "GIT_AUTHOR_EMAIL": "a@a", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@a"})
+        out, _ = await process.communicate()
+        return process.returncode, out.decode()
+
+    try:
+        await git("init", "-q", "--bare", "-b", "main", "repo.git")
+        assert (await git("clone", "-q", url, "one"))[0] == 0
+        one, two = tmp_path / "one", tmp_path / "two"
+        (one / "f").write_text("1")
+        await git("add", "f", cwd=one)
+        await git("commit", "-qm", "one", cwd=one)
+        assert (await git("push", "-q", "origin", "HEAD:main", cwd=one))[0] == 0
+        assert (await git("clone", "-q", url, "two"))[0] == 0
+        assert (two / "f").read_text() == "1"
+        await git("commit", "-q", "--allow-empty", "-m", "two", cwd=two)
+        assert (await git("push", "-q", "origin", "HEAD:main", cwd=two))[0] == 0
+        assert (await git("fetch", "-q", cwd=one))[0] == 0
+        await git("commit", "-q", "--amend", "-m", "rewritten", cwd=one)
+        code, out = await git("push", "-q", "-f", "origin", "HEAD:main", cwd=one)
+        assert code and "fast-forward only" in out
+        assert (tmp_path / "pushers").read_text().split() == ["agent-001"] * 3
+        assert (await git("ls-remote", url, token="wrong"))[0]
+        monkeypatch.setattr(gateway_module, "GIT_TIMEOUT", 1)  # a hung hook: killed, slot freed
+        (tmp_path / "slow").touch()
+        await git("commit", "-q", "--allow-empty", "-m", "three", cwd=two)
+        assert (await asyncio.wait_for(git("push", "-q", "origin", "HEAD:main", cwd=two), 10))[0]
+        assert gw.inflight["agent-001"] == 0
+        hook = Path(f"/proc/{(tmp_path / 'slow').read_text().strip()}/stat")
+        await until(lambda: not hook.exists() or hook.read_text().split()[2] == "Z")
+        async with httpx.AsyncClient(base_url=gw.url, timeout=5) as client:
+            auth = {"X-World-Token": token}
+            refs = "/git/repo.git/info/refs?service=git-upload-pack"
+            assert (await client.get(refs)).status_code == 401
+            assert (await client.get(refs, headers=auth)).status_code == 200
+            for path in ("/git/repo.git/info/refs", "/git/repo.git/HEAD",
+                         "/git/repo.git/objects/info/packs", "/git/other.git/info/refs"):
+                assert (await client.get(path, headers=auth)).status_code == 404, path
+            big = await client.post("/git/repo.git/git-receive-pack", content=b"0" * (1 << 17),
+                                    headers=auth)
+            assert big.status_code == 413
+        assert gw.inflight["agent-001"] == 0
+    finally:
+        await gw.stop()
 
 
 ENV_SECRET = "env-secret-0123456789"

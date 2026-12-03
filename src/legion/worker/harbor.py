@@ -346,6 +346,7 @@ class HarborHost:
                 if hasattr(provider, "capped"):  # resources.gateway
                     provider.world = resources.providers.get("world")
                     provider.board = resources.providers.get("message_board")
+                    provider.git = resources.providers.get("local_repo")
                     if self.capped is not None:
                         provider.capped = self.capped
             try:

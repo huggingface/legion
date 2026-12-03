@@ -24,8 +24,13 @@ by legion.harbor.resources.for_backend).
   proxy's checks (its routes, the comms rules) and adds the agent's board token and a private
   Space's gate token. The agent's board client sends its gateway token as `X-World-Token`
   (`MSGBOARD_TOKEN_HEADER`).
+- `/git/repo.git/...`, Git's smart HTTP only (`info/refs?service=...`, `git-upload-pack`,
+  `git-receive-pack`): to the repository of `git` (resources.local_repo, set by the worker:
+  `repository`, `hooks`, `upload_max`, `git_env()`) through `git http-backend`, with the agent's
+  name as REMOTE_USER for its hooks. Each call is killed after GIT_TIMEOUT; the answer streams.
+  The agent gets LEGION_LOCAL_REPO_URL and LEGION_LOCAL_REPO_TOKEN (sent as `X-World-Token`).
 Every other path is 404, a call without a live token 401, a call past CALLS_MAX in flight 429
-(inference and the world and board calls each have their own). One log line per call; refusals at
+(inference has its own; world, board and git calls share one). One log line per call; refusals at
 WARNING. `export` writes each agent's calls and tokens.
 """
 
@@ -34,10 +39,12 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from secrets import token_urlsafe
 from urllib.parse import urlsplit
 
@@ -54,6 +61,9 @@ from legion.world.protocol import TOKEN_HEADER
 PORT = 8790
 CALLS_MAX = 8  # inference calls, and world and board calls, one agent has in flight; more: 429
 INFERENCE_MAX = 16 << 20  # a chat request's body; a world call's is resources.world's cap
+GIT_TIMEOUT = 120  # s for one git call, its answer included; then its process is killed
+GIT_ROUTES = {("GET", "/info/refs"), ("POST", "/git-upload-pack"), ("POST", "/git-receive-pack")}
+GIT_SERVICES = ("service=git-upload-pack", "service=git-receive-pack")
 FORWARD_IN = ("content-type", "accept", "anthropic-version", "anthropic-beta")
 # `inference.api_format` -> its path, under /inference here and after the upstream's URL
 APIS = {"openai_chat_completions": "/chat/completions", "openai_responses": "/responses",
@@ -159,6 +169,20 @@ async def _body(request, limit):
     return bytes(body)
 
 
+async def _feed(process, body):
+    with contextlib.suppress(ConnectionError):  # the backend answered without reading it all
+        process.stdin.write(body)
+        await process.stdin.drain()
+        process.stdin.close()
+
+
+async def _end(process):
+    """Kill a git call's process group (one that finished leaves none) and reap it."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    await process.wait()
+
+
 def _tool_error(content):
     """A World API tool's error code (`{"ok": false, "error": {"code"}}`, sent as a 200), or None.
     Only the code is logged: the message may quote the upstream."""
@@ -176,7 +200,7 @@ class Resource:
         self.options = Options.model_validate(options or {})
         self.secrets = secrets
         # resources.world and resources.message_board, set by the worker (legion.worker.harbor)
-        self.world = self.board = None
+        self.world = self.board = self.git = None
         self.capped = lambda name: False  # the worker's: the agent's cost reached its cap
         self.emit = None  # watch()'s
         self.tokens, self.names, self.upstreams = {}, {}, {}  # name -> token, token -> name
@@ -222,6 +246,9 @@ class Resource:
         if self.board is not None and self.board.options.transport == "gateway":
             env |= {"MSGBOARD_URL": f"{self.url}/board", "MSGBOARD_TOKEN": token,
                     "MSGBOARD_TOKEN_HEADER": TOKEN_HEADER}
+        if self.git is not None:
+            env |= {"LEGION_LOCAL_REPO_URL": f"{self.url}/git/repo.git",
+                    "LEGION_LOCAL_REPO_TOKEN": token}
         return {"env": env, "allowed_hosts": [urlsplit(self.url).hostname],
                 "metadata": {"agent": name}}
 
@@ -273,7 +300,7 @@ class Resource:
         try:
             await response(scope, receive, send)
         finally:
-            if isinstance(response, Relay):
+            if isinstance(response, Relay | GitCall):
                 await response.close()
 
     def _refuse(self, name, path, status, why):
@@ -295,7 +322,12 @@ class Resource:
                  and self.world.options.transport == "gateway")
         board = (path.startswith("/board/") and self.board is not None
                  and self.board.options.transport == "gateway")
-        if not (inference or world or board):
+        query = scope.get("query_string", b"").decode("latin-1")
+        rest = path.removeprefix("/git/repo.git")
+        git = (self.git is not None and path.startswith("/git/repo.git/")
+               and (request.method, rest) in GIT_ROUTES
+               and (query in GIT_SERVICES if rest == "/info/refs" else not query))
+        if not (inference or world or board or git):
             return self._refuse(name, path, 404, "not a gateway route")
         calls = self.inferring if inference else self.inflight
         if calls[name] >= CALLS_MAX:
@@ -304,11 +336,14 @@ class Resource:
         relay = None
         try:
             body = await _body(request, self.world.upload_max if world
-                               else self.board.upload_max if board else INFERENCE_MAX)
+                               else self.board.upload_max if board
+                               else self.git.upload_max if git else INFERENCE_MAX)
             if body is None:
                 return self._refuse(name, path, 413, "request body too large")
+            if git:
+                relay = await self._git(name, request, path, rest, query, body, started)
+                return relay
             if world or board:
-                query = scope.get("query_string", b"").decode("latin-1")
                 route = path.removeprefix("/world" if world else "/board") + (
                     f"?{query}" if query else "")
                 status, headers, content = await (
@@ -324,8 +359,45 @@ class Resource:
             relay = await self._inference(name, request, body, started)
             return relay
         finally:
-            if not isinstance(relay, Relay):
+            if not isinstance(relay, Relay | GitCall):
                 calls[name] -= 1
+
+    async def _git(self, name, request, path, route, query, body, started):
+        """One smart-HTTP call through `git http-backend` (CGI): its headers here, then the rest
+        streams (GitCall)."""
+        repository = Path(self.git.repository)
+        env = {**self.git.git_env(), "GIT_PROJECT_ROOT": str(repository.parent),
+               "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": f"/{repository.name}{route}",
+               "QUERY_STRING": query, "REQUEST_METHOD": request.method,
+               "CONTENT_TYPE": request.headers.get("content-type", ""),
+               "CONTENT_LENGTH": str(len(body)), "REMOTE_USER": name}
+        for header, variable in (("content-encoding", "HTTP_CONTENT_ENCODING"),
+                                 ("git-protocol", "GIT_PROTOCOL")):
+            if header in request.headers:
+                env[variable] = request.headers[header]
+        process = await asyncio.create_subprocess_exec(
+            "git", "-c", f"core.hooksPath={self.git.hooks}", "http-backend", env=env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            start_new_session=True)  # its own group: a kill also ends receive-pack and the hooks
+        feed = asyncio.create_task(_feed(process, body))
+        status, headers, line, call = 200, {}, b"", None
+        try:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout_at(started + GIT_TIMEOUT):
+                    while (line := await process.stdout.readline()).strip():  # the CGI headers
+                        key, _, value = line.decode("latin-1").partition(":")
+                        if key.lower() == "status":
+                            status = int(value.split()[0])
+                        else:
+                            headers[key.strip()] = value.strip()
+            if line:
+                call = GitCall(self, name, process, feed, status, headers, path, started)
+                return call
+            return self._refuse(name, path, 502, "git http-backend gave no answer")
+        finally:
+            if call is None:  # it ended, timed out or was cancelled before its headers
+                feed.cancel()
+                await _end(process)
 
     async def _inference(self, name, request, body, started):
         path = request.scope["path"]  # without the query (Claude Code's `?beta=true`)
@@ -426,3 +498,34 @@ class Relay(StreamingResponse):
             return api_usage(self.api, json.loads(data), self.last)
         except (ValueError, TypeError):  # not JSON, or not numbers: no usage from it
             return None
+
+
+class GitCall(StreamingResponse):
+    """A git call's answer as `git http-backend` writes it, until GIT_TIMEOUT. `close` (the
+    app's, always) kills the process if it still runs, frees the agent's slot and logs the call."""
+
+    def __init__(self, gateway, name, process, feed, status, headers, path, started):
+        self.gateway, self.name, self.process, self.feed = gateway, name, process, feed
+        self.path, self.started, self.closed, self.timed_out = path, started, False, False
+        super().__init__(self.relay(), status, headers)
+
+    async def relay(self):
+        try:
+            async with asyncio.timeout_at(self.started + GIT_TIMEOUT):
+                while chunk := await self.process.stdout.read(1 << 16):
+                    yield chunk
+        except TimeoutError:
+            self.timed_out = True  # the client sees a cut answer, which Git reports
+        await self.close()
+
+    async def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.gateway.inflight[self.name] -= 1
+        self.feed.cancel()
+        await _end(self.process)
+        failed = self.timed_out or self.status_code >= 400
+        (log.warning if failed else log.info)(
+            "gateway %s %s: %d%s, %.0f ms", self.name, self.path, self.status_code,
+            " timed out" if self.timed_out else "", (time.monotonic() - self.started) * 1000)
