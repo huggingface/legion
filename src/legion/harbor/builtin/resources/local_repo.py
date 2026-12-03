@@ -66,9 +66,9 @@ class Options(BaseModel):
     seed_repository: str  # host path of a prepared seed repository
     seed_commit: str  # the exact commit its main must hold
     workspace: str  # absolute container path of each agent's task folder
-    quota: int = Field(512 * MIB, gt=0)  # bytes all branches may reach, history included
-    export_max: int = Field(256 * MIB, gt=0)  # bytes of program.tar (main's tree)
-    upload_max: int = Field(100 * MIB, gt=0)  # one request's body (receive.maxInputSize too)
+    quota: int = Field(128 * MIB, gt=0)  # bytes all branches may reach, history included
+    export_max: int = Field(64 * MIB, gt=0)  # bytes of program.tar (main's tree)
+    upload_max: int = Field(20 * MIB, gt=0)  # one request's body (receive.maxInputSize too)
 
     @field_validator("seed_commit")
     @classmethod

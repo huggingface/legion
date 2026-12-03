@@ -285,7 +285,7 @@ async def test_the_quota_counts_history_and_many_small_blobs(tmp_path, team):
     compressible files are refused once their total passes it, also across pushes."""
     resource, url, _, _, as_agent = await team({"README": "seed\n"}, quota=400_000)
     assert git_out("-C", str(resource.repository), "config", "receive.maxInputSize") == str(
-        100 << 20)
+        20 << 20)
     clone = tmp_path / "clone"
     as_agent("agent-001", "clone", "-q", url, str(clone))
 

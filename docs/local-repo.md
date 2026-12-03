@@ -46,10 +46,10 @@ commands.
 The worker's own hooks enforce these rules. Nothing pushed can change them.
 - Only branches can be pushed. Tags, deletions and rewrites are refused, so a stale push must
   merge first.
-- `quota` (default 512 MiB) bounds the bytes all branches reach after a push: every version of
+- `quota` (default 128 MiB) bounds the bytes all branches reach after a push: every version of
   every file, uncompressed. A push over it is refused with the total, so remove generated files
   (`node_modules/`, `.venv/`, build output) from those commits.
-- `upload_max` (default 100 MiB) caps one request's body.
+- `upload_max` (default 20 MiB) caps one request's body.
 
 Every push the hooks accept or refuse is logged with the agent's name. A push that passes
 the hooks but loses the race to update the branch (a teammate published first) is refused by
@@ -64,7 +64,7 @@ The export holds these files:
 - `program.tar`: exactly `main`'s tree. The tree's `.gitattributes` cannot leave files out or
   rewrite them.
 
-If `program.tar` would exceed `export_max` bytes (default 256 MiB, tar headers included), it
+If `program.tar` would exceed `export_max` bytes (default 64 MiB, tar headers included), it
 is not written, and `commit.json` says `"export": "too_large"`.
 
 Each agent's Trial still grades its own folder. To get the team result, grade `program.tar`
