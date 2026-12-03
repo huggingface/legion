@@ -29,6 +29,7 @@ from pydantic import ValidationError
 
 from legion.buckets import resolve_bucket_id
 from legion.client import Client, ClientError, local_run
+from legion.hub_retry import retry, transient
 from legion.models import (
     STOP_SLACK_S,
     VERIFY_WAIT,
@@ -58,7 +59,7 @@ def _read_rel(base: Path, rel: str, where: str) -> str:
 
 
 def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = None,
-              overrides: dict | None = None) -> SwarmSpec:
+              overrides: dict | None = None, task_cache=None) -> SwarmSpec:
     """Read a spec (${VAR} from --env files and the environment substituted:
     legion.specrender, `sources` filled) and inline each type's
     system_prompt_file (plus system_prompt_append_file) and loop prompt files, and the comms
@@ -68,7 +69,7 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
     try:
         data = render(path, env_files, sources, overrides)
         if isinstance(data, dict) and "task" in data:
-            return harbor_spec(path, env_files, data=data)
+            return harbor_spec(path, env_files, data=data, task_cache=task_cache)
         spec = SwarmSpec.model_validate(data)
     except ValidationError as e:
         model = Spec if isinstance(data, dict) and "task" in data else SwarmSpec
@@ -76,6 +77,8 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
     except ValueError as e:  # an unset ${VAR}, a bad --env line
         raise SpecError([f"{spec_file}: {e}"]) from None
     except (OSError, yaml.YAMLError) as e:  # unreadable file, broken YAML (a save in progress)
+        if task_cache is not None and transient(e):
+            raise
         raise SpecError([f"{spec_file}: {' '.join(str(e).split())}"]) from None
     base = path.parent
     for name, ts in spec.types.items():
@@ -103,7 +106,7 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
     return spec
 
 
-def harbor_spec(path: Path, env_files=(), *, data=None) -> SwarmSpec:
+def harbor_spec(path: Path, env_files=(), *, data=None, task_cache=None) -> SwarmSpec:
     """A Harbor spec as legion runs it, done here on the operator's machine as the upstream
     launcher does: load it (${VAR} from the environment, then the --env files), pin the task to
     one revision and build the tool bundle, whose sha every worker checks against the bundle it
@@ -124,16 +127,25 @@ def harbor_spec(path: Path, env_files=(), *, data=None) -> SwarmSpec:
     # a list selector gives one task per agent: consecutive names, one type (sources.pin_tasks)
     one_type = spec.naming == "consecutive-id" and not spec.agents.roles
     names = list(spec.agents.roster()) if one_type else []
-    try:
-        task = asyncio.run(sources.pin_tasks(spec.task, names))
-    except Exception as e:  # noqa: BLE001 - the Hub, git or the selector: the operator's to fix
-        raise SpecError([(f"{path}: task: cannot pin {spec.task.repo} "
-                          f"({spec.task.selector}@{spec.task.revision}): {e}")]) from None
-    try:  # how long its verifier may take: the drain, unassign and stop timers follow it
-        task.update(asyncio.run(sources.verify_waits(task)))
-    except Exception as e:  # noqa: BLE001 - the Hub, git or a task.toml Harbor refuses
-        raise SpecError([(f"{path}: task: cannot read the pinned task's task.toml "
-                          f"({spec.task.selector}@{spec.task.revision}): {e}")]) from None
+    def resolve_task():
+        try:
+            task = retry(lambda: asyncio.run(sources.pin_tasks(spec.task, names)))
+        except Exception as e:
+            if task_cache is not None and transient(e):
+                raise
+            raise SpecError([(f"{path}: task: cannot pin {spec.task.repo} "
+                              f"({spec.task.selector}@{spec.task.revision}): {e}")]) from e
+        try:
+            task.update(retry(lambda: asyncio.run(sources.verify_waits(task))))
+        except Exception as e:
+            if task_cache is not None and transient(e):
+                raise
+            raise SpecError([(f"{path}: task: cannot read the pinned task's task.toml "
+                              f"({spec.task.selector}@{spec.task.revision}): {e}")]) from e
+        return task
+
+    cache_key = json.dumps([spec.task.model_dump(mode="json"), names], sort_keys=True)
+    task = task_cache.get_task(cache_key, resolve_task) if task_cache is not None else resolve_task()
     bundle = None
     if spec.tools:
         try:

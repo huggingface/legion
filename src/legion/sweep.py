@@ -22,7 +22,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event
 from typing import Any, Literal
 
 import httpx
@@ -33,6 +33,7 @@ from legion import ops, results, rundir
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
+from legion.hub_retry import transient
 from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specmerge import _overlay
@@ -376,7 +377,8 @@ def _check_stop(stop: Event, delay: float = 0) -> None:
         raise _Paused("driver stopped; resume this sweep to continue watching the attempt")
 
 
-def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None) -> str:
+def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None,
+             cache: rundir.InitCache) -> str:
     target = run / rundir.EXPERIMENT
     with tempfile.TemporaryDirectory(dir=run) as temporary:
         stage = Path(temporary) / rundir.EXPERIMENT
@@ -397,7 +399,7 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
                 raise ValueError("the staged experiment files changed since preparation")
         else:
             stage.rename(target)
-    report = rundir.init(run, profile=profile, secrets_file=secrets_file)
+    report = rundir.init(run, profile=profile, secrets_file=secrets_file, cache=cache)
     if report.failed:
         raise ValueError("legion init failed: " + ", ".join(c.name for c in report.checks if c.ok is False))
     _keep_exported(plan, cell, run, secrets_file)
@@ -552,7 +554,7 @@ def _running_status(api: Client, run: Path, stop: Event) -> dict:
 
 
 def _launch(cell: Cell, run: Path, api: Client, fresh: bool, stop: Event,
-            input_hash: str | None) -> None:
+            input_hash: str | None, cache: rundir.InitCache | None = None) -> None:
     """Reattach if the swarm exists. Retry create only on the same live controller."""
     if _status(api, run) is not None:
         return
@@ -575,7 +577,7 @@ def _launch(cell: Cell, run: Path, api: Client, fresh: bool, stop: Event,
     effective = Spec.model_validate(substitute(_yaml(path), ops.environment(api, api.env_files)))
     if effective.model_dump(exclude={"name"}) != cell.spec.model_dump(exclude={"name"}):
         raise _Paused("the attempt's resolved spec differs from the sweep plan")
-    spec = ops.read_spec(str(path), api.env_files)
+    spec = ops.read_spec(str(path), api.env_files, task_cache=cache)
     if spec.swarm != run.name or sum(t.replicas for t in spec.types.values()) != cell.agents:
         raise _Paused("the compiled swarm does not match the attempt's name or agent reservation")
     ops.launch(api, spec, str(path), env_files=api.env_files, start_controller=fresh,
@@ -849,7 +851,7 @@ def _results_present(run: Path, agents: list[str], expected: int) -> bool:
 
 
 def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None,
-                 stop: Event, init_lock: Lock) -> bool:
+                 stop: Event, cache: rundir.InitCache) -> bool:
     """True if settled. False leaves the receipt at its current phase for reconciliation."""
     attempt = _load(run)
     try:
@@ -857,11 +859,13 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         if fresh:
             _check_stop(stop)
             try:
-                with init_lock:
-                    _check_stop(stop)
-                    attempt.input_hash = _prepare(plan, cell, run, profile, secrets_file)
-            except (OSError, TypeError, ValueError, ops.SpecError) as exc:
-                attempt.phase = "setup_failed"
+                attempt.input_hash = _prepare(plan, cell, run, profile, secrets_file, cache)
+            except Exception as exc:
+                if not transient(exc) and not isinstance(exc, (OSError, TypeError, ValueError, ops.SpecError)):
+                    raise
+                attempt.phase = "infrastructure_failure" if transient(exc) else "setup_failed"
+                if transient(exc):
+                    attempt.failure = "hub_unavailable"
                 attempt.note = _sweep_error(exc, plan.credentials)
                 _save(run, attempt)
                 return True
@@ -875,7 +879,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 attempt.selector_server_held = True
                 _save(run, attempt)
             try:
-                _launch(cell, run, _client(run), fresh, stop, attempt.input_hash)
+                _launch(cell, run, _client(run), fresh, stop, attempt.input_hash, cache)
             except ops.SpecError as exc:
                 controller = _control_jobs(run)[0]
                 if (fresh and "ended before it came up" in str(exc)
@@ -1174,7 +1178,7 @@ def execute(plan: Plan, root: Path, *, profile: Path | None = None, secrets_file
 
 def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secrets_file: Path | None,
               say: Callable[[str], None]) -> list[dict]:
-    stop, init_lock = Event(), Lock()
+    stop, cache = Event(), rundir.InitCache()
     active = {}
     pending = _pending(root, plan)
     reconciled_settled = False
@@ -1208,7 +1212,7 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
                         run.mkdir(parents=True, exist_ok=True)
                         _save(run, Attempt(run_id=run_id, attempt=index))
                     say(f"{run.name}: {_load(run).phase}")
-                    future = pool.submit(_run_attempt, plan, cell, run, profile, secrets_file, stop, init_lock)
+                    future = pool.submit(_run_attempt, plan, cell, run, profile, secrets_file, stop, cache)
                     active[future] = (cell, run, index)
                 if not active:
                     break

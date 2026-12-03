@@ -31,10 +31,12 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from string import Template
+from threading import Lock
 from typing import Any
 
 import yaml
@@ -42,6 +44,7 @@ from huggingface_hub.utils import HfHubHTTPError
 from pydantic import ValidationError
 
 from legion.buckets import bucket_url, resolve_bucket_id
+from legion.hub_retry import retry, transient
 from legion.models import CommsSpec, SwarmSpec, board_url_default, load_spec_yaml, max_workers
 from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import Spec, resolve, validation_lines
@@ -82,6 +85,21 @@ class InitReport:
     @property
     def failed(self) -> bool:
         return any(c.ok is False for c in self.checks)
+
+
+class InitCache:
+    """Successful sweep-scoped task and bucket checks, protected across preparations."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.tasks = {}
+        self.buckets = {}
+
+    def get_task(self, key, resolve):
+        with self.lock:
+            if key not in self.tasks:
+                self.tasks[key] = resolve()
+            return deepcopy(self.tasks[key])
 
 
 def run_context(run_dir: str | Path) -> tuple[dict[str, str], list[str]]:
@@ -427,7 +445,8 @@ def bucket_store(url: str, token: str):
     return HubBucketStore(url, token=token)
 
 
-def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport) -> Check:
+def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
+                 cache: InitCache | None = None) -> Check:
     if not spec.bucket_id:
         return Check("bucket", None, "not set (compute local keeps agents in the run dir)")
     token = env.get("HF_TOKEN")
@@ -440,17 +459,35 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport) -> Ch
                                      "in run.env or `hf auth login`)")
     bucket_id = spec.bucket_id
     try:
-        bucket_id = resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token))
+        def probe_bucket():
+            nonlocal bucket_id
+            bucket_id = retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token)))
+            store = bucket_store(bucket_id, token)
+            probe = f"{PROBE}-{secrets.token_hex(16)}"
+            with tempfile.NamedTemporaryFile() as f:
+                retry(lambda: store.upload([(Path(f.name), probe)]))
+            retry(lambda: store.delete([probe]))
+            return bucket_id
+
+        if cache is None:
+            bucket_id = probe_bucket()
+        else:
+            key = (spec.bucket_id, spec.namespace, token)
+            with cache.lock:
+                if key not in cache.buckets:
+                    cache.buckets[key] = probe_bucket()
+                bucket_id = cache.buckets[key]
         b = bucket_store(bucket_id, token)
-        with tempfile.NamedTemporaryFile() as f:
-            b.upload([(Path(f.name), PROBE)])
-        b.delete([PROBE])
-        found = b.first(f"{spec.swarm}/")
+        found = retry(lambda: b.first(f"{spec.swarm}/"))
     except HfHubHTTPError as e:
+        if cache is not None and transient(e):
+            raise
         if e.response.status_code == 404 and "/" in bucket_id:
             return Check("bucket", True, f"{bucket_id}: missing; will be created private by legion launch")
         return Check("bucket", False, f"{spec.bucket_id}: not writable: {type(e).__name__}: {e}")
-    except Exception as e:  # noqa: BLE001 - any Hub error is the check's answer
+    except Exception as e:
+        if cache is not None and transient(e):
+            raise
         return Check("bucket", False, f"{spec.bucket_id}: not writable: {type(e).__name__}: {e}")
     if found:
         rep.notes.append(f"bucket {spec.bucket_id} already holds data for swarm {spec.swarm} "
@@ -889,7 +926,8 @@ def _bash_values(sf: Path, env: Mapping[str, str]) -> dict[str, str]:
 
 def init(run_dir: str | Path, experiment: str | Path | None = None, *,
          secrets_file: str | Path | None = None, profile: str | Path | None = None,
-         env: Mapping[str, str] = os.environ, overrides: dict | None = None) -> InitReport:
+         env: Mapping[str, str] = os.environ, overrides: dict | None = None,
+         cache: InitCache | None = None) -> InitReport:
     """`legion init`: create what RUN_DIR is missing (logs/, hosts/, the experiment copy, the
     cluster profile's copy cluster.env, run.env with per-run tokens; `secrets_file` fills
     run.env keys), then run every check. Raises ValueError when there is nothing to copy from."""
@@ -1043,7 +1081,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
             values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}
     rep.checks.append(check_tokens(data, read_env_file(d / RUN_ENV)))
     try:
-        spec = read_spec(str(spec_file), env_files, overrides=overrides)
+        spec = read_spec(str(spec_file), env_files, overrides=overrides, task_cache=cache)
         _, warnings = check_spec(spec, str(spec_file))
         if overrides:
             spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
@@ -1079,7 +1117,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     if roles := role_lines(spec):
         rep.checks.append(Check("roles", True, f"{len(roles)} Harbor role(s)", roles))
     secret_env = {**env, **values}
-    rep.checks += [check_slots(spec), check_task(spec), check_bucket(spec, secret_env, rep),
+    rep.checks += [check_slots(spec), check_task(spec), check_bucket(spec, secret_env, rep, cache),
                    check_providers(spec, secret_env), check_board(spec, secret_env),
                    check_venv(secret_env), check_world(spec, secret_env, d),
                    register_dashboard(spec, secret_env)]

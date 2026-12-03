@@ -9,12 +9,13 @@ from subprocess import CompletedProcess, check_output
 from types import SimpleNamespace
 
 import httpx
+import httpx2
 import huggingface_hub
 import pytest
 from typer.testing import CliRunner
 
 import legion
-from legion import client, ops, results, rundir, sweep
+from legion import client, hub_retry, ops, results, rundir, sweep
 from legion.cli import app
 from legion.controller.preflight import PreflightReport
 from legion.harbor import sources
@@ -91,6 +92,32 @@ def test_plan_resolves_variants_without_creating_run_directories(matrix, tmp_pat
     assert [c["selector"] for c in cells] == ["task-a", "task-b"]
     assert all(c["agents"] == 1 and c["revision"] == "a" * 40 for c in cells)
     assert not root.exists()
+
+
+def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, monkeypatch):
+    calls = []
+
+    async def pin_tasks(settings, names):
+        calls.append(settings.selector)
+        return {"registry_commit": "a" * 40, "dataset": "sample@1",
+                "task": {"git_url": "https://huggingface.co/datasets/a/b", "path": "tasks/x",
+                         "git_commit_id": "b" * 40}}
+
+    async def verify_waits(task):
+        return {"verify_wait": 30, "agent_env_wait": 30}
+
+    monkeypatch.setattr(sources, "pin_tasks", pin_tasks)
+    monkeypatch.setattr(sources, "verify_waits", verify_waits)
+    monkeypatch.setenv("HF_TOKEN", "test-only")
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
+    monkeypatch.setattr(rundir, "check_providers", lambda spec, env: rundir.Check("providers", True))
+    plan = make_plan(matrix)
+    cache = rundir.InitCache()
+    for index in range(2):
+        run = tmp_path / f"run-{index}"
+        run.mkdir()
+        sweep._prepare(plan, plan.cells[0], run, None, None, cache)
+    assert calls == ["task-a"]
 
 
 def test_staging_excludes_designated_secrets_in_linked_directories(matrix, tmp_path):
@@ -421,6 +448,35 @@ def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_pat
         assert (r.task.get("selector"), r.planned_agents) == ("task-a", 1), r.reasons  # offline
         assert "VLLM_URL=http://model.example/v1" in (run / "run.env").read_text().splitlines()
     assert row["status"] == "completed" and results.load(runs[1]).agent("agent-001").reward == 0.0
+
+
+def test_rate_limited_preparation_uses_infrastructure_retry(matrix, tmp_path, monkeypatch):
+    matrix.write_text("infrastructure_retries: 1\nrun_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
+                      "      task:\n        selector: task-a\n")
+    root = tmp_path / "runs"
+    _fake_cluster(monkeypatch, root, crash=False)
+    monkeypatch.setenv("HF_TOKEN", "test-only")
+    monkeypatch.setattr(hub_retry.time, "sleep", lambda _: None)
+    bucket = FakeBucket()
+    calls = []
+    original_upload = bucket.upload
+
+    def upload(files):
+        calls.append(1)
+        if len(calls) <= 4:
+            request = httpx2.Request("POST", "https://example.invalid")
+            response = httpx2.Response(429, headers={"Retry-After": "1"}, request=request)
+            raise httpx2.HTTPStatusError("rate limited", request=request, response=response)
+        original_upload(files)
+
+    monkeypatch.setattr(bucket, "upload", upload)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+    [row] = [json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines()]
+    phases = [json.loads((root / attempt["run"] / "attempt.json").read_text())["phase"]
+              for attempt in row["attempts"]]
+    assert phases == ["infrastructure_failure", "completed"]
 
 
 def test_a_worker_that_cannot_start_trials_ends_its_attempt_for_a_retry(matrix, tmp_path,

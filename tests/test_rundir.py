@@ -219,14 +219,31 @@ def test_bucket_writable_reused_and_read_only(tmp_path, monkeypatch):
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: b)
     rep = rundir.InitReport()
     assert rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rep).ok and rep.notes == []
-    assert b.ops == [("up", rundir.PROBE), ("del", rundir.PROBE)]
+    assert len(b.ops) == 2
+    assert b.ops[0][0] == "up" and b.ops[0][1].startswith(rundir.PROBE + "-")
+    assert b.ops[1] == ("del", b.ops[0][1])
     b.found = "a-0001/base.tar"
     assert rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rep).ok
+    assert b.ops[2][1] != b.ops[0][1]
     assert "already holds data for swarm demo (demo/a-0001/base.tar)" in rep.notes[0]
     b.fail = True
     c = rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rep)
     assert c.ok is False and "403" in c.detail
     assert rundir.check_bucket(spec, {}, rep).ok is None
+
+
+def test_sweep_bucket_cache_keeps_each_swarm_collision_check(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    bucket = FakeBucket(found="existing")
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    cache = rundir.InitCache()
+    first, second = rundir.InitReport(), rundir.InitReport()
+    assert rundir.check_bucket(spec, {"HF_TOKEN": "t"}, first, cache).ok
+    other = spec.model_copy(update={"swarm": "other"})
+    assert rundir.check_bucket(other, {"HF_TOKEN": "t"}, second, cache).ok
+    assert len(bucket.ops) == 2
+    assert "demo/existing" in first.notes[0]
+    assert "other/existing" in second.notes[0]
 
 
 def _result(ok, unverified=False):
