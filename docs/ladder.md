@@ -65,26 +65,38 @@ legion ladder --team imo-team --solo imo-solo --selector my-model \
   --selector-cache imo-select.jsonl --json
 ```
 
-`--selector-artifact` is repeatable, relative to a trial or its `artifacts/` directory (a leading
-slash denotes a container path). The first nonempty file wins, followed by the standard answer,
-extracted answer, and final assistant trajectory message. The first user trajectory message is
-included as problem context when available. Candidate text is truncated to fit a bounded prompt.
-The server URL defaults to `OPENAI_BASE_URL`, then `https://api.openai.com/v1`;
-`--selector-api-key-env NAME` reads an optional bearer key from that environment variable. Without
-it requests have no authorization header, suitable for local vLLM. No model requests occur without
+`--selector-artifact` is repeatable. A leading slash names a container path under
+`artifacts/`; a relative path may name a trial file or an artifact. Root and multi-step
+artifacts are searched, followed by `artifacts/app/answer.txt`, the extracted answer, the
+final ATIF assistant message, and Pi session messages. The first available user message is
+included as problem context. Candidate text is truncated to bound the prompt.
+
+The server URL defaults to `OPENAI_BASE_URL`, then `https://api.openai.com/v1`. The optional
+`--selector-api-key-env NAME` must name a set, nonempty environment variable without line
+breaks. If omitted, requests have no authorization header. No model requests occur without
 `--selector`.
 
-Selection samples 16 subsets per task and size without replacement, shuffles their numbering with
-`--seed`, and asks for a single candidate number. A malformed response is retried once; a draw
-that remains malformed is unscored. `select_N` and `select_n_B` report task-weighted accuracy and
-bootstrap intervals, with per-task draw counts. Fractional `n_B` interpolates adjacent sizes and
-is capped at the pool size. The JSONL cache records completed draws, including their usage and
-latency; reusing it avoids repeat calls for the same model, endpoint, prompt, seed and draw. Cache
-files contain candidate text indirectly through a hash and selector responses and should be kept
-with the evidence. Selection latency combines the maximum sampled candidate latency with the
-selector request time, including retries; missing candidate latency leaves it unavailable.
+Selection samples 16 subsets per task and size without replacement, shuffles their numbering
+with `--seed`, and inherits the selected trial's verifier reward. At size one it computes the
+exact mean over the solo pool without a model call. A malformed response receives one corrective
+retry; a draw that remains malformed is unscored. Transient server and transport errors receive
+bounded retries. Fractional `n_B` interpolates adjacent sizes and is capped at the pool size.
 
-In selector mode, a trial without an extracted answer is treated as a distinct vote for the
-existing vote-based ladder calculations, so proof or open-ended evidence does not prevent selection.
-Those vote-based comparisons depend on answer extraction and should not be interpreted as proof
-agreement. Selection itself uses the candidate text and the chosen trial's verifier reward.
+The JSON `selector` object reports task-weighted `select_N` and `select_n_B` means and bootstrap
+intervals, with scored, unscored and insufficient-pool task counts. Select@N is null if any task
+has fewer than N candidates; unscored tasks are excluded from its mean and counted. `per_task`
+contains `select_N`, `select_n_B`, and per-size `draws_by_size` accuracy and draw counts.
+`tokens_by_size` reports prompt and completion token means and medians per model call, including
+malformed-output retries, grouped by candidate count. The JSONL cache stores a hash of the request,
+selected index (or null for an unscored draw), size, and token usage; it contains no candidate or
+response text. Both scored and unscored draws are cached and reused, so remove an unscored record
+if a new attempt is desired.
+
+Selection latency adds the maximum sampled candidate's derived latency to selector token usage
+modeled with Legion's fixed prefill and decode rates, including malformed-output retries. It is
+unavailable for a task if any candidate latency or required selector usage is missing. The
+`selector.latency` summaries report task means and medians. At size one there is no selector cost.
+
+For tasks with no extracted answers at all, selector mode treats each trial as a distinct vote in
+the existing vote-based ladder calculations. Those vote comparisons do not measure agreement
+between proofs. On answer-bearing tasks, abstentions retain their ordinary vote behavior.

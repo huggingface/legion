@@ -469,18 +469,22 @@ def ladder_(
     from legion import ladder  # Only this offline command needs the export and scoring stack.
 
     try:
-        if selector is None and (selector_url or selector_api_key_env or selector_artifact or selector_cache):
+        if selector is None and any(x is not None for x in (selector_url, selector_api_key_env, selector_artifact, selector_cache)):
             raise ValueError("selector options require --selector")
-        artifacts = (selector_artifact or []) if selector else None
+        artifacts = (selector_artifact or []) if selector is not None else None
+        if selector is not None:
+            from legion.selector import config  # Validate opt-in selection before reading evidence.
+            config(selector, selector_url, selector_api_key_env, artifacts)
         options = {'model': selector, 'url': selector_url, 'api_key_env': selector_api_key_env,
-                   'cache': selector_cache} if selector else None
+                   'cache': selector_cache} if selector is not None else None
         data = ladder.score(ladder.load_paths(team, threshold=threshold, selector_artifacts=artifacts),
                             ladder.load_paths(solo, threshold=threshold, selector_artifacts=artifacts),
                             ladder.load_paths(serial, threshold=threshold, selector_artifacts=artifacts) if serial is not None else None,
                             size=size, seed=seed, threshold=threshold, selector=options)
         encoded = json.dumps(data, indent=2, allow_nan=False)
     except (OSError, ValueError, httpx.HTTPError) as e:
-        _fail([str(e)])
+        secret = os.environ.get(selector_api_key_env, '') if selector_api_key_env else ''
+        _fail([safe_error(e, [secret, secret.strip()])])
     if json_output:
         typer.echo(encoded)
     else:
@@ -491,7 +495,14 @@ def ladder_(
         if 'selector' in data:
             for label, key in ((f'Select@{size}', 'select_N'), ('Select@n_B', 'select_n_B')):
                 value = data['selector'][key]
-                typer.echo(f"{label}: {value['mean']:.4f} (tasks={value['tasks']})" if value['mean'] is not None else f'{label}: unscored')
+                status = ('insufficient pool' if value['insufficient_pool_tasks'] else 'unscored')
+                accuracy = f"{value['mean']:.4f}" if value['mean'] is not None else status
+                ci = value['ci95']
+                ci_text = f'[{ci[0]:.4f}, {ci[1]:.4f}]' if ci else '-'
+                typer.echo(f"{label}: {accuracy} CI95={ci_text} tasks={value['tasks']}")
+                latency_value = data['selector']['latency'][key]
+                if latency_value is not None:
+                    typer.echo(f"  latency: mean={latency_value['mean']:.3f}s median={latency_value['median']:.3f}s")
         for name, value in data['latency'].items():
             if value is not None:
                 typer.echo(f"{name}: mean={value['mean']:.3f}s median={value['median']:.3f}s")
