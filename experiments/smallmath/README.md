@@ -45,28 +45,26 @@ The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
 `team.yaml` and `solo.yaml` default to `compute: local` with Podman Trials, writing each finished run bundle under `./.legion/<swarm>-<time>/` (including worker incarnation records read by `legion.results`). To start a shared vLLM server on HF Jobs first, use `legion serve` with `hf-jobs-nothink.yaml` or `hf-jobs-thinking.yaml` (or pass the server URL with `--inference.urls` to use any local/Slurm vLLM server; see [open models](../../docs/open-models.md)):
 
 ```sh
-export RUN_NAME=smallmath-team-0015
-# Optional: start a shared HF Jobs server (BOARD_SPACE is required to load the server spec):
-export BOARD_SPACE="$RUN_NAME"
-export SERVER_RUN_NAME="${RUN_NAME}-server"
-uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --timeout 4h --name "$SERVER_RUN_NAME" --task.selector smallmath-0015
+# Choose fresh names for each independent run. Start a shared HF Jobs server:
+uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --timeout 4h \
+  --name smallmath-server --task.selector smallmath-0015 --resources.message_board.space_id smallmath-server
 # Or for thinking:
-# uv run legion serve experiments/smallmath/hf-jobs-thinking.yaml --timeout 4h --name "$SERVER_RUN_NAME" --task.selector smallmath-0015
+# uv run legion serve experiments/smallmath/hf-jobs-thinking.yaml --timeout 4h \
+#   --name smallmath-server --task.selector smallmath-0015 --resources.message_board.space_id smallmath-server
 
-# Launch a 4-agent local team run. For thinking, use --inference.reasoning_effort xhigh
-# and --workers.turn_timeout 30m.
+# Launch a 4-agent local team run. For thinking, use the overrides described above:
 uv run legion launch experiments/smallmath/team.yaml \
-  --name "$RUN_NAME" --inference.reasoning_effort off \
-  --inference.urls https://example.hf.jobs/v1 --task.selector smallmath-0015
-uv run legion status "$RUN_NAME"
+  --name smallmath-team-0015 --inference.urls https://example.hf.jobs/v1 --task.selector smallmath-0015
+uv run legion status smallmath-team-0015
 
 # Stop the shared server when all tasks finish:
-uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --stop --name "$SERVER_RUN_NAME" --task.selector smallmath-0015
+uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --stop \
+  --name smallmath-server --task.selector smallmath-0015 --resources.message_board.space_id smallmath-server
 ```
 
 ## Slurm
 
-`team.yaml` and `solo.yaml` default to `compute: local`. To run on Slurm ([docs/slurm.md](../../docs/slurm.md)), supply `--name "$RUN_NAME" --compute.kind slurm --compute.partition "$SLURM_PARTITION" --bucket_id "$BUCKET_ID"` to `legion init` (or use `overrides:` in a `legion sweep` YAML, following [`experiments/aops-math/sweep.yaml`](../aops-math/sweep.yaml) and setting `spec: team.yaml`). Before `legion init`, prepare an experiment folder containing `spec.yaml` (copy `team.yaml` to that name alongside its prompt files). Pass spec overrides to `legion init` so they are saved in the run copy; keep cluster settings and secrets in the profile and secrets files. On Slurm, drain finished runs with `legion stop "$RUN_NAME" --release` so Trials are verified and preserved in `<RUN_DIR>/results`. Because `legion sweep` requires a `loop:`, use `team.yaml` with `aops-math/sweep.yaml`'s `solo-s1` overrides (1 agent, no board, no `team_file`, `loop.on: []`) for looped N=1 sweep cells rather than `solo.yaml`.
+`team.yaml` and `solo.yaml` default to `compute: local`. To run on Slurm ([docs/slurm.md](../../docs/slurm.md)), supply `--name smallmath-team-0015 --compute.kind slurm --compute.partition "$SLURM_PARTITION" --bucket_id "$BUCKET_ID"` to `legion init` (or use `overrides:` in a `legion sweep` YAML, following [`experiments/aops-math/sweep.yaml`](../aops-math/sweep.yaml) and setting `spec: team.yaml`). Before `legion init`, prepare an experiment folder containing `spec.yaml` (copy `team.yaml` to that name alongside its prompt files). Pass spec overrides to `legion init` so they are saved in the run copy; keep cluster settings and secrets in the profile and secrets files. On Slurm, drain finished runs with `legion stop smallmath-team-0015 --release` so Trials are verified and preserved in `<RUN_DIR>/results`. Because `legion sweep` requires a `loop:`, use `team.yaml` with `aops-math/sweep.yaml`'s `solo-s1` overrides (1 agent, no board, no `team_file`, `loop.on: []`) for looped N=1 sweep cells rather than `solo.yaml`.
 
 ## Solo versus team evaluation
 
@@ -75,22 +73,17 @@ uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --stop --name "$S
 For a local 4× solo vs. 4-agent team comparison on one task (each run writes its own bundle under `./.legion/`):
 
 ```sh
-# Run four independent solos (i=1, 2, 3, 4):
-i=1
-export RUN_NAME="smallmath-solo-$i"
+# Run one solo; repeat with fresh names ending in 2, 3, and 4:
 uv run legion launch experiments/smallmath/solo.yaml \
-  --name "$RUN_NAME" --inference.reasoning_effort off \
-  --inference.urls https://example.hf.jobs/v1 --task.selector smallmath-0015
-uv run legion status "$RUN_NAME"
-uv run legion prompt --swarm "$RUN_NAME" --type agent "Solve the task and write your final submission to /app/answer.txt."
+  --name smallmath-solo-1 --inference.urls https://example.hf.jobs/v1 --task.selector smallmath-0015
+uv run legion status smallmath-solo-1
+uv run legion prompt --swarm smallmath-solo-1 --type agent "Solve the task and write your final submission to /app/answer.txt."
 # Wait until the turn finishes and agent-001 is idle, then drain and verify:
-uv run legion stop "$RUN_NAME" --delete --yes
+uv run legion stop smallmath-solo-1 --delete --yes
 
 # Launch one 4-agent team on the same task:
-export RUN_NAME="smallmath-team"
 uv run legion launch experiments/smallmath/team.yaml \
-  --name "$RUN_NAME" --inference.reasoning_effort off \
-  --inference.urls https://example.hf.jobs/v1 --task.selector smallmath-0015
+  --name smallmath-team --inference.urls https://example.hf.jobs/v1 --task.selector smallmath-0015
 ```
 
 ## Grading and results

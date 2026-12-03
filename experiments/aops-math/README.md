@@ -72,9 +72,10 @@ is). Every cell is spec.yaml plus the Slurm overrides and `until_from: first_tur
 dataset. Running the same command again resumes the sweep:
 
 ```sh
-export VLLM_URL=http://<vllm node>:8000/v1 BUCKET_ID=<namespace>/<private bucket>
-uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --plan
-uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --secrets secrets.env --root runs/aops-math
+VLLM_URL=http://vllm-host:8000/v1
+BUCKET_ID=namespace/private-bucket
+VLLM_URL="$VLLM_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --plan
+VLLM_URL="$VLLM_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --secrets secrets.env --root runs/aops-math
 ```
 
 Score it with `legion results --vote --k 4` ([majority vote](../../docs/results.md#majority-vote)) from each agent's
@@ -119,9 +120,9 @@ deployment. Use a path without commas or colons, which delimit Pyxis mounts. Sub
 repository root (the distinct ports also work if Slurm places both jobs on the same node):
 
 ```sh
-export GPU_PARTITION=hopper-b300
-export SWARM_CHECKPOINT=/shared/path/to/v01.08/step-285
-PORT=8000 sbatch -p "$GPU_PARTITION" experiments/aops-math/serve-team.sbatch
+GPU_PARTITION=hopper-b300
+SWARM_CHECKPOINT=/shared/path/to/v01.08/step-285
+SWARM_CHECKPOINT="$SWARM_CHECKPOINT" PORT=8000 sbatch -p "$GPU_PARTITION" experiments/aops-math/serve-team.sbatch
 PORT=8001 VLLM_PARSER_ARGS="--enable-auto-tool-choice --tool-call-parser qwen3_coder" \
   sbatch -p "$GPU_PARTITION" --time=8:00:00 scripts/slurm/serve-vllm.sbatch Qwen/Qwen3.5-9B \
   --language-model-only --default-chat-template-kwargs '{"enable_thinking": false}' \
@@ -134,9 +135,11 @@ the experiment directory and keep it for resuming that sweep. Use a separate out
 full run. The profile and secrets are as in the Sweep section above.
 
 ```sh
-export TEAM_MODEL="$SWARM_CHECKPOINT" SOLO_MODEL=Qwen/Qwen3.5-9B
-export TEAM_SERVER_URL=http://team-host:8000/v1 SOLO_SERVER_URL=http://solo-host:8001/v1
-export BUCKET_ID=namespace/private-bucket
+TEAM_MODEL="$SWARM_CHECKPOINT"
+SOLO_MODEL=Qwen/Qwen3.5-9B
+TEAM_SERVER_URL=http://team-host:8000/v1
+SOLO_SERVER_URL=http://solo-host:8001/v1
+BUCKET_ID=namespace/private-bucket
 mkdir -p runs
 uv run python - <<'PYSMOKE'
 from pathlib import Path
@@ -150,18 +153,22 @@ s['matrix']['arm'] = {k: v for k, v in s['matrix']['arm'].items()
 s['matrix']['problem'] = dict(list(s['matrix']['problem'].items())[:10])
 Path('runs/sweep-smoke.yaml').write_text(yaml.safe_dump(s, sort_keys=False))
 PYSMOKE
-uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --plan
-uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --secrets secrets.env --root runs/aops-smoke
+TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --plan
+TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --secrets secrets.env --root runs/aops-smoke
 ```
 
 ### Phase 2: full numeric sweep
 
-Using the same environment and servers, plan and launch the full sweep. Re-run the same command to
+Using the same shell variables and servers, plan and launch the full sweep. Re-run the same command to
 resume; don't change the inputs of an existing sweep root.
 
 ```sh
-uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --plan
-uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --secrets secrets.env --root runs/aops-ladder
+TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --plan
+TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --secrets secrets.env --root runs/aops-ladder
 ```
 
 ### Phase 3: budget-forced solo
@@ -191,10 +198,11 @@ if len(values) != 200:
 print(max(1, round(sum(values.values()) / len(values)) - 2048))
 PY
 ) &&
-export SOLO_FORCED_OUTPUT_BUDGET &&
 echo "Main-loop token budget: $SOLO_FORCED_OUTPUT_BUDGET" &&
-uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --plan &&
-uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --secrets secrets.env --root runs/aops-forced
+SOLO_MODEL="$SOLO_MODEL" SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" \
+  SOLO_FORCED_OUTPUT_BUDGET="$SOLO_FORCED_OUTPUT_BUDGET" uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --plan &&
+SOLO_MODEL="$SOLO_MODEL" SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" \
+  SOLO_FORCED_OUTPUT_BUDGET="$SOLO_FORCED_OUTPUT_BUDGET" uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --secrets secrets.env --root runs/aops-forced
 ```
 
 Without the override the main-loop cap is 65,536. `limits.run_timeout_seconds: 6000` leaves time

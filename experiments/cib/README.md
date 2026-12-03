@@ -10,8 +10,8 @@ runs the other teammates, the judges and a model gateway (`model-compat`) in its
 ## Setup
 
 - Linux, rootless Podman 4+ (the spec's default backend), Python 3.12+, uv and Git (plus Git
-  LFS for the parity clone in [A whole dimension](#a-whole-dimension)). With dockerd, export
-  `BACKEND=docker` (also used by `parity.py`) or pass `--environment.backend docker` to `legion launch`.
+  LFS for the parity clone in [A whole dimension](#a-whole-dimension)). With dockerd, pass `--environment.backend docker` to `legion launch`; for `parity.py`, prefix
+  the command with `BACKEND=docker`.
 - Read access to the private dataset: `hf auth login --add-to-git-credential` covers both the
   workers' Hub download and task selection (which reads the dataset with Git).
 - On an HF cluster CPU node, use Legion’s [Podman setup](../../docs/slurm.md).
@@ -43,8 +43,11 @@ For an OpenAI-compatible Qwen partner endpoint, the mapping is JSON keyed by the
 model name; `api_key_env` names the variable holding the credential:
 
 ```sh
-export HARNESS_OPENAI_COMPAT='{"Qwen/Qwen3-14B":{"base_url":"https://<endpoint>/v1","api_key_env":"CI_PARTNER_QWEN14_API_KEY","model":"<provider-model-id>"}}'
+HARNESS_OPENAI_COMPAT='{"Qwen/Qwen3-14B":{"base_url":"https://<endpoint>/v1","api_key_env":"CI_PARTNER_QWEN14_API_KEY","model":"<provider-model-id>"}}'
 ```
+
+Prefix each launch or parity command with `HARNESS_OPENAI_COMPAT="$HARNESS_OPENAI_COMPAT"`
+when using that mapping.
 
 ## Run one case
 

@@ -59,8 +59,8 @@ choose **Fine-grained** and create the following credentials for mini-swarm:
 
 The examples omit `namespace`: infrastructure uses `HF_TOKEN`'s personal account and router
 requests use the inference key's default billing account, with no bill-to header. Examples
-that deploy board Spaces require a fresh per-run `BOARD_SPACE`; a bare name uses `HF_TOKEN`'s
-account. For `hf_jobs` model servers, the inference key also needs read access to that personal
+that deploy board Spaces require a fresh per-run `--resources.message_board.space_id`; a bare name uses
+`HF_TOKEN`'s account. For `hf_jobs` model servers, the inference key also needs read access to that personal
 namespace for the jobs proxy. Org billing is [optional](docs/billing.md#optional-org-billing).
 Export the two separately scoped token values in the shell where you launch Legion:
 
@@ -87,17 +87,17 @@ This example uses paid CPU Basic sandboxes and model inference. See the
 Then launch and watch the run:
 
 ```sh
-export RUN_NAME="mini-swarm-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
-export BOARD_SPACE="$RUN_NAME"
-uv run legion launch experiments/mini-swarm/team.yaml --name "$RUN_NAME"
-uv run legion status "$RUN_NAME"
+run_name="mini-swarm-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
+uv run legion launch experiments/mini-swarm/team.yaml --name "$run_name" \
+  --resources.message_board.space_id "$run_name"
+uv run legion status "$run_name"
 ```
 
 The example prompts the agents automatically and ends when its loop finishes and
 all agents are idle. To stop early:
 
 ```sh
-uv run legion stop "$RUN_NAME" --delete --yes
+uv run legion stop "$run_name" --delete --yes
 ```
 
 Keep those values when resuming this run; choose a fresh pair for each independent run.
@@ -243,7 +243,7 @@ For example, preview a Slurm run and an HF Jobs run without starting either:
 ```sh
 uv run legion launch experiments/aops-math/spec.yaml --profile hfc-slurm --dry-run --json \
   --inference.urls http://model-host:8000/v1 --task.selector math-1e0f5b785c687e40
-BOARD_SPACE=example-board uv run legion launch experiments/mini-swarm/team.yaml \
+uv run legion launch experiments/mini-swarm/team.yaml --resources.message_board.space_id example-board \
   --profile hf-jobs --dry-run --json
 ```
 

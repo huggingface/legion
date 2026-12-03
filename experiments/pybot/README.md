@@ -76,49 +76,49 @@ mkdir -p runs
 rm -rf runs/pybot-source
 cp -R experiments/pybot runs/pybot-source
 mv runs/pybot-source/team.yaml runs/pybot-source/spec.yaml
-uv run legion init $PWD/runs/pybot-1 --from runs/pybot-source --name "${RUN_NAME:-pybot-1}"   # rerun to check
-set -a; . runs/pybot-1/run.env; set +a
-export LEGION_NETWORK_GROUP=pybot-1 PYBOT_SANDBOX_TOKEN=$(openssl rand -hex 24)
+uv run legion init $PWD/runs/pybot-1 --from runs/pybot-source --name pybot-1   # rerun to check
+. runs/pybot-1/run.env
+export HF_TOKEN HF_INFERENCE_TOKEN PYBOT_ENV_SECRET MSGBOARD_OPERATOR_TOKEN
+export PYBOT_SANDBOX_TOKEN=$(openssl rand -hex 24)
 REV=429f866a6f310358120ca838a7f2066003cdb27e   # the spec's task.revision
 # 2. the bot sidecar and the world, in the run's network group as `sandbox` and `pybot` (the
 #    spec's upstream); nothing public. The world keeps huggingface_hub at its own lock, legion's
 #    launcher gets a venv of its own.
 hf jobs run --detach --name pybot-sandbox --flavor cpu-upgrade --timeout 49h \
-  --network-group "$LEGION_NETWORK_GROUP" --network-alias sandbox \
+  --network-group pybot-1 --network-alias sandbox \
   --secrets PYBOT_SANDBOX_TOKEN -v "hf://datasets/HuggingFaceSwarms/pybot@$REV:/pybot" \
   python:3.12 bash -c 'cd /pybot/world && PYTHONDONTWRITEBYTECODE=1 exec python sandbox.py serve'
 hf jobs run --detach --name pybot-world --flavor cpu-upgrade --timeout 49h \
-  --network-group "$LEGION_NETWORK_GROUP" --network-alias pybot \
+  --network-group pybot-1 --network-alias pybot \
   --secrets HF_TOKEN --secrets PYBOT_ENV_SECRET --secrets PYBOT_SANDBOX_TOKEN \
-  -e PYBOT_REPO="$PYBOT_REPO" -e PYBOT_BUCKET="hf://buckets/$BUCKET_ID/pybot-world/${RUN_NAME:-pybot-1}" \
+  -e PYBOT_REPO="$PYBOT_REPO" -e PYBOT_BUCKET="hf://buckets/$BUCKET_ID/pybot-world/pybot-1" \
   -e 'PYBOT_SANDBOX_URL=http://${HF_NETWORK_GROUP_PREFIX}sandbox:8000' \
   -e PYBOT_CHECKOUT_SLOTS=4 -e WORLD_DIR=/pybot/world -e PYTHONDONTWRITEBYTECODE=1 \
   -v "hf://datasets/HuggingFaceSwarms/pybot@$REV:/pybot" \
   -v "${W%/*}:/wheel:ro" -v runs/pybot-1/experiment:/spec \
-  python:3.12 bash -c 'set -e; export PIP_ROOT_USER_ACTION=ignore
-    pip install -q --no-deps --require-hashes -r /pybot/world/requirements.txt
-    pip install -q uv
+  python:3.12 bash -c 'set -e
+    PIP_ROOT_USER_ACTION=ignore pip install -q --no-deps --require-hashes -r /pybot/world/requirements.txt
+    PIP_ROOT_USER_ACTION=ignore pip install -q uv
     mkdir /opt/deps && tar -xf /wheel/harbor-deps.tar -C /opt/deps
     echo "msgboard @ file://$(ls /opt/deps/msgboard-*.whl)" > /opt/deps/overrides.txt
     uv venv -q /opt/legion && uv pip install -q --python /opt/legion/bin/python /wheel/legion-*.whl \
       -c /opt/deps/constraints.txt --overrides /opt/deps/overrides.txt
     exec /opt/legion/bin/python -m legion.harbor.env /spec/spec.yaml -- bash /pybot/world/entrypoint.sh'
 # 3. the swarm, in the same group: a controller job starts too (docs/deploy-job.md)
-export LEGION_RUN_DIR=$PWD/runs/pybot-1 LEGION_WHEEL_URL=$W
-uv run legion launch runs/pybot-1/experiment
-uv run legion status pybot-1
+LEGION_NETWORK_GROUP=pybot-1 LEGION_WHEEL_URL="$W" uv run legion launch --run "$PWD/runs/pybot-1"
+uv run legion --run "$PWD/runs/pybot-1" status pybot-1
 ```
 
 The launcher hands the world `PYBOT_TOKEN_0` ... (one per agent) and keeps `PYBOT_ENV_SECRET`
 from it; the sidecar gets nothing but its token. The `/spec` folder is synced to your
 `jobs-artifacts` bucket first (`hf jobs run -v`). Calls made before the world is up answer
 `upstream_unreachable` (or `parked` while it restores its state) and agents retry. The world
-saves its state to `PYBOT_BUCKET` every 5 minutes and when it stops.
+saves its state to `PYBOT_BUCKET` every 5 minutes and when it stops. For another run, choose a
+fresh run name, directory and network group, and use that name in the world job's `PYBOT_BUCKET`.
 
 **Stop**
 
 ```sh
-export LEGION_NETWORK_GROUP=pybot-1          # else release finds no controller (it ends it)
-uv run legion stop pybot-1 --interrupt --release
+LEGION_NETWORK_GROUP=pybot-1 uv run legion --run "$PWD/runs/pybot-1" stop pybot-1 --interrupt --release
 hf jobs cancel <world job id>                # it pushes its state on SIGTERM; then the sidecar's
 ```

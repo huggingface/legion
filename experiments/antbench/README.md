@@ -78,21 +78,20 @@ mkdir -p runs
 rm -rf runs/antbench-source
 cp -R experiments/antbench runs/antbench-source
 mv runs/antbench-source/team.yaml runs/antbench-source/spec.yaml
-uv run legion init $PWD/runs/antbench-1 --from runs/antbench-source --name "${RUN_NAME:-antbench-1}"
+uv run legion init $PWD/runs/antbench-1 --from runs/antbench-source --name antbench-1
 # 2. the world job, in the run's network group as `antbench` (the spec's upstream); nothing public
-set -a; . runs/antbench-1/run.env; set +a
-export LEGION_NETWORK_GROUP=antbench-1
+. runs/antbench-1/run.env
+export HF_TOKEN HF_INFERENCE_TOKEN E2B_API_KEY ANTBENCH_ENV_SECRET
 hf jobs run --detach --name antbench-world --flavor cpu-basic --timeout 3h \
-  --network-group "$LEGION_NETWORK_GROUP" --network-alias antbench \
-  --secrets ANTBENCH_ENV_SECRET -e RUN_NAME="${RUN_NAME:-antbench-1}" \
+  --network-group antbench-1 --network-alias antbench \
+  --secrets ANTBENCH_ENV_SECRET -e RUN_NAME=antbench-1 \
   -v "hf://datasets/$ANTBENCH_TASK_REPO@$ANTBENCH_TASK_REVISION:/job" \
   -v hf://spaces/HuggingFaceSwarms/AntBench@5c3ce1ee2827cbbb4a8eede633c375020a62645c:/antbench \
   -v "${W%/*}:/wheel:ro" -v runs/antbench-1/experiment:/spec \
   -v "hf://buckets/$BUCKET_ID/antbench:/out:rw" \
   python:3.12-slim bash /job/world/world-job.sh
 # 3. the swarm, in the same group: a controller job starts too (docs/deploy-job.md)
-export LEGION_RUN_DIR=$PWD/runs/antbench-1 LEGION_WHEEL_URL=$W
-uv run legion launch runs/antbench-1/experiment
+LEGION_NETWORK_GROUP=antbench-1 LEGION_WHEEL_URL="$W" uv run legion launch --run "$PWD/runs/antbench-1"
 ```
 
 The `/spec` folder is synced to your `jobs-artifacts` bucket first (`hf jobs run -v`). Calls made
@@ -101,7 +100,7 @@ so it is installed by the time the sandboxes are.
 
 **Watch**
 
-- `uv run legion status antbench-1`: agents, turns, cost.
+- `uv run legion --run "$PWD/runs/antbench-1" status antbench-1`: agents, turns, cost.
 - `hf jobs logs <job id>`: a `deadline: ready filled in ...` line names the ants whose agents
   missed the start (ant `i` is agent `i+1`); `antbench result: {...}` is the episode's outcome (`success`, `ticks`, `timing`).
   The transcript lands in `$BUCKET_ID` under `antbench/<RUN_NAME>/episode.jsonl`; replay it
@@ -110,8 +109,9 @@ so it is installed by the time the sandboxes are.
 **Stop**
 
 ```sh
-uv run legion stop antbench-1 --interrupt --release   # ends turns and Trials, then the controller
+LEGION_NETWORK_GROUP=antbench-1 uv run legion --run "$PWD/runs/antbench-1" stop antbench-1 --interrupt --release   # ends turns and Trials, then the controller
 hf jobs cancel <job id>   # the world job, if it has not ended itself after the episode's drain
 ```
 
 Another episode needs a new world job (a new `run_id` and `ANTBENCH_ENV_SECRET`) and a new run.
+Choose a fresh run name, directory and network group, and use the same name for the world job's `RUN_NAME`.
