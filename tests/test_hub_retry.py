@@ -1,3 +1,5 @@
+import subprocess
+
 import httpx2
 import pytest
 
@@ -42,3 +44,33 @@ def test_retry_after_above_bound_does_not_retry_early(monkeypatch):
     with pytest.raises(httpx2.HTTPStatusError):
         hub_retry.retry(lambda: response.raise_for_status())
     assert delays == []
+
+
+@pytest.mark.parametrize(("status", "retryable"), [
+    (401, False), (403, False), (404, False), (429, True), (500, True), (503, True),
+])
+def test_http_error_classification(status, retryable):
+    request = httpx2.Request("GET", "https://example.invalid")
+    response = httpx2.Response(status, request=request)
+    error = httpx2.HTTPStatusError("request failed", request=request, response=response)
+    assert hub_retry.transient(error) is retryable
+
+
+def test_wrapped_hub_error_retains_retry_after():
+    request = httpx2.Request("GET", "https://example.invalid")
+    response = httpx2.Response(429, headers={"Retry-After": "90"}, request=request)
+    error = RuntimeError("download failed")
+    error.__cause__ = httpx2.HTTPStatusError("rate limited", request=request, response=response)
+    assert hub_retry.transient(error)
+    assert hub_retry.retry_delay(error, 0) == 90
+
+
+@pytest.mark.parametrize(("stderr", "retryable"), [
+    (b"fatal: The requested URL returned error: 429", True),
+    (b"fatal: The requested URL returned error: 503", True),
+    (b"fatal: The requested URL returned error: 403", False),
+    (b"fatal: Could not resolve host: example.invalid", True),
+])
+def test_git_task_fetch_failures(stderr, retryable):
+    error = subprocess.CalledProcessError(128, ["git", "fetch"], stderr=stderr)
+    assert hub_retry.transient(error) is retryable

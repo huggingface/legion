@@ -1,6 +1,8 @@
 """Bounded retries for transient errors from Hub initialization requests."""
 
 import math
+import re
+import subprocess
 import time
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -24,6 +26,14 @@ def transient(exc: BaseException) -> bool:
             return response.status_code == 429 or 500 <= response.status_code <= 599
         if isinstance(cause, (httpx.TransportError, httpx2.TransportError, ConnectionError, TimeoutError)):
             return True
+        if isinstance(cause, subprocess.CalledProcessError):
+            stderr = cause.stderr or b""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            if re.search(r"requested URL returned error: (?:429|5\d\d)\b|could not resolve host|"
+                         r"failed to connect|connection (?:timed out|reset)|operation timed out|"
+                         r"remote end hung up unexpectedly", stderr, re.IGNORECASE):
+                return True
     return False
 
 
