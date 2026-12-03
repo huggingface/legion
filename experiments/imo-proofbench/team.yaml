@@ -1,14 +1,14 @@
-name: ${RUN_NAME:-imo-proofbench}
-model: ${MODEL:-Qwen/Qwen3.8-27B}
+name: imo-proofbench
+model: Qwen/Qwen3.8-27B
 naming: consecutive-id
 inference:
   api_format: vllm_chat_completions
   urls:
     - ${SERVER_URL}
   api_key_env: HF_INFERENCE_TOKEN
-  max_tokens: ${MAX_TOKENS:-32768}
+  max_tokens: 32768
   # For Qwen3.8 thinking use xhigh (not high); its template accepts xhigh, medium, low.
-  reasoning_effort: ${REASONING_EFFORT:-}
+  reasoning_effort: ''
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench
   selector: ${TASK_ID}
@@ -28,10 +28,10 @@ resources:
       max_channels: 1
 tools: [message_board.post, message_board.read, message_board.wait]
 environment:
-  backend: ${ENV_BACKEND:-podman}
+  backend: podman
 workers:
   agents_per_worker: 4
-  turn_timeout: ${TURN_TIMEOUT:-6m}
+  turn_timeout: 6m
 loop:
   prompt: Continue solving and ensure /app/proof.md contains your final submission.
   every: 24h
@@ -45,7 +45,7 @@ loop:
     until_from: first_turn
     quiet: 90s
     max_rounds: 100
-    agent_output_tokens: ${AGENT_OUTPUT_TOKENS:-32768}
+    agent_output_tokens: 32768
   final:
     prompt: "The run is ending. Write your complete self-contained proof to /app/proof.md, then stop."
 limits:

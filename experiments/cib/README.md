@@ -11,7 +11,7 @@ runs the other teammates, the judges and a model gateway (`model-compat`) in its
 
 - Linux, rootless Podman 4+ (the spec's default backend), Python 3.12+, uv and Git (plus Git
   LFS for the parity clone in [A whole dimension](#a-whole-dimension)). With dockerd, set
-  `BACKEND=docker`.
+  `--environment.backend docker`.
 - Read access to the private dataset: `hf auth login --add-to-git-credential` covers both the
   workers' Hub download and task selection (which reads the dataset with Git).
 - On an HF cluster CPU node, use Legion’s [Podman setup](../../docs/slurm.md).
@@ -55,7 +55,7 @@ uv run legion launch experiments/cib/solo.yaml
 uv run legion status cib
 ```
 
-`CASE` picks the task (default: one Sharing solo). The run sends the task's instruction to the
+`--task.selector` picks the task (default: one Sharing solo). The run sends the task's instruction to the
 agent once, ends after that turn and grades it: the verifier's result is
 `.legion/<run>/agents/_harbor/agent-001/trials/*/verifier/result.json`. The model's endpoint,
 `http://model-compat:8003`, exists only inside the Trial, so the spec sets

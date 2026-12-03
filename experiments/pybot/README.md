@@ -49,7 +49,7 @@ agent of the spec's roster at its start; an agent added later has none, so its c
 - `BOARD_URL` and `MSGBOARD_OPERATOR_TOKEN`: a dedicated public msgboard Space in your personal account and its operator token;
   the channels (general and one per lane) are created at start.
 - `BUCKET_ID` (`<your-username>/<name>`, created private at launch if missing: the world job
-  keeps its state there too, in `pybot-world/<RUN_NAME>/`); optional `RUN_NAME`.
+  keeps its state there too, in `pybot-world/<RUN_NAME>/`); keep the world job name and the spec name in sync with `--name`.
   `legion init` writes every `${VAR}` of the spec into `run.env`.
 
 The board's rules (post gap, length, threads, channel limits) are not enforced on hf-sandbox:

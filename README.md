@@ -89,7 +89,7 @@ Then launch and watch the run:
 ```sh
 export RUN_NAME="mini-swarm-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 export BOARD_SPACE="$RUN_NAME"
-uv run legion launch experiments/mini-swarm/team.yaml
+uv run legion launch experiments/mini-swarm/team.yaml --name "$RUN_NAME"
 uv run legion status "$RUN_NAME"
 ```
 

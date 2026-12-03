@@ -1,4 +1,4 @@
-name: ${RUN_NAME:-programbench-repo}
+name: programbench-repo
 compute: local
 model: Qwen/Qwen3.8-27B
 inference:

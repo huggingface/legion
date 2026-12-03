@@ -2,7 +2,7 @@
 the dataset's published results (until `legion sweep` supports gated schedules).
 
 Every solo case runs first; then the three team seeds of each scenario whose solo passed, as
-the benchmark's gate does. Each case is one local run of solo.yaml (CASE set) in its own folder,
+the benchmark's gate does. Each case is one local run of solo.yaml (with a task selector) in its own folder,
 `<output>/cases/<task id>/`, with at most `--concurrency` at once. A case with a verifier result
 backed by a healthy host run is kept. An unavailable attempt is moved aside as
 `<id>.failed-N` on the next invocation once its controller has stopped. The driver writes the
@@ -116,13 +116,13 @@ def run_case(output: Path, task: dict, env: dict, gateway: dict, lock_fd: int) -
         case.rename(case.with_name(f"{task_id}.failed-{n}"))
     case.mkdir(parents=True)
     (case / "host").write_text(socket.gethostname() + "\n")
-    env = {**env, "CASE": task_id,
-           "RUN_NAME": "cib-" + hashlib.sha256(task_id.encode()).hexdigest()[:8]}
+    run_name = "cib-" + hashlib.sha256(task_id.encode()).hexdigest()[:8]
     launch = case / "launch-uncertain"
     launch.touch()
     try:
         with (case / "launch.out").open("w") as out:
-            code = subprocess.run([sys.executable, "-m", "legion", "launch", str(SPEC)], cwd=case,
+            code = subprocess.run([sys.executable, "-m", "legion", "launch", str(SPEC),
+                                   "--name", run_name, "--task.selector", task_id], cwd=case,
                                   env=env, stdout=out, stderr=subprocess.STDOUT, check=False,
                                   timeout=180, pass_fds=(lock_fd,)).returncode
     except subprocess.TimeoutExpired:  # the detached controller may still be starting

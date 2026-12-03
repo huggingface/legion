@@ -1,6 +1,6 @@
 # Four agents solve one AgentEscapeBench room (difficulty 20) in local Docker, sharing a board.
 # What it needs, cost and how to launch: README.md.
-name: ${RUN_NAME:-escape-room-1}
+name: escape-room-1
 model: Qwen/Qwen3.8-27B
 inference:
   hf_router:

@@ -1,12 +1,12 @@
-name: ${RUN_NAME:-imo-proofbench-solo}
-model: ${MODEL:-Qwen/Qwen3.8-27B}
+name: imo-proofbench-solo
+model: Qwen/Qwen3.8-27B
 naming: consecutive-id
 inference:
   hf_jobs:
-    flavor: ${FLAVOR:-h200}
+    flavor: h200
     tool_call_parser: qwen3_coder
     vllm_args:
-      - max_model_len=${MAX_MODEL_LEN:-131072}
+      - max_model_len=131072
       - 'default_chat_template_kwargs={"enable_thinking": false}'
     startup_timeout: 30m
   api_key_env: HF_INFERENCE_TOKEN

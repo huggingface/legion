@@ -1,12 +1,12 @@
 # A team of 4 on one AoPS problem, sharing a message board. What it needs and how to launch: README.md.
-name: ${RUN_NAME:-team-4}
-model: ${MODEL:-Qwen/Qwen3.5-9B}
+name: team-4
+model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:
   api_format: vllm_chat_completions
   urls:
     - ${SERVER_URL}
-  reasoning_effort: ${REASONING_EFFORT:-off}
+  reasoning_effort: 'off'
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench
   selector: math-${TASK_ID}

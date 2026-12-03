@@ -1,6 +1,6 @@
 # s3-maze: N agents search their own copies of one tree of rooms for its exit, sharing a board,
 # and the first one out ends the run. On the HF cluster: docs/tasks.md#s3-maze
-name: ${RUN_NAME:-s3-maze}                    # a new name per run: a bucket keeps a swarm's name
+name: s3-maze                    # a new name per run: a bucket keeps a swarm's name
 bucket_id: ${BUCKET_ID}                       # [namespace/]name; a bare name uses HF_TOKEN's account
 compute:
   kind: slurm
@@ -17,10 +17,10 @@ inference:
   api_key_env: HF_INFERENCE_TOKEN             # inference only: never the workers' HF_TOKEN
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/s3-maze
-  selector: ${TREE:-maze-t01}                 # maze-t01 .. maze-t32: one task per tree
+  selector: maze-t01                 # maze-t01 .. maze-t32: one task per tree
   revision: 0dfa43b3a7e996f3abdf6fa9286d900dfd128998
 agents:
-  count: ${N:-4}
+  count: 4
 stop_on_success: true                         # the first agent out ends the run
 success_check:
   service: maze                               # in the agent's maze service, never its container
@@ -40,7 +40,7 @@ resources:
 environment:
   backend: podman                             # each agent: its container and its maze service
 workers:
-  agents_per_worker: ${N:-4}                  # one worker and board for the team
+  agents_per_worker: 4                  # one worker and board for the team
   turn_timeout: 20m
 loop:
   prompt: Continue the task until it is complete, then stop.

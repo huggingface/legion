@@ -6,7 +6,7 @@
 # MODEL_KEY_ENV), CI_PRIVATE_READOUT_API_KEY (the same key, for the team's private final-answer
 # call) and the team's partner and judge credentials. Local workers inherit the shell's env, and
 # docker/podman compose reads them from there. README.md has the variables per model.
-name: ${RUN_NAME:-cib}
+name: cib
 model: ${MODEL:-gemini-3.8-flash}  # the raw id the gateway forwards: no Harbor provider prefix
 inference:
   urls:
@@ -18,11 +18,11 @@ inference:
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/collaborative-intelligence-benchmark
   revision: 070e8bf4264f0d88d88d0286e2772fb497f147ba
-  selector: ${CASE:-ci-sharing-h2-r-choosing-the-safe-field-station-solo-s0}
+  selector: ci-sharing-h2-r-choosing-the-safe-field-station-solo-s0
 agents:
   count: 1  # the task supplies the teammates
 environment:
-  backend: ${BACKEND:-podman}  # BACKEND=docker on a machine that runs dockerd
+  backend: podman  # use --environment.backend docker on a machine that runs dockerd
 workers:
   turn_timeout: 60m  # one turn is the whole episode: the benchmark's one-hour guard
   env:  # read by the task's docker-compose.yaml (no secrets here)

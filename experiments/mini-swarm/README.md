@@ -12,7 +12,7 @@ those names.
 - `HF_TOKEN` and `HF_INFERENCE_TOKEN`: create the fine-grained tokens described below.
 - `BOARD_SPACE`: required unique name per run; a bare name uses `HF_TOKEN`'s personal account.
   A qualified `<namespace>/<name>` explicitly selects another permitted account.
-- Optional: `RUN_NAME`; the launch commands below choose a fresh name for each run.
+- Choose a fresh run name with `--name` for each launch.
   `legion init` writes every `${VAR}` of the spec into `run.env`.
 
 The examples omit `namespace`: HF Jobs and sandboxes use `HF_TOKEN`'s personal account;
@@ -58,7 +58,7 @@ need a change to credential handling, beyond this example's configuration.
 ```sh
 export RUN_NAME="mini-swarm-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 export BOARD_SPACE="$RUN_NAME"
-uv run legion launch experiments/mini-swarm/team.yaml   # the loop prompts the agents
+uv run legion launch experiments/mini-swarm/team.yaml --name "$RUN_NAME"   # the loop prompts the agents
 uv run legion status "$RUN_NAME"
 ```
 
@@ -81,9 +81,8 @@ board ([harnesses](../../docs/harnesses.md)). Each role runs on its own worker, 
 deployed once and every worker joins it by URL.
 
 **Needs**, besides `team.yaml`'s tokens: `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`, each given
-only to its own role's agents. Set `CODEX_BACKEND=e2b` (with `E2B_API_KEY`) to put the Codex
-agent in an E2B sandbox and the others in HF Sandboxes. `OPENAI_MODEL` and `ANTHROPIC_MODEL`
-default to `gpt-5-mini` and `claude-haiku-5-5`.
+only to its own role's agents. Pass `--agents.roles.codex.environment.backend e2b` (with `E2B_API_KEY`) to put the Codex
+agent in an E2B sandbox and the others in HF Sandboxes. The Codex and Claude models default to `gpt-5-mini` and `claude-haiku-5-5`.
 
 ```sh
 export RUN_NAME="mini-swarm-mixed-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
@@ -97,7 +96,7 @@ d = deploy(os.environ['RUN_NAME'], operator_token=token, private=False)
 print(f'export BOARD_URL={shlex.quote(d.url)} MSGBOARD_OPERATOR_TOKEN={shlex.quote(token)}')
 ")"
 curl -s "$BOARD_URL/v1/health"   # repeat until it says "ok" (the Space builds for a few minutes)
-uv run legion launch experiments/mini-swarm/mixed.yaml
+uv run legion launch experiments/mini-swarm/mixed.yaml --name "$RUN_NAME"
 uv run legion status "$RUN_NAME"
 ```
 
@@ -115,7 +114,7 @@ starts").
 ```sh
 export RUN_NAME="mini-swarm-hf-jobs-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 export BOARD_SPACE="$RUN_NAME"
-uv run legion launch experiments/mini-swarm/hf-jobs.yaml   # prints the job's progress, then preflight
+uv run legion launch experiments/mini-swarm/hf-jobs.yaml --name "$RUN_NAME"   # prints the job's progress, then preflight
 uv run legion status "$RUN_NAME"                         # the job's URL, state, uptime, context window
 ```
 
@@ -127,11 +126,11 @@ What differs from `team.yaml`:
 -    provider: deepinfra
 -  api_key_env: HF_INFERENCE_TOKEN
 +  hf_jobs:
-+    flavor: ${FLAVOR:-h200}
++    flavor: h200
 +    tool_call_parser: qwen3_coder
 +    reasoning_parser: qwen3
 +    vllm_args:
-+      - max_model_len=${MAX_MODEL_LEN:-131072}
++      - max_model_len=131072
 +    startup_timeout: 30m
 +  api_key_env: HF_INFERENCE_TOKEN
 +  max_working: 3
@@ -159,11 +158,11 @@ the input count here includes what the router reports as cache reads.
 three agents may each fill theirs. On an `a100-large` ($2.50/h) the 27B's bf16 weights take
 51 GiB and leave KV cache for 277,963 tokens: 2.12 requests of 131,072 at once. An `h200`
 holds 1,167,090 tokens: 8.9 of them. Three agents would fit on the A100 at
-`MAX_MODEL_LEN=90112` (3 × 90,112 < 277,963; not run), below Qwen's 128k.
+`max_model_len=90112` (3 × 90,112 < 277,963; not run), below Qwen's 128k.
 
 **Other sizes.** Choose a fresh `RUN_NAME` and `BOARD_SPACE` as above for another independent
-run. Only `model` and `flavor` change (`MODEL`, `FLAVOR` and `MAX_MODEL_LEN` fill them in),
-e.g. `uv run legion launch experiments/mini-swarm/hf-jobs.yaml --model Qwen/Qwen3.5-0.8B --inference.hf_jobs.flavor l4x1`.
+run. Override `model`, `inference.hf_jobs.flavor` and, if needed, `inference.hf_jobs.vllm_args` on launch,
+e.g. `uv run legion launch experiments/mini-swarm/hf-jobs.yaml --name "$RUN_NAME" --model Qwen/Qwen3.5-0.8B --inference.hf_jobs.flavor l4x1`.
 
 | Model | Flavor | $/h | Ran |
 |---|---|---|---|

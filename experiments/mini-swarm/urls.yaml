@@ -1,8 +1,8 @@
 # mini-swarm on a model server you run: the same three agents, each in a rootless podman
 # container, calling an OpenAI-compatible server (by default at this machine's localhost), with a
 # local board. Recipes (vLLM or Ollama, and the HF cluster): docs/open-models.md.
-name: ${RUN_NAME:-mini-swarm-urls}
-model: ${MODEL:-Qwen/Qwen3.5-0.8B}                  # the name the server serves
+name: mini-swarm-urls
+model: Qwen/Qwen3.5-0.8B                  # the name the server serves
 naming: consecutive-id                              # agent-001..003: the task's test expects agent-NNN
 inference:
   urls:

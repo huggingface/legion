@@ -28,8 +28,8 @@ verifier is the exact grader alone, offline, so they need no key. A structured t
 
 - podman or docker (`environment.backend` in the spec). On the HF cluster: a CPU node with
   `scripts/slurm/podman-node.sh` (see docs/open-models.md, "On the HF cluster").
-- A vLLM-compatible server for `MODEL` with tool calling on. Sampling is set on the server. The spec disables
-  thinking by default. Set `REASONING_EFFORT=on` with a serving configuration that supports thinking. For
+- A vLLM-compatible server for the configured model with tool calling on. Sampling is set on the server. The spec disables
+  thinking by default. Pass `--inference.reasoning_effort on` with a serving configuration that supports thinking. For
   Qwen3.5-9B, thinking off, on a GPU node (`VLLM_PARSER_ARGS` keeps the tool-call flags and leaves out the script's
   default `--reasoning-parser`; keep presence penalty at 0: higher values break tool calls):
 

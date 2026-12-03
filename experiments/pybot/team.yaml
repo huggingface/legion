@@ -4,7 +4,7 @@
 # through the world.* tools via the worker's gateway, which adds each agent's
 # credential. The board is a resource, reached through the message_board.* tools. What it
 # needs, cost and how to launch: README.md. `legion init` writes every ${VAR} below into run.env.
-name: ${RUN_NAME:-pybot-1}
+name: pybot-1
 bucket_id: ${BUCKET_ID}                              # <namespace>/<name>: the world job keeps its state there too
 compute: hf-jobs
 harness: pi

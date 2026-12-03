@@ -6,7 +6,7 @@ Adapted from Google DeepMind and IMO-Bench authors’ IMO-ProofBench v2. Softwar
 
 ## Network backend
 
-The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent (no allowed hosts) and verifier (`allowed_hosts = ["router.huggingface.co"]`, `environment_mode = "separate"`). Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `team.yaml` and `solo.yaml` with `podman` (default) or local `ENV_BACKEND=docker`, passing a reachable model server with `--inference.urls`. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
+The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent (no allowed hosts) and verifier (`allowed_hosts = ["router.huggingface.co"]`, `environment_mode = "separate"`). Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `team.yaml` and `solo.yaml` with `podman` (default) or local `--environment.backend docker`, passing a reachable model server with `--inference.urls`. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
 
 ## Prerequisites and cost
 
@@ -22,10 +22,10 @@ The task verifier (`tests/test.sh` + `tests/grade_task.py`) runs in a dedicated 
 - `JUDGE_MODEL` (default: `moonshotai/Kimi-K3.1-Pro`).
 - `JUDGE_BASE_URL` (default: `https://router.huggingface.co/v1`; must match `allowed_hosts` when allowlisted).
 
-Each spec sets `inference.max_tokens` explicitly: `32768` in the non-thinking specs (and by default in `team.yaml` / `solo.yaml` via `MAX_TOKENS`), and `65536` by default in `hf-jobs-thinking.yaml`. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, `MAX_TOKENS=65536`, and optionally raise `AGENT_OUTPUT_TOKENS` (default `32768` in `team.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
+Each spec sets `inference.max_tokens` explicitly: `32768` in the non-thinking specs, and `65536` by default in `hf-jobs-thinking.yaml`. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `--inference.reasoning_effort xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `--workers.turn_timeout 30m`, `--inference.max_tokens 65536`, and optionally raise `--loop.while.agent_output_tokens` (default `32768` in `team.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
 
 `team.yaml` and `solo.yaml` inherit the shared vLLM server's thinking defaults when
-`REASONING_EFFORT` is unset. Set `REASONING_EFFORT=off` to disable thinking, `on`
+`inference.reasoning_effort` is unset. Pass `--inference.reasoning_effort off` to disable thinking, `on`
 to enable it at the model's default effort, or choose a
 [supported effort](../../docs/open-models.md#reasoning) such as `low`.
 The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
@@ -38,19 +38,18 @@ The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
 export RUN_NAME=imo-proofbench-team-001
 # Optional: start a shared HF Jobs server (BOARD_SPACE is required to load the server spec):
 export BOARD_SPACE="$RUN_NAME"
-export SERVER_RUN_NAME="$RUN_NAME"
 uv run legion serve experiments/imo-proofbench/hf-jobs-nothink.yaml --timeout 4h
 # Or for thinking:
 # uv run legion serve experiments/imo-proofbench/hf-jobs-thinking.yaml --timeout 4h
 
-# Launch a 4-agent local team run (for thinking, also export REASONING_EFFORT=xhigh TURN_TIMEOUT=30m MAX_TOKENS=65536 AGENT_OUTPUT_TOKENS=65536):
-export REASONING_EFFORT=off
+# Launch a 4-agent local team run; for thinking, use the overrides described above:
 uv run legion launch experiments/imo-proofbench/team.yaml \
+  --name "$RUN_NAME" --inference.reasoning_effort off \
   --inference.urls https://example.hf.jobs/v1 --task.selector pb-basic-001
 uv run legion status "$RUN_NAME"
 
 # Stop the shared server when all tasks finish:
-RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/imo-proofbench/hf-jobs-nothink.yaml --stop
+uv run legion serve experiments/imo-proofbench/hf-jobs-nothink.yaml --stop
 ```
 
 ## Slurm
@@ -64,12 +63,11 @@ RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/imo-proofbench/hf-jo
 For a local 4× solo vs. 4-agent team comparison on one task (each run writes its own bundle under `./.legion/`):
 
 ```sh
-export REASONING_EFFORT=off
-unset TURN_TIMEOUT MAX_TOKENS AGENT_OUTPUT_TOKENS
 # Run four independent solos (i=1, 2, 3, 4):
 i=1
 export RUN_NAME="imo-proofbench-solo-$i"
 uv run legion launch experiments/imo-proofbench/solo.yaml \
+  --name "$RUN_NAME" --inference.reasoning_effort off \
   --inference.urls https://example.hf.jobs/v1 --task.selector pb-basic-001
 uv run legion status "$RUN_NAME"
 uv run legion prompt --swarm "$RUN_NAME" --type agent "Solve the task and write your final submission to /app/proof.md."
@@ -79,6 +77,7 @@ uv run legion stop "$RUN_NAME" --delete --yes
 # Launch one 4-agent team on the same task:
 export RUN_NAME="imo-proofbench-team"
 uv run legion launch experiments/imo-proofbench/team.yaml \
+  --name "$RUN_NAME" --inference.reasoning_effort off \
   --inference.urls https://example.hf.jobs/v1 --task.selector pb-basic-001
 ```
 

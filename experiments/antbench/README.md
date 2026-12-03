@@ -45,7 +45,7 @@ before the clock starts apply when it starts.
   alike. The dataset is private: if `legion launch`
   cannot clone it, give git your Hub login (`hf auth login --add-to-git-credential`).
 - `BUCKET_ID` (`<your-username>/<name>`: the world job mounts its `antbench/` folder);
-  optional `RUN_NAME`. `legion init` writes every `${VAR}` of the spec
+  Keep the world job name and the spec name in sync with `--name`. `legion init` writes every `${VAR}` of the spec
   into `run.env`.
 
 The spec omits `namespace`: jobs use `HF_TOKEN`'s personal account and router calls the

@@ -4,7 +4,7 @@
 # which adds each ant's credential, and talk only through AntBench's text signals. Needs, cost,
 # launch: README.md.
 # `legion init` writes every ${VAR} below into run.env.
-name: ${RUN_NAME:-antbench-1}
+name: antbench-1
 bucket_id: ${BUCKET_ID}                              # <namespace>/<name>: the world job mounts it too
 compute: hf-jobs
 harness: pi

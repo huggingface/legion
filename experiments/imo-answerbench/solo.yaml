@@ -1,14 +1,14 @@
-name: ${RUN_NAME:-imo-answerbench-solo}
-model: ${MODEL:-Qwen/Qwen3.8-27B}
+name: imo-answerbench-solo
+model: Qwen/Qwen3.8-27B
 naming: consecutive-id
 inference:
   api_format: vllm_chat_completions
   urls:
     - ${SERVER_URL}
   api_key_env: HF_INFERENCE_TOKEN
-  max_tokens: ${MAX_TOKENS:-32768}
+  max_tokens: 32768
   # For Qwen3.8 thinking use xhigh (not high); its template accepts xhigh, medium, low.
-  reasoning_effort: ${REASONING_EFFORT:-}
+  reasoning_effort: ''
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/IMO-AnswerBench
   selector: ${TASK_ID}
@@ -16,7 +16,7 @@ task:
 agents:
   count: 1
 environment:
-  backend: ${ENV_BACKEND:-podman}
+  backend: podman
 workers:
   agents_per_worker: 1
   turn_timeout: 30m

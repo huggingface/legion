@@ -1,9 +1,12 @@
 """Offline checks for the math experiment server configurations."""
 
+import json
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from legion.cli import app
 from legion.controller.hf_jobs_servers import vllm_command
 from legion.harbor.spec import Spec, compile_spec
 from legion.models import max_tokens_error, parse_duration
@@ -16,6 +19,12 @@ BENCHMARKS = {
     "imo-proofbench": "706935f0f3421427ede77f9bc47dc2d2b706f7de",
     "smallmath": "57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc",
 }
+
+
+def load_with_flags(path, env, *flags):
+    result = CliRunner().invoke(app, ["launch", str(path), "--dry-run", "--json", *flags], env=env)
+    assert result.exit_code == 0, result.output
+    return Spec.load(path, data=json.loads(result.stdout))
 
 
 @pytest.mark.parametrize("name,revision", BENCHMARKS.items())
@@ -97,10 +106,9 @@ def test_math_spec(name, revision, filename):
 @pytest.mark.parametrize("name", BENCHMARKS)
 def test_shared_server_for_different_tasks(name):
     path = ROOT / name / "team.yaml"
-    base = {"BOARD_SPACE": "test-board", "SERVER_URL": "https://example.com/v1",
-            "REASONING_EFFORT": "xhigh"}
-    first = Spec.load(path, env={**base, "TASK_ID": "task-one"})
-    second = Spec.load(path, env={**base, "TASK_ID": "task-two"})
+    base = {"BOARD_SPACE": "test-board", "SERVER_URL": "https://example.com/v1"}
+    first = load_with_flags(path, {**base, "TASK_ID": "task-one"}, "--inference.reasoning_effort", "xhigh")
+    second = load_with_flags(path, {**base, "TASK_ID": "task-two"}, "--inference.reasoning_effort", "xhigh")
     assert first.task.selector != second.task.selector
     for spec in (first, second):
         swarm = compile_spec(spec, {"repo": "example", "selector": spec.task.selector,
@@ -157,12 +165,12 @@ def test_solo_math_spec(name, revision, filename):
 
 
 @pytest.mark.parametrize("effort,expected", [
-    ({}, {"enable_thinking": False}),
-    ({"REASONING_EFFORT": "on"}, {"enable_thinking": True}),
+    ([], {"enable_thinking": False}),
+    (["--inference.reasoning_effort", "on"], {"enable_thinking": True}),
 ])
 def test_aops_reasoning_policy(effort, expected):
-    env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1", **effort}
-    spec = Spec.load(ROOT / "aops-math/spec.yaml", env=env)
+    env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1"}
+    spec = load_with_flags(ROOT / "aops-math/spec.yaml", env, *effort)
     swarm = compile_spec(spec, {"repo": "example", "selector": "example", "revision": spec.task.revision})
     assert swarm.types["agent"].loop.final.agent_output_tokens == 2048
     assert swarm.types["agent"].resolved_model.inference.thinking_template_kwargs() == expected
@@ -171,11 +179,9 @@ def test_aops_reasoning_policy(effort, expected):
 @pytest.mark.parametrize("name,revision", BENCHMARKS.items())
 @pytest.mark.parametrize("override,expected", [(None, "6m"), ("30m", "30m")])
 def test_shared_team_turn_timeout(name, revision, override, expected):
-    env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1",
-           "REASONING_EFFORT": "xhigh" if override else "off"}
-    if override:
-        env["TURN_TIMEOUT"] = override
-    spec = Spec.load(ROOT / name / "team.yaml", env=env)
+    env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1"}
+    flags = ["--workers.turn_timeout", override] if override else []
+    spec = load_with_flags(ROOT / name / "team.yaml", env, *flags)
     swarm = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
     assert spec.workers.turn_timeout == expected
     assert swarm.types["agent"].turn_timeout == expected
@@ -184,13 +190,15 @@ def test_shared_team_turn_timeout(name, revision, override, expected):
 @pytest.mark.parametrize("name", BENCHMARKS)
 def test_agent_output_tokens_override_and_no_custom_scorers(name):
     env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1",
-           "BOARD_SPACE": "test-board", "AGENT_OUTPUT_TOKENS": "131072", "MAX_TOKENS": "49152"}
-    spec = Spec.load(ROOT / name / "team.yaml", env=env)
+           "BOARD_SPACE": "test-board"}
+    spec = load_with_flags(ROOT / name / "team.yaml", env, "--loop.while.agent_output_tokens", "131072",
+                           "--inference.max_tokens", "49152")
     assert spec.loop.while_.agent_output_tokens == 131072
     assert spec.inference.max_tokens == 49152
-    assert Spec.load(ROOT / name / "solo.yaml", env=env).inference.max_tokens == 49152
-    assert Spec.load(ROOT / name / "hf-jobs-thinking.yaml", env={
-        **env, "MAX_TOKENS": "81920"}).inference.max_tokens == 81920
+    solo = load_with_flags(ROOT / name / "solo.yaml", env, "--inference.max_tokens", "49152")
+    assert solo.inference.max_tokens == 49152
+    assert load_with_flags(ROOT / name / "hf-jobs-thinking.yaml", env,
+                           "--inference.max_tokens", "81920").inference.max_tokens == 81920
     assert not (ROOT / name / "score.py").exists()
     assert not (ROOT / "math_eval_common.py").exists()
     assert not (ROOT / "qed-nano-prompts").exists()

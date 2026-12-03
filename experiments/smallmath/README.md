@@ -6,7 +6,7 @@ Adapted from [MathArena/smallmath](https://huggingface.co/datasets/MathArena/sma
 
 ## Network backend
 
-The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent and verifier. Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `team.yaml` and `solo.yaml` with `podman` (default) or local `ENV_BACKEND=docker`, passing a reachable model server with `--inference.urls`. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
+The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent and verifier. Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `team.yaml` and `solo.yaml` with `podman` (default) or local `--environment.backend docker`, passing a reachable model server with `--inference.urls`. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
 
 ## Prerequisites and cost
 
@@ -17,12 +17,12 @@ Each team run uses four task containers and a local board; each solo run uses on
 ## Cluster and thinking notes
 
 Pi's per-request cap defaults to 65,536 tokens in `team.yaml`, `solo.yaml`, and
-`hf-jobs-thinking.yaml`. Set `MAX_TOKENS` to override it in those specs. The standalone
+`hf-jobs-thinking.yaml`. Use `--inference.max_tokens` to override it in those specs. The standalone
 non-thinking HF Jobs specs use a 32,768-token cap.
 
 Team specs also cap each agent's output across all its turns with
 `loop.while.agent_output_tokens`, which counts reasoning tokens. It defaults to 65,536 in
-`team.yaml` and `hf-jobs-thinking.yaml` (set `AGENT_OUTPUT_TOKENS` to override it) and is
+`team.yaml` and `hf-jobs-thinking.yaml` (use `--loop.while.agent_output_tokens` to override it) and is
 32,768 in `hf-jobs-nothink.yaml`. Pi clamps each model call to the remaining loop budget, so
 a call gets the smaller of the per-request cap and what is left: with the defaults, one call
 can spend the whole budget. Once the budget is spent, the turn ends cleanly and the agent
@@ -31,12 +31,12 @@ leaves the loop; the final submission round is exempt from the budget
 has no cumulative budget and only the per-request cap applies.
 
 Solo and thinking variants allow `30m` per turn. Thinking-off teams default to `6m`. For a
-shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or
-`low`) and `TURN_TIMEOUT=30m`. For multi-round thinking teams, consider raising
-`AGENT_OUTPUT_TOKENS`.
+shared thinking server, set `--inference.reasoning_effort xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or
+`low`) and `--workers.turn_timeout 30m`. For multi-round thinking teams, consider raising
+`--loop.while.agent_output_tokens`.
 
 `team.yaml` and `solo.yaml` inherit the shared vLLM server's thinking defaults when
-`REASONING_EFFORT` is unset. Set `REASONING_EFFORT=off` to disable thinking, `on`
+`inference.reasoning_effort` is unset. Pass `--inference.reasoning_effort off` to disable thinking, `on`
 to enable it at the model's default effort, or choose a
 [supported effort](../../docs/open-models.md#reasoning) such as `low`.
 The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
@@ -49,20 +49,19 @@ The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
 export RUN_NAME=smallmath-team-0015
 # Optional: start a shared HF Jobs server (BOARD_SPACE is required to load the server spec):
 export BOARD_SPACE="$RUN_NAME"
-export SERVER_RUN_NAME="$RUN_NAME"
 uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --timeout 4h
 # Or for thinking:
 # uv run legion serve experiments/smallmath/hf-jobs-thinking.yaml --timeout 4h
 
-# Launch a 4-agent local team run. For thinking, set REASONING_EFFORT=xhigh
-# and export TURN_TIMEOUT=30m.
-export REASONING_EFFORT=off
+# Launch a 4-agent local team run. For thinking, use --inference.reasoning_effort xhigh
+# and --workers.turn_timeout 30m.
 uv run legion launch experiments/smallmath/team.yaml \
+  --name "$RUN_NAME" --inference.reasoning_effort off \
   --inference.urls https://example.hf.jobs/v1 --task.selector smallmath-0015
 uv run legion status "$RUN_NAME"
 
 # Stop the shared server when all tasks finish:
-RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --stop
+uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --stop
 ```
 
 ## Slurm
@@ -76,12 +75,11 @@ RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/smallmath/hf-jobs-no
 For a local 4× solo vs. 4-agent team comparison on one task (each run writes its own bundle under `./.legion/`):
 
 ```sh
-export REASONING_EFFORT=off
-unset TURN_TIMEOUT MAX_TOKENS AGENT_OUTPUT_TOKENS
 # Run four independent solos (i=1, 2, 3, 4):
 i=1
 export RUN_NAME="smallmath-solo-$i"
 uv run legion launch experiments/smallmath/solo.yaml \
+  --name "$RUN_NAME" --inference.reasoning_effort off \
   --inference.urls https://example.hf.jobs/v1 --task.selector smallmath-0015
 uv run legion status "$RUN_NAME"
 uv run legion prompt --swarm "$RUN_NAME" --type agent "Solve the task and write your final submission to /app/answer.txt."
@@ -91,6 +89,7 @@ uv run legion stop "$RUN_NAME" --delete --yes
 # Launch one 4-agent team on the same task:
 export RUN_NAME="smallmath-team"
 uv run legion launch experiments/smallmath/team.yaml \
+  --name "$RUN_NAME" --inference.reasoning_effort off \
   --inference.urls https://example.hf.jobs/v1 --task.selector smallmath-0015
 ```
 

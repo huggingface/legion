@@ -162,7 +162,7 @@ def test_launch_resume_and_update_on_a_harbor_spec(tmp_path, monkeypatch, app, s
     assert store.get_swarm("crew")["spec"].types["agent"].harbor.task == h.task
 
 
-def experiment_spec(monkeypatch, pins, name, rev, env=None):
+def experiment_spec(monkeypatch, pins, name, rev, env=None, overrides=None):
     """An experiments/ folder's spec (or an absolute folder's, or a spec file in one) as `legion
     launch` reads it, the task pin faked."""
     pins[rev] = "a" * 40
@@ -172,7 +172,7 @@ def experiment_spec(monkeypatch, pins, name, rev, env=None):
         monkeypatch.setenv(key, value)
     path = EXPERIMENTS / name
     path = path / "spec.yaml" if path.is_dir() else path
-    swarm = read_spec(str(path))
+    swarm = read_spec(str(path), overrides=overrides)
     # no refusals, no warnings but board rules a sandbox run cannot enforce (pybot's)
     assert set(check_spec(swarm, str(path))[1]) <= {UNENFORCED}
     assert all(ts.harbor.task["task"]["git_commit_id"] == "a" * 40 for ts in swarm.types.values())
@@ -280,7 +280,8 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
         monkeypatch.delenv(key, raising=False)
     mixed = experiment_spec(monkeypatch, pins, "mini-swarm/mixed.yaml",
                             "d0e1fee0f1036a80d5400d67f7fad9143668ba94",
-                            {"BOARD_URL": "https://board.example", "CODEX_BACKEND": "e2b"})
+                            {"BOARD_URL": "https://board.example"},
+                            overrides={"agents": {"roles": {"codex": {"environment": {"backend": "e2b"}}}}})
     assert {n: (t.harbor.config.get("harness"), t.harbor.config["environment"]["backend"],
                 t.resolved_model.inference.key_env, t.secrets) for n, t in mixed.types.items()} == {
         "pi": (None, "hf-sandbox", "HF_INFERENCE_TOKEN", ["MSGBOARD_OPERATOR_TOKEN", "HF_TOKEN"]),
@@ -355,7 +356,7 @@ def test_serve_takes_the_run_dirs_environment(tmp_path, monkeypatch, pins):
     r = runner.invoke(cli.app, ["--run", str(run), "serve",
                                 str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml"), "--stop"])
     assert r.exit_code == 0, r.output
-    assert "no running servers of from-run-env" in r.output and tokens == ["run-env-token"]
+    assert "no running servers of mini-swarm-hf-jobs-1" in r.output and tokens == ["run-env-token"]
 
     url = "https://fake--8000.hf.jobs/v1"
     monkeypatch.setattr(cli.ops, "wait_servers", lambda spec, rows, poll, say: [
