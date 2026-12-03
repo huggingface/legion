@@ -270,8 +270,11 @@ def antigravity_turn(path):
 
 
 def _agy_usage(u):
+    """agy's usage block. Its `thinking_tokens` is kept as `reasoning` (reported, not priced):
+    whether `output_tokens` already includes them is not documented."""
     return TokenUsage(input=int(u.get("input_tokens") or 0), output=int(u.get("output_tokens") or 0),
-                      cache_read=int(u.get("cache_read_tokens") or 0))
+                      cache_read=int(u.get("cache_read_tokens") or 0),
+                      reasoning=int(u.get("thinking_tokens") or 0))
 
 
 class TurnServer:

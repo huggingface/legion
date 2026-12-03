@@ -2010,3 +2010,13 @@ def test_a_trials_own_turns_are_not_copied_context(tmp_path, monkeypatch):
     context = AgentContext()
     pi.populate_context_post_run(context)  # and the Trial goes on
     assert context.model_usage == {} and pi.logs_dir == logs  # {}: Harbor reads none either
+
+
+def test_agy_usage_keeps_thinking_tokens_as_reasoning():
+    """agy's `thinking_tokens` is recorded as reasoning (reported, not priced); cache reads stay
+    separate from input, as agy's `result` usage reports them (total = input + output)."""
+    from legion.harbor.agent import _agy_usage
+    u = _agy_usage({"input_tokens": 28168, "output_tokens": 1719, "thinking_tokens": 1148,
+                    "cache_read_tokens": 75947, "total_tokens": 29887})
+    assert (u.input, u.output, u.cache_read, u.reasoning) == (28168, 1719, 75947, 1148)
+    assert _agy_usage({"input_tokens": 3}).reasoning == 0

@@ -501,6 +501,37 @@ def fake_provider(tool_call: bool = True, status: int = 200, follow_up_fails: bo
         return JSONResponse({"id": "r1", "object": "response", "output": out,
                              "status": response_status, "usage": usage})
 
+    @fake.get("/v1beta/models/{model:path}")
+    async def gemini_model(request: Request, model: str):
+        """Gemini's per-model lookup: its `models/<id>` name and input token limit."""
+        seen.append({"path": "gemini_model", "auth": request.headers.get("x-goog-api-key"),
+                     "model": model})
+        return {"name": f"models/{model}", "inputTokenLimit": 1048576}
+
+    @fake.post("/v1beta/models/{target:path}")
+    async def generate_content(request: Request, target: str):
+        """Non-streamed generateContent (`<model>:generateContent`): a functionCall part, then
+        text."""
+        model, _, method = target.partition(":")
+        body = await request.json()
+        seen.append({"path": "generate_content" if method == "generateContent" else method,
+                     "auth": request.headers.get("x-goog-api-key"), "model": model, **body})
+        parts = body["contents"][-1]["parts"]
+        follow_up = "functionResponse" in parts[0]
+        if follow_up and follow_up_fails:
+            return JSONResponse({"error": {"message": "bad tool message"}}, status_code=400)
+        out = [{"text": "It is noon UTC."}]
+        if tool_call and not follow_up:
+            out = [{"functionCall": {"name": "get_time", "args": {"timezone": "UTC"}},
+                    "thoughtSignature": "opaque"}]
+        meta = {"promptTokenCount": usage["input_tokens"],
+                "candidatesTokenCount": usage["output_tokens"]}
+        if follow_up:  # Gemini may answer a tool result with an empty, finished candidate
+            return JSONResponse({"candidates": [{"content": {}, "finishReason": "STOP"}],
+                                 "usageMetadata": meta})
+        return JSONResponse({"candidates": [{"content": {"role": "model", "parts": out},
+                                             "finishReason": "STOP"}], "usageMetadata": meta})
+
     @fake.post("/v1/messages")
     async def messages(request: Request):
         """Non-streamed Anthropic Messages: a `tool_use` block, then text."""
@@ -653,6 +684,7 @@ async def test_preflight_probes_chat_completions(preflight_client, thinking, exp
 @pytest.mark.parametrize(("api_format", "url", "api"), [
     ("openai_responses", "http://fake/v1", "responses"),
     ("anthropic_messages", "http://fake", "messages"),
+    ("google_generate_content", "http://fake", "generate_content"),
 ])
 async def test_preflight_probes_the_blocks_api(preflight_client, api_format, url, api):
     fake, seen = fake_provider()
@@ -663,9 +695,19 @@ async def test_preflight_probes_the_blocks_api(preflight_client, api_format, url
         rep = (await c.post("/swarms/p/preflight", json=spec.model_dump(mode="json"))).json()
     [x] = rep["results"]
     assert rep["ok"] and x["api"] == api and x["follow_up_ok"] and x["usage_reported"], x
+    if api == "generate_content":  # Gemini is looked up per model first
+        lookup, *seen = seen
+        assert (lookup["path"], lookup["auth"], lookup["model"]) == ("gemini_model", "ak", "Qwen/Small")
     turn1, turn2 = seen
     assert {t["path"] for t in seen} == {api} and turn1["model"] == "Qwen/Small"
-    if api == "responses":
+    if api == "generate_content":
+        assert turn1["auth"] == "ak" and turn1["generationConfig"]["maxOutputTokens"] == 1024
+        decl = turn1["tools"][0]["functionDeclarations"][0]
+        assert decl["name"] == "get_time" and decl["parameters"]["required"] == ["timezone"]
+        assert [c["role"] for c in turn2["contents"]] == ["user", "model", "user"]
+        assert turn2["contents"][1]["parts"][0]["thoughtSignature"] == "opaque"  # sent back as is
+        assert turn2["contents"][2]["parts"][0]["functionResponse"]["name"] == "get_time"
+    elif api == "responses":
         assert turn1["auth"] == "Bearer ak" and turn1["store"] is False
         assert turn1["tools"][0]["name"] == "get_time" and "temperature" not in turn1
         assert turn1["include"] == ["reasoning.encrypted_content"]
@@ -682,7 +724,8 @@ async def test_preflight_probes_the_blocks_api(preflight_client, api_format, url
     fake, seen = fake_provider(tool_call=False)
     async with await preflight_client(fake, SECRETS) as c:
         [x] = (await c.post("/swarms/p/preflight", json=spec.model_dump(mode="json"))).json()["results"]
-    assert not x["ok"] and not x["tool_call_seen"] and len(seen) == 1
+    calls = [t for t in seen if t["path"] == api]
+    assert not x["ok"] and not x["tool_call_seen"] and len(calls) == 1
 
 
 @pytest.mark.parametrize("status", ["failed", "incomplete"])
