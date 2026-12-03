@@ -861,8 +861,8 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
             _check_stop(stop)
             failures = 0
             while True:
-                if attempt.retry_at:
-                    _check_stop(stop, max(0, attempt.retry_at - time.time()))
+                while attempt.retry_at and (remaining := attempt.retry_at - time.time()) > 0:
+                    _check_stop(stop, min(remaining, 60))
                 try:
                     attempt.input_hash = _prepare(plan, cell, run, profile, secrets_file, cache)
                     attempt.retry_at, attempt.note = None, None
