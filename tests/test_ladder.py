@@ -209,6 +209,7 @@ def test_cli_serial_text_and_invalid_threshold(tmp_path):
     output = CliRunner().invoke(app, args)
     assert output.exit_code == 0, output.output
     assert 'serial:' in output.output and 'p=' in output.output
+    assert 'latency mean=- median=-' in output.output
     bad = CliRunner().invoke(app, [*args, '--threshold', 'nan'])
     assert bad.exit_code != 0 and 'threshold must be finite' in bad.output
 

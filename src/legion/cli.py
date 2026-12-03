@@ -342,6 +342,9 @@ def ladder_(
         def number(value: float | None) -> str:
             return f"{value:.4f}" if value is not None else "-"
 
+        def seconds(value: float | None) -> str:
+            return f"{value:.3f}s" if value is not None else "-"
+
         def interval(value: list[float] | None) -> str:
             return f"[{number(value[0])}, {number(value[1])}]" if value is not None else "-"
 
@@ -360,8 +363,8 @@ def ladder_(
                 delta = serial_data['accuracy_delta_vs_team']
                 typer.echo(f"serial: tasks={serial_data['tasks']} accuracy={number(serial_data['accuracy'])} "
                            f"output tokens={number(serial_data['output_tokens_mean'])} "
-                           f"latency mean={number(serial_data['latency_mean'])}s "
-                           f"median={number(serial_data['latency_median'])}s "
+                           f"latency mean={seconds(serial_data['latency_mean'])} "
+                           f"median={seconds(serial_data['latency_median'])} "
                            f"speedup={number(serial_data['latency_speedup'])}")
                 typer.echo(f"  delta vs team={number(delta['delta'])} p={number(delta['p_one_sided'])} "
                            f"CI95={interval(delta['ci95'])}")
