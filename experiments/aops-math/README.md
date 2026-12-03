@@ -67,15 +67,18 @@ One agent alone (spec.yaml with 1 agent, no board, no `team.md` and no tools) ru
 `sweep.yaml` runs [`legion sweep`](../../docs/sweeps.md) over 5 arms × the 200 numeric problems of
 `subsets/numeric_tasks.jsonl` (1000 runs): `solo-s1` to `solo-s4` (one agent, 4 seeds) and `team4` (spec.yaml as
 is). Every cell is spec.yaml plus the Slurm overrides and `until_from: first_turn`, so a run queued on Slurm keeps its
-30 minutes. Serve the model as above, then run the sweep driver on a CPU node with the cluster profile (it sets
-`SLURM_PARTITION`) and the secrets of a [single Slurm run](../../docs/slurm.md). `HF_TOKEN` must be able to read the
-dataset. Running the same command again resumes the sweep:
+30 minutes. Serve the model as above, then run the sweep driver on a CPU node with a [YAML cluster profile](../../README.md#cluster-profiles) and the secrets of a [single Slurm run](../../docs/slurm.md). `HF_TOKEN` must be able to read the
+dataset. The YAML profile provides spec settings; if your jobs need machine variables such as `VENV`,
+use `--profile cluster.env` instead. To resume an existing sweep, keep its original profile and inputs.
+Running the same command again resumes the sweep:
 
 ```sh
-VLLM_URL=http://vllm-host:8000/v1
-BUCKET_ID=namespace/private-bucket
-VLLM_URL="$VLLM_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --plan
-VLLM_URL="$VLLM_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --secrets secrets.env --root runs/aops-math
+uv run legion sweep experiments/aops-math/sweep.yaml --profile hfc-slurm --plan \
+  --compute.partition hopper-cpu --bucket_id namespace/private-bucket \
+  --inference.urls http://vllm-host:8000/v1
+uv run legion sweep experiments/aops-math/sweep.yaml --profile hfc-slurm --secrets secrets.env \
+  --root runs/aops-math --compute.partition hopper-cpu --bucket_id namespace/private-bucket \
+  --inference.urls http://vllm-host:8000/v1
 ```
 
 Score it with `legion results --vote --k 4` ([majority vote](../../docs/results.md#majority-vote)) from each agent's
@@ -132,7 +135,8 @@ PORT=8001 VLLM_PARSER_ARGS="--enable-auto-tool-choice --tool-call-parser qwen3_c
 Wait for each server to be ready and use its allocated node's address. Set the two reachable
 endpoints and bucket for your cluster. Create a 10-problem, five-arm smoke configuration outside
 the experiment directory and keep it for resuming that sweep. Use a separate output root from the
-full run. The profile and secrets are as in the Sweep section above.
+full run. The profile and secrets are as in the Sweep section above. Team and solo models and endpoints differ,
+so these matrix-specific values are passed through the environment rather than one shared CLI override.
 
 ```sh
 TEAM_MODEL="$SWARM_CHECKPOINT"
@@ -154,9 +158,9 @@ s['matrix']['problem'] = dict(list(s['matrix']['problem'].items())[:10])
 Path('runs/sweep-smoke.yaml').write_text(yaml.safe_dump(s, sort_keys=False))
 PYSMOKE
 TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
-  SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --plan
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep runs/sweep-smoke.yaml --profile hfc-slurm --compute.partition hopper-cpu --bucket_id "$BUCKET_ID" --plan
 TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
-  SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --secrets secrets.env --root runs/aops-smoke
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep runs/sweep-smoke.yaml --profile hfc-slurm --compute.partition hopper-cpu --bucket_id "$BUCKET_ID" --secrets secrets.env --root runs/aops-smoke
 ```
 
 ### Phase 2: full numeric sweep
@@ -166,9 +170,9 @@ resume; don't change the inputs of an existing sweep root.
 
 ```sh
 TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
-  SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --plan
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile hfc-slurm --compute.partition hopper-cpu --bucket_id "$BUCKET_ID" --plan
 TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
-  SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --secrets secrets.env --root runs/aops-ladder
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile hfc-slurm --compute.partition hopper-cpu --bucket_id "$BUCKET_ID" --secrets secrets.env --root runs/aops-ladder
 ```
 
 ### Phase 3: budget-forced solo
@@ -199,10 +203,13 @@ print(max(1, round(sum(values.values()) / len(values)) - 2048))
 PY
 ) &&
 echo "Main-loop token budget: $SOLO_FORCED_OUTPUT_BUDGET" &&
-SOLO_MODEL="$SOLO_MODEL" SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" \
-  SOLO_FORCED_OUTPUT_BUDGET="$SOLO_FORCED_OUTPUT_BUDGET" uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --plan &&
-SOLO_MODEL="$SOLO_MODEL" SOLO_SERVER_URL="$SOLO_SERVER_URL" BUCKET_ID="$BUCKET_ID" \
-  SOLO_FORCED_OUTPUT_BUDGET="$SOLO_FORCED_OUTPUT_BUDGET" uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --secrets secrets.env --root runs/aops-forced
+uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile hfc-slurm \
+  --compute.partition hopper-cpu --bucket_id "$BUCKET_ID" --model "$SOLO_MODEL" \
+  --inference.urls "$SOLO_SERVER_URL" --loop.while.agent_output_tokens "$SOLO_FORCED_OUTPUT_BUDGET" --plan &&
+uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile hfc-slurm \
+  --compute.partition hopper-cpu --bucket_id "$BUCKET_ID" --model "$SOLO_MODEL" \
+  --inference.urls "$SOLO_SERVER_URL" --loop.while.agent_output_tokens "$SOLO_FORCED_OUTPUT_BUDGET" \
+  --secrets secrets.env --root runs/aops-forced
 ```
 
 Without the override the main-loop cap is 65,536. `limits.run_timeout_seconds: 6000` leaves time

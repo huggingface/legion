@@ -9,18 +9,26 @@ The [s³ aggregation example](../experiments/s3-aggregation/sweep.yaml) uses two
 team sizes, exact per-agent task selectors and an existing vLLM endpoint.
 
 ```sh
-export BUCKET_ID=your-namespace/private-run-bucket
-export VLLM_URL=http://model-host:8000/v1
-uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile cluster.env --plan
-uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile cluster.env \
-  --secrets secrets.env --root runs/aggregation-sweep
+uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile hfc-slurm --plan \
+  --compute.partition hopper-cpu --bucket_id your-namespace/private-run-bucket \
+  --inference.urls http://model-host:8000/v1
+uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile hfc-slurm \
+  --secrets secrets.env --root runs/aggregation-sweep --compute.partition hopper-cpu \
+  --bucket_id your-namespace/private-run-bucket --inference.urls http://model-host:8000/v1
 ```
+
+Create the named YAML profile as described in [cluster profiles](../README.md#cluster-profiles);
+use the cluster's machine setup for its Slurm jobs. If jobs need settings such as `VENV` from
+`cluster.env`, pass that env profile instead; `.env` profiles and `${VAR}` placeholders remain
+supported. Resume an existing sweep with its original profile and the same overrides.
 
 The YAML names a base `spec` relative to the matrix file, defaulting to
 `spec.yaml`. Common `overrides` apply first. Each `matrix` axis names one or
 more choices, each of which can override multiple spec fields. Axes are applied
-in name order. Mappings merge, lists and scalars replace, and `null` removes a
-field from the base. The matrix expands into one cell per combination.
+in name order. Dotted CLI spec overrides apply last to every cell, after the matrix and before
+placeholder substitution. Mappings merge, lists and scalars replace, and `null` removes a
+field from the base. The matrix expands into one cell per combination. Sweep attempt names are
+generated; `--name` is not supported. `--plan` prints JSON, and `--plan --json` is equivalent.
 
 Give each role a loop and pin `task.revision` to a commit SHA. The sweep waits
 for every planned agent to finish and grade. `max_runs` bounds concurrent

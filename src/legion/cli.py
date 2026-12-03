@@ -748,13 +748,15 @@ def launch(
     _show_launch(spec.swarm, done, strict)
 
 
-@app.command("sweep")
+@app.command("sweep", cls=_SpecCommand)
 def sweep(
+    ctx: typer.Context,
     matrix_file: Annotated[Path, typer.Argument(metavar="SWEEP_YAML")],
     root: Annotated[Path | None, typer.Option(help="Directory for attempt receipts, runs and rows.jsonl.")] = None,
     profile: Annotated[str | None, typer.Option(help="Cluster profile name or file for each run.")] = None,
     secrets: Annotated[Path | None, typer.Option(help="Mode 600 secrets file for legion init.")] = None,
     plan: Annotated[bool, typer.Option("--plan", help="Print cells and task pins without submitting.")] = False,
+    json_output: bool = typer.Option(False, "--json", help="With --plan, print JSON."),
     abandon: Annotated[list[str] | None, typer.Option(
         "--abandon", help="Cancel an open attempt's Slurm jobs and mark it abandoned so a resume can retry it (repeatable)."
     )] = None,
@@ -765,25 +767,43 @@ def sweep(
 
     if root is None and not plan:
         raise typer.BadParameter("choose a sweep output directory", param_hint="--root")
+    if json_output and not plan:
+        raise typer.BadParameter("--json requires --plan", param_hint="--json")
     if abandon and plan:
         raise typer.BadParameter("--abandon cannot be combined with --plan", param_hint="--abandon")
     planned = None
+    credentials: tuple[str, ...] = ()
     try:
+        if secrets:
+            credentials = tuple(read_file(secrets).values())
+        spec_overrides = parse(ctx.meta.get("spec_args", []), Spec)
         profile = profile_path(profile)
-        planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets)
+        planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets,
+                                         overrides=spec_overrides)
         if plan:
-            cells = [cell.describe() for cell in planned.cells]
+            cells = [{**cell.describe(), "bucket_id": cell.spec.bucket_id,
+                      "inference": {"urls": cell.spec.inference.urls}} for cell in planned.cells]
             output = ({"cells": cells, "selector": planned.config.selector.model_dump(mode="json")}
                       if planned.config.selector else cells)
-            typer.echo(json.dumps(output, indent=2))
+            # Plan data may include values supplied through --secrets, including in URLs.
+            def clean(value):
+                if isinstance(value, dict):
+                    return {key: clean(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [clean(item) for item in value]
+                if isinstance(value, str):
+                    return safe_error(ValueError(value), planned.credentials, limit=None).removeprefix("ValueError: ")
+                return value
+            typer.echo(json.dumps(clean(output), indent=2))
             return
         if abandon:
             sweep_runner.abandon(planned, root, abandon, say=typer.echo)
             typer.echo(f"summary: {root / 'rows.jsonl'}")
             return
-        rows = sweep_runner.execute(planned, root, profile=profile, secrets_file=secrets, say=typer.echo)
-    except (OSError, TypeError, ValueError, httpx.HTTPError, ops.SpecError, ClientError) as error:
-        _fail([safe_error(error, planned.credentials if planned else ())])
+        rows = sweep_runner.execute(planned, root, profile=profile, secrets_file=secrets,
+                                    overrides=spec_overrides, say=typer.echo)
+    except (OSError, TypeError, ValueError, SecretsFileError, httpx.HTTPError, ops.SpecError, ClientError) as error:
+        _fail([safe_error(error, planned.credentials if planned else credentials)])
     typer.echo(f"summary: {root / 'rows.jsonl'}")
     if any(row["status"] != "completed" for row in rows):
         raise typer.Exit(1)

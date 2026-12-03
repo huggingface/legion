@@ -1506,3 +1506,135 @@ def test_selector_plan_inherits_yaml_profile_inference(matrix, tmp_path, respx_m
     assert all(cell.spec.model == 'profile-model' for cell in plan.cells)
     assert all(cell.spec.inference.context_window == 65536 for cell in plan.cells)
     assert not respx_mock.calls
+
+
+def test_cli_overrides_beat_profiles_matrix_and_placeholders(matrix, tmp_path, monkeypatch):
+    monkeypatch.delenv('VLLM_URL', raising=False)
+    monkeypatch.delenv('BUCKET_ID', raising=False)
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text('compute:\n  partition: profile\nbucket_id: profile/bucket\nmodel: profile-model\n')
+    matrix.write_text('''overrides:
+  compute:
+    kind: slurm
+    partition: sweep
+  bucket_id: ${BUCKET_ID}
+  inference:
+    urls: ["${VLLM_URL}"]
+matrix:
+  trial:
+    a:
+      model: matrix-model
+      compute:
+        partition: matrix
+    b:
+      model: matrix-model
+      compute:
+        partition: matrix
+''')
+    flags = ['--model', 'cli-model', '--compute.partition', 'cli-cpu', '--bucket_id', 'cli/bucket',
+             '--inference.urls', 'http://one/v1', '--inference.urls', 'http://two/v1',
+             '--no-loop.notices', '--loop.while.quiet', 'null', '--team_file', '~']
+    base = ['sweep', str(matrix), '--profile', str(profile), '--plan', *flags]
+    result = CliRunner().invoke(app, base)
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)
+    assert len(rows) == 2
+    assert all(row['model'] == 'cli-model' and row['bucket_id'] == 'cli/bucket'
+               and row['inference']['urls'] == ['http://one/v1', 'http://two/v1'] for row in rows)
+    result_json = CliRunner().invoke(app, [*base, '--json'])
+    assert result_json.exit_code == 0 and json.loads(result_json.stdout) == rows
+    plan = make_plan(matrix, profile=profile, overrides={
+        'model': 'cli-model', 'compute': {'partition': 'cli-cpu'}, 'bucket_id': 'cli/bucket',
+        'inference': {'urls': ['http://one/v1', 'http://two/v1']},
+        'loop': {'notices': False, 'while': {'quiet': None}}, 'team_file': None})
+    assert all(c.spec.compute.partition == 'cli-cpu' and c.spec.loop.notices is False for c in plan.cells)
+    assert all('quiet' not in c.raw['loop']['while'] for c in plan.cells)
+    assert [c.fingerprint for c in plan.cells] == [row['fingerprint'] for row in rows]
+    same = make_plan(matrix, profile=profile, overrides=plan.overrides)
+    changed = make_plan(matrix, profile=profile, overrides={**plan.overrides, 'model': 'another-model'})
+    assert same.fingerprint == plan.fingerprint and changed.fingerprint != plan.fingerprint
+    with pytest.raises(ValueError, match='planned overrides'):
+        sweep.execute(plan, tmp_path / 'out', overrides={'model': 'another-model'})
+
+
+def test_sweep_cli_override_parser_and_selector(matrix):
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n')
+    runner = CliRunner()
+    result = runner.invoke(app, ['sweep', '--plan', '--model', 'override-model', '--inference.urls',
+                                 'http://new/v1', '--loop.while.agent-output-tokens', '100', '--', str(matrix)])
+    assert result.exit_code == 0, result.output
+    plan = json.loads(result.stdout)
+    assert plan['selector']['size'] == 2
+    assert all(cell['model'] == 'override-model' and cell['inference']['urls'] == ['http://new/v1']
+               for cell in plan['cells'])
+    bad = runner.invoke(app, ['sweep', str(matrix), '--plan', '--inference.urll', 'http://new/v1'])
+    assert bad.exit_code != 0 and 'Did you mean --inference.urls?' in bad.output
+    assert runner.invoke(app, ['sweep', str(matrix), '--json']).exit_code != 0
+
+
+def test_sweep_aops_overrides_unset_env_and_legacy_env_profile(tmp_path, monkeypatch):
+    path = Path(__file__).resolve().parents[1] / 'experiments/aops-math/sweep.yaml'
+    for key in ('VLLM_URL', 'BUCKET_ID', 'SLURM_PARTITION', 'SERVER_URL', 'TASK_ID'):
+        monkeypatch.delenv(key, raising=False)
+    profile = tmp_path / 'cluster.yaml'
+    profile.write_text('compute:\n  partition: profile\nbucket_id: profile/bucket\n')
+    flags = ['--compute.partition', 'cpu', '--bucket_id', 'example/results',
+             '--inference.urls', 'http://model.example/v1']
+    result = CliRunner().invoke(app, ['sweep', str(path), '--profile', str(profile), '--plan', '--json', *flags])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)
+    assert len(rows) == 1000 and all(row['bucket_id'] == 'example/results' for row in rows)
+    assert all(row['inference']['urls'] == ['http://model.example/v1'] for row in rows)
+    old_profile = tmp_path / 'cluster.env'
+    old_profile.write_text('SLURM_PARTITION=cpu\nBUCKET_ID=legacy/bucket\nVLLM_URL=http://legacy/v1\n')
+    legacy = CliRunner().invoke(app, ['sweep', str(path), '--profile', str(old_profile), '--plan'])
+    assert legacy.exit_code == 0, legacy.output
+    assert all(row['bucket_id'] == 'legacy/bucket' and row['inference']['urls'] == ['http://legacy/v1']
+               for row in json.loads(legacy.stdout))
+
+
+def test_sweep_cli_redacts_secret_from_plan_and_errors(matrix, tmp_path, monkeypatch):
+    secret = 'example-private-credential'
+    secrets = tmp_path / 'secrets.env'
+    secrets.write_text(f'PASSWORD={secret}\n')
+    secrets.chmod(0o600)
+    runner = CliRunner()
+    result = runner.invoke(app, ['sweep', str(matrix), '--secrets', str(secrets), '--plan',
+                                 '--inference.urls', f'http://host/{secret}/v1'])
+    assert result.exit_code == 0, result.output
+    assert secret not in result.output and '[redacted]' in result.output
+    substituted = runner.invoke(app, ['sweep', str(matrix), '--secrets', str(secrets), '--plan',
+                                      '--model', '${PASSWORD}'])
+    assert substituted.exit_code == 0 and secret not in substituted.output
+    assert all(row['model'] == '[redacted]' for row in json.loads(substituted.stdout))
+    profile = tmp_path / 'cluster.env'
+    profile.write_text(f'PRIVATE_TOKEN={secret}\n')
+    env_profile = runner.invoke(app, ['sweep', str(matrix), '--profile', str(profile), '--plan',
+                                       '--model', '${PRIVATE_TOKEN}'])
+    assert env_profile.exit_code == 0 and secret not in env_profile.output
+    assert all(row['model'] == '[redacted]' for row in json.loads(env_profile.stdout))
+    monkeypatch.setenv('OPENAI_KEY', secret)
+    ambient = runner.invoke(app, ['sweep', str(matrix), '--plan', '--inference.urls', f'http://host/{secret}'])
+    assert ambient.exit_code == 0 and secret not in ambient.output
+    bad = runner.invoke(app, ['sweep', str(matrix), '--secrets', str(secrets), '--plan',
+                              '--inference.urls', f'[{secret}'])
+    assert bad.exit_code != 0 and secret not in bad.output
+
+
+def test_sweep_executes_and_resumes_with_cli_overrides(matrix, tmp_path, monkeypatch):
+    root = tmp_path / 'runs'
+    _fake_cluster(monkeypatch, root, crash=False)
+    flags = ['--bucket_id', 'example/cli', '--inference.urls', 'http://model.example/v1']
+    args = ['sweep', str(matrix), '--root', str(root), *flags]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    rows = [json.loads(line) for line in (root / 'rows.jsonl').read_text().splitlines()]
+    assert all(row['status'] == 'completed' for row in rows)
+    for row in rows:
+        data = yaml.safe_load((root / row['selected_attempt'] / 'experiment/spec.yaml').read_text())
+        assert data['bucket_id'] == 'example/cli'
+        assert data['inference']['urls'] == ['http://model.example/v1']
+    resumed = CliRunner().invoke(app, args)
+    assert resumed.exit_code == 0, resumed.output
+    changed = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root), '--bucket_id', 'example/new'])
+    assert changed.exit_code != 0 and 'sweep inputs changed' in changed.output

@@ -199,7 +199,7 @@ invocation, and shared resources.
 
 ### Spec overrides and inspection
 
-Spec fields can be supplied on `launch`, `init`, `update`, and `serve` as dotted flags.
+Spec fields can be supplied on `launch`, `init`, `update`, `serve`, and `sweep` as dotted flags.
 Overrides replace values before environment placeholders are expanded. For example:
 
 ```sh
