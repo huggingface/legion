@@ -541,6 +541,31 @@ def test_a_space_board_is_public_and_on_one_worker(tmp_path):
     assert board["transport"] == "gateway"  # not forced to http on a sandbox
 
 
+def test_a_local_repo_team_is_on_one_worker(tmp_path):
+    """Each worker runs its own local_repo: a team split across workers would get two."""
+    data = load_spec_yaml(COMPILE)
+    data["resources"].update(gateway={}, local_repo={
+        "seed_repository": "/seed", "seed_commit": "a" * 40, "workspace": "/app"})
+    data.update(environment={"backend": "podman"}, compute="slurm", bucket_id="ns/b")
+    for name in ("team.md", "answers.md", "round.md"):
+        (tmp_path / name).write_text("x")
+
+    def compiled():
+        (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+        return compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+
+    with pytest.raises(ValueError, match="local_repo: .* more than one worker"):
+        compiled()  # two roles, and spawned agents on max_extra workers
+    data["agents"]["roles"].pop("safety")
+    data.pop("spawn")
+    data["agents"]["roles"]["answers"].update(count=3, workers={"agents_per_worker": 2})
+    data["agents"]["roles"]["answers"].pop("ramp", None)
+    with pytest.raises(ValueError, match="local_repo: .* more than one worker"):
+        compiled()  # agents_per_worker below the count
+    data["agents"]["roles"]["answers"]["workers"]["agents_per_worker"] = 3
+    assert "local_repo" in compiled().types["answers"].harbor.resources
+
+
 def test_roles_sharing_the_run_loop_split_its_reserve(tmp_path):
     data = load_spec_yaml(COMPILE)
     data["agents"]["roles"]["safety"].pop("loop")

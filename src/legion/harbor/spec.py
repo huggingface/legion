@@ -652,6 +652,11 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
                          "deploys it, so a run of more than one worker (a role each, or "
                          "agents_per_worker below the count) cannot: deploy the board once and "
                          "set message_board.url and token_env, or fit the run on one worker")
+    if "local_repo" in spec.resources and sum(most) > 1:
+        # each worker runs its own resources: a second worker would hold a second repository
+        raise ValueError("resources.local_repo: the team's repository lives on one worker, so a "
+                         "run of more than one worker (a role each, agents_per_worker below the "
+                         "count, or workers.max_extra) cannot share it: fit the run on one worker")
     return swarm
 
 
