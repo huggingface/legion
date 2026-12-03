@@ -9,7 +9,7 @@ legion reads them at runtime, and they can change while the swarm runs. `legion 
 ## `legion update`
 
 ```console
-$ legion update experiments/my-experiment   # the folder, or its spec.yaml
+$ legion update experiments/my-experiment/team.yaml   # a spec file, or a folder containing spec.yaml
 tools: 3f9c0e2a7b61d4c8 -> 9a1b2c3d4e5f6a7b (+mul)
 prompts changed: calc (system_prompt); comms (protocols_text)
 types.calc.replicas: 2 -> 3

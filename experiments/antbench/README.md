@@ -75,8 +75,9 @@ Use an `hf` CLI whose `hf jobs run` has `--network-group` and `--network-alias`
 #    the dataset commit to run)
 W=$(uv run scripts/publish-wheel.sh "hf://buckets/<your-username>/legion/dist")
 mkdir -p runs
+rm -rf runs/antbench-source
 cp -R experiments/antbench runs/antbench-source
-cp runs/antbench-source/team.yaml runs/antbench-source/spec.yaml
+mv runs/antbench-source/team.yaml runs/antbench-source/spec.yaml
 uv run legion init $PWD/runs/antbench-1 --from runs/antbench-source
 # 2. the world job, in the run's network group as `antbench` (the spec's upstream); nothing public
 set -a; . runs/antbench-1/run.env; set +a

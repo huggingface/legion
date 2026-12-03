@@ -73,8 +73,9 @@ both).
 # 1. legion's wheel from this checkout, and the run folder; fill in run.env
 W=$(uv run scripts/publish-wheel.sh "hf://buckets/<your-username>/legion/dist")
 mkdir -p runs
+rm -rf runs/pybot-source
 cp -R experiments/pybot runs/pybot-source
-cp runs/pybot-source/team.yaml runs/pybot-source/spec.yaml
+mv runs/pybot-source/team.yaml runs/pybot-source/spec.yaml
 uv run legion init $PWD/runs/pybot-1 --from runs/pybot-source   # rerun to check
 set -a; . runs/pybot-1/run.env; set +a
 export LEGION_NETWORK_GROUP=pybot-1 PYBOT_SANDBOX_TOKEN=$(openssl rand -hex 24)

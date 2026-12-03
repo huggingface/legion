@@ -169,7 +169,7 @@ runs under Legion either way.
 - **The dataset** holds plain Harbor tasks: `tasks/<task-name>/`, plus any generators, graders
   and checks that run through Harbor. It has no legion specs, imports, tool modules or drivers,
   and nothing that reads `.legion/`, so it runs under Harbor alone.
-- **Legion's `experiments/<exp>/`** holds only the specs (`spec.yaml`, variants and any
+- **Legion's `experiments/<exp>/`** holds only the specs (`team.yaml` / `solo.yaml`, variants and any
   `sweep.yaml`), `team.md` or prompts, and a README
   ([experiments/README.md](../experiments/README.md)). The spec pins the dataset with
   `task.revision`; no path in it points into a dataset download.
@@ -373,8 +373,9 @@ See [billing and storage](billing.md) for personal permissions and optional org 
 printf 'SLURM_PARTITION=hopper-cpu\nSLURM_MAX_MEM_PER_CPU_MB=2000\nVENV=%s\n' "$PWD/.venv" > cluster.env
 # secrets.env (mode 600): HF_TOKEN, HF_INFERENCE_TOKEN, BUCKET_ID
 mkdir -p runs
+rm -rf runs/s3-maze-source
 cp -R experiments/s3-maze runs/s3-maze-source
-cp runs/s3-maze-source/team.yaml runs/s3-maze-source/spec.yaml
+mv runs/s3-maze-source/team.yaml runs/s3-maze-source/spec.yaml
 uv run legion init $PWD/runs/maze-t01-n04 --from runs/s3-maze-source --profile cluster.env --secrets secrets.env
 echo RUN_NAME=maze-t01-n04 >> runs/maze-t01-n04/run.env
 export LEGION_RUN_DIR=$PWD/runs/maze-t01-n04

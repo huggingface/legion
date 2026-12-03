@@ -44,7 +44,7 @@ casually: controller, worker and CLI all import it.
   `.legion/` readers. It must run and grade with plain `harbor run`, no legion installed.
 - Grading, LLM judges included, lives in the task's Harbor verifier (`tests/`), not in post-hoc
   scripts. See docs/tasks.md ("Grade in the verifier", "Check it runs without Legion").
-- Everything legion-specific for an env lives in `experiments/<exp>/`: specs (`spec.yaml`,
+- Everything legion-specific for an env lives in `experiments/<exp>/`: specs (`team.yaml` / `solo.yaml`,
   variants, `sweep.yaml`), `team.md` or prompts, and a README. No `score.py`, `metrics.py` or
   `tools/`: stats across runs come from Harbor's job metrics and `legion.results`, and agent
   tools go in `src/legion/harbor/builtin/tools/`. Pin the dataset with `task.revision`; never
