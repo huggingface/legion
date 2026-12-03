@@ -14,11 +14,13 @@ as `REMOTE_USER`. The host hooks live in a temporary directory no Trial mounts:
 - pre-receive accepts only fast-forward updates or creations of `refs/heads/*` (no tags or other
   refs, no deletions, no rewrites; `receive.denyNonFastForwards`, `denyDeletes` and
   `fsckObjects` stay on as well), and refuses a push after which all branches would reach more
-  than `quota` bytes (every version of every file, uncompressed). It checks under a lock and
-  reserves what it admits until post-receive, so concurrent pushes cannot overshoot together.
+  than `quota` bytes (every version of every file, uncompressed). It checks under a lock,
+  recounting whenever the refs changed since the last count, and reserves what it admits until
+  post-receive, so concurrent pushes cannot overshoot together.
 - post-receive logs one JSON line per push: the agent (`REMOTE_USER`) and the refs it changed.
   Refused pushes are logged by pre-receive. Ref updates are compare-and-swap, so of two racing
-  pushes from the same base only the first lands.
+  pushes from the same base only the first lands; the other is refused by Git after the hooks
+  ran, and is not logged.
 
 Export, in one consistent cut (no admitted push in progress): `repository.bundle` (all refs),
 `repository.json` (refs, the recorded initial commit, the push log), `program.tar` (main's tree:
@@ -29,6 +31,7 @@ Export, in one consistent cut (no admitted push in progress): `repository.bundle
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -126,11 +129,16 @@ def _alive(pid):
 
 
 def _usage(state):
-    """The quota state (call under the lock): the reachable total after the last accepted push,
-    and the bytes reserved by admitted pushes whose post-receive has not run yet."""
+    """The quota state (call under the lock): the bytes the current refs reach (recounted
+    whenever the refs differ from the last count, so a push whose post-receive never ran is
+    counted too), and the bytes reserved by admitted pushes whose post-receive has not run."""
     usage = json.loads((state / "quota.json").read_text())
     usage["pending"] = {pid: (extra, at) for pid, (extra, at) in usage["pending"].items()
                         if time.time() - at < RESERVE_S and _alive(int(pid))}
+    repository = state / "repo.git"
+    current = git(repository, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+    if usage.get("refs") != (digest := hashlib.sha256(current).hexdigest()):
+        usage.update(refs=digest, total=size(repository, "--all"))
     return usage
 
 
@@ -156,7 +164,6 @@ def hook(name, state, quota):
         usage = _usage(state)
         if name == "post-receive":
             usage["pending"].pop(pid, None)
-            usage["total"] = size(repository, "--all")
             write_json(state / "quota.json", usage)
             _log(state, {"agent": agent, "accepted": True, "changed": changed})
             return 0
@@ -263,12 +270,13 @@ class Resource:
         # program.tar is exactly main's tree, whatever .gitattributes the tree holds
         (self.repository / "info").mkdir(exist_ok=True)
         (self.repository / "info" / "attributes").write_text("* -export-ignore -export-subst\n")
-        total = size(self.repository, "--all")
-        if total > self.options.quota:
-            raise ValueError(f"The repository holds {total} bytes, over local_repo.quota "
-                             f"{self.options.quota}")
         with _locked(self.state_dir):  # no push in flight survives a restart
-            write_json(self.state_dir / "quota.json", {"total": total, "pending": {}})
+            write_json(self.state_dir / "quota.json", {"pending": {}})
+            usage = _usage(self.state_dir)
+            write_json(self.state_dir / "quota.json", usage)
+        if usage["total"] > self.options.quota:
+            raise ValueError(f"The repository holds {usage['total']} bytes, over "
+                             f"local_repo.quota {self.options.quota}")
         self.metadata.update(reused_repository=reused, initial_commit=recorded)
 
     def bind(self, name):

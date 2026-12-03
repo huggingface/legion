@@ -260,6 +260,25 @@ async def test_a_main_above_export_max_is_reported_not_archived(tmp_path, team):
                       "export_max": 1024}
 
 
+async def test_the_quota_holds_when_a_post_receive_fails(tmp_path, team):
+    """A push whose post-receive fails after Git updated the refs still counts."""
+    resource, url, _, _, as_agent = await team({"seed.txt": "seed\n"}, quota=100_000)
+    clone = tmp_path / "clone"
+    as_agent("agent-001", "clone", "-q", url, str(clone))
+    hook = Path(resource.hooks) / "post-receive"
+    original = hook.read_text()
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    for name in ("a.txt", "b.txt"):
+        (clone / name).write_text(name[0] * 60_000)  # 60 kB, compressing to almost nothing
+        git_out("-C", str(clone), "add", name)
+        git_out("-C", str(clone), "commit", "-q", "-m", name)
+        pushed = as_agent("agent-001", "-C", str(clone), "push", "origin", "HEAD:main",
+                          check=False)
+        hook.write_text(original)
+    assert "over its quota of 100000" in pushed.stderr and pushed.returncode
+    assert local_repo.size(resource.repository, "--all") < 100_000
+
+
 async def test_the_quota_counts_history_and_many_small_blobs(tmp_path, team):
     """The quota bounds everything all branches reach, uncompressed: many small, highly
     compressible files are refused once their total passes it, also across pushes."""
