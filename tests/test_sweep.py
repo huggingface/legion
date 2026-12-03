@@ -1151,13 +1151,22 @@ def test_abandon_unreachable_controller_cancels_managed_jobs(matrix, tmp_path, m
     assert receipt['phase'] == 'infrastructure_failure' and not receipt['selector_server_held']
 
 
+@pytest.mark.parametrize('profile_kind', [None, 'yaml', 'env'])
 @pytest.mark.parametrize('selector_fails', [False, True])
 def test_managed_sweep_runs_selection_before_server_cleanup(matrix, tmp_path, monkeypatch, respx_mock,
-                                                            selector_fails):
+                                                            selector_fails, profile_kind):
     spec = matrix.parent / 'spec.yaml'
     spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
         '  api_key_env: HF_INFERENCE_TOKEN\n  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
     monkeypatch.setenv('HF_INFERENCE_TOKEN', 'test-inference-key')
+    profile_args = []
+    if profile_kind:
+        profile = tmp_path / ('cluster.yaml' if profile_kind == 'yaml' else 'cluster.env')
+        profile.write_text('compute:\n  partition: profile-cpu\n' if profile_kind == 'yaml'
+                           else 'HF_INFERENCE_TOKEN=test-inference-key\n')
+        if profile_kind == 'env':
+            monkeypatch.delenv('HF_INFERENCE_TOKEN', raising=False)
+        profile_args = ['--profile', str(profile)]
     matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n  draws: 1\n')
     root = tmp_path / 'runs'
     server_rows = _fake_cluster(monkeypatch, root, crash=False, managed=True)
@@ -1171,7 +1180,7 @@ def test_managed_sweep_runs_selection_before_server_cleanup(matrix, tmp_path, mo
         assert len(server_rows) == 2
         return reply
     route.mock(side_effect=answer)
-    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root), *profile_args])
     assert result.exit_code == int(selector_fails), result.output
     if selector_fails:
         assert 'HTTP 400' in result.output
@@ -1181,7 +1190,7 @@ def test_managed_sweep_runs_selection_before_server_cleanup(matrix, tmp_path, mo
     assert all(not json.loads((root / row['selected_attempt'] / 'attempt.json').read_text())['selector_server_held']
                for row in rows)
     if not selector_fails:
-        resumed = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+        resumed = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root), *profile_args])
         assert resumed.exit_code == 0, resumed.output
         assert route.call_count == 1
 
@@ -1486,3 +1495,14 @@ def test_execute_resolves_named_yaml_profile(matrix, tmp_path, monkeypatch):
     monkeypatch.delenv('LEGION_CONFIG_DIR', raising=False)
     plan = make_plan(matrix, profile='hfc')
     assert sweep.execute(replace(plan, cells=[]), tmp_path / 'out', profile='hfc', say=lambda _: None) == []
+
+
+def test_selector_plan_inherits_yaml_profile_inference(matrix, tmp_path, respx_mock):
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n  draws: 1\n')
+    profile = tmp_path / 'cluster.yaml'
+    profile.write_text('model: profile-model\ninference:\n  context_window: 65536\n')
+    plan = make_plan(matrix, profile=profile)
+    assert plan.config.selector.model is None and plan.config.selector.inference is None
+    assert all(cell.spec.model == 'profile-model' for cell in plan.cells)
+    assert all(cell.spec.inference.context_window == 65536 for cell in plan.cells)
+    assert not respx_mock.calls

@@ -1290,7 +1290,7 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
     if not cache.resolve().is_relative_to(root.resolve()) or cache.is_symlink():
         raise ValueError('selector.cache must be inside the sweep root without symlinks')
     env = dict(os.environ)
-    if profile:
+    if profile and not is_yaml(profile):
         env.update(read_env_file(profile))
     if secrets_file:
         env.update(read_file(secrets_file))
