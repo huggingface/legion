@@ -1087,7 +1087,16 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     space = (data.get("comms") or {}).get("board") == "space"
     if space:  # before the spec loads: it reads BOARD_URL
         # Provisioning may address the same explicitly named Space from multiple cells.
-        with cache.lock_for("board", "spaces") if cache else nullcontext():
+        board_key = "invalid"
+        if cache:
+            try:
+                raw = {k: v for k, v in data["comms"].items() if k != "url"}
+                comms = CommsSpec.model_validate({**substitute(raw, {**env, **values}),
+                                                  "url": "https://pending.invalid"})
+                board_key = board_space(comms, substitute(data["swarm"], {**env, **values}))
+            except (ValueError, TypeError, KeyError):
+                pass  # provision_board reports an invalid comms block
+        with cache.lock_for("board", board_key) if cache else nullcontext():
             board, made = provision_board(data, d, {**env, **values}, rep, raise_transient=cache is not None)
         rep.checks.append(board)
         if made:
