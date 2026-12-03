@@ -104,8 +104,8 @@ gateway token, which the harness also sends as `X-World-Token` (Antigravity: as 
 Gemini's `generateContent`) to the role's upstream, still `api.openai.com`, `api.anthropic.com` or
 `generativelanguage.googleapis.com`, and counts every call's usage while the turn runs, so
 `loop.while.agent_usd` stops an agent mid-turn. Antigravity gets the gateway as
-`GOOGLE_GEMINI_BASE_URL`; on docker and podman that URL is plain http (the host alias), which agy
-accepts only with `HARBOR_ALLOW_INSECURE_MODEL_BASE_URL=true`, set there by legion.
+`GOOGLE_GEMINI_BASE_URL`; on docker and podman that URL is plain http (the host alias), which
+Harbor accepts only with `HARBOR_ALLOW_INSECURE_MODEL_BASE_URL=true`, set there by legion.
 
 ## Backends per role
 

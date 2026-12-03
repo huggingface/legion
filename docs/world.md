@@ -394,7 +394,7 @@ resources:
   Responses: `response.completed`; Messages: `message_start` and `message_delta`; Gemini: the
   last `usageMetadata`, its stream always asked for as SSE, `alt=sse`) and counts it
   into the agent's tokens as it ends, so `legion status` and `limits.budget_usd` see a turn's cost while it runs
-  (Pi's turn-end usage is then not counted again); a call the agent drops (a killed turn) ends
+  (the harness's turn-end usage is then not counted again); a call the agent drops (a killed turn) ends
   upstream too, its usage unknown. Gemini's thinking tokens (`thoughtsTokenCount`) count as
   output, as Gemini bills them, and as reasoning; its cached tokens as cache reads. Once the
   agent's cost reaches its

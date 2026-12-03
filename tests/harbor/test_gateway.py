@@ -66,7 +66,8 @@ NATIVE = {
         {"candidates": [{"content": {"role": "model", "parts": [{"text": "!"}]},
                          "finishReason": "STOP"}],
          "usageMetadata": {"promptTokenCount": 1500, "cachedContentTokenCount": 500,
-                           "candidatesTokenCount": 60, "thoughtsTokenCount": 40}}],
+                           "candidatesTokenCount": 60, "thoughtsTokenCount": 40,
+                           "toolUsePromptTokenCount": 7}}],
 }
 
 
@@ -589,13 +590,13 @@ async def test_codex_claude_code_and_antigravity_go_through_the_gateway(
                 assert seen["headers"]["Authorization"] == f"Bearer {KEY}"
             elif gemini:
                 assert seen["headers"]["x-goog-api-key"] == KEY
-                assert "Authorization" not in seen["headers"]
+                assert "Authorization" not in seen["headers"] and "model" not in seen["body"]
             else:
                 assert seen["headers"]["x-api-key"] == KEY and "Authorization" not in seen["headers"]
                 assert seen["headers"]["anthropic-version"] == "2023-06-01"
             assert "stream_options" not in seen["body"]
             assert events == [("agent-001", "usage", {
-                "input": 1000, "output": 100, "cache_read": 500,
+                "input": 1007 if gemini else 1000, "output": 100, "cache_read": 500,
                 "cache_write": 20 if harness == "claude-code" else 0,
                 "reasoning": 0 if harness == "claude-code" else 40})]
             if gemini:  # not streamed: one answer, its usage the same

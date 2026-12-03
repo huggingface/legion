@@ -451,6 +451,7 @@ class Resource:
                         "anthropic-version": headers.get("anthropic-version", ANTHROPIC_VERSION)}
         elif gemini:
             headers["x-goog-api-key"] = up.key
+            payload.pop("model", None)  # the path's model, checked, is the only one it gets
         else:
             headers["Authorization"] = f"Bearer {up.key}"
         # only Claude Code's Messages calls need their query (`?beta=true`)
