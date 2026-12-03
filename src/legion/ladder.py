@@ -356,9 +356,8 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
     for axis in ('output', 'total', 'unique'):
         eligible = [task for task in tasks if all(r[axis] is not None for r in teams[task])]
         pool = [r for task in eligible for r in solos[task]]
-        answered = sum(bool(canonical(r['votes'][0][0])) for r in pool)
-        complete = all(r[axis] is not None for r in pool)
-        c1 = sum(r[axis] for r in pool) / answered if answered and complete else None
+        complete = bool(pool) and all(r[axis] is not None for r in pool)
+        c1 = statistics.fmean(statistics.fmean(r[axis] for r in solos[t]) for t in eligible) if complete else None
         nb = (statistics.fmean(statistics.fmean(r[axis] for r in teams[t]) / c1 for t in eligible)
               if c1 and eligible else None)
         axes[axis] = {'c1': c1, 'n_B': nb, 'tasks': len(eligible) if c1 else 0,
@@ -366,13 +365,13 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
                       'missing_solo_rollouts': sum(r[axis] is None for r in pool)}
     nb = axes['output']['n_B']
     if nb is None or nb <= 0:
-        raise ValueError('cannot compute output budget: no answers, zero cost, or missing token telemetry')
+        raise ValueError('cannot compute output budget: zero cost or missing token telemetry')
     tasks = [t for t in tasks if all(r['output'] is not None for r in teams[t])]
     details = []
     for task in tasks:
         all_votes = [r['votes'][0] for r in solos[task]]
         _validate_votes(all_votes + [v for r in teams[task] for v in r['votes']])
-        pool = [vote for vote in all_votes if canonical(vote[0])]
+        pool = all_votes
         m = len(pool)
         y = statistics.fmean(vote_score(r['votes']) for r in teams[task])
         v1 = statistics.fmean(float(v[1]) for v in all_votes)
@@ -380,10 +379,8 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
         vote = lambda n, pool=pool, task_seed=task_seed: vote_at(pool, n, seed=task_seed)
         latencies = [r['latency'] for r in solos[task]]
         team_latencies = [r['latency'] for r in teams[task]]
-        # With abstentions the number and timing of attempts needed to obtain n answers is
-        # unknown, so an exact parallel latency cannot be inferred from the answer pool.
         parallel = (interpolate(nb, m, lambda n, latencies=latencies: straggler(latencies, n))
-                    if m and m == len(all_votes) and all(x is not None for x in latencies) else None)
+                    if m and all(x is not None for x in latencies) else None)
         details.append({'task': task, 'm': m, 'rollouts': len(all_votes),
                         'task_n_B': statistics.fmean(r['output'] for r in teams[task]) / axes['output']['c1'],
                         'team': y, 'v1': v1,

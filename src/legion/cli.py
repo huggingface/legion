@@ -347,7 +347,7 @@ def ladder_(
             typer.echo(f"serial: {data['serial']}")
         typer.echo(f"unmatched team tasks: {data['unmatched_team_tasks']}; unmatched solo tasks: {data['unmatched_solo_tasks']}")
         if not data['level_2_gradable']:
-            typer.echo("Levels 2 and 3 are not gradable: n_B exceeds at least one answering pool.")
+            typer.echo("Levels 2 and 3 are not gradable: n_B exceeds at least one solo pool.")
 
 
 @app.command(name="export")

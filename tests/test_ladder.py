@@ -32,8 +32,8 @@ def test_budget_and_serial():
     solo = [row('s1', 'x', 'yes', 1, 10, 1), row('s2', 'x', None, 0, 10, 2)]
     serial = [row('serial', 'x', 'yes', 1, 50, 6)]
     result = score(team, solo, serial)
-    assert result['axes']['output']['c1'] == 20
-    assert result['axes']['output']['n_B'] == 3
+    assert result['axes']['output']['c1'] == 10
+    assert result['axes']['output']['n_B'] == 6
     assert not result['level_3_gradable']
     assert result['serial']['latency_speedup'] == 2
 
@@ -128,10 +128,10 @@ def test_capped_and_abstention_aa():
         solo += [row(f's{i}-a', task, 'yes', 1, 100, 1),
                  row(f's{i}-b', task, None, 0, 100, 1)]
     result = score(team, solo)
-    assert result['axes']['output']['c1'] == 200
+    assert result['axes']['output']['c1'] == 100
     assert result['vote_n_B'] == 1
     assert result['level'] <= 1
-    assert result['latency']['straggler_latency'] is None
+    assert result['latency']['straggler_latency']['mean'] == 1
     for r in team:
         r['tokens']['output'] = 2000
     capped = score(team, solo)
@@ -225,10 +225,48 @@ def test_dropped_team_does_not_poison_solo_budget():
     assert result['axes']['output']['missing_team_tasks'] == ['y']
 
 
-def test_budget_keeps_rollout_weighted_formula_with_unequal_pools():
+def test_budget_is_task_balanced_with_unequal_pools():
     team = [row('t1', 'x', 'yes', 1, 10, 1), row('t2', 'y', 'yes', 1, 100, 1)]
     solo = [row(f's{i}', 'x', 'yes', 1, 10, 1) for i in range(4)]
     solo.append(row('s4', 'y', 'yes', 1, 100, 1))
     data = score(team, solo)
-    assert data['axes']['output']['c1'] == 28
-    assert data['axes']['output']['n_B'] == pytest.approx(55 / 28)
+    assert data['axes']['output']['c1'] == 55
+    assert data['axes']['output']['n_B'] == 1
+
+
+def test_raw_team_replays_board_and_sessions(tmp_path):
+    from legion import latency
+    from legion.ladder import load_paths
+    from tests.test_export import T0, jsonl, pi_entries
+
+    root = tmp_path / 'run'
+    root.mkdir()
+    (root / 'run.json').write_text(json.dumps({
+        'swarm': 'r', 'started_at': '2026-11-27T10:00:00+00:00',
+        'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
+        'spec': {'types': {'agent': {'replicas': 2, 'harbor': {'config': {'task': {}}}}}},
+        'agents': [{'name': a, 'worker': 'w0', 'type': 'agent'} for a in ('lead', 'peer')],
+        'workers': [{'id': 'w0', 'crashes': 0}]}))
+    message = {'id': 7, 'channel_id': 1, 'seq': 1, 'sender': {'external_id': 'lead'},
+               'thread_id': None, 'created_at': T0 + 6, 'body': 'done'}
+    sessions = {
+        'lead': pi_entries(('call', 5, 10, 500, [])),
+        'peer': pi_entries(('call', 2, 10, 50, [('r', 'legion-tool message_board.read',
+                 json.dumps({'messages': [message]}), 7, 100)]), ('call', 8, 10, 50, []))}
+    summaries = []
+    for name, entries in sessions.items():
+        home = root / 'agents/_harbor' / name
+        trial = home / 'trials/t1'
+        (trial / 'verifier').mkdir(parents=True)
+        (trial / 'result.json').write_text(json.dumps({'task_name': 'task',
+            'verifier_result': {'rewards': {'reward': 1}},
+            'agent_result': {'n_input_tokens': 10, 'n_output_tokens': 50}}))
+        (trial / 'verifier/grade.json').write_text(json.dumps({'submission': 'yes'}))
+        session = jsonl(home / 'pi/sessions/s.jsonl', entries)
+        summaries.append(latency.summarize(name, 'pi', session.parent, '*.jsonl'))
+    board = jsonl(root / 'agents/_harbor/_worker/resources/message_board/board.jsonl',
+                  [{'channel_id': 1, 'message': message}])
+    expected = latency.derive(summaries, latency.Board(board))['latency_s']
+    assert expected > latency.derive(summaries)['latency_s']
+    rows = load_paths([root])
+    assert rows[0]['latency_s'] == expected
