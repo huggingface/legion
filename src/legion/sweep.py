@@ -33,7 +33,7 @@ from legion import ops, results, rundir
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
-from legion.hub_retry import transient
+from legion.hub_retry import retry_delay, transient
 from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specmerge import _overlay
@@ -346,6 +346,7 @@ class Attempt(BaseModel):
     failure: str | None = None
     note: str | None = None
     input_hash: str | None = None
+    retry_at: float | None = None  # persisted so a driver restart honors Retry-After
     # the attempt's identity as legion.results reads it: the cell's run and this attempt's N
     run_id: str | None = None
     attempt: int | None = None
@@ -858,17 +859,27 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         fresh = attempt.phase == "preparing"
         if fresh:
             _check_stop(stop)
-            try:
-                attempt.input_hash = _prepare(plan, cell, run, profile, secrets_file, cache)
-            except Exception as exc:
-                if not transient(exc) and not isinstance(exc, (OSError, TypeError, ValueError, ops.SpecError)):
-                    raise
-                attempt.phase = "infrastructure_failure" if transient(exc) else "setup_failed"
-                if transient(exc):
-                    attempt.failure = "hub_unavailable"
-                attempt.note = _sweep_error(exc, plan.credentials)
-                _save(run, attempt)
-                return True
+            failures = 0
+            while True:
+                if attempt.retry_at:
+                    _check_stop(stop, max(0, attempt.retry_at - time.time()))
+                try:
+                    attempt.input_hash = _prepare(plan, cell, run, profile, secrets_file, cache)
+                    attempt.retry_at, attempt.note = None, None
+                    break
+                except Exception as exc:
+                    if transient(exc):
+                        attempt.retry_at = time.time() + retry_delay(exc, failures)
+                        failures += 1
+                        attempt.note = _sweep_error(exc, plan.credentials)
+                        _save(run, attempt)
+                        continue
+                    if not isinstance(exc, (OSError, TypeError, ValueError, ops.SpecError)):
+                        raise
+                    attempt.phase = "setup_failed"
+                    attempt.note = _sweep_error(exc, plan.credentials)
+                    _save(run, attempt)
+                    return True
             attempt.phase = "launching"
             attempt.started = time.time()
             _save(run, attempt)

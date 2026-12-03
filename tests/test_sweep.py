@@ -6,6 +6,7 @@ import sys
 import time
 from pathlib import Path
 from subprocess import CompletedProcess, check_output
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
@@ -476,7 +477,28 @@ def test_rate_limited_preparation_uses_infrastructure_retry(matrix, tmp_path, mo
     [row] = [json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines()]
     phases = [json.loads((root / attempt["run"] / "attempt.json").read_text())["phase"]
               for attempt in row["attempts"]]
-    assert phases == ["infrastructure_failure", "completed"]
+    assert phases == ["completed"]
+
+
+def test_long_retry_after_is_saved_before_driver_stops(matrix, tmp_path, monkeypatch):
+    plan = make_plan(matrix)
+    run = tmp_path / "run"
+    run.mkdir()
+    write_json(run / "attempt.json", Attempt().model_dump())
+    stop = Event()
+    request = httpx2.Request("POST", "https://example.invalid")
+    response = httpx2.Response(429, headers={"Retry-After": "90"}, request=request)
+
+    def unavailable(*args, **kwargs):
+        stop.set()
+        raise httpx2.HTTPStatusError("rate limited", request=request, response=response)
+
+    monkeypatch.setattr(rundir, "init", unavailable)
+    before = time.time()
+    assert not sweep._run_attempt(plan, plan.cells[0], run, None, None, stop, rundir.InitCache())
+    receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert receipt.phase == "preparing"
+    assert receipt.retry_at >= before + 90
 
 
 def test_a_worker_that_cannot_start_trials_ends_its_attempt_for_a_retry(matrix, tmp_path,

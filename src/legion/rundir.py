@@ -94,12 +94,19 @@ class InitCache:
         self.lock = Lock()
         self.tasks = {}
         self.buckets = {}
+        self.locks = {}
+
+    def get(self, kind, key, resolve):
+        with self.lock:
+            lock = self.locks.setdefault((kind, key), Lock())
+        with lock:
+            values = self.tasks if kind == "task" else self.buckets
+            if key not in values:
+                values[key] = resolve()
+            return deepcopy(values[key])
 
     def get_task(self, key, resolve):
-        with self.lock:
-            if key not in self.tasks:
-                self.tasks[key] = resolve()
-            return deepcopy(self.tasks[key])
+        return self.get("task", key, resolve)
 
 
 def run_context(run_dir: str | Path) -> tuple[dict[str, str], list[str]]:
@@ -473,10 +480,7 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
             bucket_id = probe_bucket()
         else:
             key = (spec.bucket_id, spec.namespace, token)
-            with cache.lock:
-                if key not in cache.buckets:
-                    cache.buckets[key] = probe_bucket()
-                bucket_id = cache.buckets[key]
+            bucket_id = cache.get("bucket", key, probe_bucket)
         b = bucket_store(bucket_id, token)
         found = retry(lambda: b.first(f"{spec.swarm}/"))
     except HfHubHTTPError as e:
@@ -712,7 +716,7 @@ def _replace_keys(path: Path, values: Mapping[str, str]) -> None:
 
 
 def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
-                    rep: InitReport) -> tuple[Check, dict[str, str]]:
+                    rep: InitReport, *, raise_transient: bool = False) -> tuple[Check, dict[str, str]]:
     """`comms.board: space`, each step skipped when done: the operator token (board.env), the
     private Space duplicated from `comms.template` (msgboard's Space app: one board at the
     Space's root), its health, the channel, a multi-use agent invite and a single-use admin
@@ -742,8 +746,8 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
     master = board_env.get("BOARD_OPERATOR_TOKEN")
     try:
         api = hub_api(hf)
-        bucket = bucket_url(resolve_bucket_id(bucket, namespace, api)) if bucket else ""
-        exists = api.repo_exists(space, repo_type="space")
+        bucket = bucket_url(retry(lambda: resolve_bucket_id(bucket, namespace, api))) if bucket else ""
+        exists = retry(lambda: api.repo_exists(space, repo_type="space"))
         if master is None:
             if exists:
                 return Check("board space", False, f"{space} exists but {bf} has no "
@@ -825,7 +829,9 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
                            + "# a single-use link that makes whoever opens it the board's admin\n"
                              f"BOARD_ADMIN_INVITE={url}/?invite={r.json()['code']}\n")
             rep.created.append(f"{BOARD_ENV} BOARD_ADMIN_INVITE (open it to join the board as admin)")
-    except Exception as e:  # noqa: BLE001 - any Hub or board error is the check's answer
+    except Exception as e:
+        if raise_transient and transient(e):
+            raise
         return Check("board space", False, f"{space}: {type(e).__name__}: {e}"), {}
     return Check("board space", True, f"{space}: board answers, #{c.channel}, "
                                       f"{c.invite_env} set"), out
@@ -860,7 +866,7 @@ def dashboard_row(spec: SwarmSpec) -> dict[str, Any]:
         "dataset": d.dataset, "code_repo": d.code_repo, "spec_url": d.spec_url}
 
 
-def register_dashboard(spec: SwarmSpec, env: Mapping[str, str]) -> Check:
+def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transient: bool = False) -> Check:
     """Write (or rewrite) `<dashboard.registry>/runs/<id>.json`, keeping its `created_at`.
     Refused when another run's row has the same `board_id` (the overview routes by it)."""
     d = spec.dashboard
@@ -875,8 +881,10 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str]) -> Check:
         return Check("dashboard", False, f"needs HF_TOKEN to write to {d.registry}")
     try:
         resolved = spec.model_copy(update={
-            "bucket_id": resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token))})
-    except Exception as e:  # noqa: BLE001 - a Hub account lookup failure is the check's answer
+            "bucket_id": retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token)))})
+    except Exception as e:
+        if raise_transient and transient(e):
+            raise
         return Check("dashboard", False, f"bucket_id: {type(e).__name__}: {e}")
     row = dashboard_row(resolved)
     rel = f"runs/{row['id']}.json"
@@ -892,8 +900,8 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str]) -> Check:
     try:
         store = bucket_store(d.registry, token)
         with tempfile.TemporaryDirectory() as t:
-            got = [(r, Path(t) / r) for r in store.list("runs/") if r.endswith(".json")]
-            store.download(got)
+            got = [(r, Path(t) / r) for r in retry(lambda: store.list("runs/")) if r.endswith(".json")]
+            retry(lambda: store.download(got))
             rows = {r: json.loads(p.read_text(encoding="utf-8")) for r, p in got}
             if taken := sorted(r for r, x in rows.items() if r != rel and row["board_id"]
                                and x.get("board_id") == row["board_id"]):
@@ -903,8 +911,10 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str]) -> Check:
                                  or datetime.now(UTC).isoformat(timespec="seconds"))
             f = Path(t) / "row.json"
             f.write_text(json.dumps(row, indent=1) + "\n", encoding="utf-8")
-            store.upload([(f, rel)])
-    except Exception as e:  # noqa: BLE001 - any Hub error is the check's answer
+            retry(lambda: store.upload([(f, rel)]))
+    except Exception as e:
+        if raise_transient and transient(e):
+            raise
         return Check("dashboard", False, f"{d.registry}/{rel}: {type(e).__name__}: {e}")
     return Check("dashboard", True, f"{d.registry}/{rel} written")
 
@@ -1073,7 +1083,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # the jobs' order
     space = (data.get("comms") or {}).get("board") == "space"
     if space:  # before the spec loads: it reads BOARD_URL
-        board, made = provision_board(data, d, {**env, **values}, rep)
+        board, made = provision_board(data, d, {**env, **values}, rep, raise_transient=cache is not None)
         rep.checks.append(board)
         if made:
             _replace_keys(d / RUN_ENV, made)
@@ -1120,7 +1130,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     rep.checks += [check_slots(spec), check_task(spec), check_bucket(spec, secret_env, rep, cache),
                    check_providers(spec, secret_env), check_board(spec, secret_env),
                    check_venv(secret_env), check_world(spec, secret_env, d),
-                   register_dashboard(spec, secret_env)]
+                   register_dashboard(spec, secret_env, raise_transient=cache is not None)]
     if spec.compute.kind == "slurm":  # the job scripts `legion launch` submits; an edited copy is kept
         copy_experiment(SLURM_SCRIPTS, d / "slurm", rep, need=None)
         rep.checks += [check_capacity(spec, secret_env), check_mounts(secret_env)]
