@@ -8,6 +8,7 @@ so is the worker's pull of Harbor's egress probe image (legion.harbor.envs._engi
 import asyncio
 import json
 import math
+import os
 import re
 import shlex
 import shutil
@@ -1112,9 +1113,11 @@ async def test_keep_sessions_copies_changed_files_only(fakes, tmp_path, monkeypa
     assert sorted(p.name for p in (a.home / "sessions").rglob("*")) == ["s.jsonl"]
     (tmp_path / "outside").mkdir()
     (tmp_path / "outside" / "x.jsonl").write_text("SECRET=dummy\n")
-    monkeypatch.setattr(legion_agent, "SESSION_CAP", 1 << 20)  # nor a sparse file over the cap
-    with (sessions / "big.jsonl").open("wb") as big:
-        big.truncate(2 << 20)
+    monkeypatch.setattr(legion_agent, "SESSION_CAP", 1 << 20)  # nor a file over the cap,
+    (sessions / "big.jsonl").write_bytes(b"{}\n" * (1 << 19))
+    with (sessions / "sparse.jsonl").open("wb") as sparse:  # a sparse one under it (no disk),
+        sparse.truncate(512 << 10)
+    os.mkfifo(sessions / "fifo.jsonl")  # or a FIFO
     a.trial.agent.keep_sessions()
     assert sorted(p.name for p in (a.home / "sessions").rglob("*")) == ["s.jsonl"]
     shutil.rmtree(sessions)  # and a link in place of the sessions dir itself
@@ -1914,7 +1917,7 @@ PI_SESSION = [
             "content": [{"type": "text", "text": "two"}]}], 1)]]
 
 
-def test_a_trials_own_turns_are_not_copied_context(tmp_path):
+def test_a_trials_own_turns_are_not_copied_context(tmp_path, monkeypatch):
     """Harbor's Pi resets its session baseline on every `--continue` turn: without the Trial's
     own baseline (TurnServer._trial_usage_start), every turn but the last would be marked as
     copied context in agent/trajectory.json, and its output tokens left out."""
@@ -1938,3 +1941,11 @@ def test_a_trials_own_turns_are_not_copied_context(tmp_path):
     assert (tmp_path / "host.json").read_text() == "{}" and context.model_usage
     assert pi.logs_dir == logs and sorted(p.name for p in tmp_path.iterdir()) == [
         "agent", "host.json", "other.jsonl"]  # the private copy is gone
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(legion_agent, "open_agent_file", full)  # a full disk: no trajectory,
+    context = AgentContext()
+    pi.populate_context_post_run(context)  # and the Trial goes on
+    assert context.model_usage == {} and pi.logs_dir == logs  # {}: Harbor reads none either

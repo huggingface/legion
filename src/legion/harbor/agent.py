@@ -270,10 +270,12 @@ class TurnServer:
             # the last as copied context: the Trial's own turns start where it started
             self._session_usage_start = start
         # Harbor's converter reads a private copy of the output and the sessions, never the
-        # agent's logs dir itself: no link the agent planted, FIFO or endless file there
-        private = Path(tempfile.mkdtemp(prefix=".agent-logs-", dir=self.logs_dir.parent))
-        logs_dir, self.logs_dir = self.logs_dir, private
+        # agent's logs dir itself: no link the agent planted, FIFO or endless file there. Its
+        # usage ({} without one) keeps Harbor from reading trajectory.json there again.
+        context.model_usage, private, logs_dir = {}, None, self.logs_dir
         try:
+            private = Path(tempfile.mkdtemp(prefix=".agent-logs-", dir=logs_dir.parent))
+            self.logs_dir = private
             for path in [logs_dir / self.OUTPUT,
                          *(logs_dir / self.SESSIONS).glob(self.SESSION_GLOB)]:
                 if (source := open_agent_file(path, logs_dir)) is not None:
@@ -283,16 +285,19 @@ class TurnServer:
                         self._copy_agent_file(path, source, os.fstat(source.fileno()), target)
             with suppress(Exception):  # a trajectory that fails to convert never fails the Trial
                 super().populate_context_post_run(AgentContext())
-            # its usage, so Harbor does not read trajectory.json in the agent's logs dir again
-            context.model_usage = load_model_usage_from_trajectory(private / "trajectory.json")
+            context.model_usage = load_model_usage_from_trajectory(
+                private / "trajectory.json") or {}
             with suppress(OSError):  # a stale one (or a link, a FIFO) is not read in its place
                 (logs_dir / "trajectory.json").unlink()
             for name in ("trajectory.json", "images"):  # a rename replaces a planted link
                 with suppress(OSError):
                     os.replace(private / name, logs_dir / name)
+        except OSError as exc:  # a full disk, say: no trajectory, but the Trial goes on
+            self.logger.warning(f"the agent's logs were not converted: {exc}")
         finally:
             self.logs_dir = logs_dir
-            shutil.rmtree(private, ignore_errors=True)
+            if private is not None:
+                shutil.rmtree(private, ignore_errors=True)
         for name, value in (self._totals or AgentContext()).model_dump(exclude_none=True).items():
             setattr(context, name, value)
 
@@ -508,9 +513,16 @@ class TurnServer:
     def _copy_agent_file(self, path, source, now, target):
         """Copy the agent's file `path` (open as `source`, its fstat `now`) to `target` with its
         mode and mtime, through a temporary (BucketSync never sees half a file). One over
-        SESSION_CAP bytes is skipped: a sparse file costs the agent nothing to make."""
-        if now.st_size > SESSION_CAP:
-            self.logger.warning(f"{path}: {now.st_size} bytes, over {SESSION_CAP}: not copied")
+        SESSION_CAP bytes, or one with holes, is skipped: a sparse file costs the agent no disk
+        (appended JSON lines have no holes)."""
+        try:
+            sparse = os.lseek(source.fileno(), 0, os.SEEK_HOLE) < now.st_size
+            source.seek(0)
+        except OSError:  # no SEEK_HOLE here, or an empty file
+            sparse = False
+        if now.st_size > SESSION_CAP or sparse:
+            self.logger.warning(f"{path}: {now.st_size} bytes{', sparse' if sparse else ''}, "
+                                f"over {SESSION_CAP} or with holes: not copied")
             return
         temporary = target.with_name(f".{target.name}.tmp")
         with temporary.open("wb") as out:
