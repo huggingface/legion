@@ -212,23 +212,30 @@ def test_aops_sweep_arms_inherit_final_budget(monkeypatch):
 
 
 def test_aops_ladder_and_forced_sweeps(monkeypatch):
-    env = {"TASK_ID": "example", "SERVER_URL": "https://unused.example/v1",
-           "TEAM_MODEL": "team-model", "TEAM_SERVER_URL": "https://team.example/v1",
+    env = {"TEAM_MODEL": "team-model", "TEAM_SERVER_URL": "https://team.example/v1",
            "SOLO_MODEL": "solo-model", "SOLO_SERVER_URL": "https://solo.example/v1",
            "SLURM_PARTITION": "cpu", "BUCKET_ID": "example/results"}
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    for name in ("REASONING_EFFORT", "SOLO_FORCED_OUTPUT_TOKENS"):
+    for name in ("REASONING_EFFORT", "SOLO_FORCED_OUTPUT_BUDGET", "TASK_ID", "SERVER_URL",
+                 "MODEL", "CONTEXT_WINDOW"):
         monkeypatch.delenv(name, raising=False)
     path = ROOT / "aops-math"
-    forced = Spec.load(path / "solo-forced.yaml", env=env)
+    forced_env = {**env, "TASK_ID": "example"}
+    forced = Spec.load(path / "solo-forced.yaml", env=forced_env)
     assert forced.loop.every == "turn_end" and forced.loop.start_prompt
     assert forced.loop.while_.quiet is None and forced.loop.while_.until == "90m"
     assert forced.loop.while_.agent_output_tokens == 65536
     assert forced.loop.final.agent_output_tokens == 2048
     assert forced.limits.run_timeout_seconds == 6000
-    assert Spec.load(path / "solo-forced.yaml", env={**env, "SOLO_FORCED_OUTPUT_TOKENS": "12345"}) \
+    assert Spec.load(path / "solo-forced.yaml", env={**forced_env, "SOLO_FORCED_OUTPUT_BUDGET": "12345"}) \
         .loop.while_.agent_output_tokens == 12345
+    swarm = compile_spec(forced, {"repo": "example", "selector": "example", "revision": forced.task.revision})
+    loop = swarm.types["agent"].loop
+    assert loop.every == "turn_end" and loop.start_prompt == forced.loop.start_prompt
+    assert loop.while_.quiet is None and loop.while_.until == "90m"
+    assert loop.while_.agent_output_tokens == 65536 and loop.final.agent_output_tokens == 2048
+    assert swarm.types["agent"].resolved_model.inference.thinking_template_kwargs() == {"enable_thinking": False}
     ladder = make_plan(path / "sweep-ladder.yaml")
     forced_plan = make_plan(path / "sweep-solo-forced.yaml")
     arms = {"team4", *(f"solo-s{i}" for i in range(1, 17))}
@@ -242,6 +249,7 @@ def test_aops_ladder_and_forced_sweeps(monkeypatch):
         assert spec.task.revision == "f23430e30973caa81e9ade628136ee39c376da49"
         assert spec.task.selector == f"math-{cell.labels['problem']}"
         assert spec.inference.reasoning_effort == "off"
+        assert spec.loop.while_.until_from == "first_turn"
         assert spec.loop.while_.agent_output_tokens == 32768
         assert spec.loop.final.agent_output_tokens == 2048
         if cell.labels["arm"] == "team4":
@@ -257,10 +265,12 @@ def test_aops_ladder_and_forced_sweeps(monkeypatch):
         assert cell.labels["arm"] == "solo-forced"
         assert spec.task.revision == forced.task.revision
         assert spec.model == "solo-model" and spec.inference.reasoning_effort == "off"
+        assert spec.inference.urls == ["https://solo.example/v1"]
+        assert spec.loop.while_.until_from == "first_turn"
         assert spec.loop.every == "turn_end" and spec.loop.start_prompt
         assert spec.loop.while_.quiet is None and spec.loop.while_.until == "90m"
         assert spec.loop.while_.agent_output_tokens == 65536
         assert spec.loop.final.agent_output_tokens == 2048 and spec.limits.run_timeout_seconds == 6000
-    monkeypatch.setenv("SOLO_FORCED_OUTPUT_TOKENS", "12345")
+    monkeypatch.setenv("SOLO_FORCED_OUTPUT_BUDGET", "12345")
     assert all(c.spec.loop.while_.agent_output_tokens == 12345
                for c in make_plan(path / "sweep-solo-forced.yaml").cells)
