@@ -59,7 +59,7 @@ def test_math_spec(name, revision, filename):
     expected_loop_tokens = expected_tokens = 65536 if budget_65k else 32768
     assert spec.inference.max_tokens == expected_tokens
     effort, template = {
-        "team.yaml": (None, None),
+        "team.yaml": ("off", {"enable_thinking": False}),
         "hf-jobs-nothink.yaml": ("off", {"enable_thinking": False}),
         "hf-jobs-thinking.yaml": ("xhigh", {"enable_thinking": True, "reasoning_effort": "xhigh"}),
     }[filename]
@@ -104,8 +104,9 @@ def test_math_spec(name, revision, filename):
 
 
 @pytest.mark.parametrize("name", BENCHMARKS)
-def test_shared_server_for_different_tasks(name):
-    path = ROOT / name / "team.yaml"
+@pytest.mark.parametrize("filename", ["team.yaml", "solo.yaml"])
+def test_shared_server_for_different_tasks(name, filename):
+    path = ROOT / name / filename
     base = {"BOARD_SPACE": "test-board", "SERVER_URL": "https://example.com/v1"}
     first = load_with_flags(path, {**base, "TASK_ID": "task-one"}, "--inference.reasoning_effort", "xhigh")
     second = load_with_flags(path, {**base, "TASK_ID": "task-two"}, "--inference.reasoning_effort", "xhigh")
@@ -133,12 +134,10 @@ def test_solo_math_spec(name, revision, filename):
     assert spec.environment.backend == ("podman" if filename == "solo.yaml" else "hf-sandbox")
     expected_tokens = 65536 if name == "smallmath" and filename == "solo.yaml" else 32768
     assert spec.inference.max_tokens == expected_tokens
-    effort = "off" if filename == "hf-jobs-solo-nothink.yaml" else None
-    assert spec.inference.reasoning_effort == effort
+    assert spec.inference.reasoning_effort == "off"
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
     assert compiled.inference.max_tokens == expected_tokens
-    template = {"enable_thinking": False} if effort is not None else None
-    assert compiled.types["agent"].resolved_model.inference.thinking_template_kwargs() == template
+    assert compiled.types["agent"].resolved_model.inference.thinking_template_kwargs() == {"enable_thinking": False}
     assert "LEGION_RESULTS_DIR" not in compiled.types["agent"].env
     assert compiled.types["agent"].replicas == 1
     assert compiled.types["agent"].turn_timeout == "30m"

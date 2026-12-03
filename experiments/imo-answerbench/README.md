@@ -18,10 +18,9 @@ Each team run uses four task containers and a local board; each solo run uses on
 
 Each spec sets `inference.max_tokens` explicitly: `32768` in the non-thinking specs, and `65536` by default in `hf-jobs-thinking.yaml`. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `--inference.reasoning_effort xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `--workers.turn_timeout 30m`, `--inference.max_tokens 65536`, and optionally raise `--loop.while.agent_output_tokens` (default `32768` in `team.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
 
-`team.yaml` and `solo.yaml` inherit the shared vLLM server's thinking defaults when
-`inference.reasoning_effort` is unset. Pass `--inference.reasoning_effort off` to disable thinking, `on`
-to enable it at the model's default effort, or choose a
-[supported effort](../../docs/open-models.md#reasoning) such as `low`.
+`team.yaml` and `solo.yaml` disable thinking by default (`reasoning_effort: 'off'`).
+Pass `--inference.reasoning_effort on` to enable it at the model's default effort, or choose a
+[supported effort](../../docs/open-models.md#reasoning) such as `xhigh` for Qwen3.8.
 The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
 
 ## Launch (local)

@@ -8,7 +8,7 @@ inference:
   api_key_env: HF_INFERENCE_TOKEN
   max_tokens: 32768
   # For Qwen3.8 thinking use xhigh (not high); its template accepts xhigh, medium, low.
-  reasoning_effort: null
+  reasoning_effort: 'off'
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench
   selector: ${TASK_ID}

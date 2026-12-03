@@ -35,10 +35,9 @@ shared thinking server, set `--inference.reasoning_effort xhigh` (Qwen3.8 accept
 `low`) and `--workers.turn_timeout 30m`. For multi-round thinking teams, consider raising
 `--loop.while.agent_output_tokens`.
 
-`team.yaml` and `solo.yaml` inherit the shared vLLM server's thinking defaults when
-`inference.reasoning_effort` is unset. Pass `--inference.reasoning_effort off` to disable thinking, `on`
-to enable it at the model's default effort, or choose a
-[supported effort](../../docs/open-models.md#reasoning) such as `low`.
+`team.yaml` and `solo.yaml` disable thinking by default (`reasoning_effort: 'off'`).
+Pass `--inference.reasoning_effort on` to enable it at the model's default effort, or choose a
+[supported effort](../../docs/open-models.md#reasoning) such as `xhigh` for Qwen3.8.
 The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
 
 ## Launch (local)
