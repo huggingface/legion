@@ -1,4 +1,4 @@
-"""resources.local_repo against real Git over smart HTTP. The
+"""resources.local_repo and the local_workspace tools against real Git over smart HTTP. The
 gateway's /git route is stood in for by a small server that does what the gateway does with the
 resource's `repository`, `hooks` and `git_env()`: token -> REMOTE_USER, then `git http-backend`."""
 
@@ -7,13 +7,17 @@ import http.server
 import json
 import os
 import subprocess
+import sys
 import tarfile
 import threading
+from pathlib import Path
 
 import pytest
 
 from legion.harbor.builtin.resources import local_repo
+from legion.harbor.tools.bundle import build_tool_bundle
 
+TOOLS_DIR = Path(local_repo.__file__).parents[1] / "tools"
 SEED_ENV = {"GIT_AUTHOR_NAME": "seed", "GIT_AUTHOR_EMAIL": "seed@x.invalid",
             "GIT_COMMITTER_NAME": "seed", "GIT_COMMITTER_EMAIL": "seed@x.invalid",
             "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00",
@@ -122,6 +126,116 @@ def team(tmp_path):
     for resource, server in resources:
         server.shutdown()
         asyncio.run(resource.stop())
+
+
+def portable_tools(tmp_path):
+    bundle = build_tool_bundle(TOOLS_DIR, ["local_workspace.*"], tmp_path / "tools.tar.gz")
+    assert bundle.manifest["requires"] == ["gateway", "local_repo"]
+    portable = tmp_path / "portable"
+    with tarfile.open(bundle.archive) as archive:
+        archive.extractall(portable, filter="data")
+    return portable
+
+
+async def workspace_tool(bundle, env, name, ok=True, **args):
+    proc = await asyncio.to_thread(
+        subprocess.run, [sys.executable, "-S", str(bundle / "bin/legion-tool"),
+                         "local_workspace." + name, "--json", json.dumps(args)],
+        env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert (proc.returncode == 0) == ok, proc.stdout + proc.stderr
+    return json.loads(proc.stdout) if ok else proc.stdout + proc.stderr
+
+
+async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, team):
+    source = {"app.py": "def run(): return 0\n", "data.txt": "a\n"}
+    resource, url, tokens, seed_commit, as_agent = await team(source)
+    portable = portable_tools(tmp_path)
+    envs, folders = {}, {}
+    for name in AGENTS:
+        folder = tmp_path / name / "app"  # each agent's own untouched task folder ("/app")
+        folder.mkdir(parents=True)
+        for file, text in source.items():
+            (folder / file).write_text(text)
+        binding = resource.bind(name)["env"]
+        assert binding["LEGION_LOCAL_REPO_GIT_DIR"] == local_repo.GIT_DIR_TARGET
+        assert not {"GIT_DIR", "GIT_WORK_TREE"} & binding.keys()  # plain git stays normal
+        envs[name] = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+                      "GIT_CONFIG_GLOBAL": os.devnull, **binding,
+                      "LEGION_LOCAL_REPO_WORKSPACE": str(folder),
+                      "LEGION_LOCAL_REPO_GIT_DIR": str(tmp_path / name / "team-git"),
+                      "LEGION_LOCAL_REPO_URL": url, "LEGION_LOCAL_REPO_TOKEN": tokens[name],
+                      "LEGION_TOOLS_MANIFEST": str(portable / "manifest.json")}
+        folders[name] = folder
+    a, b = folders["agent-001"], folders["agent-002"]
+    ea, eb = envs["agent-001"], envs["agent-002"]
+    git_out("-C", str(a), "init", "-q", "-b", "task")  # a task-owned .git the verifier may use
+    git_out("-C", str(a), "commit", "-q", "--allow-empty", "-m", "task-owned")
+    task_head = git_out("-C", str(a), "rev-parse", "HEAD")
+
+    unauthorized = {**eb, "LEGION_LOCAL_REPO_TOKEN": "wrong"}
+    assert "Git failed" in await workspace_tool(portable, unauthorized, "status", ok=False)
+    assert "##" in (await workspace_tool(portable, ea, "status"))["status"]  # attaches lazily
+    attached = await workspace_tool(portable, ea, "attach")
+    assert attached["kept"] and attached["head"] == seed_commit
+    (a / "app.py").write_text("def run(): return 1\n")  # edited in place, in the task folder
+    await workspace_tool(portable, ea, "commit", files=["app.py"], message="Fix run")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+
+    # A stale publisher: B's push from the seed is refused and leaves B's work as it was,
+    # then publish merges A's work first.
+    (b / "data.txt").write_text("b\n")
+    stale = await workspace_tool(portable, eb, "commit", files=["data.txt"], message="Data")
+    shell = ["--git-dir=" + eb["LEGION_LOCAL_REPO_GIT_DIR"], "--work-tree=" + str(b)]
+    refused = as_agent("agent-002", *shell, "push", "--force", "team", "HEAD:refs/heads/main",
+                       check=False)  # forced: the server decides
+    assert refused.returncode and "only fast-forward updates" in refused.stderr
+    assert git_out(*shell, "rev-parse", "HEAD") == stale["commit"]
+    assert (b / "data.txt").read_text() == "b\n"
+    published = await workspace_tool(portable, eb, "publish")
+    assert published["ok"] and (b / "app.py").read_text() == "def run(): return 1\n"
+    assert (await workspace_tool(portable, ea, "sync"))["ok"]
+    assert (a / "data.txt").read_text() == "b\n"
+    assert git_out("-C", str(a), "rev-parse", "HEAD") == task_head  # task-owned .git untouched
+
+    (a / "data.txt").write_text("from a\n")  # both edit the same line: a real conflict
+    await workspace_tool(portable, ea, "commit", files=["data.txt"], message="A data")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+    (b / "data.txt").write_text("from b\n")
+    await workspace_tool(portable, eb, "commit", files=["data.txt"], message="B data")
+    conflict = await workspace_tool(portable, eb, "publish")
+    assert not conflict["ok"] and conflict["stage"] == "merge"
+    assert "<<<<<<<" in (b / "data.txt").read_text()
+    (b / "data.txt").write_text("from a and b\n")
+    await workspace_tool(portable, eb, "commit", files=["data.txt"], message="Merge both")
+    final = await workspace_tool(portable, eb, "publish")
+    assert final["ok"]
+
+    # Shell Git with a valid token still meets the server's policy: no rewrite, tag or delete.
+    clone = tmp_path / "clone"
+    as_agent("agent-001", "clone", "-q", url, str(clone))
+    for refspec in (seed_commit + ":refs/heads/main", "HEAD:refs/tags/forbidden",
+                    ":refs/heads/main"):
+        refused = as_agent("agent-001", "-C", str(clone), "push", "--force", "origin", refspec,
+                           check=False)
+        assert refused.returncode and "remote rejected" in refused.stderr, refused.stderr
+
+    (a / "app.py").write_text("broken = True\n")  # an individual workspace that differs from main
+    files = await resource.export(tmp_path / "export")
+    assert set(files) == {"repository", "metadata", "submission", "program"}
+    commit = json.loads((tmp_path / "export/commit.json").read_text())
+    assert commit["commit"] == final["head"] and commit["export"] == "ok"
+    assert commit["seed_commit"] == seed_commit
+    with tarfile.open(tmp_path / "export/program.tar") as program:
+        tree = {m.name: program.extractfile(m).read().decode() for m in program.getmembers()
+                if m.isfile()}
+    assert tree == {"app.py": "def run(): return 1\n", "data.txt": "from a and b\n"}
+    metadata = json.loads((tmp_path / "export/repository.json").read_text())
+    assert metadata["main"] == final["head"]
+    pushes = [(p["agent"], p["accepted"]) for p in metadata["pushes"]]
+    assert pushes == [("agent-001", True), ("agent-002", False), ("agent-002", True),
+                      ("agent-001", True), ("agent-002", True),
+                      ("agent-001", False), ("agent-001", False), ("agent-001", False)]
+    assert metadata["pushes"][0]["changed"]["refs/heads/main"][0] == seed_commit
 
 
 async def test_program_tar_is_main_whatever_its_gitattributes(tmp_path, team):
