@@ -239,7 +239,7 @@ workers:
 Harbor treats as sensitive are refused: those containing `KEY`, `TOKEN` (but not `TOKENS`),
 `SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`. An `[environment.env]` secret goes in the worker
 host's environment instead: on Slurm add `NAME=value` to `run.env`, which every worker job
-sources ([Slurm](slurm.md)). The [pybot spec](../experiments/pybot/spec.yaml) is a working
+sources ([Slurm](slurm.md)). The [pybot spec](../experiments/pybot/team.yaml) is a working
 example. `[verifier.env]` works differently: see below.
 
 `[verifier.env]` is resolved once, when the verifier runs, and only through the names the spec
@@ -318,7 +318,7 @@ The [s3-aggregation dataset](https://huggingface.co/datasets/HuggingFaceSwarms/s
 adapts the information-aggregation task of [s³](https://arxiv.org/abs/2611.08615): each of N
 agents holds a private number, and the team must list them all in ascending order. A team has
 one task per slot, `agg-pPP-nNN-sKK`, whose instruction states that slot's number, and the
-[example](../experiments/s3-aggregation/spec.yaml) gives each agent its own: its selector
+[example](../experiments/s3-aggregation/team.yaml) gives each agent its own: its selector
 lists the team's N slots, `<team>-s01` to `<team>-sNN` (see above). It runs one team on HF
 Sandboxes, with the board on a public Space chosen for that run. `HF_TOKEN` needs dataset read
 access, Jobs permission, and create/write access to the board's Space and storage bucket.
@@ -338,7 +338,7 @@ the bucket private if missing. A qualified ID selects storage explicitly. Use
 
 ```sh
 export BOARD_SPACE="s3-aggregation-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
-uv run legion launch experiments/s3-aggregation/spec.yaml
+uv run legion launch experiments/s3-aggregation/team.yaml
 ```
 
 Retain that value when resuming the same run. After all its workers have stopped, you may
@@ -352,7 +352,7 @@ searches its own copy of one tree of rooms for the exit with `maze look` and `ma
 on a budget of 210 moves that one agent rarely finds it in, and the board lets the team split
 the search. Each agent's Trial is a compose stack, its container and a `maze` service that alone
 holds the tree, so it runs on podman, not HF Sandboxes. The
-[example](../experiments/s3-maze/spec.yaml) runs one team (`TREE`, default `maze-t01`, and `N`,
+[example](../experiments/s3-maze/team.yaml) runs one team (`TREE`, default `maze-t01`, and `N`,
 default 4) on the HF cluster: one Slurm worker on hopper-cpu in rootless podman, with a local
 board, and `stop_on_success` with the service's `success_check`, so the first agent out ends
 the run. The example includes a protocol hint in its team text (`team.md`, the spec's
@@ -372,7 +372,10 @@ See [billing and storage](billing.md) for personal permissions and optional org 
 ```sh
 printf 'SLURM_PARTITION=hopper-cpu\nSLURM_MAX_MEM_PER_CPU_MB=2000\nVENV=%s\n' "$PWD/.venv" > cluster.env
 # secrets.env (mode 600): HF_TOKEN, HF_INFERENCE_TOKEN, BUCKET_ID
-uv run legion init $PWD/runs/maze-t01-n04 --from experiments/s3-maze --profile cluster.env --secrets secrets.env
+mkdir -p runs
+cp -R experiments/s3-maze runs/s3-maze-source
+cp runs/s3-maze-source/team.yaml runs/s3-maze-source/spec.yaml
+uv run legion init $PWD/runs/maze-t01-n04 --from runs/s3-maze-source --profile cluster.env --secrets secrets.env
 echo RUN_NAME=maze-t01-n04 >> runs/maze-t01-n04/run.env
 export LEGION_RUN_DIR=$PWD/runs/maze-t01-n04
 uv run legion launch $LEGION_RUN_DIR/experiment

@@ -25,7 +25,7 @@ legion shows $0 (no `pricing` in the spec).
 **Launch**
 
 ```sh
-uv run legion launch experiments/escape-room/spec.yaml   # the loop sends each agent one start prompt
+uv run legion launch experiments/escape-room/team.yaml   # the loop sends each agent one start prompt
 uv run legion status escape-room-1
 ```
 

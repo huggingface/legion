@@ -1,5 +1,5 @@
 # Two cells from the s³ aggregation grid on Slurm, using a shared vLLM endpoint.
-spec: spec.yaml
+spec: team.yaml
 max_runs: 2
 max_agents: 3
 infrastructure_retries: 1

@@ -19,11 +19,11 @@ BENCHMARKS = {
 
 
 @pytest.mark.parametrize("name,revision", BENCHMARKS.items())
-@pytest.mark.parametrize("filename", ["spec.yaml", "hf-jobs-nothink.yaml", "hf-jobs-thinking.yaml"])
+@pytest.mark.parametrize("filename", ["team.yaml", "hf-jobs-nothink.yaml", "hf-jobs-thinking.yaml"])
 def test_math_spec(name, revision, filename):
     path = ROOT / name / filename
     env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1"}
-    if filename != "spec.yaml":
+    if filename != "team.yaml":
         env["BOARD_SPACE"] = "test-board"
     spec = Spec.load(path, env=env)
     assert spec.task.revision == revision
@@ -32,7 +32,7 @@ def test_math_spec(name, revision, filename):
     assert spec.team_file == path.parent / "team.md"
     board = spec.resources["message_board"]
     assert board["wake"] == ["mention", "thread", "channel"]
-    if filename == "spec.yaml":
+    if filename == "team.yaml":
         assert spec.environment.backend == "podman"
         assert board == {"channels": ["general"], "wake": ["mention", "thread", "channel"],
                          "rules": {"max_len": 2000, "min_post_gap": "5s", "max_posts": 40,
@@ -45,12 +45,12 @@ def test_math_spec(name, revision, filename):
     assert spec.loop.on == ["message_board.channel", "message_board.mention", "message_board.thread"]
     assert spec.loop.wake.min_gap == "20s" and spec.loop.wake.max is None
     assert spec.loop.while_.until == "30m" and spec.loop.while_.max_rounds == 100
-    expected_until_from = "first_turn" if filename == "spec.yaml" else "launch"
-    budget_65k = filename == "hf-jobs-thinking.yaml" or (name == "smallmath" and filename == "spec.yaml")
+    expected_until_from = "first_turn" if filename == "team.yaml" else "launch"
+    budget_65k = filename == "hf-jobs-thinking.yaml" or (name == "smallmath" and filename == "team.yaml")
     expected_loop_tokens = expected_tokens = 65536 if budget_65k else 32768
     assert spec.inference.max_tokens == expected_tokens
     effort, template = {
-        "spec.yaml": (None, None),
+        "team.yaml": (None, None),
         "hf-jobs-nothink.yaml": ("off", {"enable_thinking": False}),
         "hf-jobs-thinking.yaml": ("xhigh", {"enable_thinking": True, "reasoning_effort": "xhigh"}),
     }[filename]
@@ -69,7 +69,7 @@ def test_math_spec(name, revision, filename):
     assert compiled.types["agent"].loop.while_.quiet == "90s"
     assert compiled.types["agent"].loop.while_.agent_output_tokens == expected_loop_tokens
     assert compiled.types["agent"].loop.final.prompt == spec.loop.final.prompt
-    if filename == "spec.yaml":
+    if filename == "team.yaml":
         assert spec.inference.urls == ["https://example.com/v1"]
         assert spec.inference.api_format == "vllm_chat_completions"
         return
@@ -96,7 +96,7 @@ def test_math_spec(name, revision, filename):
 
 @pytest.mark.parametrize("name", BENCHMARKS)
 def test_shared_server_for_different_tasks(name):
-    path = ROOT / name / "spec.yaml"
+    path = ROOT / name / "team.yaml"
     base = {"BOARD_SPACE": "test-board", "SERVER_URL": "https://example.com/v1",
             "REASONING_EFFORT": "xhigh"}
     first = Spec.load(path, env={**base, "TASK_ID": "task-one"})
@@ -175,7 +175,7 @@ def test_shared_team_turn_timeout(name, revision, override, expected):
            "REASONING_EFFORT": "xhigh" if override else "off"}
     if override:
         env["TURN_TIMEOUT"] = override
-    spec = Spec.load(ROOT / name / "spec.yaml", env=env)
+    spec = Spec.load(ROOT / name / "team.yaml", env=env)
     swarm = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})
     assert spec.workers.turn_timeout == expected
     assert swarm.types["agent"].turn_timeout == expected
@@ -185,7 +185,7 @@ def test_shared_team_turn_timeout(name, revision, override, expected):
 def test_agent_output_tokens_override_and_no_custom_scorers(name):
     env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1",
            "BOARD_SPACE": "test-board", "AGENT_OUTPUT_TOKENS": "131072", "MAX_TOKENS": "49152"}
-    spec = Spec.load(ROOT / name / "spec.yaml", env=env)
+    spec = Spec.load(ROOT / name / "team.yaml", env=env)
     assert spec.loop.while_.agent_output_tokens == 131072
     assert spec.inference.max_tokens == 49152
     assert Spec.load(ROOT / name / "solo.yaml", env=env).inference.max_tokens == 49152

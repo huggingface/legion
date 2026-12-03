@@ -6,7 +6,7 @@ Adapted from [MathArena/smallmath](https://huggingface.co/datasets/MathArena/sma
 
 ## Network backend
 
-The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent and verifier. Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `spec.yaml` and `solo.yaml` with `podman` (default) or local `ENV_BACKEND=docker`, pointing `SERVER_URL` at a reachable model server. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
+The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent and verifier. Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `team.yaml` and `solo.yaml` with `podman` (default) or local `ENV_BACKEND=docker`, pointing `SERVER_URL` at a reachable model server. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
 
 ## Prerequisites and cost
 
@@ -16,13 +16,13 @@ Each team run uses four task containers and a local board; each solo run uses on
 
 ## Cluster and thinking notes
 
-Pi's per-request cap defaults to 65,536 tokens in `spec.yaml`, `solo.yaml`, and
+Pi's per-request cap defaults to 65,536 tokens in `team.yaml`, `solo.yaml`, and
 `hf-jobs-thinking.yaml`. Set `MAX_TOKENS` to override it in those specs. The standalone
 non-thinking HF Jobs specs use a 32,768-token cap.
 
 Team specs also cap each agent's output across all its turns with
 `loop.while.agent_output_tokens`, which counts reasoning tokens. It defaults to 65,536 in
-`spec.yaml` and `hf-jobs-thinking.yaml` (set `AGENT_OUTPUT_TOKENS` to override it) and is
+`team.yaml` and `hf-jobs-thinking.yaml` (set `AGENT_OUTPUT_TOKENS` to override it) and is
 32,768 in `hf-jobs-nothink.yaml`. Pi clamps each model call to the remaining loop budget, so
 a call gets the smaller of the per-request cap and what is left: with the defaults, one call
 can spend the whole budget. Once the budget is spent, the turn ends cleanly and the agent
@@ -35,7 +35,7 @@ shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `
 `low`) and `TURN_TIMEOUT=30m`. For multi-round thinking teams, consider raising
 `AGENT_OUTPUT_TOKENS`.
 
-`spec.yaml` and `solo.yaml` inherit the shared vLLM server's thinking defaults when
+`team.yaml` and `solo.yaml` inherit the shared vLLM server's thinking defaults when
 `REASONING_EFFORT` is unset. Set `REASONING_EFFORT=off` to disable thinking, `on`
 to enable it at the model's default effort, or choose a
 [supported effort](../../docs/open-models.md#reasoning) such as `low`.
@@ -43,7 +43,7 @@ The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
 
 ## Launch (local)
 
-`spec.yaml` and `solo.yaml` default to `compute: local` with Podman Trials, writing each finished run bundle under `./.legion/<swarm>-<time>/` (including worker incarnation records read by `legion.results`). To start a shared vLLM server on HF Jobs first, use `legion serve` with `hf-jobs-nothink.yaml` or `hf-jobs-thinking.yaml` (or point `SERVER_URL` at any local/Slurm vLLM server; see [open models](../../docs/open-models.md)):
+`team.yaml` and `solo.yaml` default to `compute: local` with Podman Trials, writing each finished run bundle under `./.legion/<swarm>-<time>/` (including worker incarnation records read by `legion.results`). To start a shared vLLM server on HF Jobs first, use `legion serve` with `hf-jobs-nothink.yaml` or `hf-jobs-thinking.yaml` (or point `SERVER_URL` at any local/Slurm vLLM server; see [open models](../../docs/open-models.md)):
 
 ```sh
 export TASK_ID=smallmath-0015
@@ -59,7 +59,7 @@ export SERVER_URL='https://<job-id>--8000.hf.jobs/v1'
 # Launch a 4-agent local team run. For thinking, set REASONING_EFFORT=xhigh
 # and export TURN_TIMEOUT=30m.
 export REASONING_EFFORT=off
-uv run legion launch experiments/smallmath/spec.yaml
+uv run legion launch experiments/smallmath/team.yaml
 uv run legion status "$RUN_NAME"
 
 # Stop the shared server when all tasks finish:
@@ -68,11 +68,11 @@ RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/smallmath/hf-jobs-no
 
 ## Slurm
 
-`spec.yaml` and `solo.yaml` default to `compute: local`. To run on Slurm ([docs/slurm.md](../../docs/slurm.md)), supply `compute: {kind: slurm, partition: ${SLURM_PARTITION}}` and `bucket_id: ${BUCKET_ID}` (either in a run copy or via `overrides:` in a `legion sweep` YAML, following [`experiments/aops-math/sweep.yaml`](../aops-math/sweep.yaml)). Put spec variables (`TASK_ID`, `SERVER_URL`, `MODEL`, `REASONING_EFFORT`, `MAX_TOKENS`, `TURN_TIMEOUT`, `AGENT_OUTPUT_TOKENS`) in each run's `run.env` rather than only in the shell: `legion.results` re-resolves `experiment/spec.yaml` from `cluster.env` and `run.env` only, and `legion init` leaves shell-exported variables commented out. On Slurm, drain finished runs with `legion stop "$RUN_NAME" --release` so Trials are verified and preserved in `<RUN_DIR>/results`. Because `legion sweep` requires a `loop:`, use `spec.yaml` with `aops-math/sweep.yaml`'s `solo-s1` overrides (1 agent, no board, no `team_file`, `loop.on: []`) for looped N=1 sweep cells rather than `solo.yaml`.
+`team.yaml` and `solo.yaml` default to `compute: local`. To run on Slurm ([docs/slurm.md](../../docs/slurm.md)), supply `compute: {kind: slurm, partition: ${SLURM_PARTITION}}` and `bucket_id: ${BUCKET_ID}` (either in a run copy or via `overrides:` in a `legion sweep` YAML, following [`experiments/aops-math/sweep.yaml`](../aops-math/sweep.yaml)). Put spec variables (`TASK_ID`, `SERVER_URL`, `MODEL`, `REASONING_EFFORT`, `MAX_TOKENS`, `TURN_TIMEOUT`, `AGENT_OUTPUT_TOKENS`) in each run's `run.env` rather than only in the shell: `legion.results` re-resolves `experiment/spec.yaml` from `cluster.env` and `run.env` only, and `legion init` leaves shell-exported variables commented out. On Slurm, drain finished runs with `legion stop "$RUN_NAME" --release` so Trials are verified and preserved in `<RUN_DIR>/results`. Because `legion sweep` requires a `loop:`, use `team.yaml` with `aops-math/sweep.yaml`'s `solo-s1` overrides (1 agent, no board, no `team_file`, `loop.on: []`) for looped N=1 sweep cells rather than `solo.yaml`.
 
 ## Solo versus team evaluation
 
-`solo.yaml` is a single-kickoff, loop-less baseline: it waits for one explicit prompt, has `turn_timeout: 30m`, has no loop output-token budget or final reminder prompt, and does not self-terminate. Team runs (`spec.yaml`) use a loop with a local board, wakes, `quiet: 90s`, `until: 30m` (`until_from: first_turn`), `agent_output_tokens`, and a final reminder. (For a matched-loop N=1 cell, use `spec.yaml` with the `solo-s1` override pattern described above.)
+`solo.yaml` is a single-kickoff, loop-less baseline: it waits for one explicit prompt, has `turn_timeout: 30m`, has no loop output-token budget or final reminder prompt, and does not self-terminate. Team runs (`team.yaml`) use a loop with a local board, wakes, `quiet: 90s`, `until: 30m` (`until_from: first_turn`), `agent_output_tokens`, and a final reminder. (For a matched-loop N=1 cell, use `team.yaml` with the `solo-s1` override pattern described above.)
 
 For a local 4× solo vs. 4-agent team comparison on one task (each run writes its own bundle under `./.legion/`):
 
@@ -91,7 +91,7 @@ uv run legion stop "$RUN_NAME" --delete --yes
 
 # Launch one 4-agent team on the same task:
 export RUN_NAME="smallmath-team"
-uv run legion launch experiments/smallmath/spec.yaml
+uv run legion launch experiments/smallmath/team.yaml
 ```
 
 ## Grading and results

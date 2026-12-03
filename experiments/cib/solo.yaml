@@ -1,7 +1,7 @@
 # CIB: one Pi agent is the evaluated teammate in one Collaborative Intelligence episode.
 # The Harbor task runs everything else: the scripted and live teammates (`team`) and the
 # model gateway (`model-compat`) through which the agent reaches its model.
-#   uv run legion launch experiments/cib/spec.yaml       # one case (CASE), Gemini by default
+#   uv run legion launch experiments/cib/solo.yaml       # one case (CASE), Gemini by default
 # Secrets stay in the launching shell, never in this file: the evaluated model's key (named by
 # MODEL_KEY_ENV), CI_PRIVATE_READOUT_API_KEY (the same key, for the team's private final-answer
 # call) and the team's partner and judge credentials. Local workers inherit the shell's env, and

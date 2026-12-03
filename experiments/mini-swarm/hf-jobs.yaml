@@ -1,5 +1,5 @@
 # mini-swarm with the model on a vLLM server legion starts on HF Jobs: the same three agents,
-# task, loop and limits as spec.yaml, and the same model, on one h200 instead of the HF router.
+# task, loop and limits as team.yaml, and the same model, on one h200 instead of the HF router.
 # legion starts the job, waits until it answers, and cancels it when the run ends.
 # Needs, cost, launch, other sizes: README.md.
 name: ${RUN_NAME:-mini-swarm-hf-jobs-1}

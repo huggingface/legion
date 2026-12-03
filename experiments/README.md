@@ -1,6 +1,6 @@
 # Experiments
 
-Each folder is one swarm: a `spec.yaml` (plus its prompts) and, for most, a README with what it
+Each folder is one swarm: one or more specs (plus their prompts) and, for most, a README with what it
 needs, what it costs and how to launch it.
 
 - [antbench](antbench/README.md): ten agents each steer one ant of a real-time AntBench world, in E2B sandboxes, on HF Jobs.
@@ -12,8 +12,8 @@ needs, what it costs and how to launch it.
 - [mini-swarm](mini-swarm/README.md): three agents greet each other on a Space board, each in an HF Sandbox.
 - [programbench](programbench/README.md): two agents implement csview and exchange source through a private HF dataset.
 - [pybot](pybot/README.md): a swarm in ten lanes builds a Python chatbot through pull requests, on HF Jobs.
-- [s3-aggregation](s3-aggregation/spec.yaml): agents each hold a private number and list the team's numbers in order ([docs](../docs/tasks.md#s3-aggregation)).
-- [s3-maze](s3-maze/spec.yaml): agents search their own copies of one tree of rooms for its exit ([docs](../docs/tasks.md#s3-maze)).
+- [s3-aggregation](s3-aggregation/team.yaml): agents each hold a private number and list the team's numbers in order ([docs](../docs/tasks.md#s3-aggregation)).
+- [s3-maze](s3-maze/team.yaml): agents search their own copies of one tree of rooms for its exit ([docs](../docs/tasks.md#s3-maze)).
 - [smallmath](smallmath/README.md): teams solve exact-integer math tasks across difficulty levels 1–6, graded offline by each task's Harbor verifier.
 
 ## What goes in a folder
@@ -23,7 +23,7 @@ holds plain Harbor tasks only ([docs/tasks.md](../docs/tasks.md#where-things-liv
 
 ```text
 experiments/<exp>/
-  spec.yaml        # the entry point: `legion launch experiments/<exp>`; variants as more specs
+  team.yaml        # example entry point: `legion launch experiments/<exp>/team.yaml`
   sweep.yaml       # a `legion sweep` matrix over the spec, if any
   team.md          # the spec's team_file, if any
   prompts/         # role and loop prompts, if any
@@ -44,6 +44,9 @@ experiments/<exp>/
   instructions describe the tools.
 - Each folder is a stand-alone, current example: describe what the experiment does now, not past
   runs, earlier versions, other frameworks or how it used to be done.
+
+For `legion init --from`, prepare a copy of the experiment folder with the chosen spec named
+`spec.yaml`; `legion init` and folder shorthand expect that name.
 
 ## Where agents run
 

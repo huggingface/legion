@@ -2,7 +2,7 @@
 the dataset's published results (until `legion sweep` supports gated schedules).
 
 Every solo case runs first; then the three team seeds of each scenario whose solo passed, as
-the benchmark's gate does. Each case is one local run of spec.yaml (CASE set) in its own folder,
+the benchmark's gate does. Each case is one local run of solo.yaml (CASE set) in its own folder,
 `<output>/cases/<task id>/`, with at most `--concurrency` at once. A case with a verifier result
 backed by a healthy host run is kept. An unavailable attempt is moved aside as
 `<id>.failed-N` on the next invocation once its controller has stopped. The driver writes the
@@ -32,7 +32,7 @@ from legion.current import read_current
 from legion.harbor.spec import Spec
 from legion.results import load
 
-SPEC = Path(__file__).resolve().with_name("spec.yaml")
+SPEC = Path(__file__).resolve().with_name("solo.yaml")
 POLL_S = 30
 WAIT_S = 75 * 60
 RUNNER = "legion-launch"

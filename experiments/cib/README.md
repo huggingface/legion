@@ -5,7 +5,7 @@ One Pi agent is evaluated as a teammate in four dimensions of
 Each Harbor task of the
 [dataset](https://huggingface.co/datasets/HuggingFaceSwarms/collaborative-intelligence-benchmark)
 runs the other teammates, the judges and a model gateway (`model-compat`) in its own containers.
-`spec.yaml` runs one task (a case) with `legion launch`.
+`solo.yaml` runs one task (a case) with `legion launch`.
 
 ## Setup
 
@@ -51,7 +51,7 @@ export HARNESS_OPENAI_COMPAT='{"Qwen/Qwen3-14B":{"base_url":"https://<endpoint>/
 ```sh
 export GEMINI_API_KEY=...   # plus the team's keys
 export CI_PRIVATE_READOUT_API_KEY="$GEMINI_API_KEY"
-uv run legion launch experiments/cib/spec.yaml
+uv run legion launch experiments/cib/solo.yaml
 uv run legion status cib
 ```
 

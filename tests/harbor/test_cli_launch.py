@@ -194,11 +194,11 @@ def test_a_slurm_podman_spec_with_board_rules_compiles(monkeypatch, pins):
 def test_the_pybot_spec_compiles(monkeypatch, pins):
     """An env world behind the gateway: the world job's launcher reads its block and roster."""
     env = {"BUCKET_ID": "ns/runs", "BOARD_URL": "https://board.example", "PYBOT_REPO": "ns/bot"}
-    swarm = experiment_spec(monkeypatch, pins, "pybot",
+    swarm = experiment_spec(monkeypatch, pins, "pybot/team.yaml",
                             "429f866a6f310358120ca838a7f2066003cdb27e", env)
     assert all("PYBOT_ENV_SECRET" in ts.secrets for ts in swarm.types.values())
     assert all("world.*" in ts.harbor.config["tools"] for ts in swarm.types.values())
-    config, names = env_world.load(EXPERIMENTS / "pybot" / "spec.yaml", {})
+    config, names = env_world.load(EXPERIMENTS / "pybot" / "team.yaml", {})
     assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}pybot:7860"
     uploads = {t["name"]: t["x-legion-workspace"]["arg"] for t in config.manifest()["tools"]
                if "x-legion-workspace" in t}
@@ -210,10 +210,10 @@ def test_the_antbench_spec_compiles(monkeypatch, pins):
     """The launcher compiles it; the world job's env launcher reads its block and roster."""
     env = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK_REPO": "ns/tasks",
            "ANTBENCH_TASK_REVISION": "c" * 40}
-    swarm = experiment_spec(monkeypatch, pins, "antbench", "c" * 40, env)
+    swarm = experiment_spec(monkeypatch, pins, "antbench/team.yaml", "c" * 40, env)
     ts = swarm.types["agent"]
     assert {"E2B_API_KEY", "ANTBENCH_ENV_SECRET"} <= set(ts.secrets)
-    config, _ = env_world.load(EXPERIMENTS / "antbench" / "spec.yaml", {})
+    config, _ = env_world.load(EXPERIMENTS / "antbench" / "team.yaml", {})
     # the worker expands the prefix: HF Jobs sets it only inside the network group
     assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}antbench:8000"
 
@@ -245,8 +245,8 @@ def test_links_in_the_shipped_folders_and_init(tmp_path, pins):
 def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     monkeypatch.delenv("BOARD_SPACE", raising=False)
     with pytest.raises(SpecError, match="BOARD_SPACE"):
-        read_spec(str(EXPERIMENTS / "mini-swarm" / "spec.yaml"))
-    swarm = experiment_spec(monkeypatch, pins, "mini-swarm",
+        read_spec(str(EXPERIMENTS / "mini-swarm" / "team.yaml"))
+    swarm = experiment_spec(monkeypatch, pins, "mini-swarm/team.yaml",
                             "d0e1fee0f1036a80d5400d67f7fad9143668ba94",
                             {"BOARD_SPACE": "mini-swarm-test"})
     assert (swarm.swarm, swarm.compute.kind, list(swarm.types)) == ("mini-swarm-1", "local", ["agent"])
@@ -305,7 +305,7 @@ def test_launch_reads_the_tasks_verifier_timeout(monkeypatch, pins):
 
     monkeypatch.setattr(sources, "task_configs", judge)
     rev = "d0e1fee0f1036a80d5400d67f7fad9143668ba94"
-    swarm = experiment_spec(monkeypatch, pins, "mini-swarm", rev, {"BOARD_SPACE": "x"})
+    swarm = experiment_spec(monkeypatch, pins, "mini-swarm/team.yaml", rev, {"BOARD_SPACE": "x"})
     ts = swarm.types["agent"]
     # 900 s, the separate container's start (600 s), 60 s margin; in the agent's sandbox: 60 s
     assert (ts.harbor.verify_wait, ts.harbor.agent_env_wait) == (1560, 60)
@@ -316,11 +316,11 @@ def test_launch_reads_the_tasks_verifier_timeout(monkeypatch, pins):
 
     monkeypatch.setattr(sources, "task_configs", unreadable)
     with pytest.raises(SpecError, match="cannot read the pinned task's task.toml.*No task.toml"):
-        read_spec(str(EXPERIMENTS / "mini-swarm" / "spec.yaml"))
+        read_spec(str(EXPERIMENTS / "mini-swarm" / "team.yaml"))
 
 
 def test_the_escape_room_spec_compiles(monkeypatch, pins):
-    swarm = experiment_spec(monkeypatch, pins, "escape-room",
+    swarm = experiment_spec(monkeypatch, pins, "escape-room/team.yaml",
                             "eeccfb09a986db1670b56673b22ebea4d473d2a8")
     assert (swarm.swarm, swarm.compute.kind, list(swarm.types)) == ("escape-room-1", "local", ["agent"])
     ts = swarm.types["agent"]

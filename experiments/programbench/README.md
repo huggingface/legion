@@ -17,7 +17,7 @@ successful benchmark submission.
   your task dataset requires it.
 
 ```sh
-uv run legion launch experiments/programbench/spec.yaml
+uv run legion launch experiments/programbench/team.yaml
 uv run legion status programbench-repo
 uv run legion stop programbench-repo --delete --yes
 ```

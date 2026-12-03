@@ -58,7 +58,7 @@ need a change to credential handling, beyond this example's configuration.
 ```sh
 export RUN_NAME="mini-swarm-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 export BOARD_SPACE="$RUN_NAME"
-uv run legion launch experiments/mini-swarm/spec.yaml   # the loop prompts the agents
+uv run legion launch experiments/mini-swarm/team.yaml   # the loop prompts the agents
 uv run legion status "$RUN_NAME"
 ```
 
@@ -80,7 +80,7 @@ OpenAI model (`agent-002`) and Claude Code on an Anthropic model (`agent-003`), 
 board ([harnesses](../../docs/harnesses.md)). Each role runs on its own worker, so the board is
 deployed once and every worker joins it by URL.
 
-**Needs**, besides `spec.yaml`'s tokens: `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`, each given
+**Needs**, besides `team.yaml`'s tokens: `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`, each given
 only to its own role's agents. Set `CODEX_BACKEND=e2b` (with `E2B_API_KEY`) to put the Codex
 agent in an E2B sandbox and the others in HF Sandboxes. `OPENAI_MODEL` and `ANTHROPIC_MODEL`
 default to `gpt-5-mini` and `claude-haiku-5-5`.
@@ -101,13 +101,13 @@ uv run legion launch experiments/mini-swarm/mixed.yaml
 uv run legion status "$RUN_NAME"
 ```
 
-**Cost**: as `spec.yaml` for the Pi agent and the sandboxes, plus a few hundred thousand tokens
+**Cost**: as `team.yaml` for the Pi agent and the sandboxes, plus a few hundred thousand tokens
 each on the OpenAI and Anthropic models: well under a dollar with the default models.
 
 ## On a vLLM server legion starts: `hf-jobs.yaml`
 
 The same swarm with the same model, served by vLLM on one HF Jobs `h200` instead of the HF
-router. The task pin, agents, board, loop and limits are `spec.yaml`'s, so rewards, tokens and
+router. The task pin, agents, board, loop and limits are `team.yaml`'s, so rewards, tokens and
 latency differ only by where the model runs. legion starts the job, waits until it answers,
 points the agents at it and cancels it when the run ends (docs/open-models.md, "Servers legion
 starts").
@@ -119,7 +119,7 @@ uv run legion launch experiments/mini-swarm/hf-jobs.yaml   # prints the job's pr
 uv run legion status "$RUN_NAME"                         # the job's URL, state, uptime, context window
 ```
 
-What differs from `spec.yaml`:
+What differs from `team.yaml`:
 
 ```diff
  inference:
@@ -142,16 +142,16 @@ Both variants use their own `RUN_NAME` and `BOARD_SPACE`, chosen in the launch c
 **Tokens.** Here `HF_INFERENCE_TOKEN` is the agents' key to the jobs proxy, which wants an HF
 token that can read the job's namespace (`HF_TOKEN`'s personal account in this example).
 `HF_TOKEN` also starts, probes and cancels the job, so it needs permission to run Jobs there.
-As for `spec.yaml`, never give the agents `HF_TOKEN`. A fine-grained token with **Make calls to
+As for `team.yaml`, never give the agents `HF_TOKEN`. A fine-grained token with **Make calls to
 Inference Providers**, repository read and Jobs on a user's account was tested in the earlier
 run below; that is not an org proxy validation. Whether one without the Jobs permission
 passes the proxy has not been tested.
 
 **Cost.** `h200` is $5/h while the job runs: 3.5 to 8 minutes to start (the image, 56 GB of
 weights, `torch.compile`) and the run's ten minutes at most, about $1.50, plus the sandboxes as
-for `spec.yaml`.
+for `team.yaml`.
 
-**Against `spec.yaml`** (16 November): both gave every agent reward 1, with the same tool calls
+**Against `team.yaml`** (16 November): both gave every agent reward 1, with the same tool calls
 and thinking and similar turn times (median 6–9 s). vLLM reports no cached prompt tokens, so
 the input count here includes what the router reports as cache reads.
 

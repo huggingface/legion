@@ -72,7 +72,10 @@ both).
 ```sh
 # 1. legion's wheel from this checkout, and the run folder; fill in run.env
 W=$(uv run scripts/publish-wheel.sh "hf://buckets/<your-username>/legion/dist")
-uv run legion init $PWD/runs/pybot-1 --from experiments/pybot   # rerun to check
+mkdir -p runs
+cp -R experiments/pybot runs/pybot-source
+cp runs/pybot-source/team.yaml runs/pybot-source/spec.yaml
+uv run legion init $PWD/runs/pybot-1 --from runs/pybot-source   # rerun to check
 set -a; . runs/pybot-1/run.env; set +a
 export LEGION_NETWORK_GROUP=pybot-1 PYBOT_SANDBOX_TOKEN=$(openssl rand -hex 24)
 REV=429f866a6f310358120ca838a7f2066003cdb27e   # the spec's task.revision
