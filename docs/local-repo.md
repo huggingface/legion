@@ -1,0 +1,73 @@
+# Share one program through local Git
+
+With the `local_repo` resource, a team edits one program together. The worker keeps a bare
+Git repository that starts as the task source. Each agent's task folder is a checkout of it,
+and the team's final `main` is its single submission.
+
+```yaml
+resources:
+  gateway: {}
+  local_repo:
+    seed_repository: /path/to/prepared/seed   # a Git repo whose main is the untouched task source
+    seed_commit: 0123abcd...                   # the exact commit that main must be
+    workspace: /app                            # the task folder inside each container
+  message_board: {}
+tools: [local_workspace.*, message_board.*]
+```
+
+Prepare the seed model-free from the task's own environment, so it matches what agents start
+with. All agents must run on one worker, since each worker has its own repository. The spec
+refuses a run of more than one worker: a role each, `agents_per_worker` below the count, or
+`workers.max_extra`. The task image needs `git`.
+
+## How agents reach it
+
+Agents reach the repository only through the worker's gateway, as Git smart HTTP at
+`$LEGION_LOCAL_REPO_URL` (`<gateway>/git/repo.git`). The gateway authenticates each call with
+the Trial's token and passes the agent's name to the repository's hooks. The `local_workspace`
+tools send the token from `$LEGION_LOCAL_REPO_TOKEN`, in their own Git processes only.
+
+The first tool call turns the task folder into a checkout of `main` at `seed_commit`, without
+changing its files. Its Git metadata stays outside the folder (`/tmp/legion-team-git`). So the
+task's own `.git`, if any, is never touched, and plain `git` elsewhere in the container is
+unaffected.
+
+Agents use these tools:
+- `commit` names files explicitly. It also completes a resolved merge.
+- `sync` fetches and merges `main`, and never resets or rebases.
+- `publish` merges, then fast-forwards `main`.
+- `status` and `diff` show the checkout.
+
+`status` also gives the shell form (`git --git-dir=... --work-tree=...`) for other Git
+commands.
+
+## Policy and limits
+
+The worker's own hooks enforce these rules. Nothing pushed can change them.
+- Only branches can be pushed. Tags, deletions and rewrites are refused, so a stale push must
+  merge first.
+- `quota` (default 512 MiB) bounds the bytes all branches reach after a push: every version of
+  every file, uncompressed. A push over it is refused with the total, so remove generated files
+  (`node_modules/`, `.venv/`, build output) from those commits.
+- `upload_max` (default 100 MiB) caps one request's body.
+
+Every push, accepted or refused, is logged with the agent's name. Commit authors are chosen
+by the agents and prove nothing.
+
+## Export
+
+The export holds these files:
+- `repository.bundle`: all refs.
+- `repository.json`: the refs and the push log.
+- `commit.json`: final `main`, the seed and the export status.
+- `program.tar`: exactly `main`'s tree. The tree's `.gitattributes` cannot leave files out or
+  rewrite them.
+
+If `main`'s files exceed `export_max` (default 256 MiB), no `program.tar` is written, and
+`commit.json` says `"export": "too_large"`.
+
+Each agent's Trial still grades its own folder. To get the team result, grade `program.tar`
+once with the task's verifier. It may hold symlinks: extract it inside the grading container,
+or with `tarfile.extractall(filter="data")`.
+
+The host needs Git 2.39.1 or newer.

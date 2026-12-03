@@ -195,6 +195,7 @@ invocation, and shared resources.
 - [Message boards](docs/comms.md) and [shared worlds](docs/world.md)
 - [Live updates](docs/live.md), [agent spawning](docs/spawn.md), and [health](docs/health.md)
 - [HF repository Git and pull-request tools](docs/hf-repo.md)
+- [A shared program through worker-local Git](docs/local-repo.md)
 - [Architecture and API](docs/design.md)
 
 ### Spec overrides and inspection
