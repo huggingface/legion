@@ -536,11 +536,16 @@ async def test_native_harness_turns_resume_their_sessions(
     assert path == a.home / "sessions" / session and len(path.read_text().splitlines()) == 2
 
     shutil.rmtree(a.root / "trials")  # a relaunched worker: only the synced home is back
+    synced = {*a.session_files(sid), *a.artifact_files()}
+    for p in [p for p in a.home.rglob("*") if p.is_file() and p not in synced]:
+        p.unlink()
     b = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", spec)
     _, events = await start(b, sid)
     assert fakes.uploads == [(b.home / "sessions", "/logs/agent/sessions")]
     await b.send("Third.")
-    assert (await read(events, "turn_ended"))[-1].status == "completed"
+    evs = await read(events, "turn_ended")
+    u = next(e for e in evs if e.kind == "usage").usage
+    assert evs[-1].status == "completed" and (u.input, u.cache_read, u.output) == (1000, 500, 100)
     assert resume in fakes.pi[2] and "TASK" not in fakes.prompts[2] and "Third." in fakes.prompts[2]
     assert len(path.read_text().splitlines()) == 3
     await b.close()
@@ -2018,7 +2023,7 @@ def test_agy_usage_keeps_thinking_tokens_as_reasoning(tmp_path):
     """agy's `thinking_tokens` is recorded as reasoning (reported, not priced); cache reads stay
     separate from input, as agy's `result` usage reports them (total = input + output). Under
     `--continue` each `result` restates the conversation's running total: a call counts the
-    difference, the whole total in a new conversation or once it went down."""
+    difference (never below 0), the whole total in a new conversation."""
     from legion.harbor.agent import _agy_usage, antigravity_turn
     u = _agy_usage({"input_tokens": 28168, "output_tokens": 1719, "thinking_tokens": 1148,
                     "cache_read_tokens": 75947, "total_tokens": 29887})
@@ -2039,5 +2044,5 @@ def test_agy_usage_keeps_thinking_tokens_as_reasoning(tmp_path):
             call("c", 88177, 2100, 52000, 800)] == [
         (47368, 900, 1000, 300), (26955, 600, 29000, 200), (13854, 600, 22000, 300)]
     assert call("d", 5000, 100, 0, 0) == (5000, 100, 0, 0)  # another conversation: its own
-    assert call("c", 4000, 50, 0, 0) == (4000, 50, 0, 0)  # went down: a reset
-    assert call("c", 4500, 80, 0, 0) == (500, 30, 0, 0)
+    assert call("c", 80000, 2000, 50000, 700) == (0, 0, 0, 0)  # an older copy: no recount
+    assert call("c", 81000, 2050, 50000, 700) == (1000, 50, 0, 0)

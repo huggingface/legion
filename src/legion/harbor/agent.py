@@ -232,8 +232,8 @@ def antigravity_turn(path, last=None):
     repeat restates a running total, as Harbor reads it; cache reads are not part of
     input_tokens), and the `result` status. Under `--continue` the `result` usage is the
     conversation's running total: with `last` (each conversation's last total, updated here)
-    the call's own is the difference, the whole total for a conversation not seen before or
-    whose total went down (a reset)."""
+    the call's own is the difference (each field at least 0: an older restored conversation
+    never counts its history again), the whole total for a conversation not seen before."""
     steps, usage, result, conversation = {}, {}, None, None
     for event in _events(path):
         if event.get("event") == "init":
@@ -267,8 +267,7 @@ def antigravity_turn(path, last=None):
         if last is not None and isinstance(conversation, str):
             seen, now = last.get(conversation) or {}, total.model_dump()
             last[conversation] = now
-            if seen and all(now[k] >= seen.get(k, 0) for k in now):
-                total = TokenUsage(**{k: now[k] - seen.get(k, 0) for k in now})
+            total = TokenUsage(**{k: max(0, now[k] - seen.get(k, 0)) for k in now})
     else:
         total = sum(usage.values(), TokenUsage())
     if result is None:  # cut off: Harbor's exec error (with agy's AGY_ERROR line) says why
@@ -775,15 +774,18 @@ class LegionAntigravity(TurnServer, AntigravityCli):
         return await super().exec_as_agent(environment, command, *args, **kwargs)
 
     def read_turn(self, path):
-        # each conversation's last running total, in the agent's home: a restored one goes on
+        # each conversation's last running total, in the agent's home (synced with its
+        # artifact_files): a restored conversation goes on from its own
         kept = self.channel.home / "agy-usage.json"
         try:
             last = json.loads(kept.read_text())
         except (OSError, ValueError):
             last = {}
         turn = antigravity_turn(path, last)
+        temporary = kept.with_name(kept.name + ".tmp")
         with suppress(OSError):
-            kept.write_text(json.dumps(last))
+            temporary.write_text(json.dumps(last))
+            os.replace(temporary, kept)  # the bucket's push never reads half a file
         return turn
 
     def _saved(self):

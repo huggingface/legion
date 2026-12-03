@@ -136,11 +136,12 @@ class HarborAdapter:
 
     def artifact_files(self) -> list[Path]:
         """The kept Trials' files, without those still being written (write_scrubbed's
-        TMP_SUFFIX, a restore's PART_SUFFIX), and the latency summary."""
-        record = self.home / latency.RECORD
+        TMP_SUFFIX, a restore's PART_SUFFIX), the latency summary and Antigravity's usage
+        totals (LegionAntigravity.read_turn)."""
+        kept = (self.home / latency.RECORD, self.home / "agy-usage.json")
         return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()
-                and not p.name.endswith((TMP_SUFFIX, PART_SUFFIX))] + (
-            [record] if record.is_file() else [])
+                and not p.name.endswith((TMP_SUFFIX, PART_SUFFIX))] + [
+            p for p in kept if p.is_file()]
 
     def secrets(self) -> set[str]:
         """Every secret to keep out of this agent's kept files: its current Trial's, those of
