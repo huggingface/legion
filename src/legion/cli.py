@@ -637,9 +637,10 @@ def export_(
                     except ValueError:
                         raise first from None
                 bucket_id = substitute(config.get("bucket_id"), dict(os.environ))
-                namespace = substitute(config.get("namespace"), dict(os.environ))
-                if isinstance(bucket_id, str) and "/" not in bucket_id and namespace:
-                    bucket_id = f"{namespace}/{bucket_id}"
+                if isinstance(bucket_id, str) and bucket_id and "/" not in bucket_id:
+                    namespace = substitute(config.get("namespace"), dict(os.environ))
+                    if namespace:
+                        bucket_id = f"{namespace}/{bucket_id}"
             else:
                 bucket_id = read_env_file(selected).get("BUCKET_ID")
             if bucket_id:
@@ -958,7 +959,8 @@ def serve(
     from legion.controller.servers import Servers, groups
     from legion.models import parse_duration
 
-    env_files = [*_api().env_files, *(env_files or ())]  # a run dir's cluster.env, run.env
+    user_env_files = list(env_files or ())
+    env_files = [*_api().env_files, *user_env_files]  # a run dir's cluster.env, run.env
     spec_file = _spec_file(target)
     overrides = _overrides(ctx, spec_file)
     _, overrides, env_files = _profile(profile, spec_file, overrides, env_files)
@@ -1012,7 +1014,17 @@ def serve(
                    "\n    api_format: vllm_chat_completions"
                    f"\n    api_key_env: HF_INFERENCE_TOKEN  # an HF token that can read "
                    f"{rs[0]['namespace']}")
-    stop_cmd = f"legion serve {shlex.quote(target)} --stop"
+    stop_cmd = "legion"
+    if _api().env_files and (run_dir := _api().env.get("LEGION_RUN_DIR")):
+        stop_cmd += f" --run {shlex.quote(run_dir)}"
+    stop_cmd += f" serve {shlex.quote(target)} --stop"
+    if profile:
+        stop_cmd += f" --profile {shlex.quote(profile)}"
+    for file in user_env_files:
+        stop_cmd += f" --env {shlex.quote(file)}"
+    for key in ("namespace", "swarm"):
+        if overrides.get(key) is not None:
+            stop_cmd += f" --{key} {shlex.quote(str(overrides[key]))}"
     if overrides.get("name") is not None:
         stop_cmd += f" --name {shlex.quote(spec.swarm)}"
     if isinstance(overrides.get("task"), dict) and "selector" in overrides["task"]:

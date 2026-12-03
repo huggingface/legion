@@ -38,6 +38,7 @@ from string import Template
 from typing import Any
 
 import yaml
+from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub.utils import HfHubHTTPError
 from pydantic import ValidationError
 
@@ -1006,9 +1007,11 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                     problems = [line.replace(secret, "[REDACTED]") for line in problems]
             rep.checks.append(Check("spec", False, "invalid spec overrides", problems))
             return rep
-    if overrides:
-        spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
-        rep.notes.append(f"updated {spec_file} with CLI overrides")
+    def persist_overrides():
+        if overrides:
+            spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
+            rep.notes.append(f"updated {spec_file} with CLI overrides")
+
     derived: dict[str, str] = {}
     m = _VAR.fullmatch(str((data.get("world") or {}).get("dir") or ""))
     if experiment and m and m[1] and m[2] and not Path(m[2]).is_absolute() \
@@ -1049,6 +1052,19 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
         spec = read_spec(str(spec_file), env_files, overrides=overrides)
         _, warnings = check_spec(spec, str(spec_file))
     except SpecError as e:
+        # A missing template value can be supplied in run.env on the next init. Do not
+        # persist even on that path if Harbor would reject a secret-named worker env key.
+        workers = [data.get("workers")]
+        agents = data.get("agents")
+        roles = agents.get("roles") if isinstance(agents, dict) else None
+        if isinstance(roles, dict):
+            workers.extend(role.get("workers") for role in roles.values() if isinstance(role, dict))
+        env_maps = [worker.get("env") for worker in workers if isinstance(worker, dict)]
+        unsafe_env = ("task" in data and any(is_sensitive_env_key(k) for env_map in env_maps
+                                            if isinstance(env_map, dict) for k in env_map if isinstance(k, str)))
+        if (not unsafe_env and len(e.lines) == 1
+                and e.lines[0].startswith(f"{spec_file}: unset variables without a default:")):
+            persist_overrides()
         rep.checks += [Check("spec", False, f"{spec_file} does not load with {RUN_ENV}",
                              [*e.done.get("warnings", []), *e.lines]),
                        *(Check(n, None, "skipped: needs the spec") for n in
@@ -1056,6 +1072,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                        check_venv({**env, **values})]
         _note_unused(fill, read, rep)
         return rep
+    persist_overrides()
     # secrets known once compiled (a Harbor resource's default token_env, an inference key whose
     # name is a ${VAR}): their lines too
     def key(ts) -> str | None:

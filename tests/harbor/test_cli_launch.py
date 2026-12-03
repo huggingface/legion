@@ -5,6 +5,7 @@ folders are refused, and `legion init` warns of them and writes the compiled sec
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -360,13 +361,78 @@ def test_serve_takes_the_run_dirs_environment(tmp_path, monkeypatch, pins):
         return [{**row, "url": url} for row in rows]
 
     monkeypatch.setattr(cli.ops, "wait_servers", wait_servers)
+    profile = tmp_path / "profile file.yaml"
+    profile.write_text("namespace: profile-org\n")
+    first_env = tmp_path / "first env.env"
+    first_env.write_text("EXTRA=one\n")
+    second_env = tmp_path / "second env.env"
+    second_env.write_text("OTHER=two\n")
     r = runner.invoke(cli.app, ["--run", str(run), "serve",
-                                str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml"), "--name", "server-1"])
+                                str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml"), "--name", "server-1",
+                                "--profile", str(profile), "--env", str(first_env), "--env", str(second_env),
+                                "--namespace", "cli-org"])
     assert r.exit_code == 0, r.output
-    assert "--stop --name server-1" in r.output
+    stop_cmd = r.output.split("Stop them: ", 1)[1].split(", or ", 1)[0]
+    args = shlex.split(stop_cmd)
+    assert args[args.index("--run") + 1] == str(run)
+    assert args[args.index("--profile") + 1] == str(profile)
+    assert [args[i + 1] for i, item in enumerate(args) if item == "--env"] == [str(first_env), str(second_env)]
+    assert args[args.index("--namespace") + 1] == "cli-org"
+    assert args[args.index("--name") + 1] == "server-1"
     snippet = r.output.split("in its spec:\n", 1)[1].split("Stop them:", 1)[0]
     block = load_spec_yaml(dedent(snippet))["inference"]
     inference = Inference(**block, reasoning_effort="off")
     assert inference.urls == [url] and inference.key_env == "HF_INFERENCE_TOKEN"
     assert inference.api_format == "vllm_chat_completions"
     assert inference.thinking_template_kwargs() == {"enable_thinking": False}
+
+
+def test_init_rejected_worker_secret_does_not_persist(tmp_path, pins):
+    source = experiment(tmp_path / 'source')
+    run = tmp_path / 'run'
+    result = runner.invoke(cli.app, ['init', str(run), '--from', str(source),
+                                    '--workers.env.API_KEY', 'my-leaked-secret-value'])
+    assert result.exit_code != 0
+    assert 'API_KEY' in result.output
+    spec = run / 'experiment/spec.yaml'
+    assert spec.read_text() == (source / 'spec.yaml').read_text()
+    assert 'my-leaked-secret-value' not in spec.read_text()
+    # A rejected change to an existing run must also leave its spec untouched.
+    result = runner.invoke(cli.app, ['init', str(run), '--workers.env.API_KEY', 'another-secret-value'])
+    assert result.exit_code != 0
+    assert spec.read_text() == (source / 'spec.yaml').read_text()
+
+
+def test_serve_stop_command_preserves_swarm_override(tmp_path, monkeypatch):
+    from legion.controller.hf_jobs_servers import HFJobsServers
+
+    from ..conftest import make_spec
+    from ..fake_hub_jobs import FakeHubJobs
+
+    data = make_spec().model_dump(mode='json', by_alias=True)
+    data['inference'] = {'hf_jobs': {'flavor': 'cpu-basic', 'tool_call_parser': 'qwen3_coder'}}
+    path = tmp_path / 'swarm spec.yaml'
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr('legion.controller.hf_jobs_servers.hf_jobs_servers',
+                        lambda env: HFJobsServers(FakeHubJobs(), env.get('HF_TOKEN')))
+    monkeypatch.setattr(cli.ops, 'wait_servers', lambda spec, rows, poll, say: [
+        {**row, 'url': 'https://example.invalid/v1'} for row in rows])
+    result = runner.invoke(cli.app, ['serve', str(path), '--swarm', 'custom-swarm'])
+    assert result.exit_code == 0, result.output
+    stop_cmd = result.output.split('Stop them: ', 1)[1].split(', or ', 1)[0]
+    args = shlex.split(stop_cmd)
+    assert args[args.index('--swarm') + 1] == 'custom-swarm'
+    assert args[2] == str(path)
+
+
+def test_missing_variable_does_not_persist_rejected_worker_secret(tmp_path, pins, monkeypatch):
+    source = experiment(tmp_path / 'source')
+    spec = source / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('model: moonshotai/Kimi-K2.5', 'model: ${MISSING_MODEL}'))
+    monkeypatch.delenv('MISSING_MODEL', raising=False)
+    run = tmp_path / 'run'
+    result = runner.invoke(cli.app, ['init', str(run), '--from', str(source),
+                                    '--workers.env.API_KEY', 'my-leaked-secret-value'])
+    assert result.exit_code != 0 and 'unset variables without a default' in result.output
+    saved = (run / 'experiment/spec.yaml').read_text()
+    assert saved == spec.read_text() and 'my-leaked-secret-value' not in saved

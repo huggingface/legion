@@ -204,3 +204,30 @@ def test_export_qualifies_profile_bucket(tmp_path, monkeypatch):
     monkeypatch.setattr(export, 'Bucket', bucket)
     result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
     assert result.exit_code != 0 and 'hf://buckets/my-org/my-bucket' in result.output
+
+
+@pytest.mark.parametrize('bucket', [None, '', 'example/results'])
+def test_export_ignores_unused_namespace_placeholder(tmp_path, monkeypatch, bucket):
+    profile = tmp_path / 'profile.yaml'
+    value = '' if bucket is None else f'bucket_id: "{bucket}"\n'
+    profile.write_text(value + 'namespace: ${MISSING_NAMESPACE}\n')
+    monkeypatch.delenv('MISSING_NAMESPACE', raising=False)
+    selected = []
+    class OfflineBucket:
+        def __init__(self, url):
+            selected.append(url)
+            raise ValueError('selected bucket')
+    monkeypatch.setattr(export, 'Bucket', OfflineBucket)
+    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
+    assert 'MISSING_NAMESPACE' not in result.output
+    assert selected == (['hf://buckets/example/results'] if bucket else [])
+
+
+def test_init_does_not_persist_check_spec_refusal(tmp_path):
+    source = _folder(tmp_path)
+    run = tmp_path / 'run'
+    result = RUNNER.invoke(app, ['init', str(run), '--from', str(source),
+                                 '--types.researcher.loop.prompt', 'hello',
+                                 '--types.researcher.loop.on', 'world.changed'])
+    assert result.exit_code != 0 and 'refused:' in result.output
+    assert (run / 'experiment/spec.yaml').read_text() == (source / 'spec.yaml').read_text()
