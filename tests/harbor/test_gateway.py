@@ -22,11 +22,13 @@ import yaml
 from harbor.models.trial.config import AgentConfig
 
 from legion.harbor import env as env_world
+from legion.harbor.builtin.resources import local_repo
 from legion.harbor.tools.runner import load_module
 from legion.models import TokenUsage
 
 from ..worker_fakes import until
 from . import test_world
+from .test_local_repo import make_seed
 from .test_world import SECRET, TOOLS_DIR, WorldResource, world_tools
 
 served = test_world.served  # the fixture: a legion.world server
@@ -224,24 +226,18 @@ async def test_board_long_polls_never_starve_other_agents_calls(tmp_path):
 
 
 async def test_git_goes_to_the_repository_as_the_tokens_agent(tmp_path, monkeypatch):
-    """Git's smart HTTP reaches the repository of resources.local_repo (a stand-in here, with
-    the attributes the gateway uses) through `git http-backend`; its hooks see the agent the
-    token names as REMOTE_USER. Nothing else under /git, no call without a token, and no body
-    above the repository's upload_max gets through."""
-    hooks = tmp_path / "hooks"
-    hooks.mkdir()
-    (hooks / "pre-receive").write_text(  # the core's policy: fast-forward only
-        '#!/bin/sh\necho "$REMOTE_USER" >> "$GIT_DIR/../pushers"\n'
-        '[ -e "$GIT_DIR/../slow" ] && echo $$ > "$GIT_DIR/../slow" && exec sleep 30\n'
-        "while read old new ref; do\n"
-        '  [ "$old" = 0000000000000000000000000000000000000000 ] && continue\n'
-        '  git merge-base --is-ancestor "$old" "$new" || { echo "fast-forward only"; exit 1; }\n'
-        "done\n")
-    (hooks / "pre-receive").chmod(0o755)
+    """Git's smart HTTP reaches the repository of resources.local_repo through `git
+    http-backend`; its hooks see the agent the token names as REMOTE_USER (its push log) and
+    enforce its policy. Nothing else under /git, no call without a token, and no body above the
+    repository's upload_max gets through."""
+    seed = make_seed(tmp_path / "seed", {"f": "0"})
+    repo = local_repo.Resource({"seed_repository": str(tmp_path / "seed"), "seed_commit": seed,
+                                "workspace": "/app", "upload_max": 1 << 16},
+                               state_dir=tmp_path / "state", agents=[], secrets=[])
+    await repo.start()
     base = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
-    gw = Gateway({"port": 0}, state_dir=tmp_path, agents=[], secrets=[])
-    gw.git = SimpleNamespace(repository=tmp_path / "repo.git", hooks=hooks, upload_max=1 << 16,
-                             git_env=lambda: base)
+    gw = Gateway({"port": 0}, state_dir=tmp_path / "gateway", agents=[], secrets=[])
+    gw.git = repo
     await gw.start()
     env = gw.bind("agent-001")["env"]
     url, token = env["LEGION_LOCAL_REPO_URL"], env["LEGION_LOCAL_REPO_TOKEN"]
@@ -258,7 +254,6 @@ async def test_git_goes_to_the_repository_as_the_tokens_agent(tmp_path, monkeypa
         return process.returncode, out.decode()
 
     try:
-        await git("init", "-q", "--bare", "-b", "main", "repo.git")
         assert (await git("clone", "-q", url, "one"))[0] == 0
         one, two = tmp_path / "one", tmp_path / "two"
         (one / "f").write_text("1")
@@ -272,16 +267,23 @@ async def test_git_goes_to_the_repository_as_the_tokens_agent(tmp_path, monkeypa
         assert (await git("fetch", "-q", cwd=one))[0] == 0
         await git("commit", "-q", "--amend", "-m", "rewritten", cwd=one)
         code, out = await git("push", "-q", "-f", "origin", "HEAD:main", cwd=one)
-        assert code and "fast-forward only" in out
-        assert (tmp_path / "pushers").read_text().split() == ["agent-001"] * 3
+        assert code and "only fast-forward updates" in out
+        log = (tmp_path / "state" / "pushes.jsonl").read_text().splitlines()
+        assert [(p["agent"], p["accepted"]) for p in map(json.loads, log)] == [
+            ("agent-001", True), ("agent-001", True), ("agent-001", False)]
         assert (await git("ls-remote", url, token="wrong"))[0]
         monkeypatch.setattr(gateway_module, "GIT_TIMEOUT", 1)  # a hung hook: killed, slot freed
-        (tmp_path / "slow").touch()
+        hook_file = Path(repo.hooks) / "pre-receive"
+        policy = hook_file.read_text()
+        hook_file.write_text(f"#!/bin/sh\necho $$ > {tmp_path / 'slow'}\nexec sleep 30\n")
         await git("commit", "-q", "--allow-empty", "-m", "three", cwd=two)
         assert (await asyncio.wait_for(git("push", "-q", "origin", "HEAD:main", cwd=two), 10))[0]
         assert gw.inflight["agent-001"] == 0
         hook = Path(f"/proc/{(tmp_path / 'slow').read_text().strip()}/stat")
         await until(lambda: not hook.exists() or hook.read_text().split()[2] == "Z")
+        monkeypatch.setattr(gateway_module, "GIT_TIMEOUT", 120)
+        hook_file.write_text(policy)  # the repository takes pushes again after the kill
+        assert (await git("push", "-q", "origin", "HEAD:main", cwd=two))[0] == 0
         async with httpx.AsyncClient(base_url=gw.url, timeout=5) as client:
             auth = {"X-World-Token": token}
             refs = "/git/repo.git/info/refs?service=git-upload-pack"
@@ -305,6 +307,7 @@ async def test_git_goes_to_the_repository_as_the_tokens_agent(tmp_path, monkeypa
         assert gw.inflight["agent-001"] == 0
     finally:
         await gw.stop()
+        await repo.stop()
 
 
 ENV_SECRET = "env-secret-0123456789"

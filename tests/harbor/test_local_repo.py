@@ -1,20 +1,17 @@
-"""resources.local_repo and the local_workspace tools against real Git over smart HTTP. The
-gateway's /git route is stood in for by a small server that does what the gateway does with the
-resource's `repository`, `hooks` and `git_env()`: token -> REMOTE_USER, then `git http-backend`."""
+"""resources.local_repo and the local_workspace tools against real Git, through the real
+gateway's /git route (smart HTTP, the token's agent as REMOTE_USER)."""
 
 import asyncio
-import http.server
 import json
 import os
 import subprocess
 import sys
 import tarfile
-import threading
 from pathlib import Path
 
 import pytest
 
-from legion.harbor.builtin.resources import local_repo
+from legion.harbor.builtin.resources import gateway, local_repo
 from legion.harbor.tools.bundle import build_tool_bundle
 
 TOOLS_DIR = Path(local_repo.__file__).parents[1] / "tools"
@@ -46,66 +43,12 @@ def make_seed(path, files):
     return git_out("-C", str(path), "rev-parse", "HEAD")
 
 
-def serve(resource):
-    """The gateway's /git/repo.git route, enough for tests: returns (url, {agent: token})."""
-    tokens = {f"token-{name}": name for name in AGENTS}
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def body(self):
-            if self.headers.get("Transfer-Encoding", "").lower() != "chunked":
-                return self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            data = b""
-            while size := int(self.rfile.readline().split(b";")[0], 16):
-                data += self.rfile.read(size)
-                self.rfile.readline()
-            self.rfile.readline()
-            return data
-
-        def do_GET(self):
-            self.git()
-
-        def do_POST(self):
-            self.git()
-
-        def git(self):
-            path, _, query = self.path.partition("?")
-            agent = tokens.get(self.headers.get("X-World-Token"))
-            if agent is None or not path.startswith("/git/repo.git/"):
-                self.send_error(401 if agent is None else 404)
-                return
-            body = self.body() if self.command == "POST" else b""
-            env = resource.git_env({
-                "GIT_PROJECT_ROOT": str(resource.repository.parent), "GIT_HTTP_EXPORT_ALL": "1",
-                "PATH_INFO": path.removeprefix("/git"), "QUERY_STRING": query,
-                "REQUEST_METHOD": self.command, "REMOTE_USER": agent,
-                "CONTENT_TYPE": self.headers.get("Content-Type", ""),
-                "CONTENT_LENGTH": str(len(body)),
-                "HTTP_CONTENT_ENCODING": self.headers.get("Content-Encoding", "")})
-            out = subprocess.run(["git", "-c", f"core.hooksPath={resource.hooks}", "http-backend"],
-                                 input=body, env=env, capture_output=True, timeout=60).stdout
-            head, _, content = out.partition(b"\r\n\r\n")
-            headers = dict(line.split(": ", 1) for line in head.decode().split("\r\n") if line)
-            self.send_response(int(headers.pop("Status", "200").split()[0]))
-            for key, value in headers.items():
-                self.send_header(key, value)
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_address[1]}/git/repo.git"
-    return server, url, {name: token for token, name in tokens.items()}
-
-
 @pytest.fixture
-def team(tmp_path):
-    """A started resource on a seed, its stand-in gateway, and a function giving an agent's
-    plain-Git command (clone, push) with the agent's token header."""
-    resources = []
+async def team(tmp_path):
+    """A started resource on a seed behind a real gateway (its /git route), and an agent's
+    plain Git (clone, push) with the agent's token header, in a thread: the gateway serves on
+    the test's loop."""
+    started = []
 
     async def start(files, **options):
         seed_commit = make_seed(tmp_path / "seed", files)
@@ -113,19 +56,22 @@ def team(tmp_path):
             {"seed_repository": str(tmp_path / "seed"), "seed_commit": seed_commit,
              "workspace": "/app", **options}, state_dir=tmp_path / "state", agents=[], secrets=[])
         await resource.start()
-        server, url, tokens = serve(resource)
-        resources.append((resource, server))
+        gw = gateway.Resource({"port": 0}, state_dir=tmp_path / "gateway", agents=[], secrets=[])
+        gw.git = resource
+        started.append((resource, gw))
+        await gw.start()
+        tokens = {name: gw.bind(name)["env"]["LEGION_LOCAL_REPO_TOKEN"] for name in AGENTS}
 
-        def as_agent(name, *args, check=True):
+        async def as_agent(name, *args, check=True):
             header = f"http.extraHeader=X-World-Token: {tokens[name]}"
-            return git_out("-c", header, *args, check=check)
+            return await asyncio.to_thread(git_out, "-c", header, *args, check=check)
 
-        return resource, url, tokens, seed_commit, as_agent
+        return resource, f"{gw.url}/git/repo.git", tokens, seed_commit, as_agent
 
     yield start
-    for resource, server in resources:
-        server.shutdown()
-        asyncio.run(resource.stop())
+    for resource, gw in started:
+        await gw.stop()
+        await resource.stop()
 
 
 def portable_tools(tmp_path):
@@ -186,8 +132,8 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
     (b / "data.txt").write_text("b\n")
     stale = await workspace_tool(portable, eb, "commit", files=["data.txt"], message="Data")
     shell = ["--git-dir=" + eb["LEGION_LOCAL_REPO_GIT_DIR"], "--work-tree=" + str(b)]
-    refused = as_agent("agent-002", *shell, "push", "--force", "team", "HEAD:refs/heads/main",
-                       check=False)  # forced: the server decides
+    refused = await as_agent("agent-002", *shell, "push", "--force", "team",
+                             "HEAD:refs/heads/main", check=False)  # forced: the server decides
     assert refused.returncode and "only fast-forward updates" in refused.stderr
     assert git_out(*shell, "rev-parse", "HEAD") == stale["commit"]
     assert (b / "data.txt").read_text() == "b\n"
@@ -212,11 +158,11 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
 
     # Shell Git with a valid token still meets the server's policy: no rewrite, tag or delete.
     clone = tmp_path / "clone"
-    as_agent("agent-001", "clone", "-q", url, str(clone))
+    await as_agent("agent-001", "clone", "-q", url, str(clone))
     for refspec in (seed_commit + ":refs/heads/main", "HEAD:refs/tags/forbidden",
                     ":refs/heads/main"):
-        refused = as_agent("agent-001", "-C", str(clone), "push", "--force", "origin", refspec,
-                           check=False)
+        refused = await as_agent("agent-001", "-C", str(clone), "push", "--force", "origin",
+                                 refspec, check=False)
         assert refused.returncode and "remote rejected" in refused.stderr, refused.stderr
 
     (a / "app.py").write_text("broken = True\n")  # an individual workspace that differs from main
@@ -265,7 +211,7 @@ async def test_the_quota_holds_when_a_post_receive_fails(tmp_path, team):
     """A push whose post-receive fails after Git updated the refs still counts."""
     resource, url, _, _, as_agent = await team({"seed.txt": "seed\n"}, quota=100_000)
     clone = tmp_path / "clone"
-    as_agent("agent-001", "clone", "-q", url, str(clone))
+    await as_agent("agent-001", "clone", "-q", url, str(clone))
     hook = Path(resource.hooks) / "post-receive"
     original = hook.read_text()
     hook.write_text("#!/bin/sh\nexit 1\n")
@@ -273,7 +219,7 @@ async def test_the_quota_holds_when_a_post_receive_fails(tmp_path, team):
         (clone / name).write_text(name[0] * 60_000)  # 60 kB, compressing to almost nothing
         git_out("-C", str(clone), "add", name)
         git_out("-C", str(clone), "commit", "-q", "-m", name)
-        pushed = as_agent("agent-001", "-C", str(clone), "push", "origin", "HEAD:main",
+        pushed = await as_agent("agent-001", "-C", str(clone), "push", "origin", "HEAD:main",
                           check=False)
         hook.write_text(original)
     assert "over its quota of 100000" in pushed.stderr and pushed.returncode
@@ -287,7 +233,7 @@ async def test_the_quota_counts_history_and_many_small_blobs(tmp_path, team):
     assert git_out("-C", str(resource.repository), "config", "receive.maxInputSize") == str(
         20 << 20)
     clone = tmp_path / "clone"
-    as_agent("agent-001", "clone", "-q", url, str(clone))
+    await as_agent("agent-001", "clone", "-q", url, str(clone))
 
     def add_files(prefix, count=20):  # 8 KiB files, each different, compressing to almost nothing
         for i in range(count):
@@ -296,11 +242,12 @@ async def test_the_quota_counts_history_and_many_small_blobs(tmp_path, team):
         git_out("-C", str(clone), "commit", "-q", "-m", prefix)
 
     add_files("a")  # about 165 kB of 400 kB
-    as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:main")
+    await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:main")
     git_out("-C", str(clone), "rm", "-q", "a*.txt")  # gone from the tree, still in history
     add_files("b")
     add_files("c")
-    refused = as_agent("agent-001", "-C", str(clone), "push", "origin", "HEAD:side", check=False)
+    refused = await as_agent("agent-001", "-C", str(clone), "push", "origin", "HEAD:side",
+                             check=False)
     assert refused.returncode and "over its quota of 400000" in refused.stderr, refused.stderr
     assert "side" not in git_out("-C", str(resource.repository), "branch")
     metadata_dir = tmp_path / "export"
@@ -308,14 +255,14 @@ async def test_the_quota_counts_history_and_many_small_blobs(tmp_path, team):
     pushes = json.loads((metadata_dir / "repository.json").read_text())["pushes"]
     assert [p["accepted"] for p in pushes] == [True, False]
     git_out("-C", str(clone), "reset", "-q", "--hard", "HEAD~1")  # b alone fits: about 330 kB
-    as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:side")
+    await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:side")
     # Two pushes at once that each fit (about 50 kB) but not together: exactly one lands.
     base = git_out("-C", str(clone), "rev-parse", "HEAD")
     for branch in ("x", "y"):
         git_out("-C", str(clone), "checkout", "-q", "-b", branch, base)
         add_files(branch, count=6)
-    racing = await asyncio.gather(*(asyncio.to_thread(
-        as_agent, "agent-001", "-C", str(clone), "push", "origin", f"{b}:{b}", check=False)
+    racing = await asyncio.gather(*(
+        as_agent("agent-001", "-C", str(clone), "push", "origin", f"{b}:{b}", check=False)
         for b in ("x", "y")))
     assert sorted(r.returncode == 0 for r in racing) == [False, True]
 
