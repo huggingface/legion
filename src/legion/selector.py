@@ -108,8 +108,12 @@ def config(model: str, url: str | None, api_key_env: str | None, artifacts: list
     base = (url if url is not None else os.environ.get('OPENAI_BASE_URL') or 'https://api.openai.com/v1').strip().rstrip('/')
     if base.endswith('/chat/completions'):
         base = base[:-len('/chat/completions')].rstrip('/')
-    parsed = urlsplit(base)
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+    try:
+        parsed = urlsplit(base)
+        _ = parsed.port  # Access validates the port even when no request is made.
+    except ValueError:
+        raise ValueError('selector URL has an invalid host or port') from None
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
         raise ValueError('selector URL must be an http(s) base URL without credentials, query or fragment')
     key = ''
     if api_key_env is not None:
@@ -188,7 +192,7 @@ def _post(client: httpx.Client, base: str, payload: dict, key: str) -> httpx.Res
                 raise ValueError(f'selector HTTP {response.status_code}: Retry-After exceeds 60 seconds')
             time.sleep(delay)
             continue
-        if response.is_error:
+        if not response.is_success:
             raise ValueError(safe_error(ValueError(f'selector HTTP {response.status_code}: {response.text[:300]}'), [key]))
         return response
     raise AssertionError('unreachable')
@@ -199,7 +203,7 @@ def _reply(response: httpx.Response, key: str) -> tuple[str, dict]:
         body = response.json()
     except ValueError:
         raise ValueError(safe_error(ValueError(f'selector HTTP {response.status_code}: invalid JSON: {response.text[:300]}'), [key])) from None
-    if not isinstance(body, dict) or 'error' in body:
+    if not isinstance(body, dict) or body.get('error') is not None:
         raise ValueError(safe_error(ValueError(f'selector HTTP {response.status_code}: invalid response: {response.text[:300]}'), [key]))
     usage = body.get('usage')
     if usage is None:
@@ -322,6 +326,8 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
                 'ci95': [samples[249], samples[9749]] if samples else None, 'tasks': len(vals),
                 'insufficient_pool_tasks': insufficient, 'unscored_tasks': unscored}
     def latency_summary(name):
+        if any(x[name] is None for x in task_results):
+            return None
         vals = [x[name]['latency'] for x in task_results if x[name] and x[name]['latency'] is not None]
         return {'mean': statistics.fmean(vals), 'median': statistics.median(vals), 'tasks': len(vals)} if vals else None
     return {'model': model, 'draws': draws, 'select_N': summary('select_N'), 'select_n_B': summary('select_n_B'),

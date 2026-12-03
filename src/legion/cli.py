@@ -471,6 +471,8 @@ def ladder_(
     try:
         if selector is None and any(x is not None for x in (selector_url, selector_api_key_env, selector_artifact, selector_cache)):
             raise ValueError("selector options require --selector")
+        if selector_cache is not None and (not str(selector_cache).strip() or selector_cache.is_dir()):
+            raise ValueError('--selector-cache must be a non-empty file path')
         artifacts = (selector_artifact or []) if selector is not None else None
         if selector is not None:
             from legion.selector import config  # Validate opt-in selection before reading evidence.
@@ -484,7 +486,7 @@ def ladder_(
         encoded = json.dumps(data, indent=2, allow_nan=False)
     except (OSError, ValueError, httpx.HTTPError) as e:
         secret = os.environ.get(selector_api_key_env, '') if selector_api_key_env else ''
-        _fail([safe_error(e, [secret, secret.strip()])])
+        _fail([safe_error(e, [secret, secret.strip()] if secret.strip() else [])])
     if json_output:
         typer.echo(encoded)
     else:

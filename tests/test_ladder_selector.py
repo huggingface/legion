@@ -351,6 +351,7 @@ def test_unscored_task_count_and_size_pool():
 
 def test_cache_record_and_input_validation(tmp_path, monkeypatch):
     monkeypatch.delenv('MISSING_SELECTOR_KEY', raising=False)
+    monkeypatch.delenv('OPENAI_BASE_URL', raising=False)
     with pytest.raises(ValueError, match='missing'):
         select({}, [], 1, size=1, seed=0, model='m', api_key_env='MISSING_SELECTOR_KEY')
     with pytest.raises(ValueError, match='empty solo pool'):
@@ -359,3 +360,55 @@ def test_cache_record_and_input_validation(tmp_path, monkeypatch):
     path.write_text('{bad\n')
     with pytest.raises(ValueError, match=r'bad.jsonl:1:'):
         select({}, [], 1, size=1, seed=0, model='m', cache=path)
+
+
+@respx.mock
+def test_insufficient_pool_has_no_partial_selection_latency():
+    respx.post('http://test/v1/chat/completions').mock(return_value=response('1', {
+        'prompt_tokens': 12, 'completion_tokens': 2}))
+    team, solo = inputs()
+    team2 = dict(team[0], job='team2', task='y')
+    solo2 = dict(solo[0], job='solo2', task='y')
+    result = score(team + [team2], solo + [solo2], size=2,
+                   selector={'model': 'm', 'url': 'http://test/v1', 'draws': 1})['selector']
+    assert result['select_N']['insufficient_pool_tasks'] == 1
+    assert result['latency']['select_N'] is None
+
+
+def test_whitespace_api_key_error_is_readable(monkeypatch):
+    monkeypatch.setenv('MY_SELECTOR_KEY', ' ')
+    monkeypatch.setenv('OTHER_API_KEY', '        ')
+    result = CliRunner().invoke(app, ['ladder', '--team', 'missing', '--solo', 'missing',
+                                     '--selector', 'm', '--selector-url', 'http://test/v1',
+                                     '--selector-api-key-env', 'MY_SELECTOR_KEY'])
+    assert result.exit_code == 1
+    assert 'selector API key environment variable MY_SELECTOR_KEY is missing or invalid' in result.output
+    assert '[redacted]' not in result.output
+
+
+@respx.mock
+def test_redirect_rejected_and_null_error_accepted():
+    route = respx.post('http://test/v1/chat/completions').respond(302, json={'choices': []})
+    team, solo = inputs()
+    opts = {'model': 'm', 'url': 'http://test/v1', 'draws': 1}
+    with pytest.raises(ValueError, match='HTTP 302'):
+        score(team, solo, size=2, selector=opts)
+    route.respond(200, json={'error': None, 'choices': [{'message': {'content': '1'}}]})
+    assert score(team, solo, size=2, selector=opts)['selector']['select_N']['mean'] is not None
+
+
+@pytest.mark.parametrize('url', ['http://@example.com/v1', 'http://example.com:abc/v1',
+                                 'http://example.com:99999/v1'])
+def test_invalid_selector_urls(url):
+    result = CliRunner().invoke(app, ['ladder', '--team', 'missing', '--solo', 'missing',
+                                     '--selector', 'm', '--selector-url', url])
+    assert result.exit_code == 1
+    assert 'selector URL' in result.output
+
+
+@pytest.mark.parametrize('cache', ['', '   ', '.'])
+def test_selector_cache_rejects_empty_or_directory(cache):
+    result = CliRunner().invoke(app, ['ladder', '--team', 'missing', '--solo', 'missing',
+                                     '--selector', 'm', '--selector-cache', cache])
+    assert result.exit_code == 1
+    assert '--selector-cache must be a non-empty file path' in result.output
