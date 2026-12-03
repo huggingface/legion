@@ -212,5 +212,43 @@ uv run legion spec schema loop.final --json
 `--dry-run` prints JSON even without `--json`; remove both flags to launch. `legion init RUN_DIR --from FOLDER` accepts the
 same overrides and saves them in the run's spec. Repeat a list flag to add values;
 boolean flags accept `--flag`, `--no-flag`, or an explicit value. Add `--swarm` to `spec schema`
-to inspect the raw swarm contract. Cluster profiles and
-secrets remain in their env files.
+to inspect the raw swarm contract.
+
+### Cluster profiles
+
+Store reusable spec settings in `~/.config/legion/profiles/hfc-slurm.yaml`:
+
+```yaml
+compute:
+  kind: slurm
+  partition: hopper-cpu
+  cpus: 4
+  mem: 7G
+bucket_id: my-namespace/my-bucket
+```
+
+For HF Jobs, `~/.config/legion/profiles/hf-jobs.yaml` might contain:
+
+```yaml
+compute:
+  kind: hf-jobs
+bucket_id: my-namespace/my-bucket
+```
+
+Pass `--profile hfc-slurm` or a YAML path to `launch`, `init`, `update`, `serve`, or
+`sweep`. A YAML profile overlays the spec; dotted CLI flags take precedence. `init` saves the
+merged settings in the copied run spec. `sweep` applies its matrix settings after the profile.
+For example, preview a Slurm run and an HF Jobs run without starting either:
+
+```sh
+uv run legion launch experiments/aops-math/spec.yaml --profile hfc-slurm --dry-run --json \
+  --inference.urls http://model-host:8000/v1 --task.selector math-1e0f5b785c687e40
+BOARD_SPACE=example-board uv run legion launch experiments/mini-swarm/team.yaml \
+  --profile hf-jobs --dry-run --json
+```
+
+Set `XDG_CONFIG_HOME` or `LEGION_CONFIG_DIR`
+to relocate the profile directory. Existing `--profile cluster.env` files remain supported
+and provide environment variables for placeholders and Slurm scripts. Do not put credentials
+in YAML: use a mode-600 `secrets.env` with `init --secrets` or `sweep --secrets`. For export,
+`--profile` supplies the bucket when `--bucket` is omitted. Profile loading is explicit.

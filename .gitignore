@@ -11,3 +11,10 @@ experiments/**/out/
 .legion/
 # rootless podman state a test run can leave in the working directory
 libpod/
+# Local run profiles and credentials
+cluster.yaml
+cluster.env
+secrets.env
+run.env
+*.local.yaml
+runs/

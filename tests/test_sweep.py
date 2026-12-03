@@ -1441,3 +1441,12 @@ def test_post_drain_worker_failure_releases_managed_server(matrix, tmp_path, mon
     assert receipt['failure'] == 'worker_accounting_failed'
     assert not receipt['selector_server_held'] and not live
     assert not respx_mock.calls
+def test_yaml_profile_overlaid_before_sweep_matrix(matrix, tmp_path):
+    profile = tmp_path / 'cluster.yaml'
+    profile.write_text('compute:\n  kind: slurm\n  partition: profile-cpu\nbucket_id: profile/results\n')
+    plan = make_plan(matrix, profile=profile)
+    assert all(c.spec.compute.partition == 'profile-cpu' and c.spec.bucket_id == 'profile/results'
+               for c in plan.cells)
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--profile', str(profile), '--plan'])
+    assert result.exit_code == 0, result.output
+    assert len(json.loads(result.stdout)) == 2

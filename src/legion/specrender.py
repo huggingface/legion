@@ -17,7 +17,7 @@ from typing import Any
 import yaml
 
 from legion.models import _SpecLoader, board_url_default, load_spec_yaml
-from legion.specmerge import _overlay
+from legion.profiles import overlay
 from legion.world.protocol import WORLD_HOST_VAR
 
 # Only UPPERCASE names are variables, so inline prompt placeholders (`${spend}`) pass through;
@@ -142,9 +142,7 @@ def render(spec_file: str | Path, env_files=(), sources: dict[str, str] | None =
     if not isinstance(data, dict):
         raise ValueError("spec must be a mapping")  # noqa: TRY004
     if overrides:
-        if isinstance(data.get("compute"), str) and isinstance(overrides.get("compute"), dict):
-            data["compute"] = {"kind": data["compute"]}
-        data = _overlay(data, overrides, delete_none=False)
+        data = overlay(data, overrides)
     data = board_url_default(data)
     used: dict[str, list[tuple[str, bool]]] = {}
     out = substitute(data, env, used)

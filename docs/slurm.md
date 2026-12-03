@@ -84,12 +84,17 @@ With neither host file every command but `launch` refuses ("launch first").
 
 ## Cluster profile
 
-One cluster's values live in an env file, never in legion's code or the experiment's spec.
+A YAML spec overlay can be stored as `~/.config/legion/profiles/hfc-slurm.yaml` and passed as
+`--profile hfc-slurm` (see [cluster profiles](../README.md#cluster-profiles)). `init` saves
+the overlay in the copied run spec; a sweep applies its cell settings after the profile. YAML
+profiles hold spec fields, not credentials or Slurm script environment variables.
+
+For Slurm script settings and spec placeholders, an env profile is still supported.
 `legion init --profile FILE` copies it to `RUN_DIR/cluster.env` (an existing, maybe edited, copy
 is kept and a difference reported). It is read before `run.env` everywhere: by every command
 (`--run`), by `init`'s checks and by the job scripts (`common.sh` sources it first). Later wins,
 so `run.env` overrides the profile; the spec still wins over both (it only fills `${VAR}`s).
-It is env, not YAML: no structure, no second spec.
+This env profile supplies variables rather than overlaying spec fields.
 
 ```sh
 # my-cluster.env: placeholders; one cluster's real values live with that cluster's kit

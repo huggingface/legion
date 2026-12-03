@@ -34,6 +34,7 @@ from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
 from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
+from legion.profiles import is_yaml, overlay, profile_path, yaml_profile
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specmerge import _overlay
 from legion.specrender import read_env_file
@@ -249,8 +250,9 @@ def _sweep_error(exc: BaseException, credentials: tuple[str, ...]) -> str:
 
 def make_plan(path: Path, *, profile: Path | None = None, secrets_file: Path | None = None) -> Plan:
     """Expand and validate a matrix without contacting a controller, Hub or scheduler."""
+    profile = profile_path(profile)
     env = dict(os.environ)
-    if profile is not None:
+    if profile is not None and not is_yaml(profile):
         env.update(read_env_file(profile))
     credentials: tuple[str, ...] = ()
     if secrets_file is not None:
@@ -277,7 +279,10 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         if cache.is_absolute() or not cache.parts or '..' in cache.parts or not config.selector.cache.strip():
             raise ValueError('selector.cache must be a relative file path inside the sweep root')
     source = (path.parent / config.spec).resolve()
-    base = _overlay(_yaml(source), config.overrides)
+    base = _yaml(source)
+    if is_yaml(profile):
+        base = overlay(base, yaml_profile(profile, Spec))
+    base = _overlay(base, config.overrides)
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary) / "experiment"
         rundir.copy_experiment(source.parent, stage, rundir.InitReport(),
@@ -397,7 +402,7 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
                 raise ValueError("the staged experiment files changed since preparation")
         else:
             stage.rename(target)
-    report = rundir.init(run, profile=profile, secrets_file=secrets_file)
+    report = rundir.init(run, profile=None if is_yaml(profile) else profile, secrets_file=secrets_file)
     if report.failed:
         raise ValueError("legion init failed: " + ", ".join(c.name for c in report.checks if c.ok is False))
     _keep_exported(plan, cell, run, secrets_file)
