@@ -71,6 +71,8 @@ def _match(pattern, parts, prefix=False):
 
 def resolve(name: str, model=Spec):
     parts = name.split('.')
+    if not all(parts):
+        return None
     available = fields(model)
     for pattern, field in available:
         matched = _match(pattern, parts)
@@ -161,8 +163,11 @@ def parse(args: list[str], model=Spec) -> dict:
                     value = load_spec_yaml(value)
                 except yaml.YAMLError as e:
                     raise ValueError(f"--{name}: {e}") from None
-        if list_type and not _string(field.annotation) and value is not None and not isinstance(value, (list, dict)):
-            value = [value]
+        if list_type and value is not None and not isinstance(value, (list, dict)):
+            scalar_allowed = any(member in (str, Path) or (get_origin(member) is Literal and
+                                 value in get_args(member)) for member in members)
+            if not scalar_allowed:
+                value = [value]
         key = tuple(parts)
         if any(key != old and (key[:len(old)] == old or old[:len(key)] == key) for old in assigned):
             raise ValueError(f"--{name}: conflicts with another override")
@@ -171,8 +176,13 @@ def parse(args: list[str], model=Spec) -> dict:
             node = node.setdefault(part, {})
         if list_type and key in assigned and node[parts[-1]] is not None and value is not None:
             previous = node[parts[-1]]
-            node[parts[-1]] = (previous if isinstance(previous, list) else [previous]) + (
-                value if isinstance(value, list) else [value])
+            if isinstance(previous, dict) or isinstance(value, dict):
+                if not isinstance(previous, dict) or not isinstance(value, dict):
+                    raise ValueError(f"--{name}: cannot mix mapping and list values")  # noqa: TRY004
+                node[parts[-1]] = {**previous, **value}
+            else:
+                node[parts[-1]] = (previous if isinstance(previous, list) else [previous]) + (
+                    value if isinstance(value, list) else [value])
         else:
             node[parts[-1]] = value
         assigned.add(key)
@@ -200,7 +210,14 @@ def validation_lines(error, model=Spec, spec_file=None) -> list[str]:
         path = '.'.join(str(part) for part in item['loc'])
         message = f"--{path}: {item['msg']}" if path else item['msg']
         if item['type'] == 'extra_forbidden':
-            close = difflib.get_close_matches(path, known, n=1, cutoff=.6)
+            parts = path.split('.')
+            candidates = []
+            for template in known:
+                segments = template.split('.')
+                if len(segments) == len(parts):
+                    candidates.append('.'.join(part if segment == '<key>' else segment
+                                               for segment, part in zip(segments, parts, strict=True)))
+            close = difflib.get_close_matches(path, candidates, n=1, cutoff=.6)
             if close:
                 message += f" Did you mean --{close[0]}?"
         lines.append(f"{spec_file}: {message}" if spec_file else message)

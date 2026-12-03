@@ -10,7 +10,7 @@ from legion.cli import app
 from tests.test_rundir import _folder
 
 RUNNER = CliRunner()
-SPEC = Path('experiments/aops-math/spec.yaml')
+SPEC = Path(__file__).resolve().parents[1] / 'experiments/aops-math/spec.yaml'
 BASE = ['launch', str(SPEC), '--dry-run', '--json', '--model', '0123',
         '--inference.urls', 'http://one/v1', '--task.selector', '1.0']
 
@@ -36,6 +36,7 @@ def test_list_literal_bool_null_and_validation():
     assert result.exit_code == 0, result.output
     spec = json.loads(result.stdout)
     assert spec['loop']['notices'] is True
+    assert spec['inference']['urls'] == ['http://one/v1', 'http://two/v1']
     assert spec['loop']['final']['agent_output_tokens'] is None
     result = RUNNER.invoke(app, [*BASE, '--loop.final.agent_output_token', '2'])
     assert result.exit_code != 0
@@ -72,8 +73,16 @@ def test_init_persists_overrides(tmp_path):
     by_run = RUNNER.invoke(app, ['launch', '--run', str(run), '--dry-run', '--json'])
     assert by_run.exit_code == 0, by_run.output
     assert json.loads(by_run.stdout)['types']['researcher']['model'] == '0123'
-    failed = RUNNER.invoke(app, ['init', str(run), '--types.researcher.replicas', 'invalid'])
+    old_env = (run / 'run.env').read_bytes()
+    failed = RUNNER.invoke(app, ['init', str(run), '--types.researcher.replicas', 'invalid',
+                                  '--types.researcher.env.NEW', '${NEW_VAR}'])
     assert failed.exit_code != 0
+    assert (run / 'run.env').read_bytes() == old_env
+    failed = RUNNER.invoke(app, ['init', str(run), '--types.researcher.replicas', '-1',
+                                  '--types.researcher.env.NEW', '${NEW_VAR}'])
+    assert failed.exit_code != 0 and 'must be >= 0' in failed.output
+    assert (run / 'run.env').read_bytes() == old_env
+    assert 'updated' in result.output
     assert yaml.safe_load((run / 'experiment/spec.yaml').read_text()) == data
 
 
@@ -146,7 +155,10 @@ def test_init_dry_run_profile_and_secrets(tmp_path):
                                   '--profile', str(tmp_path / 'missing')])
     assert missing.exit_code != 0 and 'no such file' in missing.output
     secret = tmp_path / 'secrets.env'
-    secret.write_text('HF_TOKEN=private-value\n')
+    data = yaml.safe_load((source / 'spec.yaml').read_text())
+    data['types']['researcher']['model'] = '${HF_TOKEN}'
+    (source / 'spec.yaml').write_text(yaml.safe_dump(data))
+    secret.write_text('HF_TOKEN=private-value #private-suffix\n')
     secret.chmod(0o644)
     bad = RUNNER.invoke(app, ['init', str(run), '--from', str(source), '--dry-run',
                               '--secrets', str(secret)])
@@ -155,6 +167,7 @@ def test_init_dry_run_profile_and_secrets(tmp_path):
     good = RUNNER.invoke(app, ['init', str(run), '--from', str(source), '--dry-run', '--json',
                                '--secrets', str(secret)])
     assert good.exit_code == 0 and 'private-value' not in good.output
+    assert '[REDACTED]' in good.output
 
 
 def test_local_process_receives_and_loads_overrides(tmp_path, monkeypatch):
@@ -187,3 +200,83 @@ def test_local_process_receives_and_loads_overrides(tmp_path, monkeypatch):
                                           '--data-dir', str(tmp_path / 'local')])
     assert 'unset variables' not in result.output
     assert 'requires LEGION_STATE_URL' in result.output
+
+
+def test_dry_run_role_spec_round_trips(tmp_path):
+    from legion.harbor.spec import Spec
+    from legion.models import load_spec_yaml
+
+    data = load_spec_yaml(SPEC.read_text())
+    data['model'] = 'Qwen/Qwen3.5-9B'
+    data['task']['selector'] = 'math-123'
+    data['inference']['urls'] = ['http://host/v1']
+    data['agents'] = {'roles': {'lead': {'count': 1, 'harness': 'pi',
+                                          'environment': {'backend': 'podman'}}}}
+    data.pop('harness', None)
+    data.pop('environment', None)
+    path = tmp_path / 'spec.yaml'
+    path.write_text(yaml.safe_dump(data))
+    result = RUNNER.invoke(app, ['launch', str(path), '--dry-run', '--json'])
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    assert 'harness' not in output and 'environment' not in output
+    Spec.model_validate(output)
+
+
+def test_list_union_literals_dicts_and_invalid_paths():
+    from legion.models import SwarmSpec
+    from legion.speccli import parse
+
+    assert parse(['--types.red.tools', 'comms:post'], SwarmSpec)['types']['red']['tools'] == ['comms:post']
+    assert parse(['--types.red.tools', 'all'], SwarmSpec)['types']['red']['tools'] == 'all'
+    assert parse(['--spawn.lead.types', '{a: 1}', '--spawn.lead.types', '{b: 2}']) == {
+        'spawn': {'lead': {'types': {'a': 1, 'b': 2}}}}
+    with pytest.raises(ValueError, match='cannot mix'):
+        parse(['--spawn.lead.types', '{a: 1}', '--spawn.lead.types', 'b'])
+    with pytest.raises(ValueError, match='unknown spec field'):
+        parse(['--agents.roles..count', '1'])
+
+
+def test_boolean_null_separator_suggestions_and_empty_sources(tmp_path):
+    from pydantic import ValidationError
+
+    from legion.harbor.spec import Spec
+    from legion.speccli import validation_lines
+    from legion.specrender import render
+
+    source = _folder(tmp_path)
+    target = str(source / 'spec.yaml')
+    for value in ('null', '~'):
+        result = RUNNER.invoke(app, ['launch', target, '--types.researcher.comms', value,
+                                     '--dry-run', '--json'])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)['types']['researcher']['comms'] is None
+    result = RUNNER.invoke(app, ['launch', '--', '--model', '--dry-run'])
+    assert 'expected a spec flag' not in result.output
+    try:
+        Spec.model_validate({'model': 'm', 'task': {'repo': 'a', 'selector': 'x'},
+                             'agents': {'roles': {'red-team': {'counnt': 1}}}})
+    except ValidationError as error:
+        assert any('--agents.roles.red-team.count?' in line for line in validation_lines(error))
+    else:
+        pytest.fail('expected validation error')
+    sources = {}
+    render(target, sources=sources, overrides={'types': {'researcher': {'env': {}}}})
+    assert sources['types.researcher.env'] == 'CLI override'
+
+
+def test_launch_ref_uses_checked_out_schema(tmp_path):
+    import subprocess
+
+    source = _folder(tmp_path)
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    subprocess.run(['git', '-C', str(tmp_path), 'add', 'exp'], check=True)
+    subprocess.run(['git', '-C', str(tmp_path), '-c', 'user.name=Test', '-c',
+                    'user.email=test@example.com', 'commit', '-qm', 'spec'], check=True)
+    (source / 'spec.yaml').write_text('task:\n  repo: a\n  selector: b\n')
+    result = RUNNER.invoke(app, ['launch', str(source), '--ref', 'HEAD',
+                                 '--types.researcher.model', '0123', '--dry-run', '--json'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)['types']['researcher']['model'] == '0123'
+    result = RUNNER.invoke(app, ['launch', 'my-swarm', '--types.researcher.replicas', '2'])
+    assert 'spec overrides and --dry-run require' in result.output

@@ -26,8 +26,9 @@ from legion.harbor.results import safe_error
 from legion.harbor.spec import Spec
 from legion.models import SwarmSpec, load_spec_yaml
 from legion.ops import SpecError, check_spec, read_spec, source_header
+from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import _members, describe, parse, resolve, validation_lines
-from legion.specrender import at_ref, render
+from legion.specrender import at_ref, read_env_file, render
 from legion.world.__main__ import world_app
 
 
@@ -252,6 +253,9 @@ class _SpecCommand(TyperCommand):
         i = 0
         while i < len(args):
             token = args[i]
+            if token == "--":
+                kept.extend(args[i:])
+                break
             name = token.split("=", 1)[0]
             key = name.removeprefix("--").removeprefix("no-")
             spec_flag = (token.startswith("--") and name not in options and
@@ -261,8 +265,10 @@ class _SpecCommand(TyperCommand):
                 if "=" not in token and i + 1 < len(args) and not args[i + 1].startswith("--"):
                     # Boolean flags take a value only when it is explicitly boolean.
                     found = resolve(key, Spec) or resolve(key, SwarmSpec)
-                    boolean = found is not None and bool in _members(found[1].annotation)
-                    if not name.startswith("--no-") and (not boolean or args[i + 1].lower() in ("true", "false")):
+                    members = _members(found[1].annotation) if found is not None else []
+                    boolean = bool in members
+                    if not name.startswith("--no-") and (not boolean or (args[i + 1].lower() in ("true", "false") or
+                         (type(None) in members and args[i + 1].lower() in ("null", "~")))):
                         i += 1
                         extra.append(args[i])
             else:
@@ -293,10 +299,11 @@ def _overrides(ctx: typer.Context, path: str) -> dict:
         _fail([str(e)])
 
 
-def _dry_spec(path: str, env_files, overrides: dict, secrets: dict | None = None) -> None:
+def _dry_spec(path: str, env_files, overrides: dict, secrets: dict | None = None,
+              extra_env: dict | None = None) -> None:
     # Validate the user-facing spec without pinning tasks or contacting a controller.
     try:
-        data = render(path, env_files, overrides=overrides)
+        data = render(path, env_files, overrides=overrides, extra_env=extra_env)
         model = Spec if isinstance(data, dict) and "task" in data else SwarmSpec
         spec = model.model_validate(data)
         output = spec.model_dump(mode="json", by_alias=True, context={"full": True})
@@ -365,11 +372,6 @@ def init(
         path = Path(from_) / "spec.yaml"
     overrides = _overrides(ctx, str(path))
     if dry_run:
-        path = Path(run_dir) / "experiment" / "spec.yaml"
-        if not path.exists() and from_:
-            path = Path(from_) / "spec.yaml"
-        from legion.secrets_file import SecretsFileError, read_file
-
         cluster = Path(run_dir) / "cluster.env"
         if profile and not Path(profile).is_file():
             _fail([f"--profile {profile}: no such file"])
@@ -377,10 +379,11 @@ def init(
             secret_values = read_file(secrets) if secrets else {}
         except SecretsFileError as e:
             _fail([str(e)])
-        files = [str(p) for p in (cluster if cluster.is_file() else Path(profile) if profile else None,
-                                  Path(secrets) if secrets else None, Path(run_dir) / "run.env")
-                 if p and p.is_file()]
-        _dry_spec(str(path), files, overrides, secret_values)
+        base = cluster if cluster.is_file() else Path(profile) if profile else None
+        run_env = Path(run_dir) / "run.env"
+        extra_env = {**(read_env_file(base) if base else {}), **secret_values,
+                     **(read_env_file(run_env) if run_env.is_file() else {})}
+        _dry_spec(str(path), (), overrides, secret_values, extra_env)
         return
     if json_output:
         _fail(["--json requires --dry-run"])
@@ -606,15 +609,15 @@ def launch(
     if target is None:
         _fail(["provide a spec, folder, swarm, or --run RUN_DIR"])
     api = _api()
-    overrides = _overrides(ctx, _spec_file(target))
     if ref is None and ops.is_swarm_name(target):
-        if overrides or dry_run or json_output:
+        if ctx.meta.get("spec_args") or dry_run or json_output:
             _fail(["spec overrides and --dry-run require a spec file or folder"])
         if hold:
             _fail(["--hold takes the experiment folder (it starts the run's controller)"])
         _show_held(api.resume(target, types=type_, agents=agent))
         return
     spec_file, ref_header = _at_ref(_spec_file(target), ref)
+    overrides = _overrides(ctx, spec_file)
     env_files = [*api.env_files, *(env_files or ())]
     if dry_run:
         _dry_spec(spec_file, env_files, overrides)

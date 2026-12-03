@@ -207,13 +207,11 @@ class Spec(Config):
         return (role.environment or self.environment).backend
 
     @model_serializer(mode="wrap")
-    def _dump(self, handler, info):
+    def _dump(self, handler):
         """Without the run's harness or environment when the roles set them, nor an
         `api_format` a block left unset (a harness's default then): the dump validates and
         compiles again (_top_or_every_role, api_format)."""
         data = handler(self)
-        if info.context and info.context.get("full"):
-            return data
         roles = self.agents.roles or {}
         for field in ("harness", "environment"):
             if any(getattr(r, field) is not None for r in roles.values()):
