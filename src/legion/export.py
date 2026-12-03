@@ -278,12 +278,16 @@ def load_json(path: Path | None) -> Any:
 # ---------------------------------------------------------------------------------- sources
 
 
+def validate_workers(workers: int) -> None:
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError("workers must be a positive integer")
+
+
 def parallel_map[T, U](fn: Callable[[T], U], items: Sequence[T], workers: int = 16) -> list[U]:
     """Run independent work concurrently, returning results in input order."""
-    if workers < 1:
-        raise ValueError("workers must be at least 1")
-    if not items:
-        return []
+    validate_workers(workers)
+    if workers == 1 or len(items) <= 1:
+        return [fn(item) for item in items]
     pool = ThreadPoolExecutor(max_workers=min(workers, len(items)))
     futures = []
     try:
@@ -310,7 +314,7 @@ class Bucket:
         return [n for n in names if fnmatch.fnmatch(n, pattern) and n not in NOT_RUNS
                 and NAME.fullmatch(n)]
 
-    def fetch(self, name: str, cache: Path) -> Source:
+    def fetch(self, name: str, cache: Path, *, threads: int | None = None) -> Source:
         """One run's bucket folder downloaded to `cache/<name>/` (without workdirs), with its
         compiled spec from the controller's checkpoint."""
         check_name(name)
@@ -323,7 +327,7 @@ class Bucket:
                     f"{name}/"):
                 continue
             files.append((remote, cache / rel))
-        _, failed = download_resilient(self.store, files)
+        _, failed = download_resilient(self.store, files, threads=threads)
         if failed:
             log.warning("%s: %d files not downloaded", name, len(failed))
         return Source(name, bucket=local if local.is_dir() else None,
@@ -352,10 +356,12 @@ def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = Fals
           workers: int = 16) -> list[Source]:
     """The runs a bucket URL names: `hf://buckets/<ns>/<name>/<swarm>` (a glob in <swarm> unless
     `exact`, or none for every run)."""
+    validate_workers(workers)
     bucket = Bucket(url, token)
     pattern = bucket.prefix or "*"
     names = [pattern] if exact or not any(c in pattern for c in "*?[") else bucket.runs(pattern)
-    return parallel_map(lambda name: bucket.fetch(name, cache), names, workers)
+    threads = 1 if workers > 1 and len(names) > 1 else None
+    return parallel_map(lambda name: bucket.fetch(name, cache, threads=threads), names, workers)
 
 
 def local_sources(path: Path) -> list[Source]:
@@ -651,7 +657,22 @@ def job_name(source: Source) -> str:
     return "__".join(segment(p) for p in [*(source.axes[k] for k in keys), source.name])
 
 
-def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
+def export_run(source: Source, out: Path, secrets: Secrets, *,
+               parallel_latency: bool = True) -> list[dict]:
+    """Export a run, redacting errors with its own secrets as well as the shared ones."""
+    try:
+        # Never read env files through a symlinked run root.
+        if source.run_dir is not None and source.run_dir.is_symlink():
+            check_run_dir(source.run_dir)
+        secrets = run_secrets(source, secrets)
+        return _export_run(source, out, secrets, parallel_latency=parallel_latency)
+    except (OSError, ValueError) as exc:
+        message = secrets.clean(str(exc).encode()).decode(errors="replace")
+        raise (OSError(message) if isinstance(exc, OSError) else ValueError(message)) from None
+
+
+def _export_run(source: Source, out: Path, secrets: Secrets, *,
+                parallel_latency: bool) -> list[dict]:
     """One run as one Harbor job, built in a staging folder under `out`, checked, then moved to
     `out/<job>`; its index rows. ValueError when the check finds something to replace."""
     run = None
@@ -663,7 +684,6 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
             if run.root.is_symlink() or not run.root.resolve().is_relative_to(
                     source.run_dir.resolve()):
                 raise ValueError(f"{source.run_dir}: its run lies outside it, not exported")
-    secrets = run_secrets(source, secrets)
     name = job_name(source)
     if secrets.clean(name.encode()) != name.encode():
         raise ValueError("job name contains a secret")
@@ -673,7 +693,7 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
     stage = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=out))
     try:
         rows = [json.loads(secrets.clean(json.dumps(r, default=str).encode()))
-                for r in build_job(source, run, stage, name, secrets)]
+                for r in build_job(source, run, stage, name, secrets, parallel_latency=parallel_latency)]
         dirty = [str(p.relative_to(stage)) for p in stage.rglob("*")
                  if p.is_file() and secrets.scrubber.found(p)]
         if secrets.scrubber.pattern.search(json.dumps(rows).encode()):
@@ -687,7 +707,7 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
 
 
 def build_job(source: Source, run: results.RunResult | None, job: Path, name: str,
-              secrets: Secrets) -> list[dict]:
+              secrets: Secrets, *, parallel_latency: bool = True) -> list[dict]:
     # Imported here to avoid loading selector metadata when no export is requested.
     from legion.selector_config import from_run, from_types
 
@@ -813,7 +833,8 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
     try:
-        derived = run_latency(found, harnesses, board.get("board.jsonl"), job, secrets)
+        derived = run_latency(found, harnesses, board.get("board.jsonl"), job, secrets,
+                              parallel_latency=parallel_latency)
     except Exception as exc:  # noqa: BLE001 - a side result: never the export's failure
         log.warning("%s: no derived latency: %s", name, exc)
         derived = {"latency_s": None, "error": f"{type(exc).__name__}: {exc}"}
@@ -844,7 +865,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
 
 
 def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path | None,
-                job: Path, secrets: Secrets) -> dict | None:
+                job: Path, secrets: Secrets, *, parallel_latency: bool = True) -> dict | None:
     """The run's derived latency (legion.latency), with what it is missing; each agent's
     summary goes to `<job>/latency.jsonl`, one after another. None when no agent kept sessions."""
     jobs, missing, parents = [], [], {}
@@ -863,7 +884,7 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
     part = job / "latency.jsonl.part"  # each summary scrubbed as it streams by
 
     def summaries(f):
-        for summary in latency.summarize_all(jobs, parallel=False):
+        for summary in latency.summarize_all(jobs, parallel=parallel_latency):
             summary[0]["parent"] = parents[summary[0]["agent"]]
             f.write(secrets.clean(latency.dumps(summary).encode()))  # whole lines: no secret spans two
             heads.append(summary[0])
@@ -886,8 +907,14 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
 
 def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int = 16) -> list[dict]:
     """Every source as a job under `out` (an empty or new folder), then `index.jsonl`."""
+    validate_workers(workers)
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError(f"{out}: not an empty folder")
+    for source in sources:
+        for value in (*source.axes.values(), source.name, job_name(source)):
+            raw = str(value).encode()
+            if secrets.clean(raw) != raw:
+                raise ValueError("job name contains a secret")
     names = [job_name(source) for source in sources]
     if len(set(names)) != len(names):
         seen: set[str] = set()
@@ -895,10 +922,10 @@ def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int =
             if name in seen:
                 raise ValueError(f"two runs make the same job {name}")
             seen.add(name)
-    if workers < 1:
-        raise ValueError("workers must be at least 1")
     out.mkdir(parents=True, exist_ok=True)
-    groups = parallel_map(lambda source: export_run(source, out, secrets), sources, workers)
+    parallel_latency = workers == 1 or len(sources) <= 1
+    groups = parallel_map(lambda source: export_run(
+        source, out, secrets, parallel_latency=parallel_latency), sources, workers)
     rows = [row for group in groups for row in group]
     index = out / "index.jsonl"
     put(index, "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)

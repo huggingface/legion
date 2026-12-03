@@ -726,7 +726,7 @@ agents:
         prefix = ''
         def __init__(self, url):
             pass
-        def fetch(self, name, cache):
+        def fetch(self, name, cache, *, threads=None):
             return export.Source(name, bucket=bucket)
     monkeypatch.setattr(export, 'Bucket', Bucket)
     out = tmp_path / 'exported'

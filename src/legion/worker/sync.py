@@ -690,7 +690,7 @@ def _part(p: Path) -> Path:
 
 def download_resilient(store: BucketStore, files: list[tuple[str, Path]], *,
                        backoff: tuple[float, ...] | None = None, sleep=None,
-                       progress=None) -> tuple[list[tuple[str, Path]], list[str]]:
+                       progress=None, threads: int | None = None) -> tuple[list[tuple[str, Path]], list[str]]:
     """Download (remote, local) pairs; returns (downloaded, failed remote paths). Never raises
     for a file: batches first, then the files of a failed batch one by one, retried after each
     delay in `backoff` unless the error is a permanent "not found" (`_permanent`). Each file lands in a `.legion-part` sibling, renamed into place only
@@ -738,10 +738,19 @@ def download_resilient(store: BucketStore, files: list[tuple[str, Path]], *,
     batches = [files[i : i + size] for i in range(0, len(files), size)]
     # the first pass runs `restore_threads()` batches at once (per-request latency, not
     # bandwidth, bounds a restore); the per-file retry rounds below stay sequential
-    with ThreadPoolExecutor(max(1, min(restore_threads(), len(batches)))) as pool:
-        for ok, bad in pool.map(attempt, batches):
+    count = restore_threads() if threads is None else threads
+    if count < 1:
+        raise ValueError("threads must be at least 1")
+    if count == 1 or len(batches) <= 1:
+        results = map(attempt, batches)
+        for ok, bad in results:
             done += ok
             pending += bad
+    else:
+        with ThreadPoolExecutor(min(count, len(batches))) as pool:
+            for ok, bad in pool.map(attempt, batches):
+                done += ok
+                pending += bad
     if pending:  # each file alone, so one bad file costs only itself
         retry, pending = pending, []
         for f in retry:

@@ -601,6 +601,7 @@ def export_(
     from legion import export  # Harbor's models and converter: only this command needs them
 
     values: set[str] = set()
+    keep: export.Secrets | None = None
     try:
         for path in secrets or []:  # fails closed: a missing or unreadable file stops here
             values |= export.Secrets.read(path, every_value=True)
@@ -617,9 +618,11 @@ def export_(
                     continue
                 local = export.local_sources(Path(run))
                 if side is not None:
+                    threads = 1 if workers > 1 and len(local) > 1 else None
                     fetched_runs = export.parallel_map(
-                        lambda item, run_cache=cache / str(n):
-                            side.fetch(item[1].name, run_cache / str(item[0])),
+                        lambda item, run_cache=cache / str(n), download_threads=threads:
+                            side.fetch(item[1].name, run_cache / str(item[0]),
+                                       threads=download_threads),
                         list(enumerate(local)), workers)
                     for source, fetched in zip(local, fetched_runs, strict=True):
                         source.bucket, source.spec = fetched.bucket, fetched.spec
@@ -630,7 +633,8 @@ def export_(
         if push_to:
             typer.echo(export.push(out, push_to))
     except (OSError, ValueError) as e:
-        _fail([safe_error(e, values)])
+        message = (keep or export.Secrets(values)).clean(safe_error(e, values).encode())
+        _fail([message.decode(errors="replace")])
 
 
 @app.command(cls=_SpecCommand)
