@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -96,10 +97,12 @@ class InitCache:
         self.buckets = {}
         self.locks = {}
 
-    def get(self, kind, key, resolve):
+    def lock_for(self, kind, key):
         with self.lock:
-            lock = self.locks.setdefault((kind, key), Lock())
-        with lock:
+            return self.locks.setdefault((kind, key), Lock())
+
+    def get(self, kind, key, resolve):
+        with self.lock_for(kind, key):
             values = self.tasks if kind == "task" else self.buckets
             if key not in values:
                 values[key] = resolve()
@@ -1083,7 +1086,9 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # the jobs' order
     space = (data.get("comms") or {}).get("board") == "space"
     if space:  # before the spec loads: it reads BOARD_URL
-        board, made = provision_board(data, d, {**env, **values}, rep, raise_transient=cache is not None)
+        # Provisioning may address the same explicitly named Space from multiple cells.
+        with cache.lock_for("board", "spaces") if cache else nullcontext():
+            board, made = provision_board(data, d, {**env, **values}, rep, raise_transient=cache is not None)
         rep.checks.append(board)
         if made:
             _replace_keys(d / RUN_ENV, made)
@@ -1129,8 +1134,10 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     secret_env = {**env, **values}
     rep.checks += [check_slots(spec), check_task(spec), check_bucket(spec, secret_env, rep, cache),
                    check_providers(spec, secret_env), check_board(spec, secret_env),
-                   check_venv(secret_env), check_world(spec, secret_env, d),
-                   register_dashboard(spec, secret_env, raise_transient=cache is not None)]
+                   check_venv(secret_env), check_world(spec, secret_env, d)]
+    # The duplicate-board check and dashboard write must remain atomic within this sweep.
+    with cache.lock_for("dashboard", spec.dashboard.registry) if cache and spec.dashboard else nullcontext():
+        rep.checks.append(register_dashboard(spec, secret_env, raise_transient=cache is not None))
     if spec.compute.kind == "slurm":  # the job scripts `legion launch` submits; an edited copy is kept
         copy_experiment(SLURM_SCRIPTS, d / "slurm", rep, need=None)
         rep.checks += [check_capacity(spec, secret_env), check_mounts(secret_env)]
