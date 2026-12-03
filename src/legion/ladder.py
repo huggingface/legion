@@ -239,6 +239,20 @@ def _local_rows(path: Path) -> list[dict]:
                 board = latency_module.Board(boards[0] if boards else None)
                 if not board.skipped:
                     derived = latency_module.derive(summaries, board)['latency_s']
+    # A run may also carry the same complete derived files as an export job.
+    meta_path, record = run.root / 'latency.json', run.root / 'latency.jsonl'
+    if meta_path.is_file() and record.is_file():
+        meta, lines = json.loads(meta_path.read_text()), _rows(record)
+        headers = [line for line in lines if line.get('format') == latency_module.FORMAT]
+        complete = (headers and {a.name for a in run.agents} <= {h.get('agent') for h in headers}
+                    and not any(h.get('skipped') for h in headers)
+                    and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error'))
+                    and (len(run.agents) == 1 or meta.get('board') is True))
+        if complete:
+            calls = [r for r in lines if r.get('type') == 'call']
+            if calls and all(_number(r.get('new'), 'prefill') is not None for r in calls):
+                new = sum(r['new'] for r in calls)
+            derived = _number(meta.get('latency_s'), 'latency')
     rows = []
     for group in summary.votes:
         for vote in group.votes:
