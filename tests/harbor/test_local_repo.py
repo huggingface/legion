@@ -250,14 +250,15 @@ async def test_program_tar_is_main_whatever_its_gitattributes(tmp_path, team):
     assert tree == source
 
 
-async def test_a_main_above_export_max_is_reported_not_archived(tmp_path, team):
-    resource, _, _, seed_commit, _ = await team({"big.txt": "x" * 4096}, export_max=1024)
+async def test_a_program_above_export_max_is_reported_not_archived(tmp_path, team):
+    """The limit is on the tar itself: 100 empty files hold no content but 60 kB of headers."""
+    resource, _, _, seed_commit, _ = await team({f"empty-{i}.txt": "" for i in range(100)},
+                                                export_max=1024)
     files = await resource.export(tmp_path / "export")
     assert "program" not in files and not (tmp_path / "export/program.tar").exists()
     commit = json.loads((tmp_path / "export/commit.json").read_text())
     assert commit == {"commit": seed_commit, "branch": "main", "workspace": "/app",
-                      "seed_commit": seed_commit, "tree_bytes": 4096, "export": "too_large",
-                      "export_max": 1024}
+                      "seed_commit": seed_commit, "export": "too_large", "export_max": 1024}
 
 
 async def test_the_quota_holds_when_a_post_receive_fails(tmp_path, team):

@@ -63,8 +63,8 @@ The export holds these files:
 - `program.tar`: exactly `main`'s tree. The tree's `.gitattributes` cannot leave files out or
   rewrite them.
 
-If `main`'s files exceed `export_max` (default 256 MiB), no `program.tar` is written, and
-`commit.json` says `"export": "too_large"`.
+If `program.tar` would exceed `export_max` bytes (default 256 MiB, tar headers included), it
+is not written, and `commit.json` says `"export": "too_large"`.
 
 Each agent's Trial still grades its own folder. To get the team result, grade `program.tar`
 once with the task's verifier. It may hold symlinks: extract it inside the grading container,

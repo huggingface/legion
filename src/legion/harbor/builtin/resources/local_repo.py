@@ -25,8 +25,9 @@ as `REMOTE_USER`. The host hooks live in a temporary directory no Trial mounts:
 Export, in one consistent cut (no admitted push in progress): `repository.bundle` (all refs),
 `repository.json` (refs, the recorded initial commit, the push log), `program.tar` (main's tree:
 `info/attributes` turns off export-ignore and export-subst, so it is exactly the tree) and
-`commit.json`. A tree above `export_max` bytes writes no `program.tar` and `"export":
-"too_large"` in commit.json. Needs host Git 2.39.1+ (CVE-2022-23521 in attribute parsing).
+`commit.json`. A `program.tar` that would pass `export_max` bytes (tar headers and padding
+count) is not kept, and commit.json says `"export": "too_large"`. Needs host Git 2.39.1+
+(CVE-2022-23521 in attribute parsing).
 """
 
 import asyncio
@@ -66,7 +67,7 @@ class Options(BaseModel):
     seed_commit: str  # the exact commit its main must hold
     workspace: str  # absolute container path of each agent's task folder
     quota: int = Field(512 * MIB, gt=0)  # bytes all branches may reach, history included
-    export_max: int = Field(256 * MIB, gt=0)  # bytes of main's tree written as program.tar
+    export_max: int = Field(256 * MIB, gt=0)  # bytes of program.tar (main's tree)
     upload_max: int = Field(100 * MIB, gt=0)  # one request's body (receive.maxInputSize too)
 
     @field_validator("seed_commit")
@@ -316,22 +317,14 @@ class Resource:
         current = refs(self.repository)
         main = current["refs/heads/main"]
         git(self.repository, "bundle", "create", str(directory / "repository.bundle"), "--all")
-        tree = git(self.repository, "ls-tree", "-r", "--format=%(objecttype) %(objectsize)",
-                   main + "^{tree}", text=True).stdout
-        tree_bytes = sum(int(n) for kind, n in map(str.split, tree.splitlines()) if kind == "blob")
         submission = {"commit": main, "branch": "main", "workspace": self.options.workspace,
-                      "seed_commit": self.options.seed_commit, "tree_bytes": tree_bytes}
-        program = directory / "program.tar"
-        program.unlink(missing_ok=True)
-        if tree_bytes > self.options.export_max:
+                      "seed_commit": self.options.seed_commit}
+        written = self._archive(main + "^{tree}", directory / "program.tar")
+        if written is None:
             submission.update(export="too_large", export_max=self.options.export_max)
             files = {}
         else:
-            # The tree, not the commit: a commit archive starts with a pax comment header, and
-            # the archive of an empty tree is then not a readable tar (the commit is in
-            # commit.json).
-            git(self.repository, "archive", "--format=tar", "-o", str(program), main + "^{tree}")
-            submission["export"] = "ok"
+            submission.update(export="ok", program_bytes=written)
             files = {"program": "program.tar"}
         write_json(directory / "commit.json", submission)
         log = self.state_dir / "pushes.jsonl"
@@ -339,6 +332,33 @@ class Resource:
         write_json(directory / "repository.json", {**self.metadata, "refs": current, "main": main,
                                                    "pushes": pushes})
         return files
+
+    def _archive(self, tree, program):
+        """`tree` as program.tar and its size, or None past export_max bytes of tar (headers and
+        padding count): stopped there, nothing kept. The tree, not the commit: a commit archive
+        starts with a pax comment header, and the archive of an empty tree is then not a
+        readable tar (the commit is in commit.json)."""
+        process = subprocess.Popen(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(self.repository), "archive",
+             "--format=tar", tree], env=_git_env(), stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL)
+        written, limit = 0, self.options.export_max
+        try:
+            with program.open("wb") as out:
+                while written <= limit and (chunk := process.stdout.read(1 << 20)):
+                    written += len(chunk)
+                    out.write(chunk)
+        finally:
+            if written > limit:
+                process.kill()
+            process.stdout.close()
+            code = process.wait()
+        if written > limit:
+            program.unlink()
+            return None
+        if code:
+            raise subprocess.CalledProcessError(code, "git archive")
+        return written
 
     async def stop(self):
         if self.directory is not None:
