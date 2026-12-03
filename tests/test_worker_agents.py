@@ -289,3 +289,55 @@ async def test_output_budget_reported_on_turn_ended_and_stops_worker_loop(tmp_pa
     await rt.prompt("final", loop=LoopMeta(kind="final", type="researcher", round=2, why="final"))
     await until(lambda: rt.state.turns == 3)
     assert adapter.remaining_seen[-1] is None
+
+
+async def test_final_output_budget_is_fresh_persistent_and_counts_usage(tmp_path):
+    from legion.models import LoopFinal, LoopMeta, LoopSpec, LoopWhile
+    from legion.worker.adapters.base import AdapterEvent
+
+    from .test_worker_main import FakeController, make_worker
+
+    rt, _ = runtime(tmp_path)
+    rt.spec = rt.spec.model_copy(update={"loop": LoopSpec(
+        prompt="go", while_=LoopWhile(agent_output_tokens=32768),
+        final=LoopFinal(prompt="finish", agent_output_tokens=2048))})
+    worker, _ = make_worker(tmp_path, FakeController())
+    worker.agents[rt.name] = rt
+    rt.state.tokens["model"] = TokenUsage(output=32768)
+    assert worker._capped(rt.name)
+    await rt.setup(restore=False)
+    meta = LoopMeta(kind="final", type="researcher", final_id="round-1")
+    rt._loop_prompt("finish", meta)
+    assert rt.remaining_output_tokens() == 2048 and not worker._capped(rt.name)
+    rt.on_adapter_event(AdapterEvent("turn_started"))
+    rt.on_adapter_event(AdapterEvent("usage", model="model", usage=TokenUsage(output=1000)))
+    rt.on_adapter_event(AdapterEvent("usage", model="other", usage=TokenUsage(output=1048)))
+    assert rt.remaining_output_tokens() == 0 and worker._capped(rt.name)
+    rt.on_adapter_event(AdapterEvent("turn_ended", status="completed", data={"reason": "agent_output_tokens"}))
+    ended = [e.data["data"] for e in rt.outbox._q if e.type == "turn_ended"][-1]
+    assert ended["total_tokens"]["model"]["output"] == 33768
+    assert ended["total_tokens"]["other"]["output"] == 1048
+    restored, _ = runtime(tmp_path)
+    restored.spec = rt.spec
+    restored.load_state()
+    restored._loop_prompt("retry", meta)
+    assert restored.remaining_output_tokens() == 0
+    restored._loop_prompt("new final", meta.model_copy(update={"final_id": "round-2"}))
+    assert restored.remaining_output_tokens() == 2048
+    restored.spec.loop.final.agent_output_tokens = None
+    assert restored.remaining_output_tokens() is None
+    worker.agents[rt.name] = restored
+    assert not worker._capped(rt.name)
+
+
+def test_final_output_budget_validation():
+    import pytest
+    from pydantic import ValidationError
+
+    from legion.models import LoopFinal
+
+    assert LoopFinal(prompt="finish").agent_output_tokens is None
+    assert LoopFinal(prompt="finish", agent_output_tokens=2048).agent_output_tokens == 2048
+    for value in (0, -1):
+        with pytest.raises(ValidationError):
+            LoopFinal(prompt="finish", agent_output_tokens=value)

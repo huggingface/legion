@@ -82,6 +82,8 @@ class AgentState(BaseModel):
     tokens: dict[str, TokenUsage] = Field(default_factory=dict)  # cumulative, by model
     loop_round: int = 0  # last loop round sent to this agent (docs/loop.md)
     loop_run: str | None = None  # the loop run (LoopStartCommand.run) loop_round counts in
+    final_id: str | None = None  # final round whose output is counted below
+    final_output_tokens: int = 0
     last_summary: str | None = None  # what the agent last passed to `done` (else its last reply)
 
 
@@ -556,6 +558,9 @@ class AgentRuntime:
         assert usage is not None
         self.state.tokens[model] = self.state.tokens.get(model, TokenUsage()) + usage
         self._turn_tokens[model] = self._turn_tokens.get(model, TokenUsage()) + usage
+        if self.in_final():
+            self.state.final_output_tokens += usage.output
+            self.save_state()
 
     # ------------------------------------------------------------------ loop (docs/loop.md)
     def _note_message(self, m: dict[str, Any]) -> None:
@@ -591,11 +596,11 @@ class AgentRuntime:
         return sum(u.output for u in self.state.tokens.values())
 
     def remaining_output_tokens(self) -> int | None:
-        """Remaining output tokens under `loop.while.agent_output_tokens`, or None when unset or
-        in the final round (which is exempt, matching `agent_usd`)."""
-        if self.in_final():
-            return None
+        """Remaining output tokens in the current phase, or None when its cap is unset."""
         lp = self.spec.loop
+        if self.in_final():
+            cap = lp.final.agent_output_tokens if lp is not None and lp.final is not None else None
+            return None if cap is None else max(0, cap - self.state.final_output_tokens)
         cap = lp.while_.agent_output_tokens if lp is not None else None
         return None if cap is None else max(0, cap - self.output_tokens())
 
@@ -607,8 +612,12 @@ class AgentRuntime:
                  else self.state.loop_round + int(meta.counted))
             self.state.loop_round = max(self.state.loop_round, n)
             meta = meta.model_copy(update={"round": n})
-        elif meta.kind == "final" and self.loop is not None:
-            self._loop_end("final")
+        elif meta.kind == "final":
+            if meta.final_id is not None and meta.final_id != self.state.final_id:
+                self.state.final_id, self.state.final_output_tokens = meta.final_id, 0
+                self.save_state()
+            if self.loop is not None:
+                self._loop_end("final")
         self._loop_inflight = meta
         self.emit("loop_prompt", {"kind": meta.kind, "round": meta.round, "why": meta.why,
                                   **({} if meta.counted else {"counted": False}),

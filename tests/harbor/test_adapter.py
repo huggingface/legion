@@ -1838,7 +1838,7 @@ async def test_pi_output_budget_extension_clamps_max_tokens_and_exempts_final(fa
     remaining_output_tokens returns None (exempt final round)."""
     from legion.harbor.harnesses.pi import OUTPUT_BUDGET_EXTENSION_PATH
 
-    remaining: list[int | None] = [500, None]
+    remaining: list[int | None] = [500, 2048, None]
     fakes.fail = lambda n: "output_budget" if n == 1 else None
     a = adapter(tmp_path)
     a.set_output_budget(lambda: remaining.pop(0))
@@ -1852,8 +1852,13 @@ async def test_pi_output_budget_extension_clamps_max_tokens_and_exempts_final(fa
     assert model_cfg["maxTokens"] == 500
     assert any(OUTPUT_BUDGET_EXTENSION_PATH in cmd and "const budget = 500;" in cmd
                for cmd in fakes.execs)
-    # Turn 2: remaining=None (final round) -> extension removed, maxTokens back to default.
+    # Final round can install its own fresh allowance.
     await a.send("final")
+    await read(events, "turn_ended")
+    assert any(OUTPUT_BUDGET_EXTENSION_PATH in cmd and "const budget = 2048;" in cmd
+               for cmd in fakes.execs)
+    # An unset final budget removes the extension.
+    await a.send("uncapped")
     await read(events, "turn_ended")
     models_final = json.loads((a.trial.agent.logs_dir / "models.json").read_text())
     model_cfg_final = next(iter(models_final["providers"].values()))["models"][0]

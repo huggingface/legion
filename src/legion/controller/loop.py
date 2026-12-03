@@ -1061,6 +1061,7 @@ class LoopEngine:
         start = _clock_start(ts.loop, L)  # None before the first turn: the worker renders
         return LoopMeta(                   # {elapsed} as 0 until a loop_start carries it
             kind=kind, type=type_name, round=round,
+            final_id=f"{L['run']}:{L['final_at']}" if kind == "final" else None,
             started_at=None if start is None else _ts(start),
             wall_s=max(0.0, until_deadline(until, start if start is not None else now)
                        - (start if start is not None else now)) if until else None,

@@ -32,6 +32,7 @@ loop:                          # a Harbor spec's run loop; a role's own `agents.
   final:                     # optional: one last prompt per live agent once the loop stops
     prompt: "Final round: submit your best result with submit_final."
     # or prompt_file: prompts/final.md
+    agent_output_tokens: 2048  # fresh per-agent final-round allowance
     reserve_usd: 0.60        # held back from limits.budget_usd for this round
     # timeout: 15m           # optional bound on the final phase (default: max(15m, 2 * turn_timeout + 3m))
     # timeout: 15m           # bound on the final round before stopping stuck agents (default: max(15m, 2*turn_timeout + 3m))
@@ -52,8 +53,9 @@ limits:
 | `while.until`, `while.budget_usd`, `while.quiet` | type-wide: when one fails the loop stops for every agent of the type, then the final round |
 | `while.until_from` | `launch` (default): a duration `until` counts from the loop's start. `first_turn`: from the type's first turn (see "Stopping"); needs `until` as a duration |
 | `while.quiet` | a duration: the loop stops (reason `quiet`) once every agent of the type has been idle with nothing pending that long (see "Stopping") |
-| `while.max_rounds`, `while.agent_usd`, `while.agent_output_tokens` | per agent: the agent leaves the loop; when every agent has left, the loop stops. `agent_output_tokens` caps the agent's output tokens without a price (e.g. a self-hosted model). Turn usage is counted on `turn_ended` / `turn_interrupted` before any wake or next prompt, so an agent at the cap leaves the loop immediately and receives no further loop prompts, notices or board wakes. For Pi (`harness: pi`), a per-turn extension clamps each model call's output limit to the remaining budget and aborts the turn cleanly once cumulative output tokens reach the cap (reported as `reason: agent_output_tokens`, not a turn error); behind a gateway (`resources.gateway`), further calls receive HTTP 402; worker-side `turn_end` loops also stop locally at the cap. The `final` round (when set) is exempt from `agent_output_tokens`, matching `agent_usd`, so solo and team agents get the same budget semantics and a capped agent still gets one final prompt to write its answer. It counts provider-reported usage only: a model server that reports none never reaches the cap, so pair it with `max_rounds` or `until` |
+| `while.max_rounds`, `while.agent_usd`, `while.agent_output_tokens` | per agent: the agent leaves the loop; when every agent has left, the loop stops. `agent_output_tokens` caps the agent's output tokens without a price (e.g. a self-hosted model). Turn usage is counted on `turn_ended` / `turn_interrupted` before any wake or next prompt, so an agent at the cap leaves the loop immediately and receives no further loop prompts, notices or board wakes. For Pi (`harness: pi`), a per-turn extension clamps each model call's output limit to the remaining budget and aborts the turn cleanly once cumulative output tokens reach the cap (reported as `reason: agent_output_tokens`, not a turn error); behind a gateway (`resources.gateway`), further calls receive HTTP 402; worker-side `turn_end` loops also stop locally at the cap. The `final` round is exempt from this cap and can have its own fresh allowance (below). It counts provider-reported usage only: a model server that reports none never reaches the cap, so pair it with `max_rounds` or `until` |
 | `final.prompt` / `prompt_file` | sent once to every live agent (`idle` or `stuck`) when the loop stops (any reason except a stop with `final: false` (`POST /swarms/{swarm}/loop`) and the hard budget stop) |
+| `final.agent_output_tokens` | optional positive per-agent output-token budget for the final round, independent of the main loop budget. Unset: no final output cap. Pi clamps model calls and finishes cleanly at the cap; the gateway rejects further calls with HTTP 402. Provider-reported usage is required |
 | `final.reserve_usd` | subtracted from `limits.budget_usd` to get the point where loops stop; summed over the types that have a final round |
 | `final.timeout` | optional duration bounding how long the final round waits for lingering or stuck agents before sending `stop` to any still-working agent and finishing the loop (default `max(15m, 2 * turn_timeout + 3m)`) |
 
@@ -182,8 +184,9 @@ prompt never joins a loop turn. Agents that are dead are skipped. When every fin
 ended (including one that hit `turn_timeout`), the loop is `done` and the agents stay idle (or stuck).
 If any agent is still unfinished or working after `final.timeout` (default `max(15m, 2 * turn_timeout + 3m)`),
 the controller sends `stop` to each still-working agent, marks unfinished final rounds `skipped` and finishes
-the loop (`final_done` with `note: "final timeout after ..."`). Final-round spend and output tokens are exempt
-from `agent_usd` and `agent_output_tokens`, so solo and team arms receive identical budget semantics.
+the loop (`final_done` with `note: "final timeout after ..."`). Final-round spend and output tokens are exempt from the `while` per-agent caps.
+`final.agent_output_tokens` optionally sets a separate fresh output allowance for each agent;
+final usage remains included in total token accounting.
 
 **Budget stop** (`limits.budget_usd`, swarm-wide, removed agents included; also checked at
 spawn):

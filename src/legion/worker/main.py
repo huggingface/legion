@@ -572,7 +572,8 @@ class Worker:
         if rt is None:
             return True
         if rt.in_final():
-            return False
+            remaining = rt.remaining_output_tokens()
+            return remaining is not None and remaining <= 0
         cap = agent_cap(rt.spec)
         if cap is not None and rt.spend_usd() >= cap:
             return True

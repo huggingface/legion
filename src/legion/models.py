@@ -1740,6 +1740,14 @@ class LoopFinal(BaseModel):
     prompt_file: str | None = None  # inlined into `prompt` by `legion launch`
     reserve_usd: float = 0.0
     timeout: str | None = None
+    agent_output_tokens: int | None = None
+
+    @field_validator("agent_output_tokens")
+    @classmethod
+    def _positive_output_tokens(cls, v: int | None) -> int | None:
+        if v is not None and v < 1:
+            raise ValueError("must be >= 1")
+        return v
 
     @field_validator("reserve_usd")
     @classmethod
@@ -1762,8 +1770,10 @@ class LoopFinal(BaseModel):
     @model_serializer(mode="wrap")
     def _dump(self, handler):  # unset `timeout` stays off the wire (older workers)
         out = handler(self)
-        if isinstance(out, dict) and out.get("timeout", 0) is None:
-            out.pop("timeout")
+        if isinstance(out, dict):
+            for key in ("timeout", "agent_output_tokens"):
+                if out.get(key, 0) is None:
+                    out.pop(key)
         return out
 
     @model_validator(mode="after")
@@ -2075,6 +2085,7 @@ class LoopMeta(BaseModel):
     LOOP_PLACEHOLDERS from these plus its own spend and last `done` summary."""
 
     kind: Literal["loop", "final"]
+    final_id: str | None = None  # identifies one final round across retries and worker moves
     type: str
     round: int | None = None  # None: the worker numbers it (its own next round)
     started_at: datetime | None = None  # when the loop started, for {elapsed}
@@ -2085,6 +2096,13 @@ class LoopMeta(BaseModel):
     # current round and does not advance the worker's round counter
     counted: bool = True
     wake: bool = False  # a wake prompt (`on:`), counted or not: a deferral gives back its wake
+
+    @model_serializer(mode="wrap")
+    def _dump(self, handler):
+        out = handler(self)
+        if isinstance(out, dict) and out.get("final_id") is None:
+            out.pop("final_id", None)
+        return out
 
 
 class PromptCommand(BaseModel):

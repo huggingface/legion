@@ -1460,7 +1460,7 @@ async def test_solo_and_team_output_budget_cut_is_not_an_error(sim):
     await sim.apply({
         "prompt": "p", "every": "24h",
         "while": {"until": "1h", "agent_output_tokens": 1000},
-        "final": {"prompt": "fin"},
+        "final": {"prompt": "fin", "agent_output_tokens": 2048},
     })
     await sim.heartbeat()
     sim.tick()
@@ -1479,7 +1479,17 @@ async def test_solo_and_team_output_budget_cut_is_not_an_error(sim):
     assert st["state"] == "final" and st["reason"] == "agent_output_tokens"
     assert all(p["errors"] == 0 and p["done_reason"] == "agent_output_tokens"
                for p in st["per_agent"].values())
-    assert set(prompts(await sim.commands())) == {A0, A1}
+    finals = prompts(await sim.commands())
+    assert set(finals) == {A0, A1}
+    for a in (A0, A1):
+        await sim.events(a, ("loop_prompt", {"kind": "final", "round": 1}),
+                         ("turn_started", {"prompt_id": finals[a]["prompt_id"]}),
+                         ("turn_ended", {"status": "completed", "reason": "agent_output_tokens",
+                                         "prompt_id": finals[a]["prompt_id"]}))
+    sim.tick()
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "done"
+    assert all(p["final"] == "done" and p["errors"] == 0 for p in st["per_agent"].values())
 
 
 async def test_stuck_agent_reaches_quiet_gets_final_once_and_final_timeout_ends_stuck_turn(sim):

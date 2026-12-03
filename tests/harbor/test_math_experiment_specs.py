@@ -163,6 +163,7 @@ def test_aops_reasoning_policy(effort, expected):
     env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1", **effort}
     spec = Spec.load(ROOT / "aops-math/spec.yaml", env=env)
     swarm = compile_spec(spec, {"repo": "example", "selector": "example", "revision": spec.task.revision})
+    assert swarm.types["agent"].loop.final.agent_output_tokens == 2048
     assert swarm.types["agent"].resolved_model.inference.thinking_template_kwargs() == expected
 
 
