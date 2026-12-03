@@ -209,7 +209,8 @@ uv run legion launch experiments/aops-math/spec.yaml --dry-run --json \
 uv run legion spec schema loop.final --json
 ```
 
-Remove `--dry-run --json` to launch. `legion init RUN_DIR --from FOLDER` accepts the
+`--dry-run` prints JSON even without `--json`; remove both flags to launch. `legion init RUN_DIR --from FOLDER` accepts the
 same overrides and saves them in the run's spec. Repeat a list flag to add values;
-boolean flags accept `--flag`, `--no-flag`, or an explicit value. Cluster profiles and
+boolean flags accept `--flag`, `--no-flag`, or an explicit value. Add `--swarm` to `spec schema`
+to inspect the raw swarm contract. Cluster profiles and
 secrets remain in their env files.

@@ -779,6 +779,7 @@ def main(
     apply: bool = typer.Option(True, "--apply/--no-apply",
                                help="--no-apply: only serve (`legion launch` creates the swarm)."),
     env_files: list[str] | None = ENV_OPT,
+    spec_overrides: str = typer.Option(None, "--spec-overrides", hidden=True),
 ) -> None:
     """Run a `compute: local` swarm in the foreground until a stop condition, then write the
     run bundle (docs/local.md). Operators use `legion launch`; this is its background process."""
@@ -787,7 +788,7 @@ def main(
     from legion.ops import provider_backed, unprobed
 
     env_files = env_files or []
-    spec = load_spec(spec_file, env_files)
+    spec = load_spec(spec_file, env_files, overrides=json.loads(spec_overrides) if spec_overrides else None)
     if spec.compute.kind != "local":
         typer.echo(f"{spec_file}: compute is {spec.compute.kind!r}, not `local`", err=True)
         raise typer.Exit(1)

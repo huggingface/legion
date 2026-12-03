@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 
 from legion.models import _SpecLoader, board_url_default, load_spec_yaml
+from legion.specmerge import _overlay
 from legion.world.protocol import WORLD_HOST_VAR
 
 # Only UPPERCASE names are variables, so inline prompt placeholders (`${spend}`) pass through;
@@ -80,8 +81,8 @@ def substitute(data: Any, env: dict[str, str],
         whole = _VAR.fullmatch(s)
         if whole and whole.group(1) and out:
             try:
-                typed = load_spec_yaml(out)
-            except yaml.YAMLError:
+                typed = json.loads(out)
+            except ValueError:
                 return out
             if isinstance(typed, (bool, int, float)):
                 return typed
@@ -137,20 +138,31 @@ def render(spec_file: str | Path, env_files=(), sources: dict[str, str] | None =
         env.update(vals)
         origin.update(dict.fromkeys(vals, Path(f).name))
     text = Path(spec_file).read_text(encoding="utf-8")
-    data = board_url_default(load_spec_yaml(text))
+    data = load_spec_yaml(text)
+    if not isinstance(data, dict):
+        raise ValueError("spec must be a mapping")  # noqa: TRY004
     if overrides:
-        from legion.sweep import _overlay  # shared sweep merge semantics
-
+        if isinstance(data.get("compute"), str) and isinstance(overrides.get("compute"), dict):
+            data["compute"] = {"kind": data["compute"]}
         data = _overlay(data, overrides, delete_none=False)
+    data = board_url_default(data)
     used: dict[str, list[tuple[str, bool]]] = {}
     out = substitute(data, env, used)
     if sources is not None:
         name = Path(spec_file).name
         sources.update({p: f"{name}:{n}" for p, n in yaml_lines(text).items()})
+        def mark_overrides(node, prefix=""):
+            for key, value in node.items():
+                path = f"{prefix}.{key}" if prefix else key
+                if isinstance(value, dict):
+                    mark_overrides(value, path)
+                else:
+                    sources[path] = "CLI override"
         for p, names in used.items():
             sources[p] = ", ".join(f"{origin[v]} {v}" if from_env else
                                    f"{sources.get(p, name)} default of {v}"
                                    for v, from_env in names)
+        mark_overrides(overrides or {})
     return out
 
 

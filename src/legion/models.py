@@ -1242,9 +1242,11 @@ class ComputeSpec(BaseModel):
     container_image: str | None = None  # an Enroot image (.sqsh): LEGION_CONTAINER_IMAGE
 
     @model_serializer(mode="wrap")
-    def _compact(self, handler: Any) -> Any:
+    def _compact(self, handler: Any, info) -> Any:
         """Only the keys that are set: `{kind: local}` stays `{kind: local}` in dumps."""
         out = handler(self)
+        if info.context and info.context.get("full"):
+            return out
         if not isinstance(out, dict):
             return out
         return {k: v for k, v in out.items() if k == "kind" or (v is not None and v != {})}
@@ -1703,8 +1705,10 @@ class LoopWhile(BaseModel):
         return None if self.quiet is None else parse_duration(self.quiet).total_seconds()
 
     @model_serializer(mode="wrap")
-    def _dump(self, handler):  # unset F3 keys stay off the wire (a worker older than them)
+    def _dump(self, handler, info):  # unset F3 keys stay off the wire (a worker older than them)
         out = handler(self)
+        if info.context and info.context.get("full"):
+            return out
         if isinstance(out, dict):
             if out.get("until_from") == "launch":
                 out.pop("until_from")
@@ -1761,8 +1765,10 @@ class LoopFinal(BaseModel):
         return None if self.timeout is None else parse_duration(self.timeout).total_seconds()
 
     @model_serializer(mode="wrap")
-    def _dump(self, handler):  # unset fields stay off the wire (older workers)
+    def _dump(self, handler, info):  # unset fields stay off the wire (older workers)
         out = handler(self)
+        if info.context and info.context.get("full"):
+            return out
         if isinstance(out, dict):
             for key in ("timeout", "agent_output_tokens"):
                 if out.get(key, 0) is None:
@@ -1827,8 +1833,10 @@ class LoopSpec(BaseModel):
     notices: bool = False
 
     @model_serializer(mode="wrap")
-    def _dump(self, handler):  # `while` on the wire, as written in specs
+    def _dump(self, handler, info):  # `while` on the wire, as written in specs
         out = handler(self)
+        if info.context and info.context.get("full"):
+            return out
         if isinstance(out, dict) and "while_" in out:
             out["while"] = out.pop("while_")
         if isinstance(out, dict) and not self.notices:

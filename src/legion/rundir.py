@@ -42,6 +42,7 @@ from huggingface_hub.utils import HfHubHTTPError
 
 from legion.buckets import bucket_url, resolve_bucket_id
 from legion.models import CommsSpec, SwarmSpec, board_url_default, load_spec_yaml, max_workers
+from legion.specmerge import _overlay
 from legion.specrender import _RUNTIME, _VAR, read_env_file, substitute
 from legion.world.protocol import ADMIN_TOKEN_ENV
 
@@ -908,12 +909,15 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     except Exception as e:  # noqa: BLE001 - unreadable or broken YAML: the spec check says so
         rep.checks.append(Check("spec", False, f"{spec_file}: {' '.join(str(e).split())}"))
         return rep
+    if not isinstance(data, dict):
+        rep.checks.append(Check("spec", False, f"{spec_file}: spec must be a mapping"))
+        return rep
     if overrides:
-        from legion.sweep import _overlay  # same merge semantics as sweep cells
-
+        if isinstance(data.get("compute"), str) and isinstance(overrides.get("compute"), dict):
+            data["compute"] = {"kind": data["compute"]}
         data = _overlay(data, overrides, delete_none=False)
-        spec_file.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-    data = board_url_default(data if isinstance(data, dict) else {})
+    merged_data = data
+    data = board_url_default(data)
     fill: dict[str, str] = {}
     if secrets_file:
         try:
@@ -957,8 +961,10 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
             values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}
     rep.checks.append(check_tokens(data, read_env_file(d / RUN_ENV)))
     try:
-        spec = read_spec(str(spec_file), env_files)
+        spec = read_spec(str(spec_file), env_files, overrides=overrides)
         _, warnings = check_spec(spec, str(spec_file))
+        if overrides:
+            spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
     except SpecError as e:
         rep.checks += [Check("spec", False, f"{spec_file} does not load with {RUN_ENV}",
                              [*e.done.get("warnings", []), *e.lines]),

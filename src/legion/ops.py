@@ -36,6 +36,7 @@ from legion.models import (
     loop_refusals,
     parse_duration,
 )
+from legion.speccli import Spec, validation_lines
 from legion.specrender import render, source_of
 
 
@@ -70,9 +71,8 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
             return harbor_spec(path, env_files, data=data)
         spec = SwarmSpec.model_validate(data)
     except ValidationError as e:
-        from legion.speccli import validation_lines  # CLI-style locations for spec diagnostics
-
-        raise SpecError(validation_lines(e)) from None
+        model = Spec if isinstance(data, dict) and "task" in data else SwarmSpec
+        raise SpecError(validation_lines(e, model, spec_file)) from None
     except ValueError as e:  # an unset ${VAR}, a bad --env line
         raise SpecError([f"{spec_file}: {e}"]) from None
     except (OSError, yaml.YAMLError) as e:  # unreadable file, broken YAML (a save in progress)
@@ -413,7 +413,7 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
            preflight: bool | None = None, strict: bool = False,
            checked: tuple[Any, list[str]] | None = None,
            say: Callable[[str], None] = lambda _: None, hold: bool = False,
-           start_controller: bool = True) -> dict[str, Any]:
+           start_controller: bool = True, overrides: dict | None = None) -> dict[str, Any]:
     """`legion launch` (docs/live.md "Lifecycle") on a spec read with `read_spec`. First, when
     no controller answers (always with `compute: local`): `up` starts the run's controller
     (and world), which restores its checkpoint. Missing on the controller: created; refused
@@ -451,7 +451,7 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
                 if not start_controller:
                     raise SpecError(["the original controller is no longer reachable"], done)
                 try:
-                    started = up(api, spec, spec_file, env_files, say=say, hold=hold)
+                    started = up(api, spec, spec_file, env_files, say=say, hold=hold, overrides=overrides)
                 except SpecError as e:
                     raise SpecError(e.lines, done) from None
                 if started:
@@ -701,7 +701,7 @@ LOCAL_DIR = Path(".legion")  # the local run's data dir and launch.log, in the w
 
 
 def start_local(spec: SwarmSpec, spec_file: str, env_files=(),
-                env: Mapping[str, str] = os.environ) -> dict | None:
+                env: Mapping[str, str] = os.environ, overrides: dict | None = None) -> dict | None:
     """`compute: local`: start this machine's controller and workers detached
     (legion.controller.localrun, output in .legion/launch.log) unless a live one in this directory
     already serves the swarm; wait for its `.legion/current`. Returns the run started (its
@@ -721,6 +721,8 @@ def start_local(spec: SwarmSpec, spec_file: str, env_files=(),
     LOCAL_DIR.mkdir(exist_ok=True)
     cmd = [sys.executable, "-m", "legion.controller.localrun", spec_file, "--no-apply",
            "--data-dir", str(LOCAL_DIR), *(a for f in env_files for a in ("--env", f))]
+    if overrides:
+        cmd += ["--spec-overrides", json.dumps(overrides, default=str)]
     if self_driven(spec):  # end when every loop is over
         # its stop's drain grace covers the tasks' verifiers (SwarmSpec.stop_grace)
         cmd += ["--until", "idle"]
@@ -834,7 +836,8 @@ def _hf_api(env: Mapping[str, str]):  # tests replace it
 
 
 def up(api: Client, spec: SwarmSpec, spec_file: str, env_files=(), *,
-       say: Callable[[str], None] = lambda _: None, hold: bool = False) -> dict | None:
+       say: Callable[[str], None] = lambda _: None, hold: bool = False,
+       overrides: dict | None = None) -> dict | None:
     """Start what serves `spec` (`legion launch` when no controller answers). `compute: local`:
     `start_local` (the controller starts the world); its run, or None. `slurm`: sbatch the
     run directory's slurm/world.sbatch (when the spec has a world command) and
@@ -849,7 +852,8 @@ def up(api: Client, spec: SwarmSpec, spec_file: str, env_files=(), *,
     is already queued: it would start without it)."""
     vals = environment(api, env_files)
     if spec.compute.kind == "local":
-        return start_local(spec, spec_file, env_files, vals)
+        return (start_local(spec, spec_file, env_files, vals, overrides=overrides) if overrides
+                else start_local(spec, spec_file, env_files, vals))
     if spec.compute.kind == "slurm":
         return _up_slurm(api, spec, vals, say, hold)
     return _up_hf(api, spec, vals, say)

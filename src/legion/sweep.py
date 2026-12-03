@@ -32,6 +32,7 @@ from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
 from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, SwarmSpec, load_spec_yaml
 from legion.secrets_file import SecretsFileError, read_file
+from legion.specmerge import _overlay
 from legion.specrender import read_env_file
 
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -90,18 +91,6 @@ def _digest(data: Any) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _overlay(base: dict, patch: dict, *, delete_none: bool = True) -> dict:
-    """Merge mappings, replace scalars/lists, and let null remove inherited keys."""
-    merged = dict(base)
-    for key, value in patch.items():
-        if value is None and delete_none:
-            merged.pop(key, None)
-        elif isinstance(value, dict):
-            old = merged.get(key)
-            merged[key] = _overlay(old if isinstance(old, dict) else {}, value, delete_none=delete_none)
-        else:
-            merged[key] = value
-    return merged
 
 
 def _yaml(path: Path) -> dict:
