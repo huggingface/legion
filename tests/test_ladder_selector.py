@@ -1,6 +1,5 @@
 import json
 import threading
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -8,7 +7,7 @@ import respx
 import yaml
 from typer.testing import CliRunner
 
-from legion import export
+from legion import export, results
 from legion.cli import app
 from legion.harbor.results import safe_error
 from legion.ladder import load_paths, score
@@ -681,7 +680,7 @@ def test_offline_cache_headers_and_selector_inference_validation(tmp_path):
 
 
 def test_slurm_selector_metadata_and_invalid_yaml(tmp_path):
-    run = SimpleNamespace(root=tmp_path, compute='slurm')
+    run = results.RunResult(run_id='run', attempt_id='run', swarm='run', root=tmp_path, compute='slurm', outcome=results.Outcome.UNKNOWN)
     (tmp_path / 'selector-inference.json').write_text(json.dumps({'model': 'm', 'inference': {'urls': ['http://a/v1']}}))
     assert from_run(run, 'agent')[0] == 'm'
     (tmp_path / 'selector-inference.json').write_text('{broken')
@@ -718,7 +717,7 @@ def test_selector_spec_accepts_swarm_and_rejects_disagreeing_roles(tmp_path):
 
 
 def test_slurm_selector_reads_substituted_staged_spec(tmp_path):
-    run = SimpleNamespace(root=tmp_path, compute='slurm')
+    run = results.RunResult(run_id='run', attempt_id='run', swarm='run', root=tmp_path, compute='slurm', outcome=results.Outcome.UNKNOWN)
     (tmp_path / 'experiment').mkdir()
     (tmp_path / 'experiment/spec.yaml').write_text('''name: run
 compute: slurm
@@ -735,3 +734,30 @@ inference:
     (tmp_path / 'run.env').write_text('SELECTOR_URL=http://test/v1\n')
     model, inference = from_run(run, 'agent')
     assert model == 'test-model' and inference.urls == ['http://test/v1']
+
+
+@respx.mock
+@pytest.mark.parametrize('reply', [
+    '<choice>1</choice>\n<think>verify</think>',
+    'hidden reasoning</think>\n<choice>1</choice>',
+    '<think>reasoning</think><choice>1</choice><think>unfinished',
+])
+def test_choice_survives_adjacent_reasoning(reply):
+    route = respx.post('http://test/v1/chat/completions').mock(return_value=response(reply))
+    team, solo = inputs()
+    selected = score(team, solo, size=2, selector={'model': 'm', 'url': 'http://test/v1', 'draws': 1})['selector']
+    assert selected['select_N']['mean'] is not None
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_selector_cancels_queued_draws_after_fatal_error():
+    def fail(request):
+        threading.Event().wait(.01)
+        return httpx.Response(400, text='invalid request')
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=fail)
+    team, solo = inputs()
+    with pytest.raises(ValueError, match='HTTP 400'):
+        score(team, solo, size=2, selector={'model': 'm', 'draws': 100,
+            'inference': Inference(urls=['http://test/v1'], max_working=1)})
+    assert route.call_count < 10

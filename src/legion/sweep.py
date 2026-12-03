@@ -950,6 +950,8 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 attempt.failure = "worker_accounting_failed"
             if not attempt.failure and not _results_present(run, attempt.agents, cell.agents):
                 attempt.failure = "missing_or_failed_trials"
+            if attempt.failure and attempt.selector_server_held:
+                _release_selector_server(run, attempt)
         if attempt.failure == "worker_launch_refused":
             attempt.phase = "setup_failed"
         else:
@@ -964,12 +966,13 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
     except (_Paused, ClientError, ops.SpecError, OSError, TypeError, ValueError) as exc:
         if isinstance(exc, ClientError) and exc.status is None and attempt.selector_server_held:
             try:
-                _teardown_attempt_jobs(run, attempt, stop)
-                attempt.failure = 'controller_lost'
-                attempt.phase = 'infrastructure_failure'
-                attempt.note = None
-                _save(run, attempt)
-                return True
+                if _wait_controller_status(_client(run), run, stop) is None:
+                    _teardown_attempt_jobs(run, attempt, stop)
+                    attempt.failure = 'controller_lost'
+                    attempt.phase = 'infrastructure_failure'
+                    attempt.note = None
+                    _save(run, attempt)
+                    return True
             except (_Paused, ops.SpecError, OSError, TypeError, ValueError) as cleanup:
                 exc = cleanup
         attempt.note = _sweep_error(exc, plan.credentials)
@@ -1057,7 +1060,7 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event) -> str | None:
         _save(run, attempt)
         try:
             _teardown_attempt_jobs(run, attempt, stop)
-        except (_Paused, ops.SpecError) as exc:
+        except (_Paused, ops.SpecError, OSError, TypeError, ValueError) as exc:
             attempt.note = _sweep_error(exc, plan.credentials)
             _save(run, attempt)
             return attempt.note
@@ -1300,7 +1303,7 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
     from legion.selector import cache_config, cache_inference
 
     # A complete cache needs no endpoint or credentials, regardless of provider.
-    if cache.is_file():
+    if cache.is_file() and cache.stat().st_size > 0:
         cached_model, cached_inference = cache_config(cache)
         comparable = inference.model_copy(update={'context_window': cached_inference.context_window}) if inference.context_window is None else inference
         if cached_model == model and cache_inference(cached_inference, model) == cache_inference(comparable, model):
@@ -1449,6 +1452,10 @@ def _stop_managed_direct(run: Path, attempt: Attempt) -> None:
 def _release_selector_server(run: Path, attempt: Attempt) -> None:
     """Cancel a retained server, keeping its controller if cancellation is uncertain."""
     api = _client(run)
+    if not api.env.get('LEGION_URL'):
+        _stop_managed_direct(run, attempt)
+        _teardown_attempt_jobs(run, attempt)
+        return
     try:
         before = api.servers(run.name)
         expected = set(attempt.selector_server_jobs) | {r['job_id'] for r in before if r.get('job_id')}

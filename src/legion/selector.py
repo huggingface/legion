@@ -350,7 +350,10 @@ def _telemetry(records):
 
 def _visible(reply: str) -> str:
     """Discard closed, prefilled and unfinished inline reasoning blocks."""
-    reply = re.sub(r'^\s*(?:<think>)?.*?</think>', '', reply, count=1, flags=re.DOTALL | re.IGNORECASE)
+    opening = re.search(r'<think>', reply, flags=re.IGNORECASE)
+    closing = re.search(r'</think>', reply, flags=re.IGNORECASE)
+    if closing and (opening is None or closing.start() < opening.start()):
+        reply = reply[closing.end():]
     reply = re.sub(r'<think>.*?</think>', '', reply, flags=re.DOTALL | re.IGNORECASE)
     return re.sub(r'<think>.*\Z', '', reply, flags=re.DOTALL | re.IGNORECASE)
 
@@ -394,104 +397,108 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
     workers = min(32, inference.max_working or max(4, 8 * len(endpoints)))
     limits = httpx.Limits(max_connections=max(100, workers), max_keepalive_connections=workers)
     with (nullcontext(None) if offline else httpx.Client(timeout=120, headers=headers, limits=limits)) as client, ThreadPoolExecutor(max_workers=workers) as executor:
-        pending_tasks = []
-        for detail in details:
-            task = detail['task']
-            pool = sorted(solos[task], key=lambda r: r['identity'])
-            m = len(pool)
-            budget = max(1.0, min(float(m), nb))
-            sizes = {math.floor(budget), math.ceil(budget)}
-            if size <= m:
-                sizes.add(size)
-            values, pending_sizes = {}, {}
-            pool_has_latency = all(r['latency'] is not None for r in pool)
-            for n in sorted(sizes):
-                if n == 1:
-                    values[n] = {'accuracy': statistics.fmean(float(r['votes'][0][1]) for r in pool),
-                                 'scored': m, 'unscored': 0,
-                                 'latency': statistics.fmean(r['latency'] for r in pool) if pool_has_latency else None}
-                    continue
-                rng = random.Random(int.from_bytes(hashlib.sha256(f'{seed}:{task}:{n}'.encode()).digest()[:8], 'big'))
-                scheduled = []
-                for draw in range(draws):
-                    candidates = rng.sample(pool, n)
-                    rng.shuffle(candidates)
-                    problem = next((r['candidate'][1] for r in candidates if r['candidate'][1]), None)
-                    problem = problem[:min(16000, budget_chars // 4)] if problem else None
-                    candidate_budget = max(1, (budget_chars - len(problem or '')) // n)
-                    prompt = (f'Problem:\n{problem}\n\n' if problem else '') + '\n\n'.join(
-                        f'Candidate {i}:\n{_cap(r["candidate"][0], candidate_budget)}' for i, r in enumerate(candidates, 1))
-                    messages = [{'role': 'system', 'content': 'Compare the candidates for correctness and quality. You may briefly verify them. Finish with <choice>k</choice>, where k is the best candidate number.'},
-                                {'role': 'user', 'content': prompt}]
-                    identity = {'version': 4, **cache_identity, 'messages': messages, 'task': task,
-                                'size': n, 'draw': draw, 'seed': seed, 'temperature': TEMPERATURE}
-                    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-                    offset = request_number
-                    request_number += 1
-                    def choose(digest=digest, messages=messages, offset=offset, n=n, task=task):
-                        with cache_lock:
-                            result = saved.get(digest)
-                        if result is not None and result['size'] != n:
-                            raise ValueError(f'{cache}: cached selector size does not match draw')
-                        if result is None:
-                            if offline:
-                                raise ValueError(f'{cache}: missing selector draw for {task}, size {n}; run selection live to fill the cache')
-                            result = {'index': None, 'size': n, 'usage': []}
-                            for attempt in range(2):
-                                payload = {'model': inference.request_model(model), 'messages': messages,
-                                           'temperature': TEMPERATURE, 'max_tokens': max_output}
-                                if (kwargs := inference.thinking_template_kwargs()) is not None:
-                                    payload['chat_template_kwargs'] = kwargs
-                                elif inference.reasoning_effort not in (None, 'off', 'on'):
-                                    payload['reasoning_effort'] = inference.reasoning_effort
-                                response = _post(client, endpoints, offset, payload, key)
-                                reply, usage = _reply(response, key)
-                                result['usage'].append(usage)
-                                clean = _visible(reply)
-                                tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL | re.IGNORECASE)
-                                match = re.fullmatch(r'\s*([0-9]+)\s*', tags[-1] if tags else clean)
-                                number = match[1] if match else ''
-                                if number and len(number) <= len(str(n)) and 1 <= int(number) <= n:
-                                    result['index'] = int(number)
-                                    break
-                                if attempt == 0:
-                                    visible = clean.strip()[-1000:]
-                                    if visible:
-                                        messages = [*messages, {'role': 'assistant', 'content': visible}]
-                                    messages = [*messages, {'role': 'user', 'content': f'Finish with <choice>k</choice> for an integer k from 1 to {n}.'}]
+        try:
+            pending_tasks = []
+            for detail in details:
+                task = detail['task']
+                pool = sorted(solos[task], key=lambda r: r['identity'])
+                m = len(pool)
+                budget = max(1.0, min(float(m), nb))
+                sizes = {math.floor(budget), math.ceil(budget)}
+                if size <= m:
+                    sizes.add(size)
+                values, pending_sizes = {}, {}
+                pool_has_latency = all(r['latency'] is not None for r in pool)
+                for n in sorted(sizes):
+                    if n == 1:
+                        values[n] = {'accuracy': statistics.fmean(float(r['votes'][0][1]) for r in pool),
+                                     'scored': m, 'unscored': 0,
+                                     'latency': statistics.fmean(r['latency'] for r in pool) if pool_has_latency else None}
+                        continue
+                    rng = random.Random(int.from_bytes(hashlib.sha256(f'{seed}:{task}:{n}'.encode()).digest()[:8], 'big'))
+                    scheduled = []
+                    for draw in range(draws):
+                        candidates = rng.sample(pool, n)
+                        rng.shuffle(candidates)
+                        problem = next((r['candidate'][1] for r in candidates if r['candidate'][1]), None)
+                        problem = problem[:min(16000, budget_chars // 4)] if problem else None
+                        candidate_budget = max(1, (budget_chars - len(problem or '')) // n)
+                        prompt = (f'Problem:\n{problem}\n\n' if problem else '') + '\n\n'.join(
+                            f'Candidate {i}:\n{_cap(r["candidate"][0], candidate_budget)}' for i, r in enumerate(candidates, 1))
+                        messages = [{'role': 'system', 'content': 'Compare the candidates for correctness and quality. You may briefly verify them. Finish with <choice>k</choice>, where k is the best candidate number.'},
+                                    {'role': 'user', 'content': prompt}]
+                        identity = {'version': 4, **cache_identity, 'messages': messages, 'task': task,
+                                    'size': n, 'draw': draw, 'seed': seed, 'temperature': TEMPERATURE}
+                        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+                        offset = request_number
+                        request_number += 1
+                        def choose(digest=digest, messages=messages, offset=offset, n=n, task=task):
                             with cache_lock:
-                                saved[digest] = result
-                                if cache:
-                                    _write_cache(cache, {'key': digest, 'value': result})
-                        return result
-                    scheduled.append((candidates, executor.submit(choose)))
-                pending_sizes[n] = scheduled
-            pending_tasks.append((task, m, budget, values, pending_sizes, pool_has_latency))
-        # Every draw is submitted before waiting; consume futures in deterministic draw order.
-        for task, m, budget, values, pending_sizes, pool_has_latency in pending_tasks:
-            for n, scheduled in pending_sizes.items():
-                outcomes = []
-                for candidates, future in scheduled:
-                    result = future.result()
-                    calls_by_size.setdefault(n, []).append(result)
-                    index, usage = result['index'], result['usage']
-                    selector_latency = (sum(u['prompt_tokens'] / latency.PREFILL_RATE + u['completion_tokens'] / latency.DECODE_RATE for u in usage)
-                                        if all(u.get('prompt_tokens') is not None and u.get('completion_tokens') is not None for u in usage) else None)
-                    critical = max(r['latency'] for r in candidates) + selector_latency if pool_has_latency and selector_latency is not None else None
-                    outcomes.append({'correct': float(candidates[index - 1]['votes'][0][1]) if index is not None else None,
-                                     'latency': critical})
-                scored = [x['correct'] for x in outcomes if x['correct'] is not None]
-                latencies = [x['latency'] for x in outcomes if x['correct'] is not None and x['latency'] is not None]
-                values[n] = {'accuracy': statistics.fmean(scored) if scored else None,
-                             'scored': len(scored), 'unscored': draws - len(scored),
-                             'latency': statistics.fmean(latencies) if len(latencies) == len(scored) and latencies else None}
-            lo, hi = math.floor(budget), math.ceil(budget)
-            def blend(field, values=values, lo=lo, hi=hi, budget=budget):
-                a, b = values[lo][field], values[hi][field]
-                return a * (hi - budget) + b * (budget - lo) if lo != hi and a is not None and b is not None else (a if lo == hi else None)
-            task_results.append({'task': task, 'select_N': values.get(size),
-                                 'select_n_B': {'accuracy': blend('accuracy'), 'latency': blend('latency'),
-                                                'capped': nb > m}, 'draws_by_size': values})
+                                result = saved.get(digest)
+                            if result is not None and result['size'] != n:
+                                raise ValueError(f'{cache}: cached selector size does not match draw')
+                            if result is None:
+                                if offline:
+                                    raise ValueError(f'{cache}: missing selector draw for {task}, size {n}; run selection live to fill the cache')
+                                result = {'index': None, 'size': n, 'usage': []}
+                                for attempt in range(2):
+                                    payload = {'model': inference.request_model(model), 'messages': messages,
+                                               'temperature': TEMPERATURE, 'max_tokens': max_output}
+                                    if (kwargs := inference.thinking_template_kwargs()) is not None:
+                                        payload['chat_template_kwargs'] = kwargs
+                                    elif inference.reasoning_effort not in (None, 'off', 'on'):
+                                        payload['reasoning_effort'] = inference.reasoning_effort
+                                    response = _post(client, endpoints, offset, payload, key)
+                                    reply, usage = _reply(response, key)
+                                    result['usage'].append(usage)
+                                    clean = _visible(reply)
+                                    tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL | re.IGNORECASE)
+                                    match = re.fullmatch(r'\s*([0-9]+)\s*', tags[-1] if tags else clean)
+                                    number = match[1] if match else ''
+                                    if number and len(number) <= len(str(n)) and 1 <= int(number) <= n:
+                                        result['index'] = int(number)
+                                        break
+                                    if attempt == 0:
+                                        visible = clean.strip()[-1000:]
+                                        if visible:
+                                            messages = [*messages, {'role': 'assistant', 'content': visible}]
+                                        messages = [*messages, {'role': 'user', 'content': f'Finish with <choice>k</choice> for an integer k from 1 to {n}.'}]
+                                with cache_lock:
+                                    saved[digest] = result
+                                    if cache:
+                                        _write_cache(cache, {'key': digest, 'value': result})
+                            return result
+                        scheduled.append((candidates, executor.submit(choose)))
+                    pending_sizes[n] = scheduled
+                pending_tasks.append((task, m, budget, values, pending_sizes, pool_has_latency))
+            # Every draw is submitted before waiting; consume futures in deterministic draw order.
+            for task, m, budget, values, pending_sizes, pool_has_latency in pending_tasks:
+                for n, scheduled in pending_sizes.items():
+                    outcomes = []
+                    for candidates, future in scheduled:
+                        result = future.result()
+                        calls_by_size.setdefault(n, []).append(result)
+                        index, usage = result['index'], result['usage']
+                        selector_latency = (sum(u['prompt_tokens'] / latency.PREFILL_RATE + u['completion_tokens'] / latency.DECODE_RATE for u in usage)
+                                            if all(u.get('prompt_tokens') is not None and u.get('completion_tokens') is not None for u in usage) else None)
+                        critical = max(r['latency'] for r in candidates) + selector_latency if pool_has_latency and selector_latency is not None else None
+                        outcomes.append({'correct': float(candidates[index - 1]['votes'][0][1]) if index is not None else None,
+                                         'latency': critical})
+                    scored = [x['correct'] for x in outcomes if x['correct'] is not None]
+                    latencies = [x['latency'] for x in outcomes if x['correct'] is not None and x['latency'] is not None]
+                    values[n] = {'accuracy': statistics.fmean(scored) if scored else None,
+                                 'scored': len(scored), 'unscored': draws - len(scored),
+                                 'latency': statistics.fmean(latencies) if len(latencies) == len(scored) and latencies else None}
+                lo, hi = math.floor(budget), math.ceil(budget)
+                def blend(field, values=values, lo=lo, hi=hi, budget=budget):
+                    a, b = values[lo][field], values[hi][field]
+                    return a * (hi - budget) + b * (budget - lo) if lo != hi and a is not None and b is not None else (a if lo == hi else None)
+                task_results.append({'task': task, 'select_N': values.get(size),
+                                     'select_n_B': {'accuracy': blend('accuracy'), 'latency': blend('latency'),
+                                                    'capped': nb > m}, 'draws_by_size': values})
+        except BaseException:
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
     def summary(name):
         vals = [x[name]['accuracy'] for x in task_results if x[name] and x[name]['accuracy'] is not None]
         insufficient = sum(x[name] is None for x in task_results)
