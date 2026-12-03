@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 import stat
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 import yaml
@@ -244,6 +246,28 @@ def test_sweep_bucket_cache_keeps_each_swarm_collision_check(tmp_path, monkeypat
     assert len(bucket.ops) == 2
     assert "demo/existing" in first.notes[0]
     assert "other/existing" in second.notes[0]
+
+
+def test_concurrent_init_probes_use_distinct_keys(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    gate = Barrier(2)
+    bucket = FakeBucket()
+    upload = bucket.upload
+
+    def concurrent_upload(files):
+        upload(files)
+        gate.wait(timeout=5)
+
+    monkeypatch.setattr(bucket, "upload", concurrent_upload)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checks = list(pool.map(lambda _: rundir.check_bucket(spec, {"HF_TOKEN": "t"},
+                                                            rundir.InitReport()), range(2)))
+    assert all(check.ok for check in checks)
+    uploads = [path for op, path in bucket.ops if op == "up"]
+    deletes = [path for op, path in bucket.ops if op == "del"]
+    assert len(set(uploads)) == 2
+    assert sorted(uploads) == sorted(deletes)
 
 
 def _result(ok, unverified=False):

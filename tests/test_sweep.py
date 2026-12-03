@@ -489,16 +489,53 @@ def test_long_retry_after_is_saved_before_driver_stops(matrix, tmp_path, monkeyp
     request = httpx2.Request("POST", "https://example.invalid")
     response = httpx2.Response(429, headers={"Retry-After": "90"}, request=request)
 
-    def unavailable(*args, **kwargs):
+    def unavailable(files):
         stop.set()
         raise httpx2.HTTPStatusError("rate limited", request=request, response=response)
 
-    monkeypatch.setattr(rundir, "init", unavailable)
+    bucket = FakeBucket()
+    monkeypatch.setattr(bucket, "upload", unavailable)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
+    monkeypatch.setenv("HF_TOKEN", "test-only")
     before = time.time()
     assert not sweep._run_attempt(plan, plan.cells[0], run, None, None, stop, rundir.InitCache())
     receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
     assert receipt.phase == "preparing"
     assert receipt.retry_at >= before + 90
+    resumed = Event()
+    waits = []
+
+    def interrupt_wait(delay):
+        if delay:
+            waits.append(delay)
+            return True
+        return False
+
+    monkeypatch.setattr(resumed, "wait", interrupt_wait)
+    assert not sweep._run_attempt(plan, plan.cells[0], run, None, None, resumed, rundir.InitCache())
+    assert waits == [60]
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_permanent_task_fetch_error_fails_preparation(matrix, tmp_path, monkeypatch, status):
+    plan = make_plan(matrix)
+    run = tmp_path / "run"
+    run.mkdir()
+    write_json(run / "attempt.json", Attempt().model_dump())
+    calls = []
+
+    async def pin_tasks(settings, names):
+        calls.append(1)
+        request = httpx2.Request("GET", "https://example.invalid")
+        response = httpx2.Response(status, request=request)
+        raise httpx2.HTTPStatusError("permanent failure", request=request, response=response)
+
+    monkeypatch.setattr(sources, "pin_tasks", pin_tasks)
+    assert sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
+    assert Attempt.model_validate_json((run / "attempt.json").read_text()).phase == "setup_failed"
+    assert len(calls) == 1
 
 
 def test_a_worker_that_cannot_start_trials_ends_its_attempt_for_a_retry(matrix, tmp_path,
