@@ -99,6 +99,14 @@ def test_cli_raw_local_bundles(tmp_path):
     assert data['axes']['output']['n_B'] == 1
     assert data['axes']['unique']['c1'] == 14
     assert data['latency']['team_latency']['mean'] > 0
+    (team / 'latency.json').write_text(json.dumps({'latency_s': 8, 'board': True,
+                                                    'missing_sessions': [], 'skipped': {}}))
+    (team / 'latency.jsonl').write_text('\n'.join(map(json.dumps, [
+        {'format': 'legion-latency/1', 'agent': 'a', 'skipped': 0},
+        {'type': 'call', 'ts': 1, 'new': 7, 'out': 10}])))
+    out = CliRunner().invoke(app, ['ladder', '--team', str(team), '--solo', str(solo), '--json'])
+    assert out.exit_code == 0, out.output
+    assert json.loads(out.output)['latency']['team_latency']['mean'] == 8
 
 
 def test_canonical_and_full_pool_conflicts():
