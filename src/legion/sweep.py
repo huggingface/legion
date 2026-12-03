@@ -978,7 +978,10 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         )
         _save(run, attempt)
         return True
-    except (_Paused, ClientError, ops.SpecError, OSError, TypeError, ValueError) as exc:
+    except Exception as exc:
+        if not transient(exc) and not isinstance(exc, (_Paused, ClientError, ops.SpecError,
+                                                        OSError, TypeError, ValueError)):
+            raise
         if isinstance(exc, ClientError) and exc.status is None and attempt.selector_server_held:
             try:
                 if _wait_controller_status(_client(run), run, stop) is None:
@@ -1046,7 +1049,8 @@ def _pending(root: Path, plan: Plan) -> list[tuple[Cell, Path | None, int]]:
     return open_runs + new_runs
 
 
-def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event) -> str | None:
+def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event,
+               cache: rundir.InitCache | None = None) -> str | None:
     """Check resumed receipts without admitting another job or waiting for them to finish.
     A running or draining attempt whose controller died is settled as `controller_lost` (its
     lingering Slurm jobs cancelled) so the sweep retries it instead of pausing."""
@@ -1056,7 +1060,7 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event) -> str | None:
     try:
         api = _client(run)
         if attempt.phase == "launching":
-            _launch(cell, run, api, False, stop, attempt.input_hash)
+            _launch(cell, run, api, False, stop, attempt.input_hash, cache)
             attempt.phase = "running"
         if attempt.phase == "running":
             _running_status(_client(run), run, stop)
@@ -1083,7 +1087,10 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event) -> str | None:
         attempt.note = None
         _save(run, attempt)
         return None
-    except (_Paused, ClientError, ops.SpecError, OSError, TypeError, ValueError) as exc:
+    except Exception as exc:
+        if not transient(exc) and not isinstance(exc, (_Paused, ClientError, ops.SpecError,
+                                                        OSError, TypeError, ValueError)):
+            raise
         attempt.note = _sweep_error(exc, plan.credentials)
     _save(run, attempt)
     return attempt.note
@@ -1197,7 +1204,7 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
         if run is None:
             break
         before = _load(run).phase
-        if note := _reconcile(plan, cell, run, stop):
+        if note := _reconcile(plan, cell, run, stop, cache):
             say(f"{run.name}: {note}")
             return _write_rows(root, plan)
         after = _load(run)
