@@ -17,6 +17,7 @@ from legion.ladder import (
     vote_score,
 )
 from tests.test_export import T0, jsonl, pi_entries, pi_session, trial_result, write
+from tests.test_results import local_bundle
 
 
 def test_estimators():
@@ -348,8 +349,6 @@ def test_serial_zero_matches_text(tmp_path):
 
 
 def make_two_agent_bundle(root, *, answers=True):
-    from tests.test_results import local_bundle  # Reuse the real run layout fixture.
-
     bundle = local_bundle(root, [(1, ['a', 'b'], 'drained')], workers={'w0': 0})
     for name in ('a', 'b'):
         trial = bundle / 'agents/_harbor' / name / 'trials' / f'r-{name}-t1'
