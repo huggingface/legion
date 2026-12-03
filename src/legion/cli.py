@@ -381,8 +381,11 @@ def init(
             _fail([str(e)])
         base = cluster if cluster.is_file() else Path(profile) if profile else None
         run_env = Path(run_dir) / "run.env"
-        extra_env = {**(read_env_file(base) if base else {}), **secret_values,
-                     **(read_env_file(run_env) if run_env.is_file() else {})}
+        try:
+            extra_env = {**(read_env_file(base) if base else {}), **secret_values,
+                         **(read_env_file(run_env) if run_env.is_file() else {})}
+        except (ValueError, OSError) as e:
+            _fail([str(e)])
         _dry_spec(str(path), (), overrides, secret_values, extra_env)
         return
     if json_output:

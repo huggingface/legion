@@ -35,11 +35,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from string import Template
-from typing import Annotated, Any
+from typing import Any
 
 import yaml
 from huggingface_hub.utils import HfHubHTTPError
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from legion.buckets import bucket_url, resolve_bucket_id
 from legion.models import CommsSpec, SwarmSpec, board_url_default, load_spec_yaml, max_workers
@@ -945,12 +945,8 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                 if found is None:
                     continue
                 try:
-                    resolved = substitute(value, values)
-                    field = found[1]
-                    TypeAdapter(Annotated[field.annotation, field]).validate_python(resolved)
+                    substitute(value, values)
                     checked_paths.add(path)
-                except ValidationError as error:
-                    problems.extend(f"--{path}: {item['msg']}" for item in error.errors())
                 except ValueError:
                     pass  # Missing placeholders are handled by the normal init checks.
 
@@ -959,21 +955,50 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
             resolved_data = substitute(data, values)
             complete = True
         except ValueError:
-            # Run and board values may not exist yet. Fill missing names for a partial
-            # model pass, and report only errors on already-resolved override paths.
-            placeholders = {key: "0" for key, (default, _) in spec_keys(data).items()
-                            if default is None and key not in values}
-            resolved_data = substitute(data, {**placeholders, **values})
+            # Fill each unset required placeholder with a non-numeric marker. Values
+            # used as both ${NAME} and ${NAME:-default} must still be accounted for.
+            marker = "__LEGION_UNSET_PLACEHOLDER__"
+            missing: set[str] = set()
+
+            def collect_missing(node):
+                if isinstance(node, str):
+                    for match in _VAR.finditer(node):
+                        name, default = match.groups()
+                        if name and name not in _RUNTIME and default is None and name not in values:
+                            missing.add(name)
+                elif isinstance(node, dict):
+                    for child in node.values():
+                        collect_missing(child)
+                elif isinstance(node, list):
+                    for child in node:
+                        collect_missing(child)
+
+            collect_missing(data)
+            try:
+                resolved_data = substitute(data, {**dict.fromkeys(missing, marker), **values})
+            except ValueError:
+                resolved_data = None  # Leave unresolved cases to the regular init checks.
             complete = False
+        def contains_marker(value):
+            if isinstance(value, str):
+                return marker in value
+            if isinstance(value, dict):
+                return any(contains_marker(child) for child in value.values())
+            if isinstance(value, (list, tuple)):
+                return any(contains_marker(child) for child in value)
+            return False
+
         try:
-            model.model_validate(resolved_data)
+            if resolved_data is not None:
+                model.model_validate(resolved_data)
         except ValidationError as error:
             if complete:
                 problems.extend(validation_lines(error, model, str(spec_file)))
             else:
                 for item in error.errors():
                     path = ".".join(str(part) for part in item["loc"])
-                    if any(path == key or path.startswith(key + ".") for key in checked_paths):
+                    if (not contains_marker(item.get("input")) and
+                            any(path == key or path.startswith(key + ".") for key in checked_paths)):
                         problems.append(f"--{path}: {item['msg']}")
         if problems:
             for secret in fill.values():

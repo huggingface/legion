@@ -280,3 +280,90 @@ def test_launch_ref_uses_checked_out_schema(tmp_path):
     assert json.loads(result.stdout)['types']['researcher']['model'] == '0123'
     result = RUNNER.invoke(app, ['launch', 'my-swarm', '--types.researcher.replicas', '2'])
     assert 'spec overrides and --dry-run require' in result.output
+
+
+def test_init_overrides_use_model_before_validators(tmp_path):
+    import warnings
+
+    source = _folder(tmp_path)
+    data = yaml.safe_load((source / 'spec.yaml').read_text())
+    data['types']['researcher']['loop'] = {'prompt': 'continue'}
+    (source / 'spec.yaml').write_text(yaml.safe_dump(data))
+    run = tmp_path / 'run'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        result = RUNNER.invoke(app, ['init', str(run), '--from', str(source), '--compute', 'local',
+                                     '--inference.reasoning_effort=',
+                                     '--types.researcher.loop.while', '{max_rounds: 5}'])
+    assert result.exit_code == 0, result.output
+    assert not any(type(w.message).__name__ == 'UnsupportedFieldAttributeWarning' for w in caught)
+    saved = yaml.safe_load((run / 'experiment/spec.yaml').read_text())
+    assert saved['compute'] == 'local'
+    assert saved['inference']['reasoning_effort'] == ''
+
+
+@pytest.mark.parametrize('which', ['profile', 'cluster', 'run'])
+def test_init_dry_run_malformed_env_fails_cleanly(tmp_path, which):
+    source = _folder(tmp_path)
+    run = tmp_path / 'run'
+    run.mkdir()
+    target = tmp_path / 'profile.env' if which == 'profile' else run / f'{which}.env'
+    target.write_text('invalid environment line\n')
+    args = ['init', str(run), '--from', str(source), '--dry-run']
+    if which == 'profile':
+        args += ['--profile', str(target)]
+    result = RUNNER.invoke(app, args)
+    assert result.exit_code == 1
+    assert 'expected NAME=value' in result.output
+    assert 'Traceback' not in result.output
+
+
+def test_init_partial_substitution_handles_shared_and_string_placeholders(tmp_path, monkeypatch):
+    monkeypatch.delenv('DUAL', raising=False)
+    source = _folder(tmp_path)
+    path = source / 'spec.yaml'
+    data = yaml.safe_load(path.read_text())
+    data['types']['researcher']['env']['WITH_DEFAULT'] = '${DUAL:-fallback}'
+    data['types']['researcher']['env']['WITHOUT_DEFAULT'] = '${DUAL}'
+    path.write_text(yaml.safe_dump(data))
+    run = tmp_path / 'run'
+    result = RUNNER.invoke(app, ['init', str(run), '--from', str(source),
+                                 '--types.researcher.env', '{}'])
+    assert result.exit_code == 1  # the required variable still needs a value
+    assert 'invalid spec overrides' not in result.output
+    assert (run / 'run.env').is_file()
+    assert 'DUAL' in result.output
+
+
+def test_harbor_init_accepts_shorthand_and_empty_effort_offline(tmp_path, monkeypatch):
+    from legion.harbor import sources
+
+    async def pin_tasks(settings, names):
+        return {'registry_commit': 'a' * 40, 'dataset': 'sample@1',
+                'task': {'git_url': 'https://huggingface.co/datasets/a/b', 'path': 'tasks/x',
+                         'git_commit_id': 'b' * 40}}
+
+    async def verify_waits(task):
+        return {'verify_wait': 30, 'agent_env_wait': 30}
+
+    monkeypatch.setattr(sources, 'pin_tasks', pin_tasks)
+    monkeypatch.setattr(sources, 'verify_waits', verify_waits)
+    monkeypatch.delenv('NEVER_SET_TEST_KEY', raising=False)
+    source = tmp_path / 'experiment'
+    source.mkdir()
+    (source / 'spec.yaml').write_text('''name: team
+model: Qwen/Qwen3.5-9B
+inference:
+  urls: [http://localhost:8000/v1]
+  api_key_env: NEVER_SET_TEST_KEY
+task:
+  repo: https://huggingface.co/datasets/a/b
+  selector: x
+agents:
+  count: 1
+environment:
+  backend: podman
+''')
+    result = RUNNER.invoke(app, ['init', str(tmp_path / 'run'), '--from', str(source),
+                                 '--compute', 'local', '--inference.reasoning_effort='])
+    assert result.exit_code == 0, result.output
