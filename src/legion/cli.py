@@ -267,12 +267,12 @@ class _SpecCommand(TyperCommand):
             if spec_flag:
                 extra.append(token)
                 if "=" not in token and i + 1 < len(args) and not args[i + 1].startswith("--"):
-                    # Boolean flags take a value only when it is explicitly boolean.
+                    # Boolean flags consume explicit boolean and null values.
                     found = resolve(key, Spec) or resolve(key, SwarmSpec)
                     members = _members(found[1].annotation) if found is not None else []
                     boolean = bool in members
-                    if not name.startswith("--no-") and (not boolean or (args[i + 1].lower() in ("true", "false") or
-                         (type(None) in members and args[i + 1].lower() in ("null", "~")))):
+                    if not name.startswith("--no-") and (not boolean or
+                         args[i + 1].lower() in ("true", "false", "null", "~")):
                         i += 1
                         extra.append(args[i])
             else:
@@ -765,17 +765,23 @@ def sweep(
     # The sweep driver uses POSIX file locks. Other commands do not need them.
     from legion import sweep as sweep_runner
 
-    if root is None and not plan:
-        raise typer.BadParameter("choose a sweep output directory", param_hint="--root")
     if json_output and not plan:
         raise typer.BadParameter("--json requires --plan", param_hint="--json")
+    if root is None and not plan:
+        raise typer.BadParameter("choose a sweep output directory", param_hint="--root")
     if abandon and plan:
         raise typer.BadParameter("--abandon cannot be combined with --plan", param_hint="--abandon")
     planned = None
-    credentials: tuple[str, ...] = ()
+    credentials = tuple(value for key, value in os.environ.items()
+                        if is_sensitive_env_key(key) and len(value) >= MIN_SECRET)
     try:
         if secrets:
-            credentials = tuple(read_file(secrets).values())
+            credentials += tuple(read_file(secrets).values())
+        if profile:
+            candidate = Path(profile).expanduser()
+            if candidate.is_file() and not is_yaml(candidate):
+                credentials += tuple(value for key, value in read_env_file(candidate).items()
+                                     if is_sensitive_env_key(key) and len(value) >= MIN_SECRET)
         spec_overrides = parse(ctx.meta.get("spec_args", []), Spec)
         profile = profile_path(profile)
         planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets,
@@ -803,7 +809,7 @@ def sweep(
         rows = sweep_runner.execute(planned, root, profile=profile, secrets_file=secrets,
                                     overrides=spec_overrides, say=typer.echo)
     except (OSError, TypeError, ValueError, SecretsFileError, httpx.HTTPError, ops.SpecError, ClientError) as error:
-        _fail([safe_error(error, planned.credentials if planned else credentials)])
+        _fail([safe_error(error, (*credentials, *planned.credentials) if planned else credentials)])
     typer.echo(f"summary: {root / 'rows.jsonl'}")
     if any(row["status"] != "completed" for row in rows):
         raise typer.Exit(1)

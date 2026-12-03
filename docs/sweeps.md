@@ -10,11 +10,9 @@ team sizes, exact per-agent task selectors and an existing vLLM endpoint.
 
 ```sh
 uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile hfc-slurm --plan \
-  --compute.partition hopper-cpu --bucket_id your-namespace/private-run-bucket \
   --inference.urls http://model-host:8000/v1
 uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile hfc-slurm \
-  --secrets secrets.env --root runs/aggregation-sweep --compute.partition hopper-cpu \
-  --bucket_id your-namespace/private-run-bucket --inference.urls http://model-host:8000/v1
+  --secrets secrets.env --root runs/aggregation-sweep --inference.urls http://model-host:8000/v1
 ```
 
 Create the named YAML profile as described in [cluster profiles](../README.md#cluster-profiles);
@@ -22,11 +20,11 @@ use the cluster's machine setup for its Slurm jobs. If jobs need settings such a
 `cluster.env`, pass that env profile instead; `.env` profiles and `${VAR}` placeholders remain
 supported. Resume an existing sweep with its original profile and the same overrides.
 
-The YAML names a base `spec` relative to the matrix file, defaulting to
-`spec.yaml`. Common `overrides` apply first. Each `matrix` axis names one or
-more choices, each of which can override multiple spec fields. Axes are applied
-in name order. Dotted CLI spec overrides apply last to every cell, after the matrix and before
-placeholder substitution. Mappings merge, lists and scalars replace, and `null` removes a
+The YAML names a base `spec` relative to the matrix file, defaulting to `spec.yaml`.
+Layers apply in this order: base spec → sweep `overrides:` → YAML `--profile` →
+`matrix` axes in name order → CLI `--dotted.arg` overrides → placeholder substitution.
+Each matrix axis names one or more choices, each of which can override multiple spec fields.
+Mappings merge, lists and scalars replace, and `null` removes a
 field from the base. The matrix expands into one cell per combination. Sweep attempt names are
 generated; `--name` is not supported. `--plan` prints JSON, and `--plan --json` is equivalent.
 
@@ -86,10 +84,6 @@ to it: the per-run tokens and the `--secrets` keys the spec reads.
 Each Trial's score is its Harbor verifier's reward; aggregate rewards across cells from
 `legion.results`, not a per-experiment scorer ([grading](tasks.md#grade-in-the-verifier)).
 `legion results --vote` gives maj@k per cell or across seed cells ([majority vote](results.md#majority-vote)).
-
-YAML profiles may also be passed by name or path; their spec overlay is applied before the
-sweep overrides and matrix cells. Env profiles continue to supply placeholders and job settings.
-See [cluster profiles](../README.md#cluster-profiles).
 
 ## Trajectory selection
 

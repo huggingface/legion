@@ -237,7 +237,8 @@ bucket_id: my-namespace/my-bucket
 
 Pass `--profile hfc-slurm` or a YAML path to `launch`, `init`, `update`, `serve`, or
 `sweep`. A YAML profile overlays the spec; dotted CLI flags take precedence. `init` saves the
-merged settings in the copied run spec. `sweep` applies its matrix settings after the profile.
+merged settings in the copied run spec. `sweep` applies its `overrides:` before the profile
+and its matrix settings after it.
 For example, preview a Slurm run and an HF Jobs run without starting either:
 
 ```sh

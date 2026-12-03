@@ -1549,6 +1549,9 @@ matrix:
         'loop': {'notices': False, 'while': {'quiet': None}}, 'team_file': None})
     assert all(c.spec.compute.partition == 'cli-cpu' and c.spec.loop.notices is False for c in plan.cells)
     assert all('quiet' not in c.raw['loop']['while'] for c in plan.cells)
+    layered = make_plan(matrix, profile=profile, overrides={'inference': {'urls': ['http://model/v1']}})
+    assert all(c.spec.bucket_id == 'profile/bucket' and c.spec.model == 'matrix-model'
+               and c.spec.compute.partition == 'matrix' for c in layered.cells)
     assert [c.fingerprint for c in plan.cells] == [row['fingerprint'] for row in rows]
     same = make_plan(matrix, profile=profile, overrides=plan.overrides)
     changed = make_plan(matrix, profile=profile, overrides={**plan.overrides, 'model': 'another-model'})
@@ -1569,7 +1572,13 @@ def test_sweep_cli_override_parser_and_selector(matrix):
                for cell in plan['cells'])
     bad = runner.invoke(app, ['sweep', str(matrix), '--plan', '--inference.urll', 'http://new/v1'])
     assert bad.exit_code != 0 and 'Did you mean --inference.urls?' in bad.output
-    assert runner.invoke(app, ['sweep', str(matrix), '--json']).exit_code != 0
+    missing_plan = runner.invoke(app, ['sweep', str(matrix), '--json'])
+    assert missing_plan.exit_code != 0 and '--json requires --plan' in missing_plan.output
+    for value in ('null', '~'):
+        spaced = runner.invoke(app, ['sweep', str(matrix), '--plan', '--loop.notices', value])
+        equals = runner.invoke(app, ['sweep', str(matrix), '--plan', f'--loop.notices={value}'])
+        assert spaced.exit_code == equals.exit_code == 0, spaced.output
+        assert json.loads(spaced.stdout) == json.loads(equals.stdout)
 
 
 def test_sweep_aops_overrides_unset_env_and_legacy_env_profile(tmp_path, monkeypatch):
@@ -1577,14 +1586,15 @@ def test_sweep_aops_overrides_unset_env_and_legacy_env_profile(tmp_path, monkeyp
     for key in ('VLLM_URL', 'BUCKET_ID', 'SLURM_PARTITION', 'SERVER_URL', 'TASK_ID'):
         monkeypatch.delenv(key, raising=False)
     profile = tmp_path / 'cluster.yaml'
-    profile.write_text('compute:\n  partition: profile\nbucket_id: profile/bucket\n')
-    flags = ['--compute.partition', 'cpu', '--bucket_id', 'example/results',
-             '--inference.urls', 'http://model.example/v1']
+    profile.write_text('compute:\n  partition: cpu\nbucket_id: example/results\n')
+    flags = ['--inference.urls', 'http://model.example/v1']
     result = CliRunner().invoke(app, ['sweep', str(path), '--profile', str(profile), '--plan', '--json', *flags])
     assert result.exit_code == 0, result.output
     rows = json.loads(result.stdout)
     assert len(rows) == 1000 and all(row['bucket_id'] == 'example/results' for row in rows)
     assert all(row['inference']['urls'] == ['http://model.example/v1'] for row in rows)
+    planned = make_plan(path, profile=profile, overrides={'inference': {'urls': ['http://model.example/v1']}})
+    assert all(cell.spec.compute.partition == 'cpu' for cell in planned.cells)
     old_profile = tmp_path / 'cluster.env'
     old_profile.write_text('SLURM_PARTITION=cpu\nBUCKET_ID=legacy/bucket\nVLLM_URL=http://legacy/v1\n')
     legacy = CliRunner().invoke(app, ['sweep', str(path), '--profile', str(old_profile), '--plan'])
@@ -1619,6 +1629,28 @@ def test_sweep_cli_redacts_secret_from_plan_and_errors(matrix, tmp_path, monkeyp
     bad = runner.invoke(app, ['sweep', str(matrix), '--secrets', str(secrets), '--plan',
                               '--inference.urls', f'[{secret}'])
     assert bad.exit_code != 0 and secret not in bad.output
+
+
+def test_sweep_redacts_all_credentials_on_early_errors(matrix, tmp_path, monkeypatch):
+    ambient = 'ambient-private-value'
+    profile_secret = 'profile-private-value'
+    explicit = 'explicit-private-value'
+    monkeypatch.setenv('OPENAI_KEY', ambient)
+    profile = tmp_path / 'cluster.env'
+    profile.write_text(f'PRIVATE_KEY={profile_secret}\n')
+    secrets = tmp_path / 'secrets.env'
+    secrets.write_text(f'PASSWORD={explicit}\n')
+    secrets.chmod(0o600)
+    runner = CliRunner()
+    for secret in (ambient, profile_secret, explicit):
+        result = runner.invoke(app, ['sweep', str(matrix), '--profile', str(profile),
+                                    '--secrets', str(secrets), '--plan', '--inference.urls', f'[{secret}'])
+        assert result.exit_code != 0 and secret not in result.output and '[redacted]' in result.output
+    missing = tmp_path / f'{ambient}-{explicit}.yaml'
+    result = runner.invoke(app, ['sweep', str(matrix), '--profile', str(missing),
+                                '--secrets', str(secrets), '--plan'])
+    assert result.exit_code != 0 and ambient not in result.output and explicit not in result.output
+    assert '[redacted]' in result.output
 
 
 def test_sweep_executes_and_resumes_with_cli_overrides(matrix, tmp_path, monkeypatch):

@@ -285,9 +285,9 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
             raise ValueError('selector.cache must be a relative file path inside the sweep root')
     source = (path.parent / config.spec).resolve()
     base = _yaml(source)
+    base = overlay(base, config.overrides, delete_none=True)
     if is_yaml(profile):
         base = overlay(base, yaml_profile(profile, Spec))
-    base = overlay(base, config.overrides, delete_none=True)
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary) / "experiment"
         rundir.copy_experiment(source.parent, stage, rundir.InitReport(),
