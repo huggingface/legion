@@ -408,14 +408,24 @@ async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
     finally:
         watching.cancel()
         await gw.stop()
-    # a container's gateway (docker, podman): any free port off an HF Job, at its host alias
-    monkeypatch.delenv("JOB_ID", raising=False)
+    # a container's gateway (docker, podman): any free port at its host alias, even on an HF Job
+    monkeypatch.setenv("JOB_ID", "j")
     gw = Gateway({"host": "host.containers.internal"}, state_dir=tmp_path, agents=[], secrets=[])
     await gw.start()
     try:
         port = int(gw.url.rsplit(":", 1)[1])
         assert gw.url == f"http://host.containers.internal:{port}" and port != gateway_module.PORT
         assert gw.bind("agent-001")["allowed_hosts"] == ["host.containers.internal"]
+    finally:
+        await gw.stop()
+    # a sandbox's (e2b, hf-sandbox): the HF Job's exposed port (PORT; a free one stands in here)
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        monkeypatch.setattr(gateway_module, "PORT", sock.getsockname()[1])
+    gw = Gateway({}, state_dir=tmp_path, agents=[], secrets=[])
+    await gw.start()
+    try:
+        assert gw.url == f"https://j--{gateway_module.PORT}.hf.jobs"
     finally:
         await gw.stop()
 

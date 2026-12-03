@@ -5,7 +5,7 @@ served by a launcher-side proxy that adds the world secret and the agent's name,
 credential enters the container and any World API v1 world works. `transport: http` (backends
 without mounts, e.g. hf-sandbox): WORLD_URL, WORLD_AGENT and the agent's own token, which a
 legion.world server accepts only for that agent's tool calls (legion.world.protocol.agent_token).
-`transport: gateway` (e2b): through the worker's gateway (resources.gateway), which holds the
+`transport: gateway` (any backend): through the worker's gateway (resources.gateway), which holds the
 secret and names the agent; the agent holds only its gateway token. With `env` instead of `url`
 (legion.harbor.env), there is no world server: the gateway's calls go to the env's upstream,
 each with its agent's own credential.

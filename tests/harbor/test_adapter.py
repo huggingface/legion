@@ -30,6 +30,7 @@ from legion import latency, secrets_file
 from legion.harbor import agent as legion_agent
 from legion.harbor import envs, launch, networking
 from legion.harbor.agent import LegionPi
+from legion.harbor.config import HOST_ALIASES
 from legion.harbor.spec import Spec, compile_spec
 from legion.models import VERIFY_WAIT, Inference
 from legion.worker.adapters import harbor as harbor_adapter
@@ -645,6 +646,33 @@ async def test_pi_reaches_this_machine_through_podman(fakes, tmp_path):
     assert len(fakes.trials) == 1
     assert pi_models(fakes)["baseUrl"] == "http://host.containers.internal:8000/v1"
     await a.close()
+
+
+@pytest.mark.parametrize("backend", ["docker", "podman"])
+async def test_a_gateway_holds_the_key_and_calls_the_model_as_written(
+        fakes, tmp_path, monkeypatch, backend):
+    """resources.gateway on a container backend: the Trial gets the gateway at its engine's host
+    alias (docker's from an extra_hosts overlay) and a token in place of the key; the gateway
+    calls the model at the URL as written, which this machine resolves."""
+    from legion.harbor import sources
+
+    from .fake_worker import download
+
+    monkeypatch.setattr(sources, "download_task", download)
+    monkeypatch.delenv("JOB_ID", raising=False)
+    ts = endpoint_spec({"urls": ["http://localhost:8000/v1"], "api_key_env": "HF_TOKEN"}, backend)
+    ts.harbor.resources = {"gateway": {}}
+    host = HarborHost(tmp_path / "work" / "_harbor" / "_worker")
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts, host=host)
+    await start(a)
+    config = fakes.trials[0].config
+    assert config.agent.base_url.startswith(f"http://{HOST_ALIASES[backend]}:")
+    assert config.environment.kwargs.get("host_alias", False) is (backend == "docker")
+    assert "test-inference-secret" not in config.agent.model_dump_json()
+    upstream = host.resources.providers["gateway"].upstreams["agent-0000"]
+    assert upstream.url == "http://localhost:8000/v1"
+    await a.close()
+    await host.close()
 
 
 async def test_an_agent_keeps_its_server_across_trials_and_workers(fakes, tmp_path, monkeypatch):

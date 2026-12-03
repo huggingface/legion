@@ -192,7 +192,8 @@ class Resource:
 
     async def start(self):
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(1800, connect=10))
-        job = os.environ.get("JOB_ID")  # an HF Job's; its exposed port as sandboxes reach it
+        # an HF Job's exposed port, as sandboxes reach it; a container reaches its host alias
+        job = None if self.options.host else os.environ.get("JOB_ID")
         port = self.options.port if self.options.port is not None else PORT if job else 0
         self.server = Server(uvicorn.Config(self.app, host="0.0.0.0", port=port,
                                             interface="asgi3", lifespan="off", log_level="warning",

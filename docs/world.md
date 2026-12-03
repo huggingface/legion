@@ -370,7 +370,11 @@ resources:
   (all interfaces, so only the tokens keep others out), which the containers reach at
   `host.docker.internal` (legion maps it to the host's gateway in every Trial) or
   `host.containers.internal` (podman's own). A model server on `localhost` is called from the
-  worker as written.
+  worker as written; one that exists only inside the Trial (`inference.preflight: false`) is
+  refused at load, since the gateway could not reach it. Two docker setups keep containers from
+  the gateway: a host firewall that drops incoming traffic (ufw's default; allow legion's Trial
+  subnets, `172.16.0.0/12`) and rootless docker, where `host-gateway` is inside RootlessKit's
+  namespace, not the worker's machine.
 - `transport: gateway` (world, board) needs a gateway.
 - Each Trial gets a new token when it starts; its end, the next Trial's token and the agent
   leaving the worker revoke it. The gateway names the agent from the token, never from its headers. Agents

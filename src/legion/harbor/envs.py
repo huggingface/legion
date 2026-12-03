@@ -215,6 +215,8 @@ class Docker(EgressProbe, _EnvOffArgv, DockerEnvironment):
         if not self._wants_host_alias:
             return super()._docker_compose_paths
         if self._host_alias is None:
+            # shortcut: a task whose own main sets network_mode service:X fails to start (docker
+            # refuses extra_hosts there); put the alias on X if a task ever needs that
             owner = (self._EGRESS_CONTROL_SERVICE_NAME if self._enable_egress_control
                      and MAIN_SERVICE_NAME in self._egress_controlled_service_names()
                      else MAIN_SERVICE_NAME)

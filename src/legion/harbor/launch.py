@@ -78,17 +78,14 @@ def environment_config(config):
                              import_path=ENVIRONMENTS.get(backend))
 
 
-PODMAN_HOST = HOST_ALIASES["podman"]
-
-
 def agent_url(url, backend):
     """`url` as an agent's container reaches it: with podman, `localhost` (this machine) is
-    PODMAN_HOST. Other URLs, and other backends, as written."""
+    host.containers.internal. Other URLs, and other backends, as written."""
     if backend != "podman" or not loopback_url(url):
         return url
     parts = urlsplit(url)
     port = f":{parts.port}" if parts.port else ""
-    return urlunsplit(parts._replace(netloc=PODMAN_HOST + port))
+    return urlunsplit(parts._replace(netloc=HOST_ALIASES["podman"] + port))
 
 
 def build_trial_config(

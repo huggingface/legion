@@ -950,3 +950,8 @@ def test_a_gateway_runs_on_sandbox_hf_jobs_workers(tmp_path):
         resources = Spec.load(tmp_path / "spec.yaml", env={}).resources
         assert resources["world"]["transport"] == "gateway"
         assert for_backend(resources, backend)["gateway"] == {"host": host}
+    # a model only the Trial resolves (a task's own service): the worker's gateway cannot call it
+    data["inference"] = {"urls": ["http://model:8003/v1"], "preflight": False}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="gateway with inference preflight: false"):
+        Spec.load(tmp_path / "spec.yaml", env={})

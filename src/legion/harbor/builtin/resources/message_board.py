@@ -19,7 +19,7 @@ legion's additions (lines marked `legion:`; unused options keep the upstream beh
   agent's token, which never enters the container. `threads: per_topic` is not enforced
   (message_board.post names no thread). With `transport: http` (no mounts, e.g. hf-sandbox)
   there is no proxy: the rules are not enforced, and the resource says so in its metadata and in
-  every agent's binding. With `transport: gateway` (sandboxes behind resources.gateway) the
+  every agent's binding. With `transport: gateway` (agents behind resources.gateway) the
   gateway calls `forward`, the proxy's checks, so the rules hold and the agent holds only its
   gateway token.
 - `kickoff`: posted once to the first channel at start (every worker posts it under one key).

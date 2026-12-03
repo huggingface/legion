@@ -318,6 +318,11 @@ class Spec(Config):
             raise ValueError("resources.gateway with a sandbox backend (e2b, hf-sandbox) needs "
                              "compute hf-jobs and every role on a sandbox: sandboxes reach it on "
                              "the worker job's public port")
+        if gateway and not all((r.inference or self.inference).preflight
+                               for r in self.roles().values()):
+            raise ValueError("resources.gateway with inference preflight: false: that endpoint "
+                             "exists only inside the Trial, and the gateway calls it from the "
+                             "worker")
         if (self.resources.get("world") or {}).get("transport") == "gateway" and not gateway:
             raise ValueError("resources.world transport gateway needs resources.gateway")
         if (self.resources.get("message_board") or {}).get("transport") == "gateway" and \
