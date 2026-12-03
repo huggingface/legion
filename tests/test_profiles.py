@@ -231,3 +231,15 @@ def test_init_does_not_persist_check_spec_refusal(tmp_path):
                                  '--types.researcher.loop.on', 'world.changed'])
     assert result.exit_code != 0 and 'refused:' in result.output
     assert (run / 'experiment/spec.yaml').read_text() == (source / 'spec.yaml').read_text()
+
+
+def test_export_scrubs_profile_errors_with_secrets_and_parallel_option(tmp_path):
+    secret = 'private-profile-path-value'
+    secrets = tmp_path / 'secrets.env'
+    secrets.write_text(f'CUSTOM_SECRET={secret}\n')
+    secrets.chmod(0o600)
+    missing = tmp_path / f'{secret}.yaml'
+    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'),
+                                 '--profile', str(missing), '--secrets', str(secrets), '--workers', '3'])
+    assert result.exit_code != 0 and 'no such file' in result.output
+    assert secret not in result.output

@@ -79,6 +79,9 @@ Each Trial's score is its Harbor verifier's reward; aggregate rewards across cel
 `legion.results`, not a per-experiment scorer ([grading](tasks.md#grade-in-the-verifier)).
 `legion results --vote` gives maj@k per cell or across seed cells ([majority vote](results.md#majority-vote)).
 
+YAML profiles may also be passed by name or path; their spec overlay is applied before the
+sweep overrides and matrix cells. Env profiles continue to supply placeholders and job settings.
+See [cluster profiles](../README.md#cluster-profiles).
 
 ## Trajectory selection
 
@@ -104,6 +107,3 @@ Managed inference servers are kept until selection finishes, then cancelled befo
 controllers are shut down. A complete cache resumes offline; an incomplete managed-server cache
 starts a selector-only server and cancels it after selection. If cancellation cannot be confirmed,
 the sweep retains its controller and reports a cleanup error.
-YAML profiles may also be passed by name or path; their spec overlay is applied before the
-sweep overrides and matrix cells. Env profiles continue to supply placeholders and job settings.
-See [cluster profiles](../README.md#cluster-profiles).
