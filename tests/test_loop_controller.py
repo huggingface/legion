@@ -1464,7 +1464,8 @@ async def test_solo_and_team_output_budget_cut_is_not_an_error(sim):
     })
     await sim.heartbeat()
     sim.tick()
-    await sim.commands()
+    initial = prompts(await sim.commands())
+    assert all("final_id" not in prompt["loop"] for prompt in initial.values())
     usage = {"test/model": {"input": 100, "output": 1000, "cache_read": 0, "cache_write": 0}}
     for a in (A0, A1):
         await sim.events(
@@ -1481,6 +1482,8 @@ async def test_solo_and_team_output_budget_cut_is_not_an_error(sim):
                for p in st["per_agent"].values())
     finals = prompts(await sim.commands())
     assert set(finals) == {A0, A1}
+    assert finals[A0]["loop"]["final_id"]
+    assert finals[A0]["loop"]["final_id"] == finals[A1]["loop"]["final_id"]
     for a in (A0, A1):
         await sim.events(a, ("loop_prompt", {"kind": "final", "round": 1}),
                          ("turn_started", {"prompt_id": finals[a]["prompt_id"]}),

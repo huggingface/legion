@@ -379,7 +379,8 @@ resources:
   into the agent's tokens as it ends, so `legion status` and `limits.budget_usd` see a turn's cost while it runs
   (Pi's turn-end usage is then not counted again); a call the agent drops (a killed turn) ends
   upstream too, its usage unknown. Once the agent's cost reaches its
-  `loop.while.agent_usd`, further calls get 402, except in its final round.
+  `loop.while.agent_usd` or `loop.while.agent_output_tokens`, further loop calls get 402.
+  In the final round, `loop.final.agent_output_tokens` sets a separate optional cap.
 - `GET /world/manifest` and `POST /world/tools/<name>` go to the world with the world secret and
   the agent's name, after the socket proxy's checks (no `/hooks`, `/metrics`, `/admin`, dot
   segments or queries; the same size cap), or to an env world ("Env worlds" below).

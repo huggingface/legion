@@ -35,7 +35,6 @@ loop:                          # a Harbor spec's run loop; a role's own `agents.
     agent_output_tokens: 2048  # fresh per-agent final-round allowance
     reserve_usd: 0.60        # held back from limits.budget_usd for this round
     # timeout: 15m           # optional bound on the final phase (default: max(15m, 2 * turn_timeout + 3m))
-    # timeout: 15m           # bound on the final round before stopping stuck agents (default: max(15m, 2*turn_timeout + 3m))
 limits:
   budget_usd: 15                 # hard stop for the swarm (below)
 ```
@@ -328,8 +327,8 @@ prompt outside the round count has `counted: false` in its `loop_prompt`. The co
 ### Commands and API
 
 - `PromptCommand.loop: LoopMeta` (optional, omitted from the wire when unset): `text` is a
-  template; `LoopMeta {kind, type, round, started_at, wall_s, cap_usd, why, counted, wake}` is what
-  the worker renders it with. `round: null` lets the worker number it.
+  template; `LoopMeta {kind, type, round, started_at, wall_s, cap_usd, why, counted, wake, final_id}` is what
+  the worker renders it with. `round: null` lets the worker number it; `final_id` identifies a final round across retries.
 - `LoopStartCommand {agent, text, start_text, meta, max_rounds, deadline, run, refresh}` and
   `LoopStopCommand {agent, reason}`: worker-side `turn_end`. `start_text` (`loop.start_prompt`)
   is sent instead of `text` while the worker's round count for the run is 0. Workers never

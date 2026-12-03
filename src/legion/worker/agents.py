@@ -170,6 +170,7 @@ class AgentRuntime:
         self._turn_text: str | None = None  # last assistant text this turn
         self._loop_inflight: LoopMeta | None = None  # a loop prompt taken, its turn not started
         self._turn_final = False  # the running turn is a final-round prompt's
+        self._interrupted_final = False  # retain attribution until the stopped adapter drains
         if set_budget := getattr(adapter, "set_output_budget", None):
             set_budget(self.remaining_output_tokens)
 
@@ -331,6 +332,10 @@ class AgentRuntime:
         pump: asyncio.Task | None = None
         try:
             await self._ready.wait()
+            if not self.setup_done:
+                self._defer_buffer("setup_failed")
+                return
+            self._sync_final_budget()
             if not self.allow_starts or self._stop_req:
                 self._defer_buffer("draining" if not self.allow_starts else str(self._stop_req))
                 return
@@ -390,11 +395,15 @@ class AgentRuntime:
                     pump.cancel()
             if self.turn_id is not None:  # SIGKILLed: the OOM killer (or the memory watchdog)
                 self._interrupt("oom_killed" if self._exit_code in (-9, 137) else "process exited")
+            self._interrupted_final = False
+            if not self.buffer and self._loop_inflight is not None:
+                self._loop_untaken()
             self.awaiting = False
             self.phase = "none"
             self._burst = None
             self.dirty = True
-            self.save_state()
+            if self.setup_done:
+                self.save_state()
             if self.buffer and self.allow_starts and not self._stop_req:
                 self.phase = "starting"
                 self._burst = asyncio.create_task(self._run_burst(), name=f"burst-{self.name}")
@@ -522,6 +531,8 @@ class AgentRuntime:
         self._turn_tokens = {}
         self._turn_tool_calls, self._turn_summary, self._turn_text = 0, None, None
         self._turn_call_names = []
+        self._sync_final_budget()
+        self._interrupted_final = False
         self._turn_final = getattr(self._loop_inflight, "kind", None) == "final"
         self._loop_inflight = None
         self._turn_pids, self._pids = self._pids, []
@@ -548,6 +559,7 @@ class AgentRuntime:
             total_tokens = {m: u.model_dump() for m, u in self.state.tokens.items()}
             self.emit("turn_interrupted", {"reason": reason, "tokens": tokens,
                                            "total_tokens": total_tokens, **self._pid_fields()})
+            self._interrupted_final = self._turn_final
             self._end_turn()
             self._after_turn("interrupted", reason)
         self.awaiting = False
@@ -558,7 +570,8 @@ class AgentRuntime:
         assert usage is not None
         self.state.tokens[model] = self.state.tokens.get(model, TokenUsage()) + usage
         self._turn_tokens[model] = self._turn_tokens.get(model, TokenUsage()) + usage
-        if self.in_final():
+        final_usage = self._turn_final if self.turn_id is not None else self._interrupted_final
+        if final_usage:
             self.state.final_output_tokens += usage.output
             self.save_state()
 
@@ -584,7 +597,9 @@ class AgentRuntime:
 
     def in_final(self) -> bool:
         """A final-round prompt is taken or its turn runs: exempt from `agent_usd` (docs/loop.md)."""
-        return self._turn_final or getattr(self._loop_inflight, "kind", None) == "final"
+        if self.turn_id is not None:
+            return self._turn_final
+        return getattr(self._loop_inflight, "kind", None) == "final"
 
     def spend_usd(self) -> float:
         from legion.controller.prices import cost_usd, type_price_table
@@ -598,11 +613,22 @@ class AgentRuntime:
     def remaining_output_tokens(self) -> int | None:
         """Remaining output tokens in the current phase, or None when its cap is unset."""
         lp = self.spec.loop
-        if self.in_final():
+        pending = self._loop_inflight
+        if getattr(pending, "kind", None) == "final" or self.in_final():
             cap = lp.final.agent_output_tokens if lp is not None and lp.final is not None else None
-            return None if cap is None else max(0, cap - self.state.final_output_tokens)
+            spent = (0 if pending is not None and pending.final_id is not None
+                     and pending.final_id != self.state.final_id else self.state.final_output_tokens)
+            return None if cap is None else max(0, cap - spent)
         cap = lp.while_.agent_output_tokens if lp is not None else None
         return None if cap is None else max(0, cap - self.output_tokens())
+
+    def _sync_final_budget(self) -> None:
+        """Take a pending final round only after restored state has been loaded."""
+        meta = self._loop_inflight
+        if (self._ready.is_set() and meta is not None and meta.kind == "final"
+                and meta.final_id is not None and meta.final_id != self.state.final_id):
+            self.state.final_id, self.state.final_output_tokens = meta.final_id, 0
+            self.save_state()
 
     def _loop_prompt(self, template: str, meta: LoopMeta) -> str:
         """Number and render a loop prompt; record it as a `loop_prompt` event."""
@@ -613,9 +639,6 @@ class AgentRuntime:
             self.state.loop_round = max(self.state.loop_round, n)
             meta = meta.model_copy(update={"round": n})
         elif meta.kind == "final":
-            if meta.final_id is not None and meta.final_id != self.state.final_id:
-                self.state.final_id, self.state.final_output_tokens = meta.final_id, 0
-                self.save_state()
             if self.loop is not None:
                 self._loop_end("final")
         self._loop_inflight = meta

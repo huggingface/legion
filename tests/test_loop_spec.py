@@ -35,6 +35,7 @@ def test_loop_fields_and_the_while_alias_round_trip():
     assert lp.every_s == 120 and lp.while_.max_rounds == 200 and lp.final.reserve_usd == 0.6
     wire = s.model_dump(mode="json")["types"]["researcher"]["loop"]
     assert "while" in wire and "while_" not in wire and wire["while"]["until"] == "2h"
+    assert "agent_output_tokens" not in wire["final"]
     assert SwarmSpec.model_validate_json(s.model_dump_json()) == s
     assert LoopSpec.model_validate({"prompt": "x"}).every == "turn_end"  # the default
     assert loop_refusals(s) == []

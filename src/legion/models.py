@@ -1740,14 +1740,7 @@ class LoopFinal(BaseModel):
     prompt_file: str | None = None  # inlined into `prompt` by `legion launch`
     reserve_usd: float = 0.0
     timeout: str | None = None
-    agent_output_tokens: int | None = None
-
-    @field_validator("agent_output_tokens")
-    @classmethod
-    def _positive_output_tokens(cls, v: int | None) -> int | None:
-        if v is not None and v < 1:
-            raise ValueError("must be >= 1")
-        return v
+    agent_output_tokens: int | None = Field(default=None, ge=1, strict=True)
 
     @field_validator("reserve_usd")
     @classmethod
@@ -1768,7 +1761,7 @@ class LoopFinal(BaseModel):
         return None if self.timeout is None else parse_duration(self.timeout).total_seconds()
 
     @model_serializer(mode="wrap")
-    def _dump(self, handler):  # unset `timeout` stays off the wire (older workers)
+    def _dump(self, handler):  # unset fields stay off the wire (older workers)
         out = handler(self)
         if isinstance(out, dict):
             for key in ("timeout", "agent_output_tokens"):

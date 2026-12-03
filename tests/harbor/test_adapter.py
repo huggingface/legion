@@ -179,7 +179,7 @@ class FakeEnv:
         }
         if failure == "max_turns":
             message.update(content=[], errorMessage="This operation was aborted", usage={})
-        if failure == "output_budget":
+        if failure in ("output_budget", "output_budget_2048"):
             message.update(content=[], errorMessage="This operation was aborted", usage={})
         if failure == "provider":
             message.update(content=[], errorMessage="429 Too Many Requests")
@@ -190,11 +190,12 @@ class FakeEnv:
         prefix = ""
         if failure == "max_turns":
             prefix = json.dumps({"type": "turn_end"}) + "\n"
-        elif failure == "output_budget":
+        elif failure in ("output_budget", "output_budget_2048"):
+            output = 2048 if failure == "output_budget_2048" else 500
             prefix = (
                 json.dumps({"type": "message_end", "message": {
                     "role": "assistant", "content": [{"type": "text", "text": "partial"}],
-                    "usage": {"input": 1000, "output": 500},
+                    "usage": {"input": 1000, "output": output},
                 }}) + "\n"
                 + json.dumps({"type": "turn_end"}) + "\n"
             )
@@ -1832,14 +1833,12 @@ async def test_turn_cap_is_reported_as_max_turns(fakes, tmp_path, monkeypatch, h
     await a.close()
 
 
-async def test_pi_output_budget_extension_clamps_max_tokens_and_exempts_final(fakes, tmp_path):
-    """LegionPi installs the per-turn output-budget extension, clamps models.json maxTokens,
-    reports a budget abort as completed/agent_output_tokens, and removes the extension when
-    remaining_output_tokens returns None (exempt final round)."""
+async def test_pi_output_budget_extension_clamps_final_and_unset_budget(fakes, tmp_path):
+    """Pi clamps both phases, completes budget aborts, and removes an unset cap."""
     from legion.harbor.harnesses.pi import OUTPUT_BUDGET_EXTENSION_PATH
 
-    remaining: list[int | None] = [500, 2048, None]
-    fakes.fail = lambda n: "output_budget" if n == 1 else None
+    remaining: list[int | None] = [500, 2048, 0, None]
+    fakes.fail = lambda n: {1: "output_budget", 2: "output_budget_2048"}.get(n)
     a = adapter(tmp_path)
     a.set_output_budget(lambda: remaining.pop(0))
     _, events = await start(a)
@@ -1854,15 +1853,24 @@ async def test_pi_output_budget_extension_clamps_max_tokens_and_exempts_final(fa
                for cmd in fakes.execs)
     # Final round can install its own fresh allowance.
     await a.send("final")
-    await read(events, "turn_ended")
+    ended = [e for e in await read(events, "turn_ended") if e.kind == "turn_ended"]
+    assert ended[0].status == "completed" and ended[0].data["reason"] == "agent_output_tokens"
+    models = json.loads((a.trial.agent.logs_dir / "models.json").read_text())
+    assert next(iter(models["providers"].values()))["models"][0]["maxTokens"] == 2048
     assert any(OUTPUT_BUDGET_EXTENSION_PATH in cmd and "const budget = 2048;" in cmd
                for cmd in fakes.execs)
+    # An exhausted retry completes without running Pi.
+    calls = len(fakes.pi)
+    await a.send("retry")
+    ended = [e for e in await read(events, "turn_ended") if e.kind == "turn_ended"]
+    assert ended[0].status == "completed" and ended[0].data["reason"] == "agent_output_tokens"
+    assert len(fakes.pi) == calls
     # An unset final budget removes the extension.
     await a.send("uncapped")
     await read(events, "turn_ended")
     models_final = json.loads((a.trial.agent.logs_dir / "models.json").read_text())
     model_cfg_final = next(iter(models_final["providers"].values()))["models"][0]
-    assert model_cfg_final["maxTokens"] > 500
+    assert model_cfg_final["maxTokens"] > 2048
     assert any("rm -f " in cmd and OUTPUT_BUDGET_EXTENSION_PATH in cmd for cmd in fakes.execs)
     await a.close()
 

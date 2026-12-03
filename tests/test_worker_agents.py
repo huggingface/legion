@@ -5,10 +5,23 @@ from __future__ import annotations
 import asyncio
 import json
 
-from legion.models import TokenUsage
+import pytest
+from pydantic import ValidationError
+
+from legion.models import LoopFinal, LoopMeta, LoopSpec, LoopWhile, TokenUsage
+from legion.worker.adapters.base import AdapterEvent
 from legion.worker.agents import AgentState
 
-from .worker_fakes import MemoryStore, RecordingSync, ScriptedAdapter, event_types, runtime, until
+from .test_worker_main import FakeController, make_worker
+from .worker_fakes import (
+    GatedStore,
+    MemoryStore,
+    RecordingSync,
+    ScriptedAdapter,
+    event_types,
+    runtime,
+    until,
+)
 
 
 async def test_burst_lifecycle(tmp_path):
@@ -250,7 +263,7 @@ async def test_start_failure_defers_final_prompt(tmp_path):
 async def test_output_budget_reported_on_turn_ended_and_stops_worker_loop(tmp_path):
     """turn_ended carries cumulative total_tokens, worker-side loops stop at agent_output_tokens,
     and remaining_output_tokens returns None during the exempt final round."""
-    from legion.models import LoopMeta, LoopSpec, LoopStartCommand, LoopWhile, TokenUsage
+    from legion.models import LoopMeta, LoopStartCommand, TokenUsage
     from legion.worker.adapters.base import AdapterEvent
 
     class BudgetAdapter(ScriptedAdapter):
@@ -291,53 +304,191 @@ async def test_output_budget_reported_on_turn_ended_and_stops_worker_loop(tmp_pa
     assert adapter.remaining_seen[-1] is None
 
 
-async def test_final_output_budget_is_fresh_persistent_and_counts_usage(tmp_path):
-    from legion.models import LoopFinal, LoopMeta, LoopSpec, LoopWhile
-    from legion.worker.adapters.base import AdapterEvent
+class FinalBudgetAdapter(ScriptedAdapter):
+    """A controllable harness that reports usage on demand and records its turn budgets."""
 
-    from .test_worker_main import FakeController, make_worker
+    def __init__(self, home):
+        super().__init__(home)
+        self.budgets = []
+        self.pending = []
+        self.late_usage = 0
 
-    rt, _ = runtime(tmp_path)
-    rt.spec = rt.spec.model_copy(update={"loop": LoopSpec(
-        prompt="go", while_=LoopWhile(agent_output_tokens=32768),
-        final=LoopFinal(prompt="finish", agent_output_tokens=2048))})
+    def set_output_budget(self, fn):
+        self.remaining = fn
+
+    async def send(self, text):
+        self.sent.append(text)
+        if self._turn is not None:
+            self.pending.append(text)
+        else:
+            self.begin()
+
+    def begin(self):
+        self.budgets.append(self.remaining())
+        self._turn = True
+        self._q.put(AdapterEvent("turn_started"))
+
+    def usage(self, output):
+        self._q.put(AdapterEvent("usage", model="m-1", usage=TokenUsage(output=output)))
+
+    def finish(self):
+        self._q.put(AdapterEvent("turn_ended", status="completed",
+                                 data={"reason": "agent_output_tokens"}))
+        self._turn = None
+        if self.pending:
+            self.pending.pop(0)
+            # The harness begins the queued turn after the worker observes turn_ended.
+            asyncio.get_running_loop().call_later(0.05, self.begin)
+
+    async def stop(self):
+        if self.live:
+            if self.late_usage:
+                self.usage(self.late_usage)
+            self.live = False
+            self._turn = None
+            self._q.put(AdapterEvent("exited"))
+
+
+def final_spec():
+    return {"loop": {"prompt": "go", "while": {"agent_output_tokens": 32768},
+                     "final": {"prompt": "finish", "agent_output_tokens": 2048}}}
+
+
+async def test_final_budget_restore_and_retry(tmp_path):
+    adapter = FinalBudgetAdapter(tmp_path / "home")
+    rt, _ = runtime(tmp_path, adapter=adapter, **final_spec())
+    await rt.setup(restore=False)
+    await rt.prompt("loop")
+    await until(lambda: rt.turn_id is not None)
+    adapter.usage(32768)
+    adapter.finish()
+    await until(lambda: rt.state.turns == 1)
+    meta = LoopMeta(kind="final", type="researcher", final_id="round-1")
+    await rt.prompt("final", loop=meta)
+    await until(lambda: rt.turn_id is not None)
+    assert adapter.budgets == [32768, 2048]
+    adapter.usage(1000)
+    adapter.usage(1048)
+    adapter.finish()
+    await until(lambda: rt.state.turns == 2)
+    ended = [e.data["data"] for e in rt.outbox._q if e.type == "turn_ended"][-1]
+    assert ended["total_tokens"]["m-1"]["output"] == 34816
+    await until(lambda: rt.phase == "none")
+    restored_adapter = FinalBudgetAdapter(tmp_path / "home")
+    restored, _ = runtime(tmp_path, adapter=restored_adapter, **final_spec())
+    await restored.setup(restore=False)
+    await restored.prompt("retry", loop=meta)
+    await until(lambda: restored.turn_id is not None)
+    assert restored_adapter.budgets == [0]
+    restored_adapter.finish()
+    await until(lambda: restored.state.turns == 3)
+    await restored.prompt("new final", loop=meta.model_copy(update={"final_id": "round-2"}))
+    await until(lambda: restored.turn_id is not None)
+    assert restored_adapter.budgets[-1] == 2048
+    restored_adapter.finish()
+    await until(lambda: restored.state.turns == 4)
+
+
+@pytest.mark.parametrize("new_id,expected", [("round-1", 1348), ("round-2", 2048)])
+async def test_final_prompt_waits_for_restore_before_resetting_budget(tmp_path, new_id, expected):
+    store = GatedStore()
+    state = AgentState(session_id="s-1", turns=4, tokens={"m-1": TokenUsage(output=33000)},
+                       final_id="round-1", final_output_tokens=700)
+    prefix = "sw/researcher/researcher-0001/"
+    store.files[prefix + "sessions/researcher-0001.state.json"] = state.model_dump_json().encode()
+    store.files[prefix + "harness/s-1.jsonl"] = b"{}\n"
+    adapter = FinalBudgetAdapter(tmp_path / "home")
+    rt, _ = runtime(tmp_path, adapter=adapter, sync=RecordingSync(store), **final_spec())
+    setup = asyncio.create_task(rt.setup())
+    try:
+        await until(lambda: store.waiting > 0)
+        await rt.prompt("final", loop=LoopMeta(kind="final", type="researcher", final_id=new_id))
+        assert not rt.state_path.exists()
+    finally:
+        store.gate.set()
+    await setup
+    await until(lambda: rt.turn_id is not None)
+    assert adapter.starts == ["s-1"] and adapter.budgets == [expected]
+    assert rt.state.tokens["m-1"].output == 33000 and rt.state.turns == 4
+    adapter.finish()
+    await until(lambda: rt.state.turns == 5)
+
+
+async def test_queued_final_does_not_change_running_turn_cap_or_usage(tmp_path):
+    adapter = FinalBudgetAdapter(tmp_path / "home")
+    rt, _ = runtime(tmp_path, adapter=adapter, **final_spec())
     worker, _ = make_worker(tmp_path, FakeController())
     worker.agents[rt.name] = rt
-    rt.state.tokens["model"] = TokenUsage(output=32768)
-    assert worker._capped(rt.name)
     await rt.setup(restore=False)
-    meta = LoopMeta(kind="final", type="researcher", final_id="round-1")
-    rt._loop_prompt("finish", meta)
-    assert rt.remaining_output_tokens() == 2048 and not worker._capped(rt.name)
-    rt.on_adapter_event(AdapterEvent("turn_started"))
-    rt.on_adapter_event(AdapterEvent("usage", model="model", usage=TokenUsage(output=1000)))
-    rt.on_adapter_event(AdapterEvent("usage", model="other", usage=TokenUsage(output=1048)))
-    assert rt.remaining_output_tokens() == 0 and worker._capped(rt.name)
-    rt.on_adapter_event(AdapterEvent("turn_ended", status="completed", data={"reason": "agent_output_tokens"}))
-    ended = [e.data["data"] for e in rt.outbox._q if e.type == "turn_ended"][-1]
-    assert ended["total_tokens"]["model"]["output"] == 33768
-    assert ended["total_tokens"]["other"]["output"] == 1048
-    restored, _ = runtime(tmp_path)
-    restored.spec = rt.spec
-    restored.load_state()
-    restored._loop_prompt("retry", meta)
-    assert restored.remaining_output_tokens() == 0
-    restored._loop_prompt("new final", meta.model_copy(update={"final_id": "round-2"}))
-    assert restored.remaining_output_tokens() == 2048
-    restored.spec.loop.final.agent_output_tokens = None
-    assert restored.remaining_output_tokens() is None
-    worker.agents[rt.name] = restored
-    assert not worker._capped(rt.name)
+    await rt.prompt("loop")
+    await until(lambda: rt.turn_id is not None)
+    await rt.prompt("final", loop=LoopMeta(kind="final", type="researcher", final_id="f"))
+    adapter.usage(32768)
+    await until(lambda: rt.output_tokens() == 32768)
+    assert worker._capped(rt.name) and rt.state.final_output_tokens == 0
+    assert rt.remaining_output_tokens() == 2048  # next turn may start before events drain
+    adapter.finish()
+    await until(lambda: len(adapter.budgets) == 2 and rt.turn_id is not None)
+    assert adapter.budgets[-1] == 2048 and not worker._capped(rt.name)
+    adapter.usage(2048)
+    await until(lambda: rt.state.final_output_tokens == 2048)
+    assert worker._capped(rt.name)
+    adapter.finish()
+    await until(lambda: rt.state.turns == 2)
+    rt.spec.loop.final.agent_output_tokens = None
+    await rt.prompt("uncapped", loop=LoopMeta(kind="final", type="researcher", final_id="g"))
+    await until(lambda: rt.turn_id is not None)
+    assert adapter.budgets[-1] is None and not worker._capped(rt.name)
+    adapter.finish()
+    await until(lambda: rt.state.turns == 3)
+
+
+async def test_interrupted_final_late_usage_and_dropped_prompt(tmp_path):
+    adapter = FinalBudgetAdapter(tmp_path / "home")
+    rt, _ = runtime(tmp_path, adapter=adapter, turn_timeout="150ms", **final_spec())
+    await rt.setup(restore=False)
+    meta = LoopMeta(kind="final", type="researcher", final_id="f")
+    adapter.late_usage = 800
+    await rt.prompt("final", loop=meta)
+    await until(lambda: rt.phase == "none", timeout=3)
+    assert rt.state.final_output_tokens == 800 and rt.state.tokens["m-1"].output == 800
+    adapter.late_usage = 0
+    await rt.prompt("retry", loop=meta)
+    await until(lambda: rt.turn_id is not None)
+    assert adapter.budgets[-1] == 1248
+    adapter.finish()
+    await until(lambda: rt.state.turns == 2)
+
+    # A forwarded prompt whose harness exits before turn_started must not taint later turns.
+    class DroppingAdapter(FinalBudgetAdapter):
+        async def send(self, text):
+            self.sent.append(text)
+            if text == "drop":
+                self._q.put(AdapterEvent("exited"))
+            else:
+                self.begin()
+
+    drop = DroppingAdapter(tmp_path / "other-home")
+    other, _ = runtime(tmp_path / "other", adapter=drop, **final_spec())
+    await other.setup(restore=False)
+    await other.prompt("first")
+    await until(lambda: other.turn_id is not None)
+    drop.finish()
+    await until(lambda: other.state.turns == 1)
+    await other.prompt("drop", loop=meta)
+    await until(lambda: other.phase == "none")
+    await other.prompt("ordinary")
+    await until(lambda: other.turn_id is not None)
+    assert drop.budgets[-1] == 32768
+    drop.usage(50)
+    drop.finish()
+    await until(lambda: other.state.turns == 2)
+    assert other.state.final_output_tokens == 0
 
 
 def test_final_output_budget_validation():
-    import pytest
-    from pydantic import ValidationError
-
-    from legion.models import LoopFinal
-
     assert LoopFinal(prompt="finish").agent_output_tokens is None
     assert LoopFinal(prompt="finish", agent_output_tokens=2048).agent_output_tokens == 2048
-    for value in (0, -1):
+    for value in (0, -1, True, "2048"):
         with pytest.raises(ValidationError):
             LoopFinal(prompt="finish", agent_output_tokens=value)

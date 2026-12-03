@@ -1061,7 +1061,7 @@ class LoopEngine:
         start = _clock_start(ts.loop, L)  # None before the first turn: the worker renders
         return LoopMeta(                   # {elapsed} as 0 until a loop_start carries it
             kind=kind, type=type_name, round=round,
-            final_id=f"{L['run']}:{L['final_at']}" if kind == "final" else None,
+            final_id=f"{L.get('run')}:{L.get('final_at')}" if kind == "final" else None,
             started_at=None if start is None else _ts(start),
             wall_s=max(0.0, until_deadline(until, start if start is not None else now)
                        - (start if start is not None else now)) if until else None,
@@ -1373,6 +1373,9 @@ class LoopEngine:
         if lp is None or lp.final is None:
             self._finish(spec.swarm, type_name, L, now, "final removed from the spec")
             return
+        if L.get("final_at") is None:
+            L["final_at"] = now
+            self.store.put_loop(spec.swarm, type_name, L)
         agents = [a for a in self.store.list_agents(spec.swarm, type_name) if not a["removing"]]
         states = self.store.loop_agents(spec.swarm, type_name)
         workers = {w["id"]: w for w in self.store.list_workers(spec.swarm, type_name)}

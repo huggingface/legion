@@ -13,7 +13,7 @@ service keys. It listens on a port of the worker job, which the controller expos
   (Chat Completions: forced on with `stream_options.include_usage`; Responses: its
   `response.completed`; Messages: `message_start` and `message_delta`) is emitted as a `usage`
   event (`watch`), which the worker counts as the agent's, live.
-  Once the agent's cost reaches its `loop.while.agent_usd` (`capped`, the worker's), 402,
+  Once the agent reaches its current per-agent budget (`capped`, the worker's), 402,
   except in its final round.
 - `GET /world/manifest`, `POST /world/tools/<name>`: to resources.world (transport gateway),
   which adds the world secret and the agent's name after the socket proxy's checks, or for an
@@ -326,8 +326,7 @@ class Resource:
         if path != f"/inference{APIS[up.api]}":
             return self._refuse(name, path, 404, f"the agent's API is {up.api}")
         if self.capped(name):
-            return self._refuse(name, path, 402, "the agent's budget (loop.while.agent_usd) "
-                                                 "is used up")
+            return self._refuse(name, path, 402, "the agent's budget is used up")
         try:
             payload = json.loads(body, parse_constant=_no_constant)
         except ValueError:

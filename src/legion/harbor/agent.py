@@ -105,8 +105,8 @@ class Channel:
     chat_template_kwargs: dict[str, bool | str] | None = None
     headers: dict[str, str] = field(default_factory=dict)
     metered: bool = False  # the gateway counts each call (resources.gateway): no turn usage
-    # Per-turn remaining output token budget (`loop.while.agent_output_tokens`, None when unset
-    # or exempt such as the final round). Evaluated right before each turn starts.
+    # Remaining output budget for the loop or final round; None when its cap is unset.
+    # Evaluated right before each turn starts.
     remaining_output_tokens: Callable[[], int | None] | None = None
 
 

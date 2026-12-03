@@ -7,6 +7,7 @@ import pytest
 from legion.controller.hf_jobs_servers import vllm_command
 from legion.harbor.spec import Spec, compile_spec
 from legion.models import max_tokens_error, parse_duration
+from legion.sweep import make_plan
 from legion.worker.agents import VERIFY_WAIT
 
 ROOT = Path(__file__).resolve().parents[2] / "experiments"
@@ -196,3 +197,15 @@ def test_agent_output_tokens_override_and_no_custom_scorers(name):
     readme = (ROOT / name / "README.md").read_text(encoding="utf-8")
     assert "score.py" not in readme
     assert "math_eval_common.py" not in readme
+
+
+def test_aops_sweep_arms_inherit_final_budget(monkeypatch):
+    for name, value in {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1",
+                        "VLLM_URL": "https://example.com/v1", "SLURM_PARTITION": "cpu",
+                        "BUCKET_ID": "example/results"}.items():
+        monkeypatch.setenv(name, value)
+    plan = make_plan(ROOT / "aops-math/sweep.yaml")
+    arms = {cell.labels["arm"] for cell in plan.cells}
+    assert {"team4", "solo-s1"} <= arms
+    assert all(cell.spec.loop.final.agent_output_tokens == 2048 for cell in plan.cells
+               if cell.labels["arm"] in {"team4", "solo-s1"})

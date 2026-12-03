@@ -565,15 +565,20 @@ class Worker:
             rt.emit("resource", event)
 
     def _capped(self, agent: str) -> bool:
-        """The agent reached its `loop.while.agent_usd` or `agent_output_tokens` cap outside a
-        final round (resources.gateway then refuses its inference calls); an agent not on this
-        worker counts as capped."""
+        """Whether the current phase has reached its per-agent cap, for the gateway.
+
+        An agent not on this worker counts as capped.
+        """
         rt = self.agents.get(agent)
         if rt is None:
             return True
         if rt.in_final():
-            remaining = rt.remaining_output_tokens()
-            return remaining is not None and remaining <= 0
+            if rt.turn_id is None:
+                remaining = rt.remaining_output_tokens()
+                return remaining is not None and remaining <= 0
+            lp = rt.spec.loop
+            final_cap = lp.final.agent_output_tokens if lp is not None and lp.final is not None else None
+            return final_cap is not None and rt.state.final_output_tokens >= final_cap
         cap = agent_cap(rt.spec)
         if cap is not None and rt.spend_usd() >= cap:
             return True
