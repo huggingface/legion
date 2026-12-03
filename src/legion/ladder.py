@@ -1,13 +1,16 @@
 """Equal-budget, paired task-level comparisons over Legion export evidence."""
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import math
 import random
+import re
 import statistics
 import tempfile
 from collections import Counter, defaultdict
+from fractions import Fraction
 from pathlib import Path
 
 from legion import export, results
@@ -27,7 +30,34 @@ def interpolate(n: float, m: int, fn) -> float:
 
 
 def canonical(answer: str | None) -> str:
-    return ''.join((answer or '').split())
+    text = (answer or '').strip()
+    while len(text) >= 2 and text.startswith('$') and text.endswith('$'):
+        text = text[1:-1].strip()
+    text = text.replace('\\left', '').replace('\\right', '')
+    text = re.sub(r'\\(?:dfrac|tfrac)', r'\\frac', text)
+    match = re.fullmatch(r'\\(?:boxed|text)\{(.*)\}', text, re.DOTALL)
+    if match:
+        text = match.group(1).strip()
+    text = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', text).rstrip('.').strip()
+    frac = re.fullmatch(r'\\frac\s*\{([+-]?\d+)\}\s*\{([+-]?\d+)\}', text)
+    if frac:
+        text = f'{frac.group(1)}/{frac.group(2)}'
+    try:
+        if re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\d+/[+-]?\d+)', text):
+            return str(Fraction(text))
+    except (ValueError, ZeroDivisionError):
+        pass
+    return re.sub(r'\s+', ' ', text)
+
+
+def _validate_votes(votes: list[tuple[str | None, bool]]) -> None:
+    correct = {}
+    for answer, value in votes:
+        key = canonical(answer)
+        if key and key in correct and correct[key] != value:
+            raise ValueError(f'inconsistent rewards for identical answer {key!r}')
+        if key:
+            correct[key] = value
 
 
 def vote_score(votes: list[tuple[str | None, bool]]) -> float:
@@ -50,6 +80,7 @@ def vote_score(votes: list[tuple[str | None, bool]]) -> float:
 def vote_at(votes: list[tuple[str | None, bool]], n: int, seed: int = 0,
             draws: int = 2000) -> float:
     m = len(votes)
+    _validate_votes(votes)
     if not 1 <= n <= m or draws < 2000:
         raise ValueError('vote_at requires 1 <= n <= m and at least 2000 draws')
     if math.comb(m, n) <= 2000:
@@ -69,17 +100,56 @@ def straggler(latencies: list[float], n: int) -> float:
                for i, value in enumerate(sorted(latencies), 1) if i >= n)
 
 
+def _beta_fraction(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta, via the continued fraction."""
+    def cf(a, b, x):
+        qab, qap, qam = a + b, a + 1, a - 1
+        c, d = 1.0, 1.0 - qab * x / qap
+        d = 1 / (d if abs(d) > 1e-300 else 1e-300)
+        h = d
+        for m in range(1, 501):
+            m2 = 2 * m
+            aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+            d = 1 + aa * d
+            c = 1 + aa / c
+            d = 1 / (d if abs(d) > 1e-300 else 1e-300)
+            c = c if abs(c) > 1e-300 else 1e-300
+            h *= d * c
+            aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+            d = 1 + aa * d
+            c = 1 + aa / c
+            d = 1 / (d if abs(d) > 1e-300 else 1e-300)
+            c = c if abs(c) > 1e-300 else 1e-300
+            delta = d * c
+            h *= delta
+            if abs(delta - 1) < 1e-14:
+                break
+        return h
+    factor = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+                      + a * math.log(x) + b * math.log1p(-x))
+    return (factor * cf(a, b, x) / a if x < (a + 1) / (a + b + 2)
+            else 1 - factor * cf(b, a, 1 - x) / b)
+
+
 def paired(differences: list[float], seed: int = 0, draws: int = 10000) -> dict:
     n = len(differences)
+    if not n:
+        raise ValueError('paired test needs at least one task')
     mean = statistics.fmean(differences)
     se = statistics.stdev(differences) / math.sqrt(n) if n > 1 else None
-    # A zero estimated variance carries no evidence for a normal approximation.
-    p = (0.5 * math.erfc(mean / se / math.sqrt(2)) if se else
-         (0.0 if n > 1 and mean > 0 else 1.0))
-    rng = random.Random(seed)
-    samples = sorted(statistics.fmean(rng.choices(differences, k=n)) for _ in range(draws))
-    return {'delta': mean, 'se': se, 'p_one_sided': p,
-            'ci95': [samples[int(.025 * (draws - 1))], samples[int(.975 * (draws - 1))]]}
+    if se:
+        t = mean / se
+        x = (n - 1) / (n - 1 + t * t)
+        tail = .5 * _beta_fraction((n - 1) / 2, .5, x) if x < 1 else .5
+        p = tail if t >= 0 else 1 - tail
+    else:
+        p = .5 ** n if n > 1 and mean > 0 else 1.0
+    ci = None
+    if n > 1:
+        rng = random.Random(seed)
+        samples = sorted(statistics.fmean(rng.choices(differences, k=n)) for _ in range(draws))
+        ci = [samples[int(.025 * (draws - 1))], samples[int(.975 * (draws - 1))]]
+    return {'delta': mean, 'se': se, 'p_one_sided': p, 'ci95': ci}
 
 
 def _rows(path: Path) -> list[dict]:
@@ -87,84 +157,133 @@ def _rows(path: Path) -> list[dict]:
 
 
 def load_paths(paths: list[Path]) -> list[dict]:
-    """Read indexes or run exports; raw local and Slurm runs are exported in a temporary directory."""
+    """Load exports and raw runs, rejecting overlapping inputs."""
     rows = []
+    seen = set()
     for path in paths:
         path = path.resolve()
         index = path if path.name == 'index.jsonl' else path / 'index.jsonl'
         if index.is_file():
-            rows.extend(_read_index(index))
+            batch = _read_index(index)
         elif path.is_dir() and (path.parent / 'index.jsonl').is_file():
-            rows.extend(_read_index(path.parent / 'index.jsonl', path.name))
-        elif (path / 'run.json').is_file() or (path / '.legion').is_dir():
-            rows.extend(_local_rows(path))
+            batch = _read_index(path.parent / 'index.jsonl', path.name)
+        elif not (path / 'rows.jsonl').is_file() and (results._bundle(path) or
+                len(list(path.glob('.legion/*/run.json'))) == 1):
+            batch = _local_rows(path)
         else:
-            with tempfile.TemporaryDirectory() as tmp:
-                out = Path(tmp) / 'export'
-                export.export(export.local_sources(path), out, export.Secrets(set()))
-                rows.extend(_read_index(out / 'index.jsonl'))
+            sources = export.local_sources(path)
+            batch = []
+            for source in sources:
+                if source.selected is False:
+                    continue
+                if source.status in export.UNSETTLED:
+                    raise ValueError(f'{source.name}: unsettled attempt')
+                if source.run_dir is not None:
+                    batch.extend(_local_rows(source.run_dir))
+                else:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        out = Path(tmp) / 'export'
+                        export.export([source], out, export.Secrets(shell=False))
+                        part = _read_index(out / 'index.jsonl')
+                        for row in part:
+                            row['_source'] = str(path)
+                        batch.extend(part)
+        keys = {(r['_source'], r['job']) for r in batch}
+        if keys & seen:
+            raise ValueError(f'{path}: duplicate or overlapping runs')
+        seen.update(keys)
+        rows.extend(batch)
     return rows
+
+
+def _number(value, name):
+    if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or value < 0):
+        raise ValueError(f'{name}: expected a finite non-negative number')
+    return value
 
 
 def _local_rows(path: Path) -> list[dict]:
     run = results.load(path)
-    summary = results.majority_vote([run], by="run")
-    latency_path = run.root / "latency.json"
-    latency = json.loads(latency_path.read_text()).get("latency_s") if latency_path.is_file() else None
-    new = None
-    record = run.root / "latency.jsonl"
-    if record.is_file():
-        records = _rows(record)
+    if not run.outcome.completed or run.run_reasons or not run.agents:
+        raise ValueError(f'{path}: incomplete or failed run: {run.reasons}')
+    summary = results.majority_vote([run], by='run')
+    if any(group.reason for group in summary.votes):
+        raise ValueError(f'{path}: unscored run: ' + '; '.join(g.reason for g in summary.votes if g.reason))
+    derived, new = None, None
+    if run.compute == 'local':
+        doc = json.loads((run.root / 'run.json').read_text())
+        types = (doc.get('spec') or {}).get('types') or {}
+        agent_types = {a.get('name'): a.get('type') for a in doc.get('agents', [])}
         summaries = []
-        for item in records:
-            if item.get("format") == latency_module.FORMAT:
-                summaries.append([item])
-            elif summaries:
-                summaries[-1].append(item)
-        if summaries and {a.name for a in run.agents} <= {s[0].get("agent") for s in summaries}:
-            calls = [item for group in summaries for item in group[1:] if item.get("type") == "call"]
-            if calls and all(isinstance(item.get("new"), (int, float)) for item in calls):
-                new = sum(item["new"] for item in calls)
-            if latency is None:
-                latency = latency_module.derive(summaries)["latency_s"]
+        for agent in run.agents:
+            home = run.root / 'agents' / '_harbor' / agent.name / 'pi'
+            sessions = home / 'sessions'
+            if not sessions.is_dir():
+                break
+            config = ((types.get(agent_types.get(agent.name)) or {}).get('harbor') or {}).get('config') or {}
+            harness = config.get('harness') or 'pi'
+            patterns = {'pi': '*.jsonl', 'codex': '**/rollout-*.jsonl', 'claude-code': 'projects/**/*.jsonl'}
+            if harness not in patterns:
+                break
+            item = latency_module.summarize(agent.name, harness, sessions, patterns[harness])
+            event = run.root / 'events' / f'{agent.name}.jsonl'
+            item[0]['parent'] = latency_module.parent_of(event) if event.is_file() else None
+            summaries.append(item)
+        boards = [run.root / e.path for e in run.exports if e.path.name == 'board.jsonl']
+        if (len(summaries) == len(run.agents) and not any(x[0].get('skipped') or not x[0].get('sources') for x in summaries)
+                and (len(run.agents) == 1 or len(boards) == 1)):
+            calls = [r for group in summaries for r in group[1:] if r.get('type') == 'call']
+            if calls and all(_number(r.get('new'), 'prefill') is not None for r in calls):
+                new = sum(r['new'] for r in calls)
+            if len(run.agents) == 1 or len(boards) == 1:
+                board = latency_module.Board(boards[0] if boards else None)
+                if not board.skipped:
+                    derived = latency_module.derive(summaries, board)['latency_s']
     rows = []
     for group in summary.votes:
         for vote in group.votes:
             agent = run.agent(vote.agent)
-            rows.append({"_source": str(run.root), "job": run.attempt_id,
-                         "task": group.task, "trial": vote.trial, "agent": vote.agent,
-                         "answer": vote.answer, "reward": vote.reward,
-                         "tokens": run.tokens.model_dump() if run.tokens else None,
-                         "agent_tokens": agent.tokens.model_dump() if agent.tokens else None,
-                         "latency_s": latency, "_new_prefill": new})
+            rows.append({'_source': str(run.root), 'job': run.attempt_id,
+                         'task': group.task, 'trial': vote.trial, 'agent': vote.agent,
+                         'answer': vote.answer, 'reward': vote.reward,
+                         'run_outcome': run.outcome.value, 'agent_outcome': vote.outcome.value,
+                         'exception_type': None, 'tokens': run.tokens.model_dump() if run.tokens else None,
+                         'agent_tokens': agent.tokens.model_dump() if agent.tokens else None,
+                         'latency_s': derived, '_new_prefill': new})
     return rows
 
 
 def _read_index(index: Path, job: str | None = None) -> list[dict]:
-    rows = _rows(index)
-    rows = [r for r in rows if job is None or r.get('job') == job]
+    rows = [r for r in _rows(index) if (job is None or r.get('job') == job)
+            and r.get('selected') is not False]
     if job is not None and not rows:
-        raise ValueError(f'{index}: no rows for job {job}')
+        raise ValueError(f'{index}: no selected rows for job {job}')
     cache = {}
     for row in rows:
         name = row.get('job')
-        if not isinstance(name, str) or Path(name).name != name:
+        if not isinstance(name, str) or not export.NAME.fullmatch(name) or name in ('.', '..'):
             raise ValueError(f'{index}: invalid job name')
+        if row.get('status') in export.UNSETTLED:
+            raise ValueError(f'{name}: unsettled attempt')
         if name not in cache:
-            latency = index.parent / name / 'latency.jsonl'
-            new = None
-            if latency.is_file():
-                lines = _rows(latency)
-                headers = [line for line in lines if line.get('format') == 'legion-latency/1']
-                agents = {r.get('agent') for r in rows if r.get('job') == name and r.get('agent')}
-                complete = agents <= {h.get('agent') for h in headers} and all(not h.get('skipped') for h in headers)
-                if complete and headers and all('new' in line and isinstance(line['new'], (int, float))
-                                                for line in lines if line.get('type') == 'call'):
-                    calls = [line for line in lines if line.get('type') == 'call']
-                    if calls:
-                        new = sum(line['new'] for line in calls)
-            cache[name] = new
-        row['_new_prefill'] = cache[name]
+            folder = index.parent / name
+            meta_path, summary_path = folder / 'latency.json', folder / 'latency.jsonl'
+            meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+            lines = _rows(summary_path) if summary_path.is_file() else []
+            headers = [line for line in lines if line.get('format') == latency_module.FORMAT]
+            agents = {r.get('agent') for r in rows if r.get('job') == name and r.get('agent')}
+            complete = bool(meta and headers and (len(agents) == 1 or meta.get('board') is True)
+                            and agents <= {h.get('agent') for h in headers}
+                            and not any(h.get('skipped') for h in headers)
+                            and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error')))
+            calls = [line for line in lines if line.get('type') == 'call']
+            new = sum(_number(line.get('new'), 'prefill') for line in calls) if complete and calls and all(
+                _number(line.get('new'), 'prefill') is not None for line in calls) else None
+            valid_latency = complete and bool(meta) and (len(agents) == 1 or meta.get('board') is True)
+            cache[name] = (new, valid_latency)
+        row['_new_prefill'] = cache[name][0]
+        if not cache[name][1]:
+            row['latency_s'] = None
         row['_source'] = str(index.resolve())
     return rows
 
@@ -172,9 +291,12 @@ def _read_index(index: Path, job: str | None = None) -> list[dict]:
 def _runs(rows: list[dict], threshold: float) -> list[dict]:
     jobs = defaultdict(list)
     for row in rows:
-        if not row.get('task') or not row.get('agent') or not row.get('trial'):
-            raise ValueError(f"{row.get('job')}: a rollout lacks task, agent or trial evidence; "
-                             "cannot safely include its cost or match it to a task")
+        if row.get('selected') is False:
+            continue
+        if row.get('status') in export.UNSETTLED:
+            raise ValueError(f"{row.get('job')}: unsettled attempt")
+        if not row.get('agent') or not row.get('trial'):
+            raise ValueError(f"{row.get('job')}: rollout lacks agent or trial evidence")
         jobs[(row['_source'], row['job'])].append(row)
     runs = []
     for key, entries in jobs.items():
@@ -184,29 +306,38 @@ def _runs(rows: list[dict], threshold: float) -> list[dict]:
             if agent not in latest or export.trial_order(row['trial']) > export.trial_order(latest[agent]['trial']):
                 latest[agent] = row
         selected = list(latest.values())
+        if any(not r.get('task') for r in selected):
+            raise ValueError(f'{key}: missing task evidence')
         tasks = {r['task'] for r in selected}
         if len(tasks) != 1:
             raise ValueError(f'{key}: run contains multiple tasks; cannot allocate run tokens')
         votes = []
         for row in selected:
+            if row.get('run_outcome') not in (None, 'completed') or row.get('agent_outcome') not in (None, 'completed') or row.get('exception_type'):
+                raise ValueError(f'{key}: infrastructure failure')
             answer, reward = row.get('answer'), row.get('reward')
-            if canonical(answer) and (not isinstance(reward, (int, float)) or not math.isfinite(reward)):
-                raise ValueError(f'{key}: answer has no finite reward')
-            votes.append((answer, bool(canonical(answer) and reward >= threshold)))
+            if type(reward) not in (int, float) or not math.isfinite(reward):
+                raise ValueError(f'{key}: trial has no finite reward')
+            if reward >= threshold and not canonical(answer):
+                raise ValueError(f'{key}: correct trial has no answer')
+            votes.append((answer, reward >= threshold))
         token = selected[0].get('tokens') or {}
-        output, inp = token.get('output'), token.get('total_input')
-        new = selected[0].get('_new_prefill')
+        output, inp = (_number(token.get(k), k) for k in ('output', 'total_input'))
+        new = _number(selected[0].get('_new_prefill'), 'prefill')
+        latency = _number(selected[0].get('latency_s'), 'latency')
         runs.append({'task': next(iter(tasks)), 'votes': votes,
                      'output': output, 'total': inp + output if inp is not None and output is not None else None,
                      'unique': new + output if new is not None and output is not None else None,
-                     'latency': selected[0].get('latency_s')})
+                     'latency': latency})
     return runs
 
 
 def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] | None = None,
           *, size: int = 4, seed: int = 0, threshold: float = 1.0) -> dict:
-    if size < 1:
+    if type(size) is not int or size < 1:
         raise ValueError('team size must be positive')
+    if type(threshold) not in (int, float) or not math.isfinite(threshold):
+        raise ValueError('threshold must be finite')
     team, solo, serial = (_runs(rows or [], threshold) for rows in (team_rows, solo_rows, serial_rows))
     if any(len(r['votes']) != 1 for r in solo + serial):
         raise ValueError('solo and serial runs must each contain one agent')
@@ -223,40 +354,50 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
     # A missing cost in any solo rollout invalidates c1 for that axis.
     axes = {}
     for axis in ('output', 'total', 'unique'):
-        pool = [r for task in tasks for r in solos[task]]
+        eligible = [task for task in tasks if all(r[axis] is not None for r in teams[task])]
+        pool = [r for task in eligible for r in solos[task]]
         answered = sum(bool(canonical(r['votes'][0][0])) for r in pool)
         complete = all(r[axis] is not None for r in pool)
         c1 = sum(r[axis] for r in pool) / answered if answered and complete else None
-        eligible = [task for task in tasks if all(r[axis] is not None for r in teams[task])]
         nb = (statistics.fmean(statistics.fmean(r[axis] for r in teams[t]) / c1 for t in eligible)
               if c1 and eligible else None)
         axes[axis] = {'c1': c1, 'n_B': nb, 'tasks': len(eligible) if c1 else 0,
                       'missing_team_tasks': sorted(set(tasks) - set(eligible)),
                       'missing_solo_rollouts': sum(r[axis] is None for r in pool)}
     nb = axes['output']['n_B']
-    if nb is None:
+    if nb is None or nb <= 0:
         raise ValueError('cannot compute output budget: no answers, zero cost, or missing token telemetry')
     tasks = [t for t in tasks if all(r['output'] is not None for r in teams[t])]
     details = []
     for task in tasks:
-        pool = [r['votes'][0] for r in solos[task]]
+        all_votes = [r['votes'][0] for r in solos[task]]
+        _validate_votes(all_votes + [v for r in teams[task] for v in r['votes']])
+        pool = [vote for vote in all_votes if canonical(vote[0])]
         m = len(pool)
         y = statistics.fmean(vote_score(r['votes']) for r in teams[task])
-        v1 = statistics.fmean(float(v[1]) for v in pool)
-        vote = lambda n, pool=pool: vote_at(pool, n, seed=seed)
+        v1 = statistics.fmean(float(v[1]) for v in all_votes)
+        task_seed = int.from_bytes(hashlib.sha256(f'{seed}:{task}'.encode()).digest()[:8], 'big')
+        vote = lambda n, pool=pool, task_seed=task_seed: vote_at(pool, n, seed=task_seed)
         latencies = [r['latency'] for r in solos[task]]
         team_latencies = [r['latency'] for r in teams[task]]
-        details.append({'task': task, 'm': m, 'n_B': statistics.fmean(r['output'] for r in teams[task]) / axes['output']['c1'],
-                        'team': y, 'v1': v1, 'vote_N': vote(min(size, m)),
-                        'vote_n_B': interpolate(nb, m, vote),
-                        'pass_n_B': interpolate(nb, m, lambda n, m=m, pool=pool: pass_at(m, sum(v[1] for v in pool), n)),
+        # With abstentions the number and timing of attempts needed to obtain n answers is
+        # unknown, so an exact parallel latency cannot be inferred from the answer pool.
+        parallel = (interpolate(nb, m, lambda n, latencies=latencies: straggler(latencies, n))
+                    if m and m == len(all_votes) and all(x is not None for x in latencies) else None)
+        details.append({'task': task, 'm': m, 'rollouts': len(all_votes),
+                        'task_n_B': statistics.fmean(r['output'] for r in teams[task]) / axes['output']['c1'],
+                        'team': y, 'v1': v1,
+                        'vote_N': vote_at(all_votes, size, seed=task_seed) if size <= len(all_votes) else None,
+                        'vote_n_B': interpolate(nb, m, vote) if m else 0.0,
+                        'pass_n_B': interpolate(nb, m, lambda n, m=m, pool=pool: pass_at(m, sum(v[1] for v in pool), n)) if m else 0.0,
                         'capped': nb > m, 'team_latency': statistics.fmean(team_latencies) if all(x is not None for x in team_latencies) else None,
                         'solo_latency': statistics.fmean(latencies) if all(x is not None for x in latencies) else None,
-                        'straggler_latency': interpolate(nb, m, lambda n, latencies=latencies: straggler(latencies, n)) if all(x is not None for x in latencies) else None})
+                        'straggler_latency': parallel, 'straggler_capped': nb > m})
     tests = {name: paired([d['team'] - d[name] for d in details], seed) for name in ('v1', 'vote_n_B', 'pass_n_B')}
+    capped = any(d['capped'] for d in details)
     level = 0
     for i, name in enumerate(('v1', 'vote_n_B', 'pass_n_B'), 1):
-        if i == 3 and any(d['capped'] for d in details):
+        if i >= 2 and capped:
             break
         if tests[name]['delta'] > 0 and tests[name]['p_one_sided'] < .025:
             level = i
@@ -265,12 +406,12 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
     def mean(key):
         return statistics.fmean(d[key] for d in details)
     def latency_summary(key):
-        values = ([r['latency'] for d in details for r in (teams if key == 'team_latency' else solos)[d['task']] if r['latency'] is not None]
-                  if key != 'straggler_latency' else [d[key] for d in details if d[key] is not None])
+        values = [d[key] for d in details if d[key] is not None]
         return {'mean': statistics.fmean(values), 'median': statistics.median(values), 'tasks': len(values)} if values else None
     result = {'tasks': len(details), 'axes': axes, 'team': mean('team'), 'v1': mean('v1'),
-              'vote_N': mean('vote_N'), 'vote_n_B': mean('vote_n_B'), 'pass_n_B': mean('pass_n_B'),
-              'level': level, 'level_3_gradable': not any(d['capped'] for d in details),
+              'vote_N': mean('vote_N') if all(d['vote_N'] is not None for d in details) else None,
+              'vote_n_B': mean('vote_n_B'), 'pass_n_B': mean('pass_n_B'),
+              'level': level, 'level_2_gradable': not capped, 'level_3_gradable': not capped,
               'tests': tests, 'latency': {k: latency_summary(k) for k in ('team_latency', 'solo_latency', 'straggler_latency')},
               'per_task': details, 'unmatched_team_tasks': sorted(teams.keys() - solos.keys()),
               'unmatched_solo_tasks': sorted(solos.keys() - teams.keys())}
@@ -279,9 +420,12 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
         s = [statistics.fmean(vote_score(r['votes']) for r in serials[d['task']]) for d in paired_serial]
         sl = [statistics.fmean(r['latency'] for r in serials[d['task']]) for d in paired_serial if all(r['latency'] is not None for r in serials[d['task']]) and d['team_latency'] is not None]
         tl = [d['team_latency'] for d in paired_serial if all(r['latency'] is not None for r in serials[d['task']]) and d['team_latency'] is not None]
-        costs = [r['output'] for d in paired_serial for r in serials[d['task']]]
-        result['serial'] = {'tasks': len(s), 'accuracy': statistics.fmean(s), 'output_tokens_mean': statistics.fmean(costs) if all(x is not None for x in costs) else None,
+        costs = [statistics.fmean(r['output'] for r in serials[d['task']]) for d in paired_serial if all(r['output'] is not None for r in serials[d['task']])]
+        costs_complete = len(costs) == len(paired_serial)
+        result['serial'] = {'tasks': len(s), 'accuracy': statistics.fmean(s), 'output_tokens_mean': statistics.fmean(costs) if costs_complete else None,
                             'accuracy_delta_vs_team': paired([x - d['team'] for x, d in zip(s, paired_serial, strict=True)], seed),
                             'latency_mean': statistics.fmean(sl) if sl else None, 'latency_median': statistics.median(sl) if sl else None,
                             'latency_speedup': statistics.fmean(sl) / statistics.fmean(tl) if sl and statistics.fmean(tl) else None}
+    elif serial_rows is not None:
+        result['serial'] = {'tasks': 0, 'status': 'no matched serial tasks'}
     return result

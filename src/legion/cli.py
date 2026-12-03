@@ -312,34 +312,42 @@ def results_(
 
 @app.command(name="ladder")
 def ladder_(
-    team: Annotated[list[Path], typer.Option("--team", help="Team export indexes, jobs, or runs; repeat for each path.")],
-    solo: Annotated[list[Path], typer.Option("--solo", help="Solo export indexes, jobs, or runs; repeat for each path.")],
-    serial: Annotated[list[Path] | None, typer.Option("--serial", help="Sequential solo runs; repeat for each path.")] = None,
-    size: int = typer.Option(4, "--size", help="Vote@N sample size."),
+    team: Annotated[list[Path], typer.Option("--team", metavar="PATH", help="Team export indexes, jobs, or runs; repeat for each path.")],
+    solo: Annotated[list[Path], typer.Option("--solo", metavar="PATH", help="Solo export indexes, jobs, or runs; repeat for each path.")],
+    serial: Annotated[list[Path] | None, typer.Option("--serial", metavar="PATH", help="Sequential solo runs; repeat for each path.")] = None,
+    size: int = typer.Option(4, "--size", metavar="N", help="Vote@N sample size."),
     seed: int = typer.Option(0, "--seed", help="Monte Carlo and bootstrap seed."),
     threshold: float = typer.Option(1.0, "--threshold", help="Minimum reward for correctness."),
     json_output: bool = typer.Option(False, "--json", help="Print structured JSON."),
 ) -> None:
-    """Compare teams with equal-budget solo voting, pass rates and derived latency."""
+    """Compare teams with equal-budget solo voting and latency (docs/ladder.md). Offline: no controller."""
     from legion import ladder  # Only this offline command needs the export and scoring stack.
 
     try:
         data = ladder.score(ladder.load_paths(team), ladder.load_paths(solo),
-                            ladder.load_paths(serial or []), size=size, seed=seed, threshold=threshold)
+                            ladder.load_paths(serial) if serial is not None else None, size=size, seed=seed, threshold=threshold)
+        encoded = json.dumps(data, indent=2, allow_nan=False)
     except (OSError, ValueError) as e:
         _fail([str(e)])
     if json_output:
-        typer.echo(json.dumps(data, indent=2, allow_nan=False))
+        typer.echo(encoded)
     else:
         typer.echo(f"{data['tasks']} matched tasks; n_B={data['axes']['output']['n_B']:.3f}; level {data['level']}")
-        _table([[name, f"{data[key]:.4f}"] for name, key in
+        _table([[name, f"{data[key]:.4f}" if data[key] is not None else "insufficient pool"] for name, key in
                 (("Team", "team"), ("V(1)", "v1"), (f"Vote@{size}", "vote_N"),
                  ("Vote@n_B", "vote_n_B"), ("Pass@n_B", "pass_n_B"))], ["measure", "accuracy"])
         for name, value in data['latency'].items():
             if value is not None:
                 typer.echo(f"{name}: mean={value['mean']:.3f}s median={value['median']:.3f}s")
-        if not data['level_3_gradable']:
-            typer.echo("Level 3 is not gradable: n_B exceeds at least one solo pool.")
+        for axis, values in data['axes'].items():
+            typer.echo(f"{axis}: c1={values['c1']} n_B={values['n_B']}; missing team tasks={values['missing_team_tasks']}; missing solo rollouts={values['missing_solo_rollouts']}")
+        for name, test in data['tests'].items():
+            typer.echo(f"{name}: delta={test['delta']:.4f} p={test['p_one_sided']:.4f} CI95={test['ci95']}")
+        if 'serial' in data:
+            typer.echo(f"serial: {data['serial']}")
+        typer.echo(f"unmatched team tasks: {data['unmatched_team_tasks']}; unmatched solo tasks: {data['unmatched_solo_tasks']}")
+        if not data['level_2_gradable']:
+            typer.echo("Levels 2 and 3 are not gradable: n_B exceeds at least one answering pool.")
 
 
 @app.command(name="export")

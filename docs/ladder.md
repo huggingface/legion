@@ -1,35 +1,45 @@
 # Equal-budget ladder
 
-Compare completed team runs with independent solo rollouts of the same tasks:
+Compare completed team runs with independent solo rollouts of matched tasks:
 
 ```sh
 legion ladder --team team/index.jsonl --solo solo/index.jsonl --serial serial/index.jsonl --size 4 --json
 ```
 
-Repeat `--team`, `--solo`, and `--serial` for additional paths. Paths may be export indexes,
-export roots, individual exported jobs, Slurm run directories, sweep roots, or local run bundles.
-The serial arm is optional. The reward threshold defaults to 1, and `--seed` controls sampling.
-The JSON reports per-task values and missing telemetry alongside aggregate estimates.
+Repeat path options for additional exports or runs. `--serial` is optional; `--size N` requests
+Vote@N from all solo rollouts, including abstentions. Vote@N is null when any task has fewer than
+N rollouts. The reward threshold defaults to 1; `--seed` controls Monte Carlo and bootstrap draws.
+Sweep roots discard unselected retries and reject unsettled selected attempts. Inputs with failed
+infrastructure or missing verified rewards are rejected. Run totals cannot be assigned across
+multiple tasks in one run.
 
-The output-token budget includes all solo rollout costs, including abstentions, divided by the
-number of answers. The mean team cost divided by this unit cost gives `n_B`; total input plus
-output and incremental prefill plus output are reported as additional budget axes when available.
-Only tasks matched between team and solo arms with team output telemetry enter the ladder. A
-missing solo cost prevents calculation of the corresponding axis; a missing team cost excludes
-that task from that axis. Multiple trials from the same agent are deduplicated to its latest.
-Each solo or serial run must contain one agent. Runs containing multiple tasks cannot be assigned
-one run-level token total and are rejected.
+The output-token unit cost `c1` is total solo rollout cost on eligible matched tasks divided by the
+number of answers. Costs of non-answering rollouts are included. Benchmark `n_B` is the mean team
+cost divided by `c1`; total input plus output and incremental prefill plus output are secondary
+axes. A missing solo cost invalidates that axis; tasks without team cost are excluded from that
+axis. JSON exposes excluded and unmatched tasks. Per-task `task_n_B` is that team's cost ratio;
+per-task baseline curves and cap flags use the benchmark `n_B`.
 
-Voting groups answer text after removing whitespace, without using the reward to form groups.
-A tied winning group contributes its fraction of the tie; missing answers abstain. Identical
-answers with conflicting rewards are rejected. Vote estimates enumerate subsets up to 2,000 and
-otherwise sample 2,000 subsets with a fixed seed. Pass estimates use the hypergeometric formula.
-Fractional budgets interpolate adjacent integers, with values below one evaluated at one. Budgets
-above a pool size are capped at that pool size and make level 3 ungradable. Level assignment uses
-sequential one-sided paired normal tests at 0.025; confidence intervals bootstrap matched tasks.
+V(1) averages single-rollout accuracy, including abstentions. Budgeted Vote@n_B and Pass@n_B draw
+from answering solo rollouts because `c1` charges for the attempts needed to obtain one answer.
+A task with no answers scores zero. Voting groups reference-free canonical answer text, including
+simple equivalent fractions and numbers; a tied winning group receives its share of the tie.
+Conflicting rewards for the same canonical answer are rejected. Vote estimates enumerate at most
+2,000 subsets and otherwise sample 2,000 with a task-specific deterministic seed. Pass estimates
+use the hypergeometric formula. Fractional budgets interpolate adjacent integers; values below
+one use one. Values above a task's answering pool are capped and levels 2 and 3 are ungradable.
 
-Derived latency is the critical-path estimate, not wall time. The parallel voting latency uses
-the exact expected maximum over subsets. The serial speedup is the ratio of mean serial to mean
-team latency on tasks with both. Exported latency can be a lower bound when sessions or the board
-are missing; inspect the export's `latency.json` for its completeness. Raw local bundles can use a `latency.json` or a `latency.jsonl` summary at the bundle root.
-The unique-context axis requires a complete `latency.jsonl` with call records.
+The ladder assigns level 0 by default. Level 1 requires team accuracy to exceed V(1), level 2
+requires it to exceed Vote@n_B after level 1, and level 3 requires it to exceed Pass@n_B after
+level 2. Each gate uses a one-sided paired task-level t-test at 0.025; the confidence interval
+bootstraps tasks. A zero-variance positive difference uses the exact sign probability. One task
+has no confidence interval and cannot establish a level.
+
+Derived latency is the critical-path estimate, not wall time. For raw local bundles, agent session
+summaries are reconstructed from `agents/_harbor/<agent>/pi/sessions/`, with parent and board
+synchronization when available. Export latency and unique-context budgets require complete
+summaries; missing sessions, skipped records, and missing team boards suppress latency. Parallel
+voting latency is the exact expected maximum across answering solo rollouts when there are no
+abstentions; with abstentions the attempt timing is unknown and the estimate is null. A capped
+straggler estimate is a lower bound. The serial speedup is mean serial latency divided by mean
+team latency over paired tasks with complete data.

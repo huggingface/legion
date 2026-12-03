@@ -16,7 +16,7 @@ def test_estimators():
     assert interpolate(1.5, 3, lambda n: straggler([1, 2, 3], n)) == pytest.approx(7 / 3)
     assert vote_score([('right', True), ('wrong', False)]) == .5
     assert vote_score([(None, False), (None, False)]) == 0
-    assert vote_score([('right', True), ('bad', False), (' b a d ', False)]) == 0
+    assert vote_score([('right', True), ('bad', False), (' bad ', False)]) == 0
     pool = [('yes', True)] * 8 + [('no', False)] * 8
     assert vote_at(pool, 8, seed=9) == vote_at(pool, 8, seed=9)
 
@@ -29,7 +29,7 @@ def row(job, task, answer, reward, tokens, latency):
 
 def test_budget_and_serial():
     team = [row('team', 'x', 'yes', 1, 60, 3)]
-    solo = [row('s1', 'x', 'yes', 1, 10, 1), row('s2', 'x', None, None, 10, 2)]
+    solo = [row('s1', 'x', 'yes', 1, 10, 1), row('s2', 'x', None, 0, 10, 2)]
     serial = [row('serial', 'x', 'yes', 1, 50, 6)]
     result = score(team, solo, serial)
     assert result['axes']['output']['c1'] == 20
@@ -53,7 +53,7 @@ def test_cli_export(tmp_path):
 @pytest.mark.parametrize(('correct_count', 'expected'), [(4, 0), (3, 1), (2, 2), (0, 3)])
 def test_sequential_levels(correct_count, expected):
     team, solo = [], []
-    for i in range(5):
+    for i in range(8):
         task = f't{i}'
         team.append(row(f'team{i}', task, 'yes', 1, 40, 3))
         for j in range(4):
@@ -85,9 +85,11 @@ def test_cli_raw_local_bundles(tmp_path):
             'task_name': 'task', 'verifier_result': {'rewards': {'reward': 1}},
             'agent_result': {'n_input_tokens': 5, 'n_output_tokens': 10}}))
         (trial / 'verifier/grade.json').write_text(json.dumps({'submission': 'yes'}))
-        (root / 'latency.jsonl').write_text('\n'.join(map(json.dumps, [
-            {'format': 'legion-latency/1', 'agent': 'a', 'harness': 'pi', 'parent': None,
-             'skipped': 0, 'sources': {}}, {'type': 'call', 'ts': 1, 'new': 4, 'out': 10}])))
+        sessions = root / 'agents/_harbor/a/pi/sessions'
+        sessions.mkdir(parents=True)
+        (sessions / 's.jsonl').write_text(json.dumps({
+            'type': 'message', 'timestamp': '2026-11-30T01:00:02.000Z',
+            'message': {'role': 'assistant', 'usage': {'input': 4, 'output': 10}, 'content': []}}) + '\n')
         return root
 
     team, solo = bundle('team'), bundle('solo')
@@ -97,3 +99,136 @@ def test_cli_raw_local_bundles(tmp_path):
     assert data['axes']['output']['n_B'] == 1
     assert data['axes']['unique']['c1'] == 14
     assert data['latency']['team_latency']['mean'] > 0
+
+
+def test_canonical_and_full_pool_conflicts():
+    from legion.ladder import canonical
+    assert {canonical(x) for x in ('0.5', '1/2', r'\frac{1}{2}', r'$\boxed{0.5}$')} == {'1/2'}
+    assert canonical('1 2') != canonical('12')
+    with pytest.raises(ValueError, match='inconsistent'):
+        vote_at([('42', True), ('$42$', False)], 1)
+
+
+def test_paired_small_sample():
+    from legion.ladder import paired
+    assert paired([.01, .01])['p_one_sided'] == .25
+    assert paired([.01] * 5)['p_one_sided'] == .03125
+    assert paired([1.0])['ci95'] is None
+    with pytest.raises(ValueError):
+        paired([])
+    # mean / SE = 2, df = 1
+    assert paired([1, 3])['p_one_sided'] == pytest.approx(.1475836177)
+
+
+def test_capped_and_abstention_aa():
+    team, solo = [], []
+    for i in range(8):
+        task = f'x{i}'
+        team.append(row(f't{i}', task, 'yes', 1, 200, 2))
+        solo += [row(f's{i}-a', task, 'yes', 1, 100, 1),
+                 row(f's{i}-b', task, None, 0, 100, 1)]
+    result = score(team, solo)
+    assert result['axes']['output']['c1'] == 200
+    assert result['vote_n_B'] == 1
+    assert result['level'] <= 1
+    assert result['latency']['straggler_latency'] is None
+    for r in team:
+        r['tokens']['output'] = 2000
+    capped = score(team, solo)
+    assert capped['level'] <= 1
+    assert not capped['level_2_gradable'] and not capped['level_3_gradable']
+
+
+@pytest.mark.parametrize('field,value', [('run_outcome', 'timeout'), ('agent_outcome', 'preempted'),
+                                         ('exception_type', 'Error'), ('reward', None),
+                                         ('reward', True), ('reward', float('nan'))])
+def test_reject_bad_evidence(field, value):
+    team, solo = [row('t', 'x', 'yes', 1, 10, 1)], [row('s', 'x', 'yes', 1, 10, 1)]
+    team[0][field] = value
+    with pytest.raises(ValueError):
+        score(team, solo)
+
+
+def test_retry_and_trial_selection():
+    team, solo = [row('t', 'x', 'yes', 1, 10, 1)], [row('s', 'x', 'yes', 1, 10, 1)]
+    team.append({'_source': 'fixture', 'job': 'retry', 'selected': False})
+    old = row('s', None, None, 0, 10, 1)
+    old['trial'] = 't0'
+    solo.append(old)
+    assert score(team, solo)['v1'] == 1
+    team[0]['status'] = 'running'
+    with pytest.raises(ValueError, match='unsettled'):
+        score(team, solo)
+
+
+def test_export_pipeline_and_job_path(tmp_path):
+    from legion import export
+    from legion.ladder import load_paths
+    from tests.test_export import pi_session, trial_result, write
+
+    bucket = tmp_path / 'bucket'
+    trial = bucket / 'agent/a/harness/results/t1'
+    trial_result(trial, 't1', reward=1)
+    doc = json.loads((trial / 'result.json').read_text())
+    doc['agent_result'] = {'n_input_tokens': 10, 'n_output_tokens': 5}
+    (trial / 'result.json').write_text(json.dumps(doc))
+    write(trial / 'verifier/grade.json', json.dumps({'submission': '2'}))
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('harmless'))
+    out = tmp_path / 'out'
+    export.export([export.Source('myrun', bucket=bucket)], out, export.Secrets(shell=False))
+    rows = load_paths([out])
+    assert rows[0]['answer'] == '2'
+    assert rows[0]['_new_prefill'] == 10
+    assert rows[0]['latency_s'] is not None
+    with pytest.raises(ValueError, match='overlapping'):
+        load_paths([out, out / 'myrun'])
+
+
+def test_cli_serial_text_and_invalid_threshold(tmp_path):
+    for name in ('team', 'solo', 'serial'):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / 'index.jsonl').write_text(json.dumps(row(name, 'x', 'yes', 1, 10, 1)) + '\n')
+    args = ['ladder', '--team', str(tmp_path / 'team'), '--solo', str(tmp_path / 'solo'),
+            '--serial', str(tmp_path / 'serial')]
+    output = CliRunner().invoke(app, args)
+    assert output.exit_code == 0, output.output
+    assert 'serial:' in output.output and 'p=' in output.output
+    bad = CliRunner().invoke(app, [*args, '--threshold', 'nan'])
+    assert bad.exit_code != 0 and 'threshold must be finite' in bad.output
+
+
+def test_aa_split_and_multiagent_team():
+    team, solo = [], []
+    for i in range(12):
+        task = f'x{i}'
+        right = i % 2 == 0
+        answer = 'yes' if right else 'no'
+        team.append(row(f't{i}', task, answer, int(right), 10, 1))
+        solo.append(row(f's{i}', task, answer, int(right), 10, 1))
+    result = score(team, solo)
+    assert result['tests']['v1']['delta'] == 0
+    assert result['level'] == 0
+    team = [row('multi', 'x', 'yes', 1, 20, 2), row('multi', 'x', 'no', 0, 20, 2)]
+    team[1]['agent'] = 'b'
+    solo = [row('s', 'x', 'yes', 1, 10, 1)]
+    assert score(team, solo)['team'] == .5
+
+
+def test_dropped_team_does_not_poison_solo_budget():
+    team = [row('t', 'x', 'yes', 1, 10, 1), row('u', 'y', 'no', 0, 10, 1)]
+    team[1]['tokens'] = None
+    solo = [row('s', 'x', 'yes', 1, 10, 1), row('v', 'y', 'no', 0, 10, 1)]
+    solo[1]['tokens'] = None
+    result = score(team, solo)
+    assert result['axes']['output']['c1'] == 10
+    assert result['axes']['output']['missing_team_tasks'] == ['y']
+
+
+def test_budget_keeps_rollout_weighted_formula_with_unequal_pools():
+    team = [row('t1', 'x', 'yes', 1, 10, 1), row('t2', 'y', 'yes', 1, 100, 1)]
+    solo = [row(f's{i}', 'x', 'yes', 1, 10, 1) for i in range(4)]
+    solo.append(row('s4', 'y', 'yes', 1, 100, 1))
+    data = score(team, solo)
+    assert data['axes']['output']['c1'] == 28
+    assert data['axes']['output']['n_B'] == pytest.approx(55 / 28)
