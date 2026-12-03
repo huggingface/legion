@@ -184,7 +184,7 @@ vllm serve Qwen/Qwen3.5-0.8B --port 8000 \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3
 # or Ollama (MODEL is its own name):
 #   OLLAMA_HOST=0.0.0.0 ollama serve & ollama pull qwen3.5:2b
-#   MODEL=qwen3.5:2b SERVER_URL=http://localhost:11434/v1 uv run legion launch ...
+#   uv run legion launch experiments/mini-swarm/urls.yaml --model qwen3.5:2b --inference.urls http://localhost:11434/v1
 uv run legion launch experiments/mini-swarm/urls.yaml
 uv run legion status mini-swarm-urls
 ```
@@ -206,7 +206,7 @@ sbatch -p "$GPU_PARTITION" scripts/slurm/serve-vllm.sbatch Qwen/Qwen3.5-0.8B
 # ./vllm-<job id>.log (this directory) ends with: serving Qwen/Qwen3.5-0.8B at http://<node address>:8000/v1
 srun -p hopper-cpu -n 1 -c 8 --mem=16G --pty bash
 source .venv/bin/activate && source scripts/slurm/podman-node.sh
-SERVER_URL=http://<node address>:8000/v1 legion launch experiments/mini-swarm/urls.yaml
+legion launch experiments/mini-swarm/urls.yaml --inference.urls http://host:8000/v1
 legion status mini-swarm-urls
 ```
 

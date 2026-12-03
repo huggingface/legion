@@ -50,16 +50,17 @@ verifier is the exact grader alone, offline, so they need no key. A structured t
 One team on one problem, from the repository root:
 
 ```sh
-export MODEL=Qwen/Qwen3.5-9B SERVER_URL=http://<host>:<port>/v1 TASK_ID=1e0f5b785c687e40
-uv run legion launch experiments/aops-math/spec.yaml
+uv run legion launch experiments/aops-math/spec.yaml \
+  --model Qwen/Qwen3.5-9B --inference.urls http://host:8000/v1 \
+  --task.selector math-1e0f5b785c687e40
 ```
 
 `uv run legion status` shows progress. The run bundle, with each agent's answer and grade, is written under
 `.legion/` when the run ends. `uv run legion results --vote run --k 4 .legion/<run>` gives the team's majority
 vote.
 
-`legion launch` has no flag that overrides spec fields, so one agent alone (spec.yaml with 1 agent, no board, no
-`team.md` and no tools) runs as the `solo-s*` arms of `sweep.yaml`.
+One agent alone (spec.yaml with 1 agent, no board, no `team.md` and no tools) runs as the
+`solo-s*` arms of `sweep.yaml`.
 
 **Sweep**
 

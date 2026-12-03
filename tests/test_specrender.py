@@ -80,7 +80,7 @@ def test_cli_apply_with_env_files_and_no_overlay(tmp_path, monkeypatch, app, sto
     assert stored.types["researcher"].replicas == 4 and stored.namespace == "other"
     for cmd in ("launch", "update"):  # one spec per run: no overlays on the live path
         r = runner.invoke(cli.app, [cmd, str(spec), "--overlay", str(spec)])
-        assert r.exit_code == 2 and "--overlay" in r.output
+        assert r.exit_code == 1 and "--overlay" in r.output
 
 
 def test_value_sources_lines_env_files_defaults(tmp_path, monkeypatch):

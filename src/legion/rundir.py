@@ -37,6 +37,7 @@ from pathlib import Path
 from string import Template
 from typing import Any
 
+import yaml
 from huggingface_hub.utils import HfHubHTTPError
 
 from legion.buckets import bucket_url, resolve_bucket_id
@@ -884,7 +885,7 @@ def _bash_values(sf: Path, env: Mapping[str, str]) -> dict[str, str]:
 
 def init(run_dir: str | Path, experiment: str | Path | None = None, *,
          secrets_file: str | Path | None = None, profile: str | Path | None = None,
-         env: Mapping[str, str] = os.environ) -> InitReport:
+         env: Mapping[str, str] = os.environ, overrides: dict | None = None) -> InitReport:
     """`legion init`: create what RUN_DIR is missing (logs/, hosts/, the experiment copy, the
     cluster profile's copy cluster.env, run.env with per-run tokens; `secrets_file` fills
     run.env keys), then run every check. Raises ValueError when there is nothing to copy from."""
@@ -907,6 +908,11 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     except Exception as e:  # noqa: BLE001 - unreadable or broken YAML: the spec check says so
         rep.checks.append(Check("spec", False, f"{spec_file}: {' '.join(str(e).split())}"))
         return rep
+    if overrides:
+        from legion.sweep import _overlay  # same merge semantics as sweep cells
+
+        data = _overlay(data, overrides, delete_none=False)
+        spec_file.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     data = board_url_default(data if isinstance(data, dict) else {})
     fill: dict[str, str] = {}
     if secrets_file:

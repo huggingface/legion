@@ -56,7 +56,8 @@ def _read_rel(base: Path, rel: str, where: str) -> str:
     return src.read_text(encoding="utf-8")
 
 
-def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = None) -> SwarmSpec:
+def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = None,
+              overrides: dict | None = None) -> SwarmSpec:
     """Read a spec (${VAR} from --env files and the environment substituted:
     legion.specrender, `sources` filled) and inline each type's
     system_prompt_file (plus system_prompt_append_file) and loop prompt files, and the comms
@@ -64,16 +65,14 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
     legion's blocks: a top-level `task:`) is compiled instead (`harbor_spec`). Raises SpecError."""
     path = Path(spec_file)
     try:
-        data = render(path, env_files, sources)
+        data = render(path, env_files, sources, overrides)
         if isinstance(data, dict) and "task" in data:
-            return harbor_spec(path, env_files)
+            return harbor_spec(path, env_files, data=data)
         spec = SwarmSpec.model_validate(data)
     except ValidationError as e:
-        lines = []
-        for err in e.errors():
-            where = ".".join(str(x) for x in err["loc"])
-            lines.append(f"{spec_file}: {where + ': ' if where else ''}{err['msg']}")
-        raise SpecError(lines) from None
+        from legion.speccli import validation_lines  # CLI-style locations for spec diagnostics
+
+        raise SpecError(validation_lines(e)) from None
     except ValueError as e:  # an unset ${VAR}, a bad --env line
         raise SpecError([f"{spec_file}: {e}"]) from None
     except (OSError, yaml.YAMLError) as e:  # unreadable file, broken YAML (a save in progress)
@@ -104,7 +103,7 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
     return spec
 
 
-def harbor_spec(path: Path, env_files=()) -> SwarmSpec:
+def harbor_spec(path: Path, env_files=(), *, data=None) -> SwarmSpec:
     """A Harbor spec as legion runs it, done here on the operator's machine as the upstream
     launcher does: load it (${VAR} from the environment, then the --env files), pin the task to
     one revision and build the tool bundle, whose sha every worker checks against the bundle it
@@ -121,7 +120,7 @@ def harbor_spec(path: Path, env_files=()) -> SwarmSpec:
     from legion.tools.loader import ToolsError
 
     env = {**os.environ, **{k: v for f in env_files for k, v in read_env_file(f).items()}}
-    spec = Spec.load(path, env)
+    spec = Spec.load(path, env, data=data)
     # a list selector gives one task per agent: consecutive names, one type (sources.pin_tasks)
     one_type = spec.naming == "consecutive-id" and not spec.agents.roles
     names = list(spec.agents.roster()) if one_type else []

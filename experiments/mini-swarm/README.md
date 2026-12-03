@@ -163,7 +163,7 @@ holds 1,167,090 tokens: 8.9 of them. Three agents would fit on the A100 at
 
 **Other sizes.** Choose a fresh `RUN_NAME` and `BOARD_SPACE` as above for another independent
 run. Only `model` and `flavor` change (`MODEL`, `FLAVOR` and `MAX_MODEL_LEN` fill them in),
-e.g. `MODEL=Qwen/Qwen3.5-0.8B FLAVOR=l4x1 uv run legion launch experiments/mini-swarm/hf-jobs.yaml`.
+e.g. `uv run legion launch experiments/mini-swarm/hf-jobs.yaml --model Qwen/Qwen3.5-0.8B --inference.hf_jobs.flavor l4x1`.
 
 | Model | Flavor | $/h | Ran |
 |---|---|---|---|

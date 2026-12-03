@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+import yaml
+from pydantic import ValidationError
 from typer.core import TyperGroup
 
 from legion import ops, results, rundir
@@ -22,7 +25,8 @@ from legion.client import Client, ClientError
 from legion.harbor.results import safe_error
 from legion.models import SwarmSpec
 from legion.ops import SpecError, check_spec, read_spec, source_header
-from legion.specrender import at_ref
+from legion.speccli import describe, parse, validation_lines
+from legion.specrender import at_ref, render
 from legion.world.__main__ import world_app
 
 
@@ -157,10 +161,11 @@ def _loop_line(lp: dict) -> str:
     return line
 
 
-def load_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = None) -> SwarmSpec:
+def load_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = None,
+              overrides: dict | None = None) -> SwarmSpec:
     """`read_spec`, exiting 1 with the reasons on stderr."""
     try:
-        return read_spec(spec_file, env_files, sources)
+        return read_spec(spec_file, env_files, sources, overrides)
     except SpecError as e:
         _fail(e.lines)
 
@@ -236,8 +241,55 @@ def _fail(lines: list[str]) -> None:
     raise typer.Exit(1)
 
 
-@app.command()
+_SPEC_CONTEXT = {"allow_extra_args": True, "ignore_unknown_options": True}
+
+
+def _overrides(ctx: typer.Context) -> dict:
+    try:
+        return parse(ctx.args)
+    except ValueError as e:
+        _fail([str(e)])
+
+
+def _dry_spec(path: str, env_files, overrides: dict) -> None:
+    # Validate the user-facing spec without pinning tasks or contacting a controller.
+    from legion.harbor.spec import Spec
+
+    try:
+        data = render(path, env_files, overrides=overrides)
+        model = Spec if isinstance(data, dict) and "task" in data else SwarmSpec
+        spec = model.model_validate(data)
+        from legion.sweep import (
+            _overlay,  # preserve explicitly set fields omitted by wire serializers
+        )
+
+        resolved = _overlay(spec.model_dump(mode="json", by_alias=True), data, delete_none=False)
+        typer.echo(json.dumps(resolved, indent=2))
+    except ValidationError as e:
+        _fail(validation_lines(e))
+    except (ValueError, OSError, yaml.YAMLError) as e:
+        _fail([str(e)])
+
+
+spec_app = typer.Typer(help="Inspect the experiment spec.")
+app.add_typer(spec_app, name="spec")
+
+
+@spec_app.command("schema")
+def spec_schema(prefix: str = typer.Argument(""),
+                json_output: bool = typer.Option(False, "--json")) -> None:
+    """List spec flags, types, defaults and descriptions."""
+    rows = describe(prefix)
+    if json_output:
+        typer.echo(json.dumps(rows, indent=2, default=str))
+    else:
+        for row in rows:
+            typer.echo(f"{row['flag']}  {row['type']}  default={row['default']}  {row['description']}")
+
+
+@app.command(context_settings=_SPEC_CONTEXT)
 def init(
+    ctx: typer.Context,
     run_dir: str = typer.Argument(..., metavar="RUN_DIR"),
     from_: str = typer.Option(None, "--from", metavar="EXPERIMENT_FOLDER",
                               help="The experiment folder to copy (needed while RUN_DIR has none)."),
@@ -246,13 +298,26 @@ def init(
     profile: str = typer.Option(None, "--profile", metavar="FILE",
                                 help="Cluster profile (env file) to copy to RUN_DIR/cluster.env, "
                                      "read before run.env (docs/slurm.md)."),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     """Prepare RUN_DIR for `legion launch` (docs/slurm.md "Deploying"): create what is missing
     (logs/, hosts/, a copy of the experiment folder, cluster.env, run.env with per-run tokens), then check
     it without a controller. Never overwrites a run.env key or an edited copy. Run it again as
     the doctor; exit 1 if a check fails."""
+    overrides = _overrides(ctx)
+    if dry_run:
+        path = Path(run_dir) / "experiment" / "spec.yaml"
+        if not path.exists() and from_:
+            path = Path(from_) / "spec.yaml"
+        files = [str(p) for p in (Path(profile) if profile else None, Path(run_dir) / "cluster.env",
+                                  Path(run_dir) / "run.env") if p and p.is_file()]
+        _dry_spec(str(path), files, overrides)
+        return
+    if json_output:
+        _fail(["--json requires --dry-run"])
     try:
-        rep = rundir.init(run_dir, from_, secrets_file=secrets, profile=profile)
+        rep = rundir.init(run_dir, from_, secrets_file=secrets, profile=profile, overrides=overrides)
     except ValueError as e:
         _fail([str(e)])
     for what in rep.created:
@@ -434,9 +499,11 @@ def export_(
         _fail([str(e)])
 
 
-@app.command()
+@app.command(context_settings=_SPEC_CONTEXT)
 def launch(
-    target: str = typer.Argument(..., metavar="FOLDER_OR_SPEC_OR_SWARM"),
+    ctx: typer.Context,
+    target: str = typer.Argument(None, metavar="FOLDER_OR_SPEC_OR_SWARM"),
+    run_dir: str = typer.Option(None, "--run", metavar="RUN_DIR"),
     type_: Annotated[list[str] | None, typer.Option(
         "--type", help="resume: lift only this type's hold (repeatable)")] = None,
     agent: Annotated[list[str] | None, typer.Option(
@@ -448,6 +515,8 @@ def launch(
         False, "--strict", help="Treat models that were not probed (unverified) as failures."),
     env_files: list[str] | None = ENV_OPT,
     ref: str | None = REF_OPT,
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    json_output: bool = typer.Option(False, "--json"),
     hold: bool = typer.Option(
         False, "--hold", help="Slurm, no controller up: start the run's controller and world "
                               "with every swarm held and released; `legion update`, then "
@@ -461,16 +530,31 @@ def launch(
     refused when the folder's spec differs from the stored one (replicas aside): run
     `legion update` first. Given a swarm name instead of a folder: resumes it on the running
     controller."""
+    overrides = _overrides(ctx)
+    if run_dir and target:
+        _fail(["--run cannot be combined with a target"])
+    if run_dir:
+        target = str(Path(run_dir) / "experiment")
+        _API[:] = [Client.for_run(run_dir, need_host=False)]
+    if target is None:
+        _fail(["provide a spec, folder, swarm, or --run RUN_DIR"])
     api = _api()
     if ref is None and ops.is_swarm_name(target):
+        if overrides or dry_run or json_output:
+            _fail(["spec overrides and --dry-run require a spec file or folder"])
         if hold:
             _fail(["--hold takes the experiment folder (it starts the run's controller)"])
         _show_held(api.resume(target, types=type_, agents=agent))
         return
     spec_file, ref_header = _at_ref(_spec_file(target), ref)
-    source = ref_header or source_header(spec_file)  # before any write lands in the folder
     env_files = [*api.env_files, *(env_files or ())]
-    spec = load_spec(spec_file, env_files)
+    if dry_run:
+        _dry_spec(spec_file, env_files, overrides)
+        return
+    if json_output:
+        _fail(["--json requires --dry-run"])
+    source = ref_header or source_header(spec_file)  # before any write lands in the folder
+    spec = load_spec(spec_file, env_files, overrides=overrides)
     checked = _checked(spec, spec_file)
     try:
         done = ops.launch(api, spec, spec_file, env_files=env_files, source=source, types=type_,
@@ -581,6 +665,8 @@ def stop(
     A local run (`compute: local`) ends its background controller (and writes its bundle) on
     --delete only; --release (and --delete, once the swarm is gone) ends a run's Slurm or HF
     Jobs controller and world after a checkpoint (`legion launch FOLDER` starts them again)."""
+    if delete and not yes and not sys.stdin.isatty():
+        _fail(["Use --yes to skip confirmation."])
     try:
         done = ops.stop(_api(), swarm, types=type_, agents=agent, interrupt=interrupt,
                         reason=reason, release=release, final=final, delete=delete,
@@ -621,8 +707,9 @@ def stop(
                       f"`legion launch {swarm}` resumes"))
 
 
-@app.command()
+@app.command(context_settings=_SPEC_CONTEXT)
 def update(
+    ctx: typer.Context,
     target: str = typer.Argument(..., metavar="FOLDER_OR_SPEC"),
     preflight: bool = typer.Option(
         None, "--preflight/--skip-preflight",
@@ -634,6 +721,8 @@ def update(
         False, "--check", help="Run every check and print the diff; apply nothing (exit 1 if refused)."),
     env_files: list[str] | None = ENV_OPT,
     ref: str | None = REF_OPT,
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     """Re-read an experiment folder (spec.yaml, prompts, tools/) and apply what changed to the
     running swarm (docs/live.md): new tools version, prompts, loop and comms settings, limits,
@@ -642,7 +731,13 @@ def update(
     spec_file, ref_header = _at_ref(_spec_file(target), ref)
     sources: dict[str, str] = {}
     env_files = [*_api().env_files, *(env_files or ())]
-    spec = load_spec(spec_file, env_files, sources)
+    overrides = _overrides(ctx)
+    if dry_run:
+        _dry_spec(spec_file, env_files, overrides)
+        return
+    if json_output:
+        _fail(["--json requires --dry-run"])
+    spec = load_spec(spec_file, env_files, sources, overrides)
     try:
         done = ops.update(_api(), spec, spec_file, env_files=env_files,
                           sources=sources, preflight=preflight,
@@ -654,8 +749,9 @@ def update(
         typer.echo(line, err=line.startswith("warning:"))
 
 
-@app.command()
+@app.command(context_settings=_SPEC_CONTEXT)
 def serve(
+    ctx: typer.Context,
     target: str = typer.Argument(..., metavar="FOLDER_OR_SPEC"),
     stop: bool = typer.Option(False, "--stop", help="Cancel the servers `legion serve` started "
                                                     "for this spec instead."),
@@ -672,7 +768,7 @@ def serve(
     from legion.models import parse_duration
 
     env_files = [*_api().env_files, *(env_files or ())]  # a run dir's cluster.env, run.env
-    spec = load_spec(_spec_file(target), env_files)
+    spec = load_spec(_spec_file(target), env_files, overrides=_overrides(ctx))
     if not groups(spec):
         _fail([f"{target}: no inference block with hf_jobs: nothing to serve"])
     if timeout:

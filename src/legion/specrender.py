@@ -125,7 +125,8 @@ def yaml_lines(text: str) -> dict[str, int]:
     return out
 
 
-def render(spec_file: str | Path, env_files=(), sources: dict[str, str] | None = None) -> Any:
+def render(spec_file: str | Path, env_files=(), sources: dict[str, str] | None = None,
+           overrides: dict | None = None) -> Any:
     """The spec's data as `legion launch` validates it, after substitution. Env sources, later winning: the process environment, then each --env file
     in order. `sources` gets where each value came from, per dotted path:
     `spec.yaml:12`, `run.env WORKER_MEM`, `env WORKER_MEM`, `spec.yaml:12 default of X`."""
@@ -137,6 +138,10 @@ def render(spec_file: str | Path, env_files=(), sources: dict[str, str] | None =
         origin.update(dict.fromkeys(vals, Path(f).name))
     text = Path(spec_file).read_text(encoding="utf-8")
     data = board_url_default(load_spec_yaml(text))
+    if overrides:
+        from legion.sweep import _overlay  # shared sweep merge semantics
+
+        data = _overlay(data, overrides, delete_none=False)
     used: dict[str, list[tuple[str, bool]]] = {}
     out = substitute(data, env, used)
     if sources is not None:

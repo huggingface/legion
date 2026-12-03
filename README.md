@@ -196,3 +196,20 @@ invocation, and shared resources.
 - [Live updates](docs/live.md), [agent spawning](docs/spawn.md), and [health](docs/health.md)
 - [HF repository Git and pull-request tools](docs/hf-repo.md)
 - [Architecture and API](docs/design.md)
+
+### Spec overrides and inspection
+
+Spec fields can be supplied on `launch`, `init`, `update`, and `serve` as dotted flags.
+Overrides replace values before environment placeholders are expanded. For example:
+
+```sh
+uv run legion launch experiments/aops-math/spec.yaml --dry-run --json \
+  --model Qwen/Qwen3.5-9B --inference.urls http://host:8000/v1 \
+  --task.selector math-1e0f5b785c687e40
+uv run legion spec schema loop.final --json
+```
+
+Remove `--dry-run --json` to launch. `legion init RUN_DIR --from FOLDER` accepts the
+same overrides and saves them in the run's spec. Repeat a list flag to add values;
+boolean flags accept `--flag`, `--no-flag`, or an explicit value. Cluster profiles and
+secrets remain in their env files.
