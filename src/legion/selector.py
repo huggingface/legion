@@ -22,7 +22,7 @@ import httpx
 
 from legion import export, latency
 from legion.harbor.results import safe_error
-from legion.models import DEFAULT_PI_MAX_TOKENS, OUTPUT_MARGIN_TOKENS, Inference
+from legion.models import Inference
 
 MAX_TEXT = 64000
 DRAWS = 4
@@ -50,6 +50,8 @@ def _cap(text: str, limit: int) -> str:
 
 def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: Path | None = None) -> tuple[str | None, str | None]:
     """Read candidate evidence only from safe paths inside the trial or its safe sessions."""
+    if trial.is_symlink() or (sessions is not None and sessions.is_symlink()):
+        raise ValueError('selector evidence root cannot be a symlink')
     answer = _text(answer)
     candidate = None
     steps_root = export.safe_dir(trial, 'steps')
@@ -129,11 +131,11 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
 
 def config(model: str, url: str | None, api_key_env: str | None, artifacts: list[str] = ()) -> tuple[str, str, str]:
     if not isinstance(model, str) or not model.strip():
-        raise ValueError('--selector must be non-empty')
+        raise ValueError('selector model must be non-empty')
     if url is not None and not url.strip():
-        raise ValueError('--selector-url must be non-empty')
+        raise ValueError('selector URL must be non-empty')
     if any(not isinstance(path, str) or not path.strip() for path in artifacts):
-        raise ValueError('--selector-artifact must be non-empty')
+        raise ValueError('selector artifact path must be non-empty')
     base = (url if url is not None else os.environ.get('OPENAI_BASE_URL') or 'https://api.openai.com/v1').strip().rstrip('/')
     if base.endswith('/chat/completions'):
         base = base[:-len('/chat/completions')].rstrip('/')
@@ -147,7 +149,7 @@ def config(model: str, url: str | None, api_key_env: str | None, artifacts: list
     key = ''
     if api_key_env is not None:
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', api_key_env):
-            raise ValueError('--selector-api-key-env must be an environment variable name')
+            raise ValueError('selector API key name must be an environment variable name')
         raw = os.environ.get(api_key_env)
         if raw is None or not raw.strip() or '\r' in raw or '\n' in raw:
             raise ValueError(f'selector API key environment variable {api_key_env} is missing or invalid')
@@ -176,7 +178,7 @@ def _read_cache(cache: Path | None) -> dict:
                         model = record.get('model')
                         if not isinstance(model, str) or not model.strip() or not isinstance(record.get('inference'), dict):
                             raise ValueError('invalid metadata')
-                        current = (model, Inference.model_validate(record['inference']))
+                        current = (model, cache_inference(Inference.model_validate(record['inference']), model))
                         if metadata is not None and metadata != current:
                             raise ValueError('conflicting metadata')
                         metadata = current
@@ -210,9 +212,13 @@ def cache_config(path: Path) -> tuple[str, Inference]:
     with path.open() as f:
         fcntl.flock(f, fcntl.LOCK_SH)
         for number, line in enumerate(f, 1):
+            if not line.strip():
+                continue
             try:
                 entry = json.loads(line)
                 if isinstance(entry, dict) and entry.get('format') == 'legion-selector/1':
+                    if not isinstance(entry.get('model'), str) or not entry['model'].strip() or not isinstance(entry.get('inference'), dict):
+                        raise ValueError('invalid selector metadata')
                     return entry['model'], Inference.model_validate(entry['inference'])
             except (ValueError, KeyError, TypeError) as exc:
                 raise ValueError(f'{path}:{number}: invalid selector metadata') from exc
@@ -220,25 +226,31 @@ def cache_config(path: Path) -> tuple[str, Inference]:
 
 
 
-def cache_inference(inference: Inference) -> Inference:
-    """Ignore transient managed-server URLs and lifetimes in draw identities."""
-    inference = inference.unpinned()
-    if inference.hf_jobs is not None:
-        inference = inference.model_copy(update={
-            'hf_jobs': inference.hf_jobs.model_copy(update={'timeout': None})})
-    return inference
+def _max_output(inference: Inference) -> int:
+    if inference.max_tokens is not None:
+        return inference.max_tokens
+    limit = 512 if inference.reasoning_effort == 'off' else 4096
+    return min(limit, max(1, inference.context_window // 2)) if inference.context_window else limit
+
+
+def cache_inference(inference: Inference, model: str = '') -> dict:
+    """Only settings affecting the request or candidate text participate in cache identity."""
+    return {'request_model': inference.request_model(model), 'api_format': inference.api_format,
+            'thinking_template_kwargs': inference.thinking_template_kwargs(),
+            'reasoning_effort': inference.reasoning_effort, 'max_tokens': _max_output(inference),
+            'context_window': inference.context_window}
 
 def _ensure_metadata(cache: Path, model: str, inference: Inference) -> None:
     cache.parent.mkdir(parents=True, exist_ok=True)
     with cache.open('a+') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         f.seek(0)
-        line = f.readline()
+        line = next((line for line in f if line.strip()), '')
         if line:
             try:
                 entry = json.loads(line)
                 if (not isinstance(entry, dict) or entry.get('format') != 'legion-selector/1'
-                        or (entry.get('model'), cache_inference(Inference.model_validate(entry.get('inference')))) != (model, cache_inference(inference))):
+                        or (entry.get('model'), cache_inference(Inference.model_validate(entry.get('inference')), model)) != (model, cache_inference(inference, model))):
                     raise ValueError('selector configuration differs from cache')
             except (ValueError, TypeError) as exc:
                 raise ValueError(f'{cache}:1: invalid or mismatched selector metadata') from exc
@@ -261,24 +273,24 @@ def _write_cache(cache: Path, record: dict) -> None:
 def _endpoint(model: str, inference: Inference, *, offline: bool = False, env=None) -> tuple[list[str], str]:
     if inference.api_format not in ('openai_chat_completions', 'vllm_chat_completions'):
         raise ValueError(f'selector does not support api_format {inference.api_format}')
-    endpoints = inference.endpoints
-    if not endpoints:
+    endpoints = [config(model, url, None)[1] for url in inference.endpoints]
+    if not endpoints and not offline:
         raise ValueError('selector inference has no live endpoints; use --selector-spec with resolved URLs')
-    for url in endpoints:
-        config(model, url, None)
     key_env = inference.key_env
     if offline or key_env is None:
         return endpoints, ''
     raw = (os.environ if env is None else env).get(key_env)
     if raw is None or not raw.strip() or '\r' in raw or '\n' in raw:
         raise ValueError(f'selector API key environment variable {key_env} is missing or invalid')
+    if not raw.strip().isascii():
+        raise ValueError(f'selector API key environment variable {key_env} must contain ASCII characters')
     return endpoints, raw.strip()
 
 
-def _post(client: httpx.Client, base: str, payload: dict, key: str) -> httpx.Response:
+def _post(client: httpx.Client, endpoints: list[str], offset: int, payload: dict, key: str) -> httpx.Response:
     for attempt in range(3):
         try:
-            response = client.post(base + '/chat/completions', json=payload)
+            response = client.post(endpoints[(offset + attempt) % len(endpoints)] + '/chat/completions', json=payload)
         except httpx.TransportError as exc:
             if attempt == 2:
                 raise ValueError(safe_error(exc, [key])) from None
@@ -336,6 +348,13 @@ def _telemetry(records):
     return result
 
 
+def _visible(reply: str) -> str:
+    """Discard closed, prefilled and unfinished inline reasoning blocks."""
+    reply = re.sub(r'^\s*(?:<think>)?.*?</think>', '', reply, count=1, flags=re.DOTALL | re.IGNORECASE)
+    reply = re.sub(r'<think>.*?</think>', '', reply, flags=re.DOTALL | re.IGNORECASE)
+    return re.sub(r'<think>.*\Z', '', reply, flags=re.DOTALL | re.IGNORECASE)
+
+
 def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
            model: str | None = None, inference: Inference | None = None, url: str | None = None, api_key_env: str | None = None,
            cache: Path | None = None, draws: int = DRAWS, offline: bool = False, env=None) -> dict:
@@ -354,12 +373,11 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
         raise ValueError('selector model must be non-empty')
     model = model.strip()
     endpoints, key = _endpoint(model, inference, offline=offline, env=env)
-    max_output = inference.max_tokens or (
-        max(1, min(DEFAULT_PI_MAX_TOKENS, inference.context_window - OUTPUT_MARGIN_TOKENS))
-        if inference.context_window else DEFAULT_PI_MAX_TOKENS)
-    budget_chars = (min(MAX_TEXT, max(256, inference.context_window - max_output - 1024) * 4)
+    max_output = _max_output(inference)
+    # Reserve room for protocol, system prompt and the corrective retry turn.
+    budget_chars = (min(MAX_TEXT, max(1, inference.context_window - max_output - 1024) * 3)
                     if inference.context_window else MAX_TEXT)
-    cache_identity = {'model': model, 'inference': cache_inference(inference).model_dump(mode='json')}
+    cache_identity = {'model': model, 'inference': cache_inference(inference, model)}
     for detail in details:
         pool = solos.get(detail['task']) or []
         if not pool:
@@ -374,7 +392,9 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
     request_number = 0
     headers = {'Authorization': f'Bearer {key}'} if key else {}
     workers = min(32, inference.max_working or max(4, 8 * len(endpoints)))
-    with (nullcontext(None) if offline else httpx.Client(timeout=120, headers=headers)) as client, ThreadPoolExecutor(max_workers=workers) as executor:
+    limits = httpx.Limits(max_connections=max(100, workers), max_keepalive_connections=workers)
+    with (nullcontext(None) if offline else httpx.Client(timeout=120, headers=headers, limits=limits)) as client, ThreadPoolExecutor(max_workers=workers) as executor:
+        pending_tasks = []
         for detail in details:
             task = detail['task']
             pool = sorted(solos[task], key=lambda r: r['identity'])
@@ -383,7 +403,7 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
             sizes = {math.floor(budget), math.ceil(budget)}
             if size <= m:
                 sizes.add(size)
-            values = {}
+            values, pending_sizes = {}, {}
             pool_has_latency = all(r['latency'] is not None for r in pool)
             for n in sorted(sizes):
                 if n == 1:
@@ -392,7 +412,6 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
                                  'latency': statistics.fmean(r['latency'] for r in pool) if pool_has_latency else None}
                     continue
                 rng = random.Random(int.from_bytes(hashlib.sha256(f'{seed}:{task}:{n}'.encode()).digest()[:8], 'big'))
-                outcomes = []
                 scheduled = []
                 for draw in range(draws):
                     candidates = rng.sample(pool, n)
@@ -404,12 +423,12 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
                         f'Candidate {i}:\n{_cap(r["candidate"][0], candidate_budget)}' for i, r in enumerate(candidates, 1))
                     messages = [{'role': 'system', 'content': 'Compare the candidates for correctness and quality. You may briefly verify them. Finish with <choice>k</choice>, where k is the best candidate number.'},
                                 {'role': 'user', 'content': prompt}]
-                    identity = {'version': 3, **cache_identity, 'messages': messages, 'task': task,
+                    identity = {'version': 4, **cache_identity, 'messages': messages, 'task': task,
                                 'size': n, 'draw': draw, 'seed': seed, 'temperature': TEMPERATURE}
                     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-                    endpoint = endpoints[request_number % len(endpoints)]
+                    offset = request_number
                     request_number += 1
-                    def choose(digest=digest, messages=messages, endpoint=endpoint, n=n, task=task):
+                    def choose(digest=digest, messages=messages, offset=offset, n=n, task=task):
                         with cache_lock:
                             result = saved.get(digest)
                         if result is not None and result['size'] != n:
@@ -420,36 +439,42 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
                             result = {'index': None, 'size': n, 'usage': []}
                             for attempt in range(2):
                                 payload = {'model': inference.request_model(model), 'messages': messages,
-                                           'temperature': TEMPERATURE,
-                                           'max_tokens': max_output}
+                                           'temperature': TEMPERATURE, 'max_tokens': max_output}
                                 if (kwargs := inference.thinking_template_kwargs()) is not None:
                                     payload['chat_template_kwargs'] = kwargs
                                 elif inference.reasoning_effort not in (None, 'off', 'on'):
                                     payload['reasoning_effort'] = inference.reasoning_effort
-                                response = _post(client, endpoint, payload, key)
+                                response = _post(client, endpoints, offset, payload, key)
                                 reply, usage = _reply(response, key)
                                 result['usage'].append(usage)
-                                clean = re.sub(r'<think>.*?</think>', '', reply, flags=re.DOTALL)
-                                tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL)
+                                clean = _visible(reply)
+                                tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL | re.IGNORECASE)
                                 match = re.fullmatch(r'\s*([0-9]+)\s*', tags[-1] if tags else clean)
                                 number = match[1] if match else ''
                                 if number and len(number) <= len(str(n)) and 1 <= int(number) <= n:
                                     result['index'] = int(number)
                                     break
                                 if attempt == 0:
-                                    messages = [*messages, {'role': 'assistant', 'content': reply[:1000]},
-                                                {'role': 'user', 'content': f'Finish with <choice>k</choice> for an integer k from 1 to {n}.'}]
+                                    visible = clean.strip()[-1000:]
+                                    if visible:
+                                        messages = [*messages, {'role': 'assistant', 'content': visible}]
+                                    messages = [*messages, {'role': 'user', 'content': f'Finish with <choice>k</choice> for an integer k from 1 to {n}.'}]
                             with cache_lock:
                                 saved[digest] = result
                                 if cache:
                                     _write_cache(cache, {'key': digest, 'value': result})
                         return result
                     scheduled.append((candidates, executor.submit(choose)))
+                pending_sizes[n] = scheduled
+            pending_tasks.append((task, m, budget, values, pending_sizes, pool_has_latency))
+        # Every draw is submitted before waiting; consume futures in deterministic draw order.
+        for task, m, budget, values, pending_sizes, pool_has_latency in pending_tasks:
+            for n, scheduled in pending_sizes.items():
+                outcomes = []
                 for candidates, future in scheduled:
                     result = future.result()
                     calls_by_size.setdefault(n, []).append(result)
-                    index = result['index']
-                    usage = result['usage']
+                    index, usage = result['index'], result['usage']
                     selector_latency = (sum(u['prompt_tokens'] / latency.PREFILL_RATE + u['completion_tokens'] / latency.DECODE_RATE for u in usage)
                                         if all(u.get('prompt_tokens') is not None and u.get('completion_tokens') is not None for u in usage) else None)
                     critical = max(r['latency'] for r in candidates) + selector_latency if pool_has_latency and selector_latency is not None else None

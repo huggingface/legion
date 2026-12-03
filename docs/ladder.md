@@ -78,7 +78,8 @@ strictly offline and its output is unchanged.
 precedence; otherwise the selector uses assistant messages from the final trajectory or Pi session,
 appending the extracted answer when available. The answer alone is a fallback. The first
 available user message supplies problem context. Candidate text is bounded by the configured
-context window, or approximately 64,000 characters across candidates by default.
+context window. The maximum is approximately 64,000 characters across candidates; smaller
+context windows tighten that limit.
 
 Selection draws subsets without replacement, shuffles their numbering with `--seed`, and
 inherits the selected trial's verifier reward. A size-one selection computes the exact mean

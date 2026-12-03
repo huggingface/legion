@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 
-from legion.models import Inference
+import yaml
+
+from legion.models import Inference, SwarmSpec
 
 
 def from_types(spec: dict, agent_type: str | None = None) -> tuple[str, Inference] | None:
@@ -37,7 +39,7 @@ def from_types(spec: dict, agent_type: str | None = None) -> tuple[str, Inferenc
 
 def from_run(run, agent: str) -> tuple[str, Inference] | None:
     # Deferred to avoid the export/selector metadata import cycle.
-    from legion.export import safe_file
+    from legion.export import parse_env, safe_file
 
     if run.compute == 'local':
         path = safe_file(run.root, 'run.json')
@@ -49,8 +51,11 @@ def from_run(run, agent: str) -> tuple[str, Inference] | None:
     if path := safe_file(run.root, 'selector-inference.json'):
         try:
             saved = json.loads(path.read_text())
-            return saved['model'], Inference.model_validate(saved['inference'])
-        except (ValueError, KeyError, TypeError):
+            model = saved['model']
+            if not isinstance(model, str) or not model.strip():
+                return None
+            return model, Inference.model_validate(saved['inference'])
+        except (OSError, ValueError, KeyError, TypeError):
             return None
     spec_file = safe_file(run.root, 'experiment/spec.yaml')
     if spec_file is None:
@@ -58,15 +63,13 @@ def from_run(run, agent: str) -> tuple[str, Inference] | None:
     # Read settings without fetching a task or following spec-referenced prompt paths.
     from legion.harbor.spec import Spec, substitute
     from legion.models import load_spec_yaml
-    from legion.specrender import read_env_file
-
     env = dict(os.environ)
-    for name in ('cluster.env', 'run.env'):
-        if path := safe_file(run.root, name):
-            env.update(read_env_file(path))
     try:
+        for name in ('cluster.env', 'run.env'):
+            if path := safe_file(run.root, name):
+                env.update(parse_env(path, strict=False))
         spec = Spec.model_validate(substitute(load_spec_yaml(spec_file.read_text()), env))
-    except (OSError, ValueError):
+    except (OSError, ValueError, yaml.YAMLError):
         return None
     roles = list(spec.roles().values())
     if len(roles) != 1:
@@ -100,7 +103,10 @@ def from_spec(path) -> tuple[str, Inference]:
     from legion.harbor.spec import Spec
     from legion.specrender import render
 
-    data = render(path)
+    try:
+        data = render(path)
+    except yaml.YAMLError:
+        raise ValueError(f'{path}: invalid YAML') from None
     if isinstance(data, dict) and 'task' in data:
         spec = Spec.model_validate(data)
         values = [(r.model or spec.model, r.inference or spec.inference)
@@ -108,7 +114,8 @@ def from_spec(path) -> tuple[str, Inference]:
         if not values or any(value != values[0] for value in values[1:]):
             raise ValueError('selector spec must resolve one model and inference block')
         return values[0]
-    value = from_types(data)
+    spec = SwarmSpec.model_validate(data)
+    value = from_types(spec.model_dump(mode='json'))
     if value is None:
         raise ValueError('selector spec must resolve one model and inference block')
     return value

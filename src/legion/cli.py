@@ -463,7 +463,7 @@ def ladder_(
     selector_spec: Annotated[Path | None, typer.Option("--selector-spec", metavar="PATH", help="Legion spec with selector model and inference.")] = None,
     selector_artifact: Annotated[list[str] | None, typer.Option("--selector-artifact", metavar="PATH", help="Candidate artifact path; repeatable.")] = None,
     selector_cache: Annotated[Path | None, typer.Option("--selector-cache", metavar="PATH", help="JSONL selector cache; offline when used alone.")] = None,
-    selector_draws: Annotated[int, typer.Option("--selector-draws", min=1, help="Draws per task and size.")] = 4,
+    selector_draws: Annotated[int | None, typer.Option("--selector-draws", min=1, help="Draws per task and size (default 4).")] = None,
 ) -> None:
     """Compare teams with equal-budget solo voting and latency (docs/ladder.md). Offline: no controller."""
     from legion import ladder  # Only this offline command needs the export and scoring stack.
@@ -471,7 +471,7 @@ def ladder_(
     selector_secrets = []
     try:
         active = selector or selector_spec is not None or selector_cache is not None
-        if not active and (selector_artifact is not None or selector_draws != 4):
+        if not active and (selector_artifact is not None or selector_draws is not None):
             raise ValueError("selector options require --selector, --selector-spec, or --selector-cache")
         if selector and selector_spec is not None:
             raise ValueError("choose --selector or --selector-spec")
@@ -485,7 +485,7 @@ def ladder_(
         serial_rows = ladder.load_paths(serial, threshold=threshold, selector_artifacts=artifacts) if serial is not None else None
         options = None
         if active:
-            options = {'cache': selector_cache, 'draws': selector_draws}
+            options = {'cache': selector_cache, 'draws': 4 if selector_draws is None else selector_draws}
             if selector_spec is not None:
                 from legion.selector_config import (
                     from_spec,  # Only selection reads inference metadata.
@@ -716,6 +716,7 @@ def sweep(
         raise typer.BadParameter("choose a sweep output directory", param_hint="--root")
     if abandon and plan:
         raise typer.BadParameter("--abandon cannot be combined with --plan", param_hint="--abandon")
+    planned = None
     try:
         planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets)
         if plan:
@@ -729,8 +730,8 @@ def sweep(
             typer.echo(f"summary: {root / 'rows.jsonl'}")
             return
         rows = sweep_runner.execute(planned, root, profile=profile, secrets_file=secrets, say=typer.echo)
-    except (OSError, TypeError, ValueError) as error:
-        _fail([safe_error(error)])
+    except (OSError, TypeError, ValueError, httpx.HTTPError, ops.SpecError, ClientError) as error:
+        _fail([safe_error(error, planned.credentials if planned else ())])
     typer.echo(f"summary: {root / 'rows.jsonl'}")
     if any(row["status"] != "completed" for row in rows):
         raise typer.Exit(1)

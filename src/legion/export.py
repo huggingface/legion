@@ -760,8 +760,9 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             pairs.add((result.agent_info.name, result.config.agent.model_name or model or None))
             rewards = (result.verifier_result.rewards or {}) if result.verifier_result else {}
             # Preserve the selector's non-secret model and inference configuration for exports.
-            selector_config = (from_run(run, agent.name) if run else
-                               from_types(source.spec or {}, agent.type))
+            selector_config = from_types(source.spec or {}, agent.type)
+            if selector_config is None and run:
+                selector_config = from_run(run, agent.name)
             selector_json = ([selector_config[0], selector_config[1].model_dump(mode="json")]
                              if selector_config else None)
             rows.append({**info, "trial": trial, "task": result.task_name,

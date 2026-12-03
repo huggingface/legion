@@ -1,10 +1,11 @@
 import json
 import threading
-import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 import respx
+import yaml
 from typer.testing import CliRunner
 
 from legion import export
@@ -13,7 +14,8 @@ from legion.harbor.results import safe_error
 from legion.ladder import load_paths, score
 from legion.models import Inference
 from legion.selector import extract, select
-from legion.selector_config import infer
+from legion.selector_config import from_run, from_spec, infer
+from tests.conftest import make_spec
 from tests.test_export import trial_result, write
 from tests.test_ladder import row
 
@@ -489,14 +491,19 @@ def test_multiple_endpoints_and_tagged_reasoning():
 @respx.mock
 def test_selector_concurrency_is_bounded():
     lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2)
     active = 0
     peak = 0
+    started = 0
     def answer(request):
-        nonlocal active, peak
+        nonlocal active, peak, started
         with lock:
             active += 1
             peak = max(peak, active)
-        time.sleep(.05)
+            started += 1
+            first_pair = started <= 2
+        if first_pair:
+            barrier.wait()
         with lock:
             active -= 1
         return response('<choice>1</choice>')
@@ -505,7 +512,7 @@ def test_selector_concurrency_is_bounded():
     team, solo = inputs()
     inference = Inference(urls=['http://a/v1', 'http://b/v1'], max_working=2)
     score(team, solo, size=2, selector={'model': 'm', 'inference': inference, 'draws': 4})
-    assert peak == 2
+    assert peak <= 2
 
 
 def test_full_trajectory_precedes_answer(tmp_path):
@@ -620,3 +627,111 @@ def test_custom_selector_key_is_redacted_on_client_setup_error(tmp_path, monkeyp
     assert result.exit_code == 1
     assert 'not-ascii-🙂' not in result.output
     assert 'not-ascii-' not in result.output
+
+@respx.mock
+def test_retry_rotates_endpoints_and_discards_thinking(monkeypatch):
+    monkeypatch.setattr('legion.selector.time.sleep', lambda _: None)
+    first = respx.post('http://a/v1/chat/completions').respond(503, text='busy')
+    seen = []
+    def reply(request):
+        seen.append(json.loads(request.content))
+        return response('hidden</THINK><think>secret</think>bad' if len(seen) == 1 else
+                        '<THINK>hidden</THINK>Checking. <CHOICE>2</CHOICE>')
+    second = respx.post('http://b/v1/chat/completions').mock(side_effect=reply)
+    team, solo = inputs()
+    result = score(team, solo, size=2, selector={'model': 'm', 'draws': 1,
+        'inference': Inference(urls=['http://a/v1/', 'http://b/v1'],
+                               api_format='vllm_chat_completions', reasoning_effort='high')})['selector']
+    assert first.call_count == 2 and second.call_count == 2
+    assert result['select_N']['mean'] is not None
+    assert seen[0]['chat_template_kwargs'] == {'enable_thinking': True, 'reasoning_effort': 'high'}
+    assert seen[0]['max_tokens'] == 4096
+    assert seen[1]['messages'][-2]['content'] == 'bad'
+
+
+@respx.mock
+def test_cache_equivalence_ignores_transport_settings(tmp_path):
+    route = respx.post('http://a/v1/chat/completions').mock(return_value=response('1'))
+    team, solo = inputs()
+    path = tmp_path / 'cache.jsonl'
+    opts = {'model': 'm', 'draws': 1, 'cache': path,
+            'inference': Inference(urls=['http://a/v1'], max_working=1)}
+    first = score(team, solo, size=2, selector=opts)['selector']
+    opts['inference'] = Inference(urls=['http://b/v1'], max_working=9)
+    assert score(team, solo, size=2, selector=opts)['selector'] == first
+    assert route.call_count == 1
+    opts['inference'] = Inference(urls=['http://b/v1'], reasoning_effort='off')
+    with pytest.raises(ValueError, match='mismatched selector metadata'):
+        score(team, solo, size=2, selector=opts)
+
+
+def test_offline_cache_headers_and_selector_inference_validation(tmp_path):
+    team, solo = inputs()
+    cache = tmp_path / 'cache'
+    with pytest.raises(ValueError, match='does not exist'):
+        score(team, solo, size=2, selector={'cache': cache, 'offline': True})
+    cache.write_text('{}\n')
+    with pytest.raises(ValueError, match='metadata missing'):
+        score(team, solo, size=2, selector={'cache': cache, 'offline': True})
+    with pytest.raises(ValueError, match='no live endpoints'):
+        select({}, [], 1, size=2, seed=0, model='m', inference=Inference(
+            hf_jobs={'flavor': 'a10g-small', 'tool_call_parser': 'hermes'}))
+    with pytest.raises(ValueError, match='does not support api_format'):
+        select({}, [], 1, size=2, seed=0, model='m', inference=Inference(urls=['http://a/v1'], api_format='anthropic_messages'))
+
+
+def test_slurm_selector_metadata_and_invalid_yaml(tmp_path):
+    run = SimpleNamespace(root=tmp_path, compute='slurm')
+    (tmp_path / 'selector-inference.json').write_text(json.dumps({'model': 'm', 'inference': {'urls': ['http://a/v1']}}))
+    assert from_run(run, 'agent')[0] == 'm'
+    (tmp_path / 'selector-inference.json').write_text('{broken')
+    assert from_run(run, 'agent') is None
+    spec = tmp_path / 'bad.yaml'
+    spec.write_text('a: [unterminated')
+    with pytest.raises(ValueError, match='invalid YAML'):
+        from_spec(spec)
+
+@respx.mock
+def test_single_draws_run_concurrently_across_tasks():
+    barrier = threading.Barrier(4, timeout=3)
+    def reply(request):
+        barrier.wait()
+        return response('1')
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=reply)
+    team, solo = inputs()
+    teams = [dict(team[0], job=f'team{i}', task=f'task{i}') for i in range(4)]
+    solos = [dict(item, job=f'{item["job"]}{i}', task=f'task{i}') for i in range(4) for item in solo]
+    selected = score(teams, solos, size=2, selector={
+        'model': 'm', 'url': 'http://test/v1', 'draws': 1})['selector']
+    assert selected['select_N']['tasks'] == 4
+    assert route.call_count == 4
+
+
+def test_selector_spec_accepts_swarm_and_rejects_disagreeing_roles(tmp_path):
+    spec = tmp_path / 'swarm.yaml'
+    spec.write_text(yaml.safe_dump(make_spec(one={'model': 'm'}).model_dump(mode='json', exclude_none=True)))
+    assert from_spec(spec)[0] == 'm'
+    spec.write_text(yaml.safe_dump(make_spec(one={'model': 'm'}, two={'model': 'other'})
+                                   .model_dump(mode='json', exclude_none=True)))
+    with pytest.raises(ValueError, match='one model and inference'):
+        from_spec(spec)
+
+
+def test_slurm_selector_reads_substituted_staged_spec(tmp_path):
+    run = SimpleNamespace(root=tmp_path, compute='slurm')
+    (tmp_path / 'experiment').mkdir()
+    (tmp_path / 'experiment/spec.yaml').write_text('''name: run
+compute: slurm
+bucket_id: example/sweep
+task:
+  repo: https://huggingface.co/datasets/example/tasks
+  selector: sample
+  revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+model: ${SELECTOR_MODEL}
+inference:
+  urls: ["${SELECTOR_URL}"]
+''')
+    (tmp_path / 'cluster.env').write_text('SELECTOR_MODEL=test-model\n')
+    (tmp_path / 'run.env').write_text('SELECTOR_URL=http://test/v1\n')
+    model, inference = from_run(run, 'agent')
+    assert model == 'test-model' and inference.urls == ['http://test/v1']
