@@ -12,4 +12,3 @@ def _overlay(base: dict, patch: dict, *, delete_none: bool = True) -> dict:
         else:
             merged[key] = value
     return merged
-
