@@ -143,6 +143,11 @@ async def test_a_self_driven_swarm_releases_itself_once_over_on_any_compute(sim,
     sim.clock.advance(spec.stop_grace + 1)  # a worker still there after the grace is cancelled
     check()
     assert jobs.cancels == [jobs.job_for(W0)]
+    flags = sim.store.swarm_flags("demo")  # a release by an operator: never cancelled here
+    flags["released"]["by"] = "operator"
+    sim.store.put_swarm_flags("demo", flags)
+    check()
+    assert jobs.cancels == [jobs.job_for(W0)]
 
 
 async def test_duration_loop_rounds_then_final(sim):

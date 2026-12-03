@@ -136,11 +136,15 @@ def collect_secrets(env: Mapping[str, str], extra: list[str]) -> dict[str, str]:
     return out
 
 
+def job_stage(job) -> str:
+    """A listed or inspected job's stage, as a string (the Hub's enum or a plain value)."""
+    return str(getattr(job.status.stage, "value", job.status.stage))
+
+
 def _running_controllers(api, namespace: str, group: str) -> list:
     labels = {ROLE_LABEL: "controller", GROUP_LABEL: group}
     jobs = api.list_jobs(labels=labels, namespace=namespace)
-    return [j for j in jobs if j.status and str(getattr(j.status.stage, "value", j.status.stage))
-            in ("SCHEDULING", "RUNNING")]
+    return [j for j in jobs if j.status and job_stage(j) in ("SCHEDULING", "RUNNING")]
 
 
 def _cancel_and_wait(api, namespace: str, group: str, wait: float = 180, say=print) -> bool:

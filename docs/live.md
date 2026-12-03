@@ -131,11 +131,11 @@ the sweep releases its attempts itself), the controller releases the swarm exact
 S --release` does (`status.released`: reason `idle`, by `controller`): the workers drain and end,
 their sandboxes with them, and `legion launch S` resumes it. Workers still running the spec's
 `stop_grace` (the verifiers' wait) later are cancelled. As after any release, the controller keeps
-running, and so do the run's `hf_jobs` model servers ([open-models.md](open-models.md)), until
-`legion stop S --release` (which then ends the controller and world jobs) or `--delete`, or their
-own job timeouts: on HF Jobs the controller job's timeout follows the loops' `until`
-([deploy-job.md](deploy-job.md#deploy)), on Slurm it is the job's time limit. A local run ends
-completely, through `localrun --until idle` ([local.md](local.md)).
+running until `legion stop S --release` (which then ends the controller and world jobs),
+`--delete`, or its job's time limit (48 h on HF Jobs). Both `legion stop S --release` and this
+release keep the run's `hf_jobs` model servers: they bill until `legion stop S --delete` or their
+own `timeout` ([open-models.md](open-models.md)). A local run ends completely, through `localrun
+--until idle` ([local.md](local.md)).
 
 `legion launch FOLDER --hold` (Slurm, no controller up) stops there: it writes
 `RUN_DIR/controller.hold`, and the controller job started with it restores every swarm held and

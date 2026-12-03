@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import getpass
 import json
-import math
 import os
 import signal
 import subprocess
@@ -36,7 +35,6 @@ from legion.models import (
     SwarmSpec,
     loop_refusals,
     parse_duration,
-    until_deadline,
 )
 from legion.specrender import render, source_of
 
@@ -925,8 +923,7 @@ def _up_hf(api: Client, spec: SwarmSpec, vals: Mapping[str, str], say) -> dict:
         else:
             secrets = jd.collect_secrets(vals, [n for n in _secret_names(spec) if vals.get(n)])
             job = hf.run_job(**jd.run_job_args(
-                wheel_url=wheel, group=group, namespace=ns, flavor="cpu-upgrade",
-                timeout=controller_timeout(spec),
+                wheel_url=wheel, group=group, namespace=ns, flavor="cpu-upgrade", timeout="48h",
                 state_url=vals.get("LEGION_STATE_URL") or jd.default_state_url(wheel, group),
                 job_labels=vals.get("JOB_LABELS", ""), secrets=secrets,
                 public_status=vals.get("LEGION_PUBLIC_STATUS") == "1")).id
@@ -987,13 +984,15 @@ def down(api: Client, swarm: str, spec: dict | None = None) -> dict[str, Any]:
     else:
         # the job LEGION_URL names (https://<job>--7860.hf.jobs), not a lookup by network group:
         # that one depends on the shell's LEGION_NETWORK_GROUP and can miss it, or find another
+        from legion.controller import jobdeploy as jd
+
         job = (urlsplit(api.env["LEGION_URL"]).hostname or "").split("--")[0]
         vals = environment(api, api.env_files)
         try:
             hf = _hf_api(vals)
             ns = spec.get("namespace") or hf.whoami()["name"]
             hf.cancel_job(job_id=job, namespace=ns)  # SIGTERM: one more final push
-            gone = _ends(lambda: _hf_stage(hf.inspect_job(job_id=job, namespace=ns))
+            gone = _ends(lambda: jd.job_stage(hf.inspect_job(job_id=job, namespace=ns))
                          in ("SCHEDULING", "RUNNING"))
         except Exception as e:  # noqa: BLE001 - a Hub error: say so, the checkpoint is pushed
             raise SpecError([f"cancel controller job {job}: {type(e).__name__}: {e}",
@@ -1021,26 +1020,6 @@ def _kept(api: Client, swarm: str, spec: dict) -> str | None:
     if others := [s["swarm"] for s in api.swarms() if s["swarm"] != swarm and not s.get("released")]:
         return f"it also serves {', '.join(others)}"
     return None
-
-
-def _hf_stage(job) -> str:
-    return str(getattr(job.status.stage, "value", job.status.stage))
-
-
-CONTROLLER_SLACK_S = 3600.0  # s past the loops' `until`: startup (wheel, worker queue), margin
-
-
-def controller_timeout(spec: SwarmSpec) -> str:
-    """The HF Jobs controller job's timeout: 48 h, or, when every type's loop has a `while.until`
-    counted from the loop's start, the latest until + the drain grace + CONTROLLER_SLACK_S (at
-    most 48 h). The backstop for a run that released itself: its idle controller ends there."""
-    loops = [ts.loop for ts in spec.types.values()]
-    if any(lp is None or lp.while_.until is None or lp.while_.until_from == "first_turn"
-           for lp in loops):
-        return "48h"
-    now = time.time()
-    left = max(0.0, *(until_deadline(lp.while_.until, now) - now for lp in loops))
-    return f"{min(48 * 60, math.ceil((left + spec.stop_grace + CONTROLLER_SLACK_S) / 60))}m"
 
 
 def _ends(alive: Callable[[], Any]) -> bool:

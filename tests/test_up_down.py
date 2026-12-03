@@ -5,7 +5,6 @@ squeue / scancel on PATH, HF Jobs with a fake HfApi, the controller in process."
 from __future__ import annotations
 
 import getpass
-import math
 import os
 import shutil
 from pathlib import Path
@@ -269,7 +268,6 @@ def test_hf_jobs_launch_starts_the_controller_job_and_release_or_delete_cancels_
     assert kw["network_group"] == "legion" and kw["namespace"] == "ns"  # jobdeploy's default
     assert sorted(kw["secrets"]) == ["ANTHROPIC_API_KEY", "HF_TOKEN", "LEGION_TOKEN"]
     assert kw["env"]["LEGION_STATE_URL"] == "hf://buckets/ns/legion/controller/legion"
-    assert kw["timeout"] == "48h"  # no loop `until` to bound the run
 
     log.clear()
     hf.jobs["other"] = "RUNNING"  # another run's controller in the same (default) group
@@ -291,16 +289,6 @@ def test_hf_jobs_launch_starts_the_controller_job_and_release_or_delete_cancels_
     assert res.exit_code == 0, res.output
     assert log == ["checkpoint", "cancel_job job1 ns"] and store.get_swarm("demo") is None
     assert "ended controller job job1" in res.output and "released" not in res.output
-
-
-def test_the_controller_job_timeout_follows_the_loops_until():
-    def spec(**loop):
-        return make_spec(researcher={"loop": {"prompt": "p", "every": "turn_end", **loop}})
-
-    s = spec(**{"while": {"until": "2h"}})  # until + the drain grace + 1 h, in minutes
-    assert ops.controller_timeout(s) == f"{math.ceil((7200 + s.stop_grace + 3600) / 60)}m"
-    assert ops.controller_timeout(spec(**{"while": {"max_rounds": 3}})) == "48h"  # no until
-    assert ops.controller_timeout(spec(**{"while": {"until": "90h"}})) == "2880m"  # 48 h at most
 
 
 def test_a_controller_with_no_job_a_local_one_or_one_with_other_swarms_is_kept(api, tmp_path, store, clock):

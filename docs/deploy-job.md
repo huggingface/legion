@@ -59,16 +59,13 @@ uv run legion launch spec.yaml          # omit namespace to use HF_TOKEN's perso
 
 `legion launch` does this itself when no controller answers and `LEGION_WHEEL_URL` is set: the
 controller job of group `LEGION_NETWORK_GROUP` (default `legion`, and `launch` says so when the
-variable is unset; `cpu-upgrade`, the spec's secrets that are set), then `export LEGION_URL=...`
+variable is unset; `cpu-upgrade`, 48 h, the spec's secrets that are set), then `export LEGION_URL=...`
 (`--run RUN_DIR` records it in `hosts/controller.host`). `legion stop --release`, or `--delete` of
 its last swarm, cancels the job `LEGION_URL` names after a checkpoint (docs/live.md "Lifecycle").
 
-The job's timeout is 48 h, or, when every type's loop has a `while.until` counted from the loop's
-start, the latest `until` plus the drain grace plus 1 h (startup and a margin), at most 48 h. A
-self-driven run releases itself once its loops are over but its controller stays up, idle: the
-timeout ends it, and a later `legion launch` restores it from the bucket. A `legion update` that
-raises `until` does not move the timeout: past it, the controller ends and `legion launch` brings
-it back.
+A self-driven run releases itself once its loops are over, but its controller stays up, idle
+(`cpu-upgrade`, $0.03/h), until `legion stop --release` or `--delete`, or the job's 48 h timeout; a
+later `legion launch` restores it from the bucket.
 
 The script (`python -m legion.controller.jobdeploy`) launches `python:3.12-slim`. That
 image installs `huggingface_hub` and uv, downloads the wheel and `harbor-deps.tar` next to it
