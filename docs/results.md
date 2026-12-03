@@ -288,3 +288,6 @@ Trial folders sit under one job folder.
 Keeping Trial results across a relaunch is still open
 ([#121](https://github.com/huggingface/legion/issues/121)). Until it lands, the affected agents
 are reported as `preempted` or `worker_replaced` rather than scored.
+
+For equal-budget solo voting, pass-rate and derived-latency comparisons, see the
+[equal-budget ladder](ladder.md).
