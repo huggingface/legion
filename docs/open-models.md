@@ -182,7 +182,7 @@ board.
 ```sh
 vllm serve Qwen/Qwen3.5-0.8B --port 8000 \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3
-# or Ollama (MODEL is its own name):
+# or Ollama (use its model name with --model):
 #   OLLAMA_HOST=0.0.0.0 ollama serve & ollama pull qwen3.5:2b
 #   uv run legion launch experiments/mini-swarm/urls.yaml --model qwen3.5:2b --inference.urls http://localhost:11434/v1
 uv run legion launch experiments/mini-swarm/urls.yaml

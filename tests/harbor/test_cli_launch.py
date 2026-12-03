@@ -166,7 +166,7 @@ def experiment_spec(monkeypatch, pins, name, rev, env=None, overrides=None):
     """An experiments/ folder's spec (or an absolute folder's, or a spec file in one) as `legion
     launch` reads it, the task pin faked."""
     pins[rev] = "a" * 40
-    for key in ("RUN_NAME", "BUCKET_ID"):
+    for key in ("BUCKET_ID",):
         monkeypatch.delenv(key, raising=False)
     for key, value in (env or {}).items():
         monkeypatch.setenv(key, value)
@@ -262,8 +262,6 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     assert ts.secrets == ["HF_TOKEN"]  # the worker deploys the Space and starts the sandboxes
     # hf-jobs.yaml: the same run (task pin, roster, loop, limits) with the same model on a vLLM
     # job legion starts
-    for key in ("MODEL", "FLAVOR", "MAX_MODEL_LEN"):
-        monkeypatch.delenv(key, raising=False)
     hf = experiment_spec(monkeypatch, pins, "mini-swarm/hf-jobs.yaml",
                          "d0e1fee0f1036a80d5400d67f7fad9143668ba94")
     other = hf.types["agent"]
@@ -276,8 +274,6 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     # here, 660 s) + 5 min, more than the 15 min minimum
     assert hj.timeout == "3360s"
     # mixed.yaml: one agent per harness, the same names, task and loop; Codex on e2b here
-    for key in ("OPENAI_MODEL", "ANTHROPIC_MODEL", "PI_BACKEND", "CLAUDE_BACKEND"):
-        monkeypatch.delenv(key, raising=False)
     mixed = experiment_spec(monkeypatch, pins, "mini-swarm/mixed.yaml",
                             "d0e1fee0f1036a80d5400d67f7fad9143668ba94",
                             {"BOARD_URL": "https://board.example"},
@@ -341,10 +337,10 @@ def test_serve_takes_the_run_dirs_environment(tmp_path, monkeypatch, pins):
     from ..fake_hub_jobs import FakeHubJobs
 
     pins["d0e1fee0f1036a80d5400d67f7fad9143668ba94"] = "a" * 40
-    monkeypatch.delenv("RUN_NAME", raising=False)
+    monkeypatch.setenv("BOARD_SPACE", "from-process-env")
     run = tmp_path / "run"
     run.mkdir()
-    (run / "run.env").write_text("RUN_NAME=from-run-env\nHF_TOKEN=run-env-token\n"
+    (run / "run.env").write_text("HF_TOKEN=run-env-token\n"
                                 "BOARD_SPACE=from-run-env\n")
     tokens = []
 
@@ -359,12 +355,15 @@ def test_serve_takes_the_run_dirs_environment(tmp_path, monkeypatch, pins):
     assert "no running servers of mini-swarm-hf-jobs-1" in r.output and tokens == ["run-env-token"]
 
     url = "https://fake--8000.hf.jobs/v1"
-    monkeypatch.setattr(cli.ops, "wait_servers", lambda spec, rows, poll, say: [
-        {**row, "url": url} for row in rows
-    ])
+    def wait_servers(spec, rows, poll, say):
+        assert spec.types["agent"].harbor.resources["message_board"]["space_id"] == "from-run-env"
+        return [{**row, "url": url} for row in rows]
+
+    monkeypatch.setattr(cli.ops, "wait_servers", wait_servers)
     r = runner.invoke(cli.app, ["--run", str(run), "serve",
-                                str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml")])
+                                str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml"), "--name", "server-1"])
     assert r.exit_code == 0, r.output
+    assert "--stop --name server-1" in r.output
     snippet = r.output.split("in its spec:\n", 1)[1].split("Stop them:", 1)[0]
     block = load_spec_yaml(dedent(snippet))["inference"]
     inference = Inference(**block, reasoning_effort="off")

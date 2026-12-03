@@ -45,7 +45,7 @@ before the clock starts apply when it starts.
   alike. The dataset is private: if `legion launch`
   cannot clone it, give git your Hub login (`hf auth login --add-to-git-credential`).
 - `BUCKET_ID` (`<your-username>/<name>`: the world job mounts its `antbench/` folder);
-  Keep the world job name and the spec name in sync with `--name`. `legion init` writes every `${VAR}` of the spec
+  keep the world job run name and spec name in sync with `--name`. `legion init` writes every `${VAR}` of the spec
   into `run.env`.
 
 The spec omits `namespace`: jobs use `HF_TOKEN`'s personal account and router calls the
@@ -78,7 +78,7 @@ mkdir -p runs
 rm -rf runs/antbench-source
 cp -R experiments/antbench runs/antbench-source
 mv runs/antbench-source/team.yaml runs/antbench-source/spec.yaml
-uv run legion init $PWD/runs/antbench-1 --from runs/antbench-source
+uv run legion init $PWD/runs/antbench-1 --from runs/antbench-source --name "${RUN_NAME:-antbench-1}"
 # 2. the world job, in the run's network group as `antbench` (the spec's upstream); nothing public
 set -a; . runs/antbench-1/run.env; set +a
 export LEGION_NETWORK_GROUP=antbench-1

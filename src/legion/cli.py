@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 import time
@@ -27,7 +28,8 @@ from legion.harbor.results import safe_error
 from legion.harbor.spec import Spec
 from legion.models import SwarmSpec, load_spec_yaml
 from legion.ops import SpecError, check_spec, read_spec, source_header
-from legion.profiles import is_yaml, overlay, profile_path, yaml_profile
+from legion.profiles import is_sensitive_env_key, is_yaml, overlay, profile_path, yaml_profile
+from legion.redact import MIN_SECRET
 from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import _members, describe, parse, resolve, validation_lines
 from legion.specrender import at_ref, read_env_file, render, substitute
@@ -314,13 +316,14 @@ def _profile(value, path, overrides, env_files=()):
 def _dry_spec(path: str, env_files, overrides: dict, secrets: dict | None = None,
               extra_env: dict | None = None) -> None:
     # Validate the user-facing spec without pinning tasks or contacting a controller.
-    from legion.controller.localrun import SECRET_NAME
-
+    secret_values = sorted((v for v in (secrets or {}).values() if v), key=len, reverse=True)
     try:
         env = {**os.environ, **(extra_env or {})}
         for file in env_files:
             env.update(read_env_file(file))
-        secrets = {**{k: v for k, v in env.items() if SECRET_NAME.search(k)}, **(secrets or {})}
+        explicit = list((secrets or {}).values())
+        ambient = [v for k, v in env.items() if is_sensitive_env_key(k) and len(v) >= MIN_SECRET]
+        secret_values = sorted({v for v in [*ambient, *explicit] if v}, key=len, reverse=True)
         data = render(path, env_files, overrides=overrides, extra_env=extra_env)
         model = Spec if isinstance(data, dict) and "task" in data else SwarmSpec
         spec = model.model_validate(data)
@@ -331,20 +334,20 @@ def _dry_spec(path: str, env_files, overrides: dict, secrets: dict | None = None
             if isinstance(value, list):
                 return [redact(item) for item in value]
             if isinstance(value, str):
-                for secret in (secrets or {}).values():
+                for secret in secret_values:
                     if secret:
                         value = value.replace(secret, "[REDACTED]")
             return value
         typer.echo(json.dumps(redact(output), indent=2))
     except ValidationError as e:
         lines = validation_lines(e, model, path)
-        for secret in (secrets or {}).values():
+        for secret in secret_values:
             if secret:
                 lines = [line.replace(secret, "[REDACTED]") for line in lines]
         _fail(lines)
     except (ValueError, OSError, yaml.YAMLError) as e:
         message = str(e)
-        for secret in (secrets or {}).values():
+        for secret in secret_values:
             if secret:
                 message = message.replace(secret, "[REDACTED]")
         _fail([message])
@@ -634,6 +637,9 @@ def export_(
                     except ValueError:
                         raise first from None
                 bucket_id = substitute(config.get("bucket_id"), dict(os.environ))
+                namespace = substitute(config.get("namespace"), dict(os.environ))
+                if isinstance(bucket_id, str) and "/" not in bucket_id and namespace:
+                    bucket_id = f"{namespace}/{bucket_id}"
             else:
                 bucket_id = read_env_file(selected).get("BUCKET_ID")
             if bucket_id:
@@ -1006,7 +1012,14 @@ def serve(
                    "\n    api_format: vllm_chat_completions"
                    f"\n    api_key_env: HF_INFERENCE_TOKEN  # an HF token that can read "
                    f"{rs[0]['namespace']}")
-    typer.echo(f"Stop them: legion serve {target} --stop, or "
+    stop_cmd = f"legion serve {shlex.quote(target)} --stop"
+    if overrides.get("name") is not None:
+        stop_cmd += f" --name {shlex.quote(spec.swarm)}"
+    if isinstance(overrides.get("task"), dict) and "selector" in overrides["task"]:
+        selector = overrides["task"]["selector"]
+        for item in selector if isinstance(selector, list) else [selector]:
+            stop_cmd += f" --task.selector {shlex.quote(str(item))}"
+    typer.echo(f"Stop them: {stop_cmd}, or "
                + "; ".join(f"hf jobs cancel {r['job_id']} --namespace {r['namespace']}"
                            for r in rows))
 

@@ -10,8 +10,8 @@ runs the other teammates, the judges and a model gateway (`model-compat`) in its
 ## Setup
 
 - Linux, rootless Podman 4+ (the spec's default backend), Python 3.12+, uv and Git (plus Git
-  LFS for the parity clone in [A whole dimension](#a-whole-dimension)). With dockerd, set
-  `--environment.backend docker`.
+  LFS for the parity clone in [A whole dimension](#a-whole-dimension)). With dockerd, export
+  `BACKEND=docker` (also used by `parity.py`) or pass `--environment.backend docker` to `legion launch`.
 - Read access to the private dataset: `hf auth login --add-to-git-credential` covers both the
   workers' Hub download and task selection (which reads the dataset with Git).
 - On an HF cluster CPU node, use Legion’s [Podman setup](../../docs/slurm.md).

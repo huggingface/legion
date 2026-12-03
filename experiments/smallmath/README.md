@@ -49,9 +49,10 @@ The standalone `hf-jobs-*nothink.yaml` specs are for `legion serve`.
 export RUN_NAME=smallmath-team-0015
 # Optional: start a shared HF Jobs server (BOARD_SPACE is required to load the server spec):
 export BOARD_SPACE="$RUN_NAME"
-uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --timeout 4h
+export SERVER_RUN_NAME="${RUN_NAME}-server"
+uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --timeout 4h --name "$SERVER_RUN_NAME" --task.selector smallmath-0015
 # Or for thinking:
-# uv run legion serve experiments/smallmath/hf-jobs-thinking.yaml --timeout 4h
+# uv run legion serve experiments/smallmath/hf-jobs-thinking.yaml --timeout 4h --name "$SERVER_RUN_NAME" --task.selector smallmath-0015
 
 # Launch a 4-agent local team run. For thinking, use --inference.reasoning_effort xhigh
 # and --workers.turn_timeout 30m.
@@ -61,12 +62,12 @@ uv run legion launch experiments/smallmath/team.yaml \
 uv run legion status "$RUN_NAME"
 
 # Stop the shared server when all tasks finish:
-uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --stop
+uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --stop --name "$SERVER_RUN_NAME" --task.selector smallmath-0015
 ```
 
 ## Slurm
 
-`team.yaml` and `solo.yaml` default to `compute: local`. To run on Slurm ([docs/slurm.md](../../docs/slurm.md)), supply `--compute.kind slurm --compute.partition "$SLURM_PARTITION" --bucket_id "$BUCKET_ID"` to `legion init` (or use `overrides:` in a `legion sweep` YAML, following [`experiments/aops-math/sweep.yaml`](../aops-math/sweep.yaml) and setting `spec: team.yaml`). Before `legion init`, prepare an experiment folder containing `spec.yaml` (copy `team.yaml` to that name alongside its prompt files). Pass spec overrides to `legion init` so they are saved in the run copy; keep cluster settings and secrets in the profile and secrets files. On Slurm, drain finished runs with `legion stop "$RUN_NAME" --release` so Trials are verified and preserved in `<RUN_DIR>/results`. Because `legion sweep` requires a `loop:`, use `team.yaml` with `aops-math/sweep.yaml`'s `solo-s1` overrides (1 agent, no board, no `team_file`, `loop.on: []`) for looped N=1 sweep cells rather than `solo.yaml`.
+`team.yaml` and `solo.yaml` default to `compute: local`. To run on Slurm ([docs/slurm.md](../../docs/slurm.md)), supply `--name "$RUN_NAME" --compute.kind slurm --compute.partition "$SLURM_PARTITION" --bucket_id "$BUCKET_ID"` to `legion init` (or use `overrides:` in a `legion sweep` YAML, following [`experiments/aops-math/sweep.yaml`](../aops-math/sweep.yaml) and setting `spec: team.yaml`). Before `legion init`, prepare an experiment folder containing `spec.yaml` (copy `team.yaml` to that name alongside its prompt files). Pass spec overrides to `legion init` so they are saved in the run copy; keep cluster settings and secrets in the profile and secrets files. On Slurm, drain finished runs with `legion stop "$RUN_NAME" --release` so Trials are verified and preserved in `<RUN_DIR>/results`. Because `legion sweep` requires a `loop:`, use `team.yaml` with `aops-math/sweep.yaml`'s `solo-s1` overrides (1 agent, no board, no `team_file`, `loop.on: []`) for looped N=1 sweep cells rather than `solo.yaml`.
 
 ## Solo versus team evaluation
 

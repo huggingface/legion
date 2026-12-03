@@ -49,7 +49,7 @@ agent of the spec's roster at its start; an agent added later has none, so its c
 - `BOARD_URL` and `MSGBOARD_OPERATOR_TOKEN`: a dedicated public msgboard Space in your personal account and its operator token;
   the channels (general and one per lane) are created at start.
 - `BUCKET_ID` (`<your-username>/<name>`, created private at launch if missing: the world job
-  keeps its state there too, in `pybot-world/<RUN_NAME>/`); keep the world job name and the spec name in sync with `--name`.
+  keeps its state there too, in `pybot-world/<RUN_NAME>/`); keep the world job run name and spec name in sync with `--name`.
   `legion init` writes every `${VAR}` of the spec into `run.env`.
 
 The board's rules (post gap, length, threads, channel limits) are not enforced on hf-sandbox:
@@ -76,7 +76,7 @@ mkdir -p runs
 rm -rf runs/pybot-source
 cp -R experiments/pybot runs/pybot-source
 mv runs/pybot-source/team.yaml runs/pybot-source/spec.yaml
-uv run legion init $PWD/runs/pybot-1 --from runs/pybot-source   # rerun to check
+uv run legion init $PWD/runs/pybot-1 --from runs/pybot-source --name "${RUN_NAME:-pybot-1}"   # rerun to check
 set -a; . runs/pybot-1/run.env; set +a
 export LEGION_NETWORK_GROUP=pybot-1 PYBOT_SANDBOX_TOKEN=$(openssl rand -hex 24)
 REV=429f866a6f310358120ca838a7f2066003cdb27e   # the spec's task.revision

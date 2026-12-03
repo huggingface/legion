@@ -36,7 +36,6 @@ from legion.harbor.spec import Duration, Spec, substitute
 from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
 from legion.profiles import is_yaml, overlay, profile_path, yaml_profile
 from legion.secrets_file import SecretsFileError, read_file
-from legion.specmerge import _overlay
 from legion.specrender import read_env_file
 
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -248,7 +247,7 @@ def _sweep_error(exc: BaseException, credentials: tuple[str, ...]) -> str:
     return safe_error(ValueError(details), credentials)
 
 
-def make_plan(path: Path, *, profile: Path | None = None, secrets_file: Path | None = None) -> Plan:
+def make_plan(path: Path, *, profile: str | Path | None = None, secrets_file: Path | None = None) -> Plan:
     """Expand and validate a matrix without contacting a controller, Hub or scheduler."""
     profile = profile_path(profile)
     env = dict(os.environ)
@@ -282,7 +281,7 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
     base = _yaml(source)
     if is_yaml(profile):
         base = overlay(base, yaml_profile(profile, Spec))
-    base = _overlay(base, config.overrides)
+    base = overlay(base, config.overrides, delete_none=True)
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary) / "experiment"
         rundir.copy_experiment(source.parent, stage, rundir.InitReport(),
@@ -300,7 +299,7 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         key = _digest(labels)[:12]
         raw = base
         for axis, label in labels.items():
-            raw = _overlay(raw, config.matrix[axis][label])
+            raw = overlay(raw, config.matrix[axis][label], delete_none=True)
         # The actual attempt gets its own name, independent of any name in the base spec.
         raw = deepcopy({**raw, "name": f"sweep-{key}"})
         spec = Spec.model_validate(substitute(raw, env))
@@ -1128,7 +1127,7 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
 
 def _selector_credentials(plan: Plan, profile: Path | None, secrets_file: Path | None) -> tuple[str, ...]:
     env = dict(os.environ)
-    if profile:
+    if profile and not is_yaml(profile):
         env.update(read_env_file(profile))
     if secrets_file:
         env.update(read_file(secrets_file))
@@ -1142,9 +1141,10 @@ def _selector_credentials(plan: Plan, profile: Path | None, secrets_file: Path |
                if block.key_env and env.get(block.key_env, '').strip()]
     return (*plan.credentials, *secrets, *(secret.strip() for secret in secrets))
 
-def execute(plan: Plan, root: Path, *, profile: Path | None = None, secrets_file: Path | None = None,
+def execute(plan: Plan, root: Path, *, profile: str | Path | None = None, secrets_file: Path | None = None,
             say: Callable[[str], None] = print) -> list[dict]:
     """Resume in-flight attempts before spending slots on new ones."""
+    profile = profile_path(profile)
     root = root.resolve()
     if root.is_relative_to(plan.source.parent):
         raise ValueError("place the sweep output outside the experiment folder")

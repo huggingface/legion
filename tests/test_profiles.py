@@ -135,3 +135,72 @@ def test_named_profile_cli_and_environment_redaction(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert 'unique-private-value' not in result.output
     assert json.loads(result.stdout)['model'] == '[REDACTED]'
+
+
+def test_redaction_ignores_ambient_nonsecrets_and_prefers_longest(monkeypatch):
+    monkeypatch.setenv('SPACE_AUTHOR_NAME', 'huggingface')
+    monkeypatch.setenv('PASS', '1')
+    monkeypatch.setenv('SHORT_KEY', 'prefix123')
+    monkeypatch.setenv('LONG_KEY', 'prefix123-long-secret')
+    result = RUNNER.invoke(app, ['launch', str(SPEC), '--dry-run', '--json', *BASE,
+                                 '--model', 'prefix123-long-secret'])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data['model'] == '[REDACTED]'
+    assert data['task']['repo'].startswith('https://huggingface.co/')
+    assert data['task']['revision'].isalnum()
+
+
+def test_profile_survives_init_with_unset_placeholder(tmp_path):
+    source = _folder(tmp_path)
+    data = yaml.safe_load((source / 'spec.yaml').read_text())
+    data['types']['researcher']['model'] = '${MISSING_MODEL}'
+    (source / 'spec.yaml').write_text(yaml.safe_dump(data))
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text('types:\n  researcher:\n    replicas: 5\n')
+    run = tmp_path / 'run'
+    first = RUNNER.invoke(app, ['init', str(run), '--from', str(source), '--profile', str(profile)])
+    assert first.exit_code != 0
+    assert yaml.safe_load((run / 'experiment/spec.yaml').read_text())['types']['researcher']['replicas'] == 5
+    with (run / 'run.env').open('a') as f:
+        f.write('\nMISSING_MODEL=test-model\n')
+    second = RUNNER.invoke(app, ['init', str(run)])
+    assert second.exit_code == 0, second.output
+    assert yaml.safe_load((run / 'experiment/spec.yaml').read_text())['types']['researcher']['replicas'] == 5
+
+
+def test_profile_env_name_pointer_and_secret_value(tmp_path):
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text('resources:\n  world:\n    env:\n      secret_env: MY_ENV_SECRET\n')
+    from legion.harbor.spec import Spec
+    from legion.profiles import yaml_profile
+    assert yaml_profile(profile, Spec)['resources']['world']['env']['secret_env'] == 'MY_ENV_SECRET'
+    profile.write_text('workers:\n  env:\n    OPENAI_KEY: private-value\n')
+    with pytest.raises(ValueError, match='credentials belong in --secrets'):
+        yaml_profile(profile, Spec)
+
+
+def test_hyphenated_profile_key_has_hint(tmp_path):
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text('bucket-id: example/results\n')
+    result = RUNNER.invoke(app, ['launch', str(SPEC), '--profile', str(profile), '--dry-run', *BASE])
+    assert result.exit_code != 0 and 'Did you mean bucket_id?' in result.output
+
+
+def test_empty_xdg_config_falls_back_home(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_CONFIG_HOME', '')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    path = tmp_path / '.config/legion/profiles/hfc.yaml'
+    path.parent.mkdir(parents=True)
+    path.write_text('bucket_id: example/results\n')
+    assert profile_path('hfc') == path
+
+
+def test_export_qualifies_profile_bucket(tmp_path, monkeypatch):
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text('namespace: my-org\nbucket_id: my-bucket\n')
+    def bucket(url):
+        raise ValueError('selected bucket: ' + url)
+    monkeypatch.setattr(export, 'Bucket', bucket)
+    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
+    assert result.exit_code != 0 and 'hf://buckets/my-org/my-bucket' in result.output

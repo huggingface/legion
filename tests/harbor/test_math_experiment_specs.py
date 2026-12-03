@@ -22,7 +22,7 @@ BENCHMARKS = {
 
 
 def load_with_flags(path, env, *flags):
-    result = CliRunner().invoke(app, ["launch", str(path), "--dry-run", "--json", *flags], env=env)
+    result = CliRunner().invoke(app, ["launch", str(path), "--dry-run", "--json", *flags], env={"LEGION_RUN_DIR": None, "LEGION_URL": None, **env})
     assert result.exit_code == 0, result.output
     return Spec.load(path, data=json.loads(result.stdout))
 
@@ -225,8 +225,7 @@ def test_aops_ladder_and_forced_sweeps(monkeypatch):
            "SLURM_PARTITION": "cpu", "BUCKET_ID": "example/results"}
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    for name in ("REASONING_EFFORT", "SOLO_FORCED_OUTPUT_BUDGET", "TASK_ID", "SERVER_URL",
-                 "MODEL", "CONTEXT_WINDOW"):
+    for name in ("SOLO_FORCED_OUTPUT_BUDGET", "TASK_ID", "SERVER_URL", "CONTEXT_WINDOW"):
         monkeypatch.delenv(name, raising=False)
     path = ROOT / "aops-math"
     forced_env = {**env, "TASK_ID": "example"}

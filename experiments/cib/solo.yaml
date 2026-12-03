@@ -1,7 +1,7 @@
 # CIB: one Pi agent is the evaluated teammate in one Collaborative Intelligence episode.
 # The Harbor task runs everything else: the scripted and live teammates (`team`) and the
 # model gateway (`model-compat`) through which the agent reaches its model.
-#   uv run legion launch experiments/cib/solo.yaml       # one case (CASE), Gemini by default
+#   uv run legion launch experiments/cib/solo.yaml       # one case (--task.selector), Gemini by default
 # Secrets stay in the launching shell, never in this file: the evaluated model's key (named by
 # MODEL_KEY_ENV), CI_PRIVATE_READOUT_API_KEY (the same key, for the team's private final-answer
 # call) and the team's partner and judge credentials. Local workers inherit the shell's env, and
@@ -22,7 +22,7 @@ task:
 agents:
   count: 1  # the task supplies the teammates
 environment:
-  backend: podman  # use --environment.backend docker on a machine that runs dockerd
+  backend: ${BACKEND:-podman}  # BACKEND=docker on a machine that runs dockerd
 workers:
   turn_timeout: 60m  # one turn is the whole episode: the benchmark's one-hour guard
   env:  # read by the task's docker-compose.yaml (no secrets here)

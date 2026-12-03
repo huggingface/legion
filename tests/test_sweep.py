@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from subprocess import CompletedProcess, check_output
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 import httpx
 import huggingface_hub
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 import legion
@@ -1450,3 +1452,37 @@ def test_yaml_profile_overlaid_before_sweep_matrix(matrix, tmp_path):
     result = CliRunner().invoke(app, ['sweep', str(matrix), '--profile', str(profile), '--plan'])
     assert result.exit_code == 0, result.output
     assert len(json.loads(result.stdout)) == 2
+
+
+@pytest.mark.parametrize("overrides", ["    partition: cpu", "    slurm"])
+def test_yaml_profile_compute_shorthand_through_prepare(matrix, tmp_path, monkeypatch, overrides):
+    monkeypatch.delenv('HF_TOKEN', raising=False)
+    monkeypatch.setattr('huggingface_hub.get_token', lambda: None)
+    monkeypatch.setattr(sources, 'resolve_task', fake_worker.resolve)
+    monkeypatch.setattr(sources, 'task_configs', fake_worker.task_configs)
+
+    async def preflight(spec, secrets, client):
+        return PreflightReport(swarm=spec.swarm, ok=True, results=[])
+
+    monkeypatch.setattr('legion.controller.preflight.run_preflight', preflight)
+    profile = tmp_path / 'cluster.yaml'
+    profile.write_text('compute: slurm\n')
+    matrix.write_text(f'overrides:\n  compute:\n{overrides}\nmatrix:\n  trial:\n    a:\n      compute:\n        partition: cpu\n')
+    plan = make_plan(matrix, profile=str(profile))
+    assert plan.cells[0].spec.compute.kind == 'slurm'
+    assert plan.cells[0].spec.compute.partition == 'cpu'
+    run = tmp_path / 'attempt'
+    run.mkdir()
+    sweep._prepare(plan, plan.cells[0], run, profile, None)
+    data = yaml.safe_load((run / 'experiment/spec.yaml').read_text())
+    assert data['compute']['kind'] == 'slurm' and data['compute']['partition'] == 'cpu'
+
+
+def test_execute_resolves_named_yaml_profile(matrix, tmp_path, monkeypatch):
+    directory = tmp_path / 'config/legion/profiles'
+    directory.mkdir(parents=True)
+    (directory / 'hfc.yaml').write_text('compute: slurm\n')
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    monkeypatch.delenv('LEGION_CONFIG_DIR', raising=False)
+    plan = make_plan(matrix, profile='hfc')
+    assert sweep.execute(replace(plan, cells=[]), tmp_path / 'out', profile='hfc', say=lambda _: None) == []

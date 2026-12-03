@@ -323,7 +323,7 @@ lists the team's N slots, `<team>-s01` to `<team>-sNN` (see above). It runs one 
 Sandboxes, with the board on a public Space chosen for that run. `HF_TOKEN` needs dataset read
 access, Jobs permission, and create/write access to the board's Space and storage bucket.
 `HF_INFERENCE_TOKEN` is the agents' inference key. `TEAM` picks another team of four (e.g.
-`TEAM=agg-p07-n04`); for another size, set `N` and list that many slots. The dataset README
+`TEAM=agg-p07-n04`); for another size, set both `--agents.count` and `--workers.agents_per_worker` and list that many slots with `--task.selector`. The dataset README
 documents the task and its Harbor verifier. See [Slurm](slurm.md) for cluster runs.
 
 The example omits `namespace`: sandboxes use `HF_TOKEN`'s personal account and router calls
@@ -352,10 +352,11 @@ searches its own copy of one tree of rooms for the exit with `maze look` and `ma
 on a budget of 210 moves that one agent rarely finds it in, and the board lets the team split
 the search. Each agent's Trial is a compose stack, its container and a `maze` service that alone
 holds the tree, so it runs on podman, not HF Sandboxes. The
-[example](../experiments/s3-maze/team.yaml) runs one team (`TREE`, default `maze-t01`, and `N`,
-default 4) on the HF cluster: one Slurm worker on hopper-cpu in rootless podman, with a local
+[example](../experiments/s3-maze/team.yaml) runs one team on the HF cluster: one Slurm worker
+on hopper-cpu in rootless podman, with a local
 board, and `stop_on_success` with the service's `success_check`, so the first agent out ends
-the run. The example includes a protocol hint in its team text (`team.md`, the spec's
+the run. Use `--task.selector` to choose a tree (default `maze-t01`); set `N` to change both
+the team size and agents per worker together (default 4), for example `export N=8`. The example includes a protocol hint in its team text (`team.md`, the spec's
 `team_file`), so each agent reads the board and claims a door before it goes through one; remove
 `team_file` for the neutral condition of the earlier sweep. Harbor fetches the task revision
 from the spec. The workers pull Docker Hub images through `mirror.gcr.io` with
@@ -376,8 +377,7 @@ mkdir -p runs
 rm -rf runs/s3-maze-source
 cp -R experiments/s3-maze runs/s3-maze-source
 mv runs/s3-maze-source/team.yaml runs/s3-maze-source/spec.yaml
-uv run legion init $PWD/runs/maze-t01-n04 --from runs/s3-maze-source --profile cluster.env --secrets secrets.env
-echo RUN_NAME=maze-t01-n04 >> runs/maze-t01-n04/run.env
+uv run legion init $PWD/runs/maze-t01-n04 --from runs/s3-maze-source --profile cluster.env --secrets secrets.env --name maze-t01-n04
 export LEGION_RUN_DIR=$PWD/runs/maze-t01-n04
 uv run legion launch $LEGION_RUN_DIR/experiment
 uv run legion status maze-t01-n04            # STOPPED ON SUCCESS once an agent is out

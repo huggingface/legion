@@ -1006,6 +1006,9 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                     problems = [line.replace(secret, "[REDACTED]") for line in problems]
             rep.checks.append(Check("spec", False, "invalid spec overrides", problems))
             return rep
+    if overrides:
+        spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
+        rep.notes.append(f"updated {spec_file} with CLI overrides")
     derived: dict[str, str] = {}
     m = _VAR.fullmatch(str((data.get("world") or {}).get("dir") or ""))
     if experiment and m and m[1] and m[2] and not Path(m[2]).is_absolute() \
@@ -1045,9 +1048,6 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     try:
         spec = read_spec(str(spec_file), env_files, overrides=overrides)
         _, warnings = check_spec(spec, str(spec_file))
-        if overrides:
-            spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
-            rep.notes.append(f"updated {spec_file} with CLI overrides")
     except SpecError as e:
         rep.checks += [Check("spec", False, f"{spec_file} does not load with {RUN_ENV}",
                              [*e.done.get("warnings", []), *e.lines]),
