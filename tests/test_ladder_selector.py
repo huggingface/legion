@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 
 import httpx
 import pytest
@@ -7,8 +9,11 @@ from typer.testing import CliRunner
 
 from legion import export
 from legion.cli import app
+from legion.harbor.results import safe_error
 from legion.ladder import load_paths, score
+from legion.models import Inference
 from legion.selector import extract, select
+from legion.selector_config import infer
 from tests.test_export import trial_result, write
 from tests.test_ladder import row
 
@@ -29,13 +34,13 @@ def test_extraction(tmp_path):
         {'source': 'user', 'message': 'problem'}, {'source': 'agent', 'message': 'first'},
         {'source': 'agent', 'message': 'last'}]}))
     assert extract(tmp_path, None, ['/app/proof.md']) == ('proof', 'problem')
-    assert extract(tmp_path, None, []) == ('last', 'problem')
-    assert extract(tmp_path, 'answer', []) == ('answer', 'problem')
+    assert extract(tmp_path, None, []) == ('first\n\nlast', 'problem')
+    assert extract(tmp_path, 'answer', []) == ('first\n\nlast\n\nFinal answer: answer', 'problem')
     (tmp_path / 'agent/trajectory.json').unlink()
     sessions = tmp_path / 'sessions'
     sessions.mkdir()
     (sessions / 's.jsonl').write_text('\n'.join(json.dumps({'message': {'role': role, 'content': [{'type': 'text', 'text': value}]}}) for role, value in [('user', 'question'), ('assistant', 'old'), ('assistant', 'new')]))
-    assert extract(tmp_path, None, [], sessions=sessions) == ('new', 'question')
+    assert extract(tmp_path, None, [], sessions=sessions) == ('old\n\nnew', 'question')
 
 
 @respx.mock
@@ -67,7 +72,7 @@ def test_selection_cache_and_retry(tmp_path):
     opts['cache'].write_text('\n'.join(lines[:4]) + '\n')
     resumed = score(team, solo, size=2, seed=3, selector=opts)['selector']
     assert resumed['select_N'] == result['select_N']
-    assert route.call_count == 13
+    assert route.call_count == 14
 
 
 @respx.mock
@@ -86,8 +91,8 @@ def test_local_and_exported_proof_without_answer(tmp_path):
     (root / 'run.json').write_text(json.dumps({
         'swarm': 'run', 'started_at': '2026-11-27T10:00:00+00:00',
         'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
-        'spec': {'types': {'agent': {'replicas': 1, 'harbor': {'config': {'task': {}}}}}},
-        'agents': [{'name': 'a', 'worker': 'w0'}], 'workers': [{'id': 'w0', 'crashes': 0}]}))
+        'spec': {'inference': {'urls': ['http://test/v1']}, 'types': {'agent': {'model': 'm', 'replicas': 1, 'harbor': {'config': {'task': {}}}}}},
+        'agents': [{'name': 'a', 'type': 'agent', 'worker': 'w0'}], 'workers': [{'id': 'w0', 'crashes': 0}]}))
     trial = root / 'agents/_harbor/a/trials/t1'
     trial.mkdir(parents=True)
     (trial / 'result.json').write_text(json.dumps({'task_name': 'task',
@@ -96,6 +101,13 @@ def test_local_and_exported_proof_without_answer(tmp_path):
     write(trial / 'artifacts/app/proof.md', 'local proof')
     rows = load_paths([root], selector_artifacts=['/app/proof.md'])
     assert rows[0]['_candidate'][0] == 'local proof'
+    assert rows[0]['_selector_config'][0] == 'm'
+    trial_result(trial, 't1', reward=1)
+    local_out = tmp_path / 'local-out'
+    export.export([export.Source('run', run_dir=root)], local_out, export.Secrets(shell=False))
+    exported = load_paths([local_out], selector_artifacts=['/app/proof.md'])
+    assert exported[0]['_candidate'][0] == 'local proof'
+    assert exported[0]['_selector_config'][0] == 'm'
 
     bucket = tmp_path / 'bucket'
     trial = bucket / 'agent/a/harness/results/t1'
@@ -150,7 +162,7 @@ def test_answerless_proofs_and_deterministic_order():
     prompts = [json.loads(c.request.content)['messages'] for c in route.calls]
     second = score(team, list(reversed(solo)), size=2, selector=opts)
     assert first['selector']['select_N'] == second['selector']['select_N']
-    assert prompts == [json.loads(c.request.content)['messages'] for c in route.calls[4:]]
+    assert sorted(map(json.dumps, prompts)) == sorted(json.dumps(json.loads(c.request.content)['messages']) for c in route.calls[4:])
     assert 0 <= first['selector']['select_N']['mean'] <= 1
 
 
@@ -172,7 +184,7 @@ def test_derived_latency_retry_and_missing_usage():
     assert result['latency']['select_N'] is None
 
 
-@pytest.mark.parametrize('reply', ['0', '3', '١', '１', '9' * 5000, None, [], ''])
+@pytest.mark.parametrize('reply', ['0', '3', '١', '１', '9' * 5000, '<choice>1</choice><choice>x</choice>', None, [], ''])
 @respx.mock
 def test_invalid_indices_are_unscored(reply):
     route = respx.post('http://test/v1/chat/completions').mock(return_value=response(reply))
@@ -201,10 +213,11 @@ def test_sparse_choices_are_unscored_and_cached(tmp_path):
     assert score(team, solo, size=2, selector=opts)['selector']['select_N']['mean'] is None
     assert score(team, solo, size=2, selector=opts)['selector']['select_N']['mean'] is None
     assert route.call_count == 2
-    record = json.loads(opts['cache'].read_text())
+    header, line = opts['cache'].read_text().splitlines()
+    record = json.loads(line)
     record['value']['index'] = True
-    opts['cache'].write_text(json.dumps(record) + '\n')
-    with pytest.raises(ValueError, match=r'cache:1:.*index'):
+    opts['cache'].write_text(header + '\n' + json.dumps(record) + '\n')
+    with pytest.raises(ValueError, match=r'cache:2:.*index'):
         score(team, solo, size=2, selector=opts)
 
 
@@ -281,9 +294,9 @@ def test_transient_retry_and_auth(monkeypatch):
         score(team, solo, size=2, selector={'model': 'm', 'api_key_env': 'TEST_SELECTOR_KEY'})
 
 
-@pytest.mark.parametrize('flags', [['--selector', ''], ['--selector', ' '], ['--selector-url', ''],
-                                   ['--selector-api-key-env', ''], ['--selector', 'm', '--selector-url', 'ftp://x'],
-                                   ['--selector', 'm', '--selector-artifact', ' ']])
+@pytest.mark.parametrize('flags', [['--selector-artifact', ' '],
+                                   ['--selector', '--selector-spec', 'spec.yaml'],
+                                   ['--selector', '--selector-artifact', ' ']])
 def test_cli_validation(flags):
     result = CliRunner().invoke(app, ['ladder', '--team', 'missing', '--solo', 'missing', *flags])
     assert result.exit_code == 1
@@ -299,9 +312,11 @@ def test_cli_selector_text_and_json(tmp_path):
         items = [row(name, 'x', 'yes', 1, 20 if name == 'team' else 10, 1)]
         if name == 'solo':
             items.append(row('solo2', 'x', 'no', 0, 10, 1))
+        for item in items:
+            item['selector_config'] = ['m', {'urls': ['http://test/v1']}]
         (folder / 'index.jsonl').write_text(''.join(json.dumps(item) + '\n' for item in items))
     args = ['ladder', '--team', str(tmp_path / 'team'), '--solo', str(tmp_path / 'solo'),
-            '--selector', 'm', '--selector-url', 'http://test/v1', '--size', '2']
+            '--selector', '--size', '2']
     result = CliRunner().invoke(app, [*args, '--json'])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)['selector']['select_N']['mean'] is not None
@@ -376,14 +391,8 @@ def test_insufficient_pool_has_no_partial_selection_latency():
 
 
 def test_whitespace_api_key_error_is_readable(monkeypatch):
-    monkeypatch.setenv('MY_SELECTOR_KEY', ' ')
     monkeypatch.setenv('OTHER_API_KEY', '        ')
-    result = CliRunner().invoke(app, ['ladder', '--team', 'missing', '--solo', 'missing',
-                                     '--selector', 'm', '--selector-url', 'http://test/v1',
-                                     '--selector-api-key-env', 'MY_SELECTOR_KEY'])
-    assert result.exit_code == 1
-    assert 'selector API key environment variable MY_SELECTOR_KEY is missing or invalid' in result.output
-    assert '[redacted]' not in result.output
+    assert '[redacted]' not in safe_error(ValueError('selector key is invalid'))
 
 
 @respx.mock
@@ -400,15 +409,214 @@ def test_redirect_rejected_and_null_error_accepted():
 @pytest.mark.parametrize('url', ['http://@example.com/v1', 'http://example.com:abc/v1',
                                  'http://example.com:99999/v1'])
 def test_invalid_selector_urls(url):
-    result = CliRunner().invoke(app, ['ladder', '--team', 'missing', '--solo', 'missing',
-                                     '--selector', 'm', '--selector-url', url])
-    assert result.exit_code == 1
-    assert 'selector URL' in result.output
+    with pytest.raises(ValueError, match='selector URL'):
+        select({}, [], 1, size=1, seed=0, model='m', inference=Inference(urls=[url]))
 
 
 @pytest.mark.parametrize('cache', ['', '   ', '.'])
 def test_selector_cache_rejects_empty_or_directory(cache):
     result = CliRunner().invoke(app, ['ladder', '--team', 'missing', '--solo', 'missing',
-                                     '--selector', 'm', '--selector-cache', cache])
+                                     '--selector', '--selector-cache', cache])
     assert result.exit_code == 1
     assert '--selector-cache must be a non-empty file path' in result.output
+
+
+@respx.mock
+def test_offline_cache_and_standard_spec(tmp_path, monkeypatch):
+    monkeypatch.setenv('MODEL_URL', 'http://test/v1')
+    spec = tmp_path / 'spec.yaml'
+    spec.write_text('''name: run
+model: m
+task:
+  repo: https://huggingface.co/datasets/example/tasks
+  selector: example
+  revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+inference:
+  urls: ["${MODEL_URL}"]
+  api_format: vllm_chat_completions
+  reasoning_effort: off
+  max_tokens: 100
+''')
+    for name in ('team', 'solo'):
+        folder = tmp_path / name
+        folder.mkdir()
+        items = [row(name, 'x', 'yes', 1, 20 if name == 'team' else 10, 1)]
+        if name == 'solo':
+            items.append(row('solo2', 'x', 'no', 0, 10, 1))
+        (folder / 'index.jsonl').write_text(''.join(json.dumps(item) + '\n' for item in items))
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<think>2</think>Verify. <choice>1</choice>'}}],
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+    args = ['ladder', '--team', str(tmp_path / 'team'), '--solo', str(tmp_path / 'solo'),
+            '--size', '2', '--selector-cache', str(tmp_path / 'cache'), '--json']
+    result = CliRunner().invoke(app, [*args, '--selector-spec', str(spec)])
+    assert result.exit_code == 0, result.output
+    assert route.call_count == 4
+    body = json.loads(route.calls[0].request.content)
+    assert body['chat_template_kwargs'] == {'enable_thinking': False}
+    assert body['max_tokens'] == 100
+    original = json.loads(result.output)['selector']
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['selector'] == original
+    assert route.call_count == 4
+    cache = tmp_path / 'cache'
+    lines = cache.read_text().splitlines()
+    cache.write_text('\n'.join(lines[:-1]) + '\n')
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert 'missing selector draw' in result.output
+    assert route.call_count == 4
+
+
+@respx.mock
+def test_multiple_endpoints_and_tagged_reasoning():
+    bodies = []
+    def answer(request):
+        bodies.append((str(request.url), json.loads(request.content)))
+        return response('<think>first <choice>2</choice></think>reason\n<choice>1</choice>')
+    respx.post('http://a/v1/chat/completions').mock(side_effect=answer)
+    respx.post('http://b/v1/chat/completions').mock(side_effect=answer)
+    team, solo = inputs()
+    inference = Inference(urls=['http://a/v1', 'http://b/v1'], api_format='vllm_chat_completions',
+                          reasoning_effort='off', max_working=2)
+    result = score(team, solo, size=2, selector={'model': 'Qwen/Qwen3.5-9B', 'inference': inference, 'draws': 4})['selector']
+    assert result['select_N']['unscored_tasks'] == 0
+    assert {url for url, _ in bodies} == {'http://a/v1/chat/completions', 'http://b/v1/chat/completions'}
+    assert all(body['chat_template_kwargs'] == {'enable_thinking': False} for _, body in bodies)
+
+
+@respx.mock
+def test_selector_concurrency_is_bounded():
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    def answer(request):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(.05)
+        with lock:
+            active -= 1
+        return response('<choice>1</choice>')
+    respx.post('http://a/v1/chat/completions').mock(side_effect=answer)
+    respx.post('http://b/v1/chat/completions').mock(side_effect=answer)
+    team, solo = inputs()
+    inference = Inference(urls=['http://a/v1', 'http://b/v1'], max_working=2)
+    score(team, solo, size=2, selector={'model': 'm', 'inference': inference, 'draws': 4})
+    assert peak == 2
+
+
+def test_full_trajectory_precedes_answer(tmp_path):
+    write(tmp_path / 'artifacts/app/answer.txt', '42')
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'user', 'message': 'What is x?'},
+        {'source': 'agent', 'message': 'I solve the equation and obtain x = 42.'}]}))
+    candidate, prompt = extract(tmp_path, None, [])
+    assert 'solve the equation' in candidate
+    assert candidate.endswith('Final answer: 42')
+    assert prompt == 'What is x?'
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'agent', 'message': 'reason ' * 20000}]}))
+    candidate, _ = extract(tmp_path, None, [])
+    assert len(candidate) <= 64000 and candidate.endswith('Final answer: 42')
+
+
+@respx.mock
+def test_cache_replays_across_local_and_exported_bundles(tmp_path):
+    def bundle(name, reward, output):
+        root = tmp_path / name
+        root.mkdir()
+        (root / 'run.json').write_text(json.dumps({
+            'swarm': name, 'started_at': '2026-11-27T10:00:00+00:00',
+            'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
+            'spec': {'inference': {'urls': ['http://test/v1']}, 'types': {'agent': {
+                'model': 'm', 'replicas': 1, 'harbor': {'config': {'task': {}}}}}},
+            'agents': [{'name': 'a', 'type': 'agent', 'worker': 'w0'}],
+            'workers': [{'id': 'w0', 'crashes': 0}]}))
+        trial = root / 'agents/_harbor/a/trials/t1'
+        trial_result(trial, 't1', reward=reward)
+        doc = json.loads((trial / 'result.json').read_text())
+        doc['agent_result'] = {'n_input_tokens': 5, 'n_output_tokens': output}
+        (trial / 'result.json').write_text(json.dumps(doc))
+        write(trial / 'verifier/grade.json', json.dumps({'submission': 'right' if reward else 'wrong'}))
+        return root
+
+    team = bundle('team', 1, 20)
+    solos = [bundle('s1', 1, 10), bundle('s2', 0, 10)]
+    team_rows = load_paths([team], selector_artifacts=[])
+    solo_rows = load_paths(solos, selector_artifacts=[])
+    model, inference = infer(solo_rows)
+    cache = tmp_path / 'selection.jsonl'
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}],
+        'usage': {'prompt_tokens': 2, 'completion_tokens': 3}})
+    live = score(team_rows, solo_rows, size=2, selector={
+        'model': model, 'inference': inference, 'cache': cache, 'draws': 2})['selector']
+    for arm, paths in [('team-export', [team]), ('solo-export', solos)]:
+        export.export([export.Source(path.name, run_dir=path) for path in paths], tmp_path / arm,
+                      export.Secrets(shell=False))
+    replay = score(load_paths([tmp_path / 'team-export'], selector_artifacts=[]),
+                   load_paths([tmp_path / 'solo-export'], selector_artifacts=[]), size=2,
+                   selector={'offline': True, 'cache': cache, 'draws': 2})['selector']
+    assert replay['select_N'] == live['select_N']
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_hf_router_uses_inference_provider_and_key(monkeypatch):
+    monkeypatch.setenv('TEST_ROUTER_KEY', 'router-test-key')
+    route = respx.post('https://router.huggingface.co/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}]})
+    team, solo = inputs()
+    inference = Inference(hf_router={'provider': 'deepinfra'}, api_key_env='TEST_ROUTER_KEY',
+                          reasoning_effort='low', max_tokens=200)
+    score(team, solo, size=2, selector={'model': 'org/model', 'inference': inference, 'draws': 1})
+    request = route.calls[0].request
+    body = json.loads(request.content)
+    assert body['model'] == 'org/model:deepinfra'
+    assert body['reasoning_effort'] == 'low'
+    assert body['max_tokens'] == 200
+    assert request.headers['Authorization'] == 'Bearer router-test-key'
+
+
+def test_inherited_selector_requires_matching_solo_configuration(tmp_path, monkeypatch):
+    monkeypatch.setenv('SELECTOR_KEY', ' ')
+    for name in ('team', 'solo'):
+        folder = tmp_path / name
+        folder.mkdir()
+        items = [row(name, 'x', 'yes', 1, 10, 1)]
+        if name == 'solo':
+            items.append(row('solo2', 'x', 'no', 0, 10, 1))
+        for item in items:
+            item['selector_config'] = ['m', {'urls': ['http://test/v1'], 'api_key_env': 'SELECTOR_KEY'}]
+        if name == 'solo':
+            items[1]['selector_config'][0] = 'different-model'
+        (folder / 'index.jsonl').write_text(''.join(json.dumps(item) + '\n' for item in items))
+    args = ['ladder', '--team', str(tmp_path / 'team'), '--solo', str(tmp_path / 'solo'), '--selector']
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert 'disagree' in result.output and '--selector-spec' in result.output
+    path = tmp_path / 'solo/index.jsonl'
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    entries[1]['selector_config'][0] = 'm'
+    path.write_text(''.join(json.dumps(item) + '\n' for item in entries))
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert 'selector API key environment variable SELECTOR_KEY is missing or invalid' in result.output
+
+
+def test_custom_selector_key_is_redacted_on_client_setup_error(tmp_path, monkeypatch):
+    monkeypatch.setenv('SELECTOR_CREDENTIAL', 'not-ascii-🙂')
+    for name in ('team', 'solo'):
+        folder = tmp_path / name
+        folder.mkdir()
+        item = row(name, 'x', 'yes', 1, 10, 1)
+        item['selector_config'] = ['m', {'urls': ['http://test/v1'], 'api_key_env': 'SELECTOR_CREDENTIAL'}]
+        (folder / 'index.jsonl').write_text(json.dumps(item) + '\n')
+    result = CliRunner().invoke(app, ['ladder', '--team', str(tmp_path / 'team'),
+                                     '--solo', str(tmp_path / 'solo'), '--selector'])
+    assert result.exit_code == 1
+    assert 'not-ascii-🙂' not in result.output
+    assert 'not-ascii-' not in result.output

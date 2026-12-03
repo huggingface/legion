@@ -13,9 +13,11 @@ from typer.testing import CliRunner
 import legion
 from legion import client, ops, results, rundir, sweep
 from legion.cli import app
+from legion.controller import servers
 from legion.controller.preflight import PreflightReport
 from legion.harbor import sources
 from legion.harbor.results import write_json
+from legion.models import Inference
 from legion.results import Outcome
 from legion.specrender import read_env_file
 from legion.sweep import Attempt, make_plan
@@ -1016,3 +1018,263 @@ def test_controller_death_during_final_checkpoint_recovers_cell_without_stopping
     ]
     cell_b = plan.cells[1].key
     assert rows[cell_b]["status"] == "completed" and len(rows[cell_b]["attempts"]) == 1
+
+
+def test_selector_plan_is_offline(matrix, tmp_path, respx_mock):
+    matrix.write_text(matrix.read_text() + '''\nselector:\n  size: 2\n  draws: 4\n  artifact: [/app/proof.md]\n''')
+    root = tmp_path / 'runs'
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root), '--plan'])
+    assert result.exit_code == 0, result.output
+    plan = json.loads(result.output)
+    assert plan['selector']['size'] == 2
+    assert plan['selector']['artifact'] == ['/app/proof.md']
+    assert not root.exists()
+    assert not respx_mock.calls
+
+
+def test_sweep_selector_runs_after_completed_solo_cells(matrix, tmp_path, monkeypatch, respx_mock):
+    matrix.write_text(matrix.read_text() + '''\nselector:\n  size: 2\n  draws: 2\n''')
+    plan = sweep.make_plan(matrix)
+    root = tmp_path / 'runs'
+    rows = []
+    for i, cell in enumerate(plan.cells):
+        run = root / cell.key / f'run{i}'
+        run.mkdir(parents=True)
+        (run / 'run.json').write_text(json.dumps({
+            'swarm': f'run{i}', 'started_at': '2026-11-27T10:00:00+00:00',
+            'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
+            'spec': {'types': {'agent': {'replicas': 1, 'harbor': {'config': {'task': {}}},
+                'resolved_model': {'model_id': 'test-model', 'context_window': 8192,
+                                   'inference': {'urls': ['http://model.example/v1'], 'max_tokens': 100}}}}},
+            'agents': [{'name': 'a', 'type': 'agent', 'worker': 'w0'}], 'workers': [{'id': 'w0', 'crashes': 0}]}))
+        trial = run / 'agents/_harbor/a/trials/t1'
+        (trial / 'verifier').mkdir(parents=True)
+        (trial / 'result.json').write_text(json.dumps({'task_name': 'same',
+            'verifier_result': {'rewards': {'reward': 1 if i == 0 else 0}},
+            'agent_result': {'n_input_tokens': 5, 'n_output_tokens': 10}}))
+        (trial / 'verifier/grade.json').write_text(json.dumps({'submission': f'answer{i}'}))
+        rows.append({'cell': cell.key, 'status': 'completed', 'selected_attempt': str(run.relative_to(root))})
+    monkeypatch.setattr(sweep, '_schedule', lambda *args: rows)
+    route = respx_mock.post('http://model.example/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}],
+        'usage': {'prompt_tokens': 5, 'completion_tokens': 2}})
+    result = sweep.execute(plan, root, say=lambda _: None)
+    assert result == rows
+    assert route.call_count == 2
+    assert json.loads(route.calls[0].request.content)['max_tokens'] == 100
+    assert (root / 'selector-cache.jsonl').is_file()
+
+
+def test_selector_plan_accepts_managed_servers_without_network(matrix):
+    spec = matrix.parent / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
+                                            '  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n')
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--plan'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['selector']['size'] == 2
+
+
+def test_managed_selector_cleanup_keeps_controller_if_cancel_unconfirmed(matrix, tmp_path, monkeypatch):
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n')
+    plan = sweep.make_plan(matrix)
+    root = tmp_path / 'runs'
+    cell = plan.cells[0]
+    run = root / cell.key / 'attempt-r0'
+    run.mkdir(parents=True)
+    write_json(run / 'attempt.json', Attempt(phase='completed', selector_server_held=True,
+                                              selector_server_jobs=['server-job']).model_dump())
+    api = client.Client({'LEGION_URL': 'http://controller.test'})
+    monkeypatch.setattr(sweep, '_client', lambda _: api)
+    monkeypatch.setattr(ops, 'down', lambda *args: pytest.fail('controller must stay alive'))
+    def http(request):
+        if request.method == 'DELETE':
+            return httpx.Response(200, json={'cancelled': []})
+        return httpx.Response(200, json=[{'job_id': 'server-job', 'stage': 'RUNNING'}])
+    monkeypatch.setattr(client, 'connect', lambda *_: httpx.Client(
+        base_url='http://controller.test', transport=httpx.MockTransport(http)))
+    with pytest.raises(ValueError, match='cancellation was not confirmed'):
+        sweep._release_selector_servers(plan, root)
+    assert sweep._load(run).selector_server_held
+
+
+def test_managed_selector_uses_retained_endpoint_and_cleans_up(matrix, tmp_path, monkeypatch, respx_mock):
+    spec = matrix.parent / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
+                                            '  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n  draws: 2\n')
+    monkeypatch.setenv('HF_TOKEN', 'test-only-token')
+    plan = sweep.make_plan(matrix)
+    root = tmp_path / 'runs'
+    rows = []
+    for i, cell in enumerate(plan.cells):
+        run = root / cell.key / f'run{i}-r0'
+        run.mkdir(parents=True)
+        write_json(run / 'attempt.json', Attempt(phase='completed', selector_server_held=True,
+                   selector_server_jobs=[f'job{i}']).model_dump())
+        (run / 'run.json').write_text(json.dumps({
+            'swarm': run.name, 'started_at': '2026-11-27T10:00:00+00:00',
+            'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
+            'spec': {'types': {'agent': {'replicas': 1, 'harbor': {'config': {'task': {}}}}}},
+            'agents': [{'name': 'a', 'worker': 'w0'}], 'workers': [{'id': 'w0', 'crashes': 0}]}))
+        trial = run / 'agents/_harbor/a/trials/t1'
+        (trial / 'verifier').mkdir(parents=True)
+        (trial / 'result.json').write_text(json.dumps({'task_name': 'same',
+            'verifier_result': {'rewards': {'reward': 1 if i == 0 else 0}},
+            'agent_result': {'n_input_tokens': 5, 'n_output_tokens': 10}}))
+        (trial / 'verifier/grade.json').write_text(json.dumps({'submission': f'answer{i}'}))
+        rows.append({'cell': cell.key, 'status': 'completed', 'selected_attempt': str(run.relative_to(root))})
+    monkeypatch.setattr(sweep, '_schedule', lambda *args: rows)
+    api = client.Client({'LEGION_URL': 'http://controller.test'})
+    monkeypatch.setattr(sweep, '_client', lambda _: api)
+    state = {'calls': []}
+    inference = plan.cells[0].spec.inference.model_copy(update={'urls': ['http://model.example/v1']})
+    def controller(request):
+        name = request.url.path.split('/')[2]
+        job = 'job0' if name == 'run0-r0' else 'job1'
+        state['calls'].append((request.method, request.url.path))
+        if request.url.path.endswith('/servers'):
+            if request.method == 'DELETE':
+                return httpx.Response(200, json={'cancelled': [job]})
+            return httpx.Response(200, json=[{'job_id': job, 'stage': 'RUNNING'}])
+        endpoint = 'http://model.example/v1' if name == 'run0-r0' else 'http://other.example/v1'
+        block = inference.model_copy(update={'urls': [endpoint]})
+        return httpx.Response(200, json={'spec': {'types': {'agent': {'resolved_model': {
+            'model_id': 'test-model', 'inference': block.model_dump(mode='json')}}}}})
+    monkeypatch.setattr(client, 'connect', lambda *_: httpx.Client(
+        base_url='http://controller.test', transport=httpx.MockTransport(controller)))
+    monkeypatch.setattr(ops, 'down', lambda api, name: state['calls'].append(('down', name)))
+    route = respx_mock.post('http://model.example/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}],
+        'usage': {'prompt_tokens': 5, 'completion_tokens': 2}})
+    other = respx_mock.post('http://other.example/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}],
+        'usage': {'prompt_tokens': 5, 'completion_tokens': 2}})
+    assert sweep.execute(plan, root, say=lambda _: None) == rows
+    assert route.call_count == other.call_count == 1
+    assert all(call.request.headers['Authorization'] == 'Bearer test-only-token' for call in [*route.calls, *other.calls])
+    assert len([entry for entry in state['calls'] if entry[0] == 'DELETE']) == 2
+    assert len([entry for entry in state['calls'] if entry[0] == 'down']) == 2
+    assert all(not sweep._load(root / row['selected_attempt']).selector_server_held for row in rows)
+    # A completed managed cache resumes offline even after the servers are gone.
+    assert sweep.execute(plan, root, say=lambda _: None) == rows
+    assert route.call_count + other.call_count == 2
+
+    # A partial cache starts a new selector-only server and spends only the missing draw.
+    cache = root / 'selector-cache.jsonl'
+    lines = cache.read_text().splitlines()
+    cache.write_text('\n'.join(lines[:-1]) + '\n')
+    class FakeServers:
+        def __init__(self, env, label):
+            pass
+        def start(self, spec):
+            return []
+        def stop(self, swarm):
+            pass
+        def _jobs(self, swarm, spec):
+            return []
+    monkeypatch.setattr(servers, 'Servers', FakeServers)
+    monkeypatch.setattr(ops, 'wait_servers', lambda *args: [{'url': 'http://model.example/v1'}])
+    assert sweep.execute(plan, root, say=lambda _: None) == rows
+    assert route.call_count + other.call_count == 3
+
+
+def test_selector_server_restarts_and_stops_on_resume(tmp_path, monkeypatch):
+    events = []
+    class FakeServers:
+        def __init__(self, env, label):
+            events.append(('init', label))
+        def start(self, spec):
+            events.append(('start', spec.swarm))
+            return []
+        def stop(self, swarm):
+            events.append(('stop', swarm))
+        def _jobs(self, swarm, spec):
+            return []
+    monkeypatch.setattr(servers, 'Servers', FakeServers)
+    monkeypatch.setattr(ops, 'wait_servers', lambda *args: [{'url': 'http://managed/v1'}])
+    inference = Inference(hf_jobs={'flavor': 'a10g-small', 'tool_call_parser': 'hermes'})
+    with sweep._standalone_selector_server(tmp_path, 'm', inference, '', {}, lambda _: None) as resolved:
+        assert resolved.endpoints == ['http://managed/v1']
+    assert [e[0] for e in events] == ['init', 'start', 'stop']
+
+
+def test_inflight_managed_attempt_keeps_server_for_resume(matrix, tmp_path, monkeypatch):
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n')
+    plan = sweep.make_plan(matrix)
+    root = tmp_path / 'runs'
+    run = root / plan.cells[0].key / 'attempt-r0'
+    run.mkdir(parents=True)
+    write_json(run / 'attempt.json', Attempt(phase='running', selector_server_held=True,
+                                              selector_server_jobs=['server-job']).model_dump())
+    monkeypatch.setattr(sweep, '_client', lambda _: pytest.fail('in-flight server must remain running'))
+    sweep._release_selector_servers(plan, root)
+    assert sweep._load(run).selector_server_held
+
+
+def test_managed_cancellation_receipt_survives_controller_shutdown_failure(matrix, tmp_path, monkeypatch):
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n')
+    plan = sweep.make_plan(matrix)
+    root = tmp_path / 'runs'
+    run = root / plan.cells[0].key / 'attempt-r0'
+    run.mkdir(parents=True)
+    write_json(run / 'attempt.json', Attempt(phase='completed', selector_server_held=True,
+                                              selector_server_jobs=['server-job']).model_dump())
+    api = client.Client({'LEGION_URL': 'http://controller.test'})
+    monkeypatch.setattr(sweep, '_client', lambda _: api)
+    state = {'cancelled': False, 'down_calls': 0}
+    def http(request):
+        if request.method == 'DELETE':
+            if state['cancelled']:
+                return httpx.Response(200, json={'cancelled': []})
+            state['cancelled'] = True
+            return httpx.Response(200, json={'cancelled': ['server-job']})
+        return httpx.Response(200, json=[] if state['cancelled'] else [{'job_id': 'server-job', 'stage': 'RUNNING'}])
+    monkeypatch.setattr(client, 'connect', lambda *_: httpx.Client(
+        base_url='http://controller.test', transport=httpx.MockTransport(http)))
+    def down(*args):
+        state['down_calls'] += 1
+        if state['down_calls'] == 1:
+            raise ValueError('shutdown interrupted')
+    monkeypatch.setattr(ops, 'down', down)
+    with pytest.raises(ValueError, match='shutdown interrupted'):
+        sweep._release_selector_servers(plan, root)
+    attempt = sweep._load(run)
+    assert attempt.selector_server_jobs == ['server-job']
+    assert attempt.selector_servers_cancelled == ['server-job']
+    sweep._release_selector_servers(plan, root)
+    assert not sweep._load(run).selector_server_held
+
+
+def test_completed_solo_selection_survives_incomplete_team(matrix, tmp_path, monkeypatch, respx_mock):
+    matrix.write_text(matrix.read_text() + '''\nselector:\n  size: 1\n  solo: [a]\n  team: [b]\n''')
+    plan = sweep.make_plan(matrix)
+    root = tmp_path / 'runs'
+    first, second = plan.cells
+    run = root / first.key / 'run0'
+    run.mkdir(parents=True)
+    (run / 'run.json').write_text(json.dumps({
+        'swarm': 'run0', 'started_at': '2026-11-27T10:00:00+00:00',
+        'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
+        'spec': {'types': {'agent': {'replicas': 1, 'harbor': {'config': {'task': {}}}}}},
+        'agents': [{'name': 'a', 'worker': 'w0'}], 'workers': [{'id': 'w0', 'crashes': 0}]}))
+    trial = run / 'agents/_harbor/a/trials/t1'
+    (trial / 'verifier').mkdir(parents=True)
+    (trial / 'result.json').write_text(json.dumps({'task_name': 'same',
+        'verifier_result': {'rewards': {'reward': 1}},
+        'agent_result': {'n_input_tokens': 5, 'n_output_tokens': 10}}))
+    (trial / 'verifier/grade.json').write_text(json.dumps({'submission': 'yes'}))
+    rows = [{'cell': first.key, 'status': 'completed', 'selected_attempt': str(run.relative_to(root))},
+            {'cell': second.key, 'status': 'infrastructure_failure', 'selected_attempt': None}]
+    monkeypatch.setattr(sweep, '_schedule', lambda *args: rows)
+    notes = []
+    sweep.execute(plan, root, say=notes.append)
+    assert (root / 'selector-cache.jsonl').is_file()
+    assert any('team cells are incomplete' in line for line in notes)
+    assert not respx_mock.calls
+
+
+def test_selector_omitted_keeps_existing_sweep_fingerprint(matrix):
+    plan = sweep.make_plan(matrix)
+    original_config = plan.config.model_dump(exclude={'selector'})
+    assert plan.fingerprint == sweep._digest([original_config, [cell.fingerprint for cell in plan.cells], None])

@@ -10,18 +10,22 @@ import random
 import re
 import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlsplit
 
 import httpx
 
 from legion import export, latency
 from legion.harbor.results import safe_error
+from legion.models import DEFAULT_PI_MAX_TOKENS, OUTPUT_MARGIN_TOKENS, Inference
 
-MAX_TEXT = 12000
-DRAWS = 16
+MAX_TEXT = 64000
+DRAWS = 4
 TEMPERATURE = 0
 
 
@@ -32,6 +36,18 @@ def _text(value) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
 
+
+def _cap(text: str, limit: int) -> str:
+    """Keep both the start of the solution and its final answer when truncating."""
+    if len(text) <= limit:
+        return text
+    marker = '\n[truncated]\n'
+    if limit <= len(marker):
+        return text[-limit:]
+    remaining = limit - len(marker)
+    head = remaining * 2 // 3
+    return text[:head] + marker + text[-(remaining - head):]
+
 def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: Path | None = None) -> tuple[str | None, str | None]:
     """Read candidate evidence only from safe paths inside the trial or its safe sessions."""
     answer = _text(answer)
@@ -39,7 +55,7 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
     steps_root = export.safe_dir(trial, 'steps')
     steps = sorted((p for p in steps_root.iterdir() if export.safe_dir(steps_root, p.name)), reverse=True) if steps_root else []
     prefixes = [Path('.'), *(Path('steps') / p.name for p in steps)]
-    for name in [*artifacts, '/app/answer.txt']:
+    for name in artifacts:
         rel = name.lstrip('/')
         options = [f'artifacts/{rel}'] if name.startswith('/') else (
             [rel] if rel.startswith('artifacts/') else [rel, f'artifacts/{rel}'])
@@ -52,7 +68,6 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
                 break
         if candidate:
             break
-    candidate = candidate or answer
     problem, trajectory_candidate = None, None
     # Root trajectory is followed by steps in order, so the last step wins.
     for prefix in [Path('.'), *(Path('steps') / p.name for p in reversed(steps))]:
@@ -64,6 +79,7 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
         except (ValueError, OSError):
             continue
         entries = doc.get('steps') if isinstance(doc, dict) else None
+        assistant_messages = []
         for step in entries if isinstance(entries, list) else []:
             if not isinstance(step, dict):
                 continue
@@ -71,8 +87,9 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
             if text and step.get('source') == 'user' and not problem:
                 problem = text
             if text and step.get('source') == 'agent':
-                trajectory_candidate = text
-    candidate = candidate or trajectory_candidate
+                assistant_messages.append(text)
+        if assistant_messages:
+            trajectory_candidate = '\n\n'.join(assistant_messages)
     session_candidate = None
     for root in (sessions, export.safe_dir(trial, 'agent/pi/sessions')):
         if root is None:
@@ -81,6 +98,7 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
             safe = export.safe_file(root, path.name)
             if not safe:
                 continue
+            assistant_messages = []
             for line in safe.read_text(errors='replace').splitlines():
                 try:
                     entry = json.loads(line)
@@ -93,9 +111,20 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
                 if text and message.get('role') == 'user' and not problem:
                     problem = text
                 if text and message.get('role') == 'assistant':
-                    session_candidate = text
-    candidate = candidate or session_candidate
-    return (candidate[:MAX_TEXT] if candidate else None, problem[:MAX_TEXT] if problem else None)
+                    assistant_messages.append(text)
+            if assistant_messages:
+                session_candidate = '\n\n'.join(assistant_messages)
+    if not answer:
+        for prefix in prefixes:
+            path = export.safe_file(trial, prefix / 'artifacts/app/answer.txt')
+            if path and (answer := _text(path.read_text(errors='replace'))):
+                break
+    if candidate is None:
+        candidate = trajectory_candidate or session_candidate
+        if candidate and answer:
+            candidate += '\n\nFinal answer: ' + answer
+        candidate = candidate or answer
+    return (_cap(candidate, MAX_TEXT) if candidate else None, _cap(problem, MAX_TEXT) if problem else None)
 
 
 def config(model: str, url: str | None, api_key_env: str | None, artifacts: list[str] = ()) -> tuple[str, str, str]:
@@ -134,6 +163,7 @@ def _usage(value):
 
 def _read_cache(cache: Path | None) -> dict:
     saved = {}
+    metadata = None
     if cache and cache.exists():
         with cache.open() as f:
             fcntl.flock(f, fcntl.LOCK_SH)
@@ -142,6 +172,15 @@ def _read_cache(cache: Path | None) -> dict:
                     continue
                 try:
                     record = json.loads(line)
+                    if isinstance(record, dict) and record.get('format') == 'legion-selector/1':
+                        model = record.get('model')
+                        if not isinstance(model, str) or not model.strip() or not isinstance(record.get('inference'), dict):
+                            raise ValueError('invalid metadata')
+                        current = (model, Inference.model_validate(record['inference']))
+                        if metadata is not None and metadata != current:
+                            raise ValueError('conflicting metadata')
+                        metadata = current
+                        continue
                     if not isinstance(record, dict) or not isinstance(record.get('key'), str):
                         raise ValueError('invalid key')  # noqa: TRY004
                     value = record.get('value')
@@ -162,6 +201,78 @@ def _read_cache(cache: Path | None) -> dict:
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f'{cache}:{number}: invalid selector cache record: {exc}') from exc
     return saved
+
+
+
+def cache_config(path: Path) -> tuple[str, Inference]:
+    if not path.is_file():
+        raise ValueError(f'{path}: selector cache does not exist')
+    with path.open() as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+        for number, line in enumerate(f, 1):
+            try:
+                entry = json.loads(line)
+                if isinstance(entry, dict) and entry.get('format') == 'legion-selector/1':
+                    return entry['model'], Inference.model_validate(entry['inference'])
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ValueError(f'{path}:{number}: invalid selector metadata') from exc
+    raise ValueError(f'{path}: selector metadata missing; create a cache with a live selector first')
+
+
+
+def cache_inference(inference: Inference) -> Inference:
+    """Ignore transient managed-server URLs and lifetimes in draw identities."""
+    inference = inference.unpinned()
+    if inference.hf_jobs is not None:
+        inference = inference.model_copy(update={
+            'hf_jobs': inference.hf_jobs.model_copy(update={'timeout': None})})
+    return inference
+
+def _ensure_metadata(cache: Path, model: str, inference: Inference) -> None:
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with cache.open('a+') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        line = f.readline()
+        if line:
+            try:
+                entry = json.loads(line)
+                if (not isinstance(entry, dict) or entry.get('format') != 'legion-selector/1'
+                        or (entry.get('model'), cache_inference(Inference.model_validate(entry.get('inference')))) != (model, cache_inference(inference))):
+                    raise ValueError('selector configuration differs from cache')
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f'{cache}:1: invalid or mismatched selector metadata') from exc
+        else:
+            f.write(json.dumps({'format': 'legion-selector/1', 'model': model,
+                                'inference': inference.model_dump(mode='json')}) + '\n')
+            f.flush()
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _write_cache(cache: Path, record: dict) -> None:
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with cache.open('a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(record) + '\n')
+        f.flush()
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _endpoint(model: str, inference: Inference, *, offline: bool = False, env=None) -> tuple[list[str], str]:
+    if inference.api_format not in ('openai_chat_completions', 'vllm_chat_completions'):
+        raise ValueError(f'selector does not support api_format {inference.api_format}')
+    endpoints = inference.endpoints
+    if not endpoints:
+        raise ValueError('selector inference has no live endpoints; use --selector-spec with resolved URLs')
+    for url in endpoints:
+        config(model, url, None)
+    key_env = inference.key_env
+    if offline or key_env is None:
+        return endpoints, ''
+    raw = (os.environ if env is None else env).get(key_env)
+    if raw is None or not raw.strip() or '\r' in raw or '\n' in raw:
+        raise ValueError(f'selector API key environment variable {key_env} is missing or invalid')
+    return endpoints, raw.strip()
 
 
 def _post(client: httpx.Client, base: str, payload: dict, key: str) -> httpx.Response:
@@ -226,23 +337,44 @@ def _telemetry(records):
 
 
 def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
-           model: str, url: str | None = None, api_key_env: str | None = None,
-           cache: Path | None = None, draws: int = DRAWS) -> dict:
+           model: str | None = None, inference: Inference | None = None, url: str | None = None, api_key_env: str | None = None,
+           cache: Path | None = None, draws: int = DRAWS, offline: bool = False, env=None) -> dict:
     if type(draws) is not int or draws < 1 or type(size) is not int or size < 1:
         raise ValueError('selector draws and size must be positive integers')
     if type(nb) not in (int, float) or not math.isfinite(nb) or nb <= 0:
         raise ValueError('selector budget must be finite and positive')
-    model, base, key = config(model, url, api_key_env)
+    if offline:
+        if cache is None:
+            raise ValueError('offline selection requires --selector-cache')
+        model, inference = cache_config(cache)
+    elif inference is None:
+        model, base, _ = config(model, url, api_key_env)
+        inference = Inference(urls=[base], api_key_env=api_key_env)
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError('selector model must be non-empty')
+    model = model.strip()
+    endpoints, key = _endpoint(model, inference, offline=offline, env=env)
+    max_output = inference.max_tokens or (
+        max(1, min(DEFAULT_PI_MAX_TOKENS, inference.context_window - OUTPUT_MARGIN_TOKENS))
+        if inference.context_window else DEFAULT_PI_MAX_TOKENS)
+    budget_chars = (min(MAX_TEXT, max(256, inference.context_window - max_output - 1024) * 4)
+                    if inference.context_window else MAX_TEXT)
+    cache_identity = {'model': model, 'inference': cache_inference(inference).model_dump(mode='json')}
     for detail in details:
         pool = solos.get(detail['task']) or []
         if not pool:
             raise ValueError(f"{detail['task']}: empty solo pool")
         if any(not r.get('candidate') or not _text(r['candidate'][0]) for r in pool):
             raise ValueError(f"{detail['task']}: missing candidate text; use --selector-artifact or provide answers/trajectories")
+    if cache and not offline:
+        _ensure_metadata(cache, model, inference)
     saved = _read_cache(cache)
     task_results, calls_by_size = [], {}
+    cache_lock = Lock()
+    request_number = 0
     headers = {'Authorization': f'Bearer {key}'} if key else {}
-    with httpx.Client(timeout=120, headers=headers) as client:
+    workers = min(32, inference.max_working or max(4, 8 * len(endpoints)))
+    with (nullcontext(None) if offline else httpx.Client(timeout=120, headers=headers)) as client, ThreadPoolExecutor(max_workers=workers) as executor:
         for detail in details:
             task = detail['task']
             pool = sorted(solos[task], key=lambda r: r['identity'])
@@ -261,41 +393,60 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
                     continue
                 rng = random.Random(int.from_bytes(hashlib.sha256(f'{seed}:{task}:{n}'.encode()).digest()[:8], 'big'))
                 outcomes = []
+                scheduled = []
                 for draw in range(draws):
                     candidates = rng.sample(pool, n)
                     rng.shuffle(candidates)
                     problem = next((r['candidate'][1] for r in candidates if r['candidate'][1]), None)
+                    problem = problem[:min(16000, budget_chars // 4)] if problem else None
+                    candidate_budget = max(1, (budget_chars - len(problem or '')) // n)
                     prompt = (f'Problem:\n{problem}\n\n' if problem else '') + '\n\n'.join(
-                        f'Candidate {i}:\n{r["candidate"][0][:max(1, MAX_TEXT // n)]}' for i, r in enumerate(candidates, 1))
-                    messages = [{'role': 'system', 'content': 'Compare the candidates for correctness and quality. Return only the number of the best candidate, with no other text.'},
+                        f'Candidate {i}:\n{_cap(r["candidate"][0], candidate_budget)}' for i, r in enumerate(candidates, 1))
+                    messages = [{'role': 'system', 'content': 'Compare the candidates for correctness and quality. You may briefly verify them. Finish with <choice>k</choice>, where k is the best candidate number.'},
                                 {'role': 'user', 'content': prompt}]
-                    identity = {'version': 2, 'model': model, 'url': base, 'messages': messages, 'task': task,
+                    identity = {'version': 3, **cache_identity, 'messages': messages, 'task': task,
                                 'size': n, 'draw': draw, 'seed': seed, 'temperature': TEMPERATURE}
                     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-                    result = saved.get(digest)
-                    if result is not None and result['size'] != n:
-                        raise ValueError(f'{cache}: cached selector size does not match draw')
-                    if result is None:
-                        result = {'index': None, 'size': n, 'usage': []}
-                        for attempt in range(2):
-                            response = _post(client, base, {'model': model, 'messages': messages, 'temperature': TEMPERATURE}, key)
-                            reply, usage = _reply(response, key)
-                            result['usage'].append(usage)
-                            match = re.fullmatch(r'\s*([0-9]+)\s*', reply)
-                            if match and len(match[1]) <= len(str(n)) and 1 <= int(match[1]) <= n:
-                                result['index'] = int(match[1])
-                                break
-                            if attempt == 0:
-                                messages = [*messages, {'role': 'assistant', 'content': reply[:1000]},
-                                            {'role': 'user', 'content': f'Return only an integer from 1 to {n}.'}]
-                        saved[digest] = result
-                        if cache:
-                            cache.parent.mkdir(parents=True, exist_ok=True)
-                            with cache.open('a') as f:
-                                fcntl.flock(f, fcntl.LOCK_EX)
-                                f.write(json.dumps({'key': digest, 'value': result}) + '\n')
-                                f.flush()
-                                fcntl.flock(f, fcntl.LOCK_UN)
+                    endpoint = endpoints[request_number % len(endpoints)]
+                    request_number += 1
+                    def choose(digest=digest, messages=messages, endpoint=endpoint, n=n, task=task):
+                        with cache_lock:
+                            result = saved.get(digest)
+                        if result is not None and result['size'] != n:
+                            raise ValueError(f'{cache}: cached selector size does not match draw')
+                        if result is None:
+                            if offline:
+                                raise ValueError(f'{cache}: missing selector draw for {task}, size {n}; run selection live to fill the cache')
+                            result = {'index': None, 'size': n, 'usage': []}
+                            for attempt in range(2):
+                                payload = {'model': inference.request_model(model), 'messages': messages,
+                                           'temperature': TEMPERATURE,
+                                           'max_tokens': max_output}
+                                if (kwargs := inference.thinking_template_kwargs()) is not None:
+                                    payload['chat_template_kwargs'] = kwargs
+                                elif inference.reasoning_effort not in (None, 'off', 'on'):
+                                    payload['reasoning_effort'] = inference.reasoning_effort
+                                response = _post(client, endpoint, payload, key)
+                                reply, usage = _reply(response, key)
+                                result['usage'].append(usage)
+                                clean = re.sub(r'<think>.*?</think>', '', reply, flags=re.DOTALL)
+                                tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL)
+                                match = re.fullmatch(r'\s*([0-9]+)\s*', tags[-1] if tags else clean)
+                                number = match[1] if match else ''
+                                if number and len(number) <= len(str(n)) and 1 <= int(number) <= n:
+                                    result['index'] = int(number)
+                                    break
+                                if attempt == 0:
+                                    messages = [*messages, {'role': 'assistant', 'content': reply[:1000]},
+                                                {'role': 'user', 'content': f'Finish with <choice>k</choice> for an integer k from 1 to {n}.'}]
+                            with cache_lock:
+                                saved[digest] = result
+                                if cache:
+                                    _write_cache(cache, {'key': digest, 'value': result})
+                        return result
+                    scheduled.append((candidates, executor.submit(choose)))
+                for candidates, future in scheduled:
+                    result = future.result()
                     calls_by_size.setdefault(n, []).append(result)
                     index = result['index']
                     usage = result['usage']

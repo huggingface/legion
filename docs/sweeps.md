@@ -78,3 +78,29 @@ to it: the per-run tokens and the `--secrets` keys the spec reads.
 Each Trial's score is its Harbor verifier's reward; aggregate rewards across cells from
 `legion.results`, not a per-experiment scorer ([grading](tasks.md#grade-in-the-verifier)).
 `legion results --vote` gives maj@k per cell or across seed cells ([majority vote](results.md#majority-vote)).
+
+
+## Trajectory selection
+
+Add an optional selector to the sweep YAML to select from completed single-agent cells while
+their inference endpoints are available:
+
+```yaml
+selector:
+  size: 4
+  draws: 4
+  seed: 0
+  artifact:
+    - /app/proof.md
+  cache: selector-cache.jsonl
+```
+
+By default, single-agent cells supply the solo pool and multi-agent cells supply the team
+budget. `solo` and `team` can select cell keys or matrix choice labels; without completed team
+cells the pass computes Select@N only. `model` and `inference` may override the solo configuration.
+`--plan` reports the selector without contacting a model. The cache is relative to the sweep
+root and can be scored offline with `legion ladder --selector-cache` ([ladder](ladder.md)).
+Managed inference servers are kept until selection finishes, then cancelled before their
+controllers are shut down. A complete cache resumes offline; an incomplete managed-server cache
+starts a selector-only server and cancels it after selection. If cancellation cannot be confirmed,
+the sweep retains its controller and reports a cleanup error.

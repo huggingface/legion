@@ -282,6 +282,7 @@ def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[
     if selector_artifacts is not None:
         # Selection can use a proof or trajectory even when voting has no extracted answer.
         from legion.selector import extract
+        from legion.selector_config import from_run
     if any(group.reason for group in summary.votes) and not (selector_artifacts is not None and all(
             not group.reason or re.fullmatch(r'\d+ of \d+ voters are correct but have no answer: check the answer sources \(--answer\)', group.reason)
             for group in summary.votes)):
@@ -340,6 +341,7 @@ def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[
             agent = run.agent(vote.agent)
             candidate = None
             if selector_artifacts is not None:
+                config = from_run(run, agent.name)
                 trial = export.safe_dir(run.root, agent.trials[-1].result_path.parent)
                 sessions = (export.safe_dir(run.root, Path('agents') / '_harbor' / agent.name / 'pi' / 'sessions')
                             if run.compute == 'local' else None)
@@ -353,7 +355,7 @@ def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[
                          'run_outcome': run.outcome.value, 'agent_outcome': vote.outcome.value,
                          'exception_type': None, 'tokens': run.tokens.model_dump() if run.tokens else None,
                          'agent_tokens': agent.tokens.model_dump() if agent.tokens else None,
-                         'latency_s': derived, '_new_prefill': new, **({'_candidate': candidate} if selector_artifacts is not None else {})})
+                         'latency_s': derived, '_new_prefill': new, **({'_candidate': candidate, '_selector_config': config} if selector_artifacts is not None else {})})
     return rows
 
 
@@ -397,6 +399,7 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
         if selector_artifacts is not None:
             trial = export.safe_dir(index.parent / name, row.get('trial') or '')
             row['_candidate'] = extract(trial, row.get('answer'), selector_artifacts) if trial else ((row.get('answer') or '').strip() or None, None)
+            row['_selector_config'] = row.get('selector_config')
     return rows
 
 
@@ -441,7 +444,7 @@ def _runs(rows: list[dict], threshold: float, *, selection: bool = False) -> lis
                      'output': output, 'total': inp + output if inp is not None and output is not None else None,
                      'unique': new + output if new is not None and output is not None else None,
                      'latency': latency, **({'candidate': selected[0].get('_candidate'),
-                     'identity': (str(key[1]), str(selected[0]['trial']), str(selected[0]['agent']), str(key[0]))}
+                     'identity': (str(selected[0].get('run') or key[1]), str(selected[0]['trial']), str(selected[0]['agent']), str(key[0]))}
                     if selection else {})})
     return runs
 

@@ -459,34 +459,59 @@ def ladder_(
     seed: int = typer.Option(0, "--seed", help="Monte Carlo and bootstrap seed."),
     threshold: float = typer.Option(1.0, "--threshold", help="Minimum reward for correctness."),
     json_output: bool = typer.Option(False, "--json", help="Print structured JSON."),
-    selector: str | None = typer.Option(None, "--selector", metavar="MODEL", help="Select solo trajectories with this model."),
-    selector_url: str | None = typer.Option(None, "--selector-url", metavar="URL", help="OpenAI-compatible base URL."),
-    selector_api_key_env: str | None = typer.Option(None, "--selector-api-key-env", metavar="ENV", help="Environment variable containing the API key."),
+    selector: bool = typer.Option(False, "--selector", help="Select using solo runs' inference configuration."),
+    selector_spec: Annotated[Path | None, typer.Option("--selector-spec", metavar="PATH", help="Legion spec with selector model and inference.")] = None,
     selector_artifact: Annotated[list[str] | None, typer.Option("--selector-artifact", metavar="PATH", help="Candidate artifact path; repeatable.")] = None,
-    selector_cache: Annotated[Path | None, typer.Option("--selector-cache", metavar="PATH", help="JSONL selection cache.")] = None,
+    selector_cache: Annotated[Path | None, typer.Option("--selector-cache", metavar="PATH", help="JSONL selector cache; offline when used alone.")] = None,
+    selector_draws: Annotated[int, typer.Option("--selector-draws", min=1, help="Draws per task and size.")] = 4,
 ) -> None:
     """Compare teams with equal-budget solo voting and latency (docs/ladder.md). Offline: no controller."""
     from legion import ladder  # Only this offline command needs the export and scoring stack.
 
+    selector_secrets = []
     try:
-        if selector is None and any(x is not None for x in (selector_url, selector_api_key_env, selector_artifact, selector_cache)):
-            raise ValueError("selector options require --selector")
+        active = selector or selector_spec is not None or selector_cache is not None
+        if not active and (selector_artifact is not None or selector_draws != 4):
+            raise ValueError("selector options require --selector, --selector-spec, or --selector-cache")
+        if selector and selector_spec is not None:
+            raise ValueError("choose --selector or --selector-spec")
         if selector_cache is not None and (not str(selector_cache).strip() or selector_cache.is_dir()):
             raise ValueError('--selector-cache must be a non-empty file path')
-        artifacts = (selector_artifact or []) if selector is not None else None
-        if selector is not None:
-            from legion.selector import config  # Validate opt-in selection before reading evidence.
-            config(selector, selector_url, selector_api_key_env, artifacts)
-        options = {'model': selector, 'url': selector_url, 'api_key_env': selector_api_key_env,
-                   'cache': selector_cache} if selector is not None else None
-        data = ladder.score(ladder.load_paths(team, threshold=threshold, selector_artifacts=artifacts),
-                            ladder.load_paths(solo, threshold=threshold, selector_artifacts=artifacts),
-                            ladder.load_paths(serial, threshold=threshold, selector_artifacts=artifacts) if serial is not None else None,
-                            size=size, seed=seed, threshold=threshold, selector=options)
+        artifacts = (selector_artifact or []) if active else None
+        if any(not path.strip() for path in artifacts or []):
+            raise ValueError('--selector-artifact must be non-empty')
+        team_rows = ladder.load_paths(team, threshold=threshold, selector_artifacts=artifacts)
+        solo_rows = ladder.load_paths(solo, threshold=threshold, selector_artifacts=artifacts)
+        serial_rows = ladder.load_paths(serial, threshold=threshold, selector_artifacts=artifacts) if serial is not None else None
+        options = None
+        if active:
+            options = {'cache': selector_cache, 'draws': selector_draws}
+            if selector_spec is not None:
+                from legion.selector_config import (
+                    from_spec,  # Only selection reads inference metadata.
+                )
+                model, inference = from_spec(selector_spec)
+                options.update(model=model, inference=inference)
+            elif selector:
+                from legion.selector_config import infer  # Only selection needs inference metadata.
+                model, inference = infer(solo_rows)
+                options.update(model=model, inference=inference)
+            else:
+                options['offline'] = True
+            inference = options.get('inference')
+            if inference is not None and inference.key_env:
+                secret = os.environ.get(inference.key_env, '')
+                if secret.strip():
+                    selector_secrets.extend([secret, secret.strip()])
+        data = ladder.score(team_rows, solo_rows, serial_rows, size=size, seed=seed,
+                            threshold=threshold, selector=options)
         encoded = json.dumps(data, indent=2, allow_nan=False)
-    except (OSError, ValueError, httpx.HTTPError) as e:
-        secret = os.environ.get(selector_api_key_env, '') if selector_api_key_env else ''
-        _fail([safe_error(e, [secret, secret.strip()] if secret.strip() else [])])
+    except ValidationError as e:
+        details = [f"{'.'.join(map(str, item['loc']))}: {item['type']}"
+                   for item in e.errors(include_input=False, include_context=False, include_url=False)]
+        _fail(details)
+    except (OSError, ValueError, httpx.HTTPError, ops.SpecError) as e:
+        _fail([safe_error(e, selector_secrets)])
     if json_output:
         typer.echo(encoded)
     else:
@@ -694,7 +719,10 @@ def sweep(
     try:
         planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets)
         if plan:
-            typer.echo(json.dumps([cell.describe() for cell in planned.cells], indent=2))
+            cells = [cell.describe() for cell in planned.cells]
+            output = ({"cells": cells, "selector": planned.config.selector.model_dump(mode="json")}
+                      if planned.config.selector else cells)
+            typer.echo(json.dumps(output, indent=2))
             return
         if abandon:
             sweep_runner.abandon(planned, root, abandon, say=typer.echo)

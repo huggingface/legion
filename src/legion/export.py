@@ -638,7 +638,8 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
     run = None
     if source.run_dir is not None:
         check_run_dir(source.run_dir)
-        if (source.run_dir / "results").is_dir() or (source.run_dir / "attempt.json").is_file():
+        if ((source.run_dir / "results").is_dir() or (source.run_dir / "attempt.json").is_file()
+                or results._bundle(source.run_dir)):
             run = results.load(source.run_dir)
             if run.root.is_symlink() or not run.root.resolve().is_relative_to(
                     source.run_dir.resolve()):
@@ -666,6 +667,9 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
 
 def build_job(source: Source, run: results.RunResult | None, job: Path, name: str,
               secrets: Secrets) -> list[dict]:
+    # Imported here to avoid loading selector metadata when no export is requested.
+    from legion.selector_config import from_run, from_types
+
     kind = kinds(source)
     board = board_files(source, run)
     board_bytes = None
@@ -755,7 +759,13 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             trial_results.append(result)
             pairs.add((result.agent_info.name, result.config.agent.model_name or model or None))
             rewards = (result.verifier_result.rewards or {}) if result.verifier_result else {}
+            # Preserve the selector's non-secret model and inference configuration for exports.
+            selector_config = (from_run(run, agent.name) if run else
+                               from_types(source.spec or {}, agent.type))
+            selector_json = ([selector_config[0], selector_config[1].model_dump(mode="json")]
+                             if selector_config else None)
             rows.append({**info, "trial": trial, "task": result.task_name,
+                         **({"selector_config": selector_json} if selector_json else {}),
                          "reward": rewards.get("reward", next(iter(rewards.values()), None)),
                          "answer": answer_of(dest), "exception_type": exception_of(result),
                          "steps": steps_of(dest)})
