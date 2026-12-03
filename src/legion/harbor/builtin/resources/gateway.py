@@ -41,6 +41,7 @@ import logging
 import os
 import signal
 import time
+import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -59,7 +60,7 @@ from legion.models import TokenUsage
 from legion.world.protocol import TOKEN_HEADER
 
 PORT = 8790
-CALLS_MAX = 8  # inference calls, and world and board calls, one agent has in flight; more: 429
+CALLS_MAX = 8  # inference calls, and world, board and git calls, one agent has in flight; more: 429
 INFERENCE_MAX = 16 << 20  # a chat request's body; a world call's is resources.world's cap
 GIT_TIMEOUT = 120  # s for one git call, its answer included; then its process is killed
 GIT_ROUTES = {("GET", "/info/refs"), ("POST", "/git-upload-pack"), ("POST", "/git-receive-pack")}
@@ -338,6 +339,14 @@ class Resource:
             body = await _body(request, self.world.upload_max if world
                                else self.board.upload_max if board
                                else self.git.upload_max if git else INFERENCE_MAX)
+            if git and request.headers.get("content-encoding") in ("gzip", "x-gzip"):
+                try:  # inflated here, under the same cap: http-backend would inflate it uncapped
+                    body = await asyncio.to_thread(zlib.decompressobj(31).decompress, body,
+                                                   self.git.upload_max + 1)
+                except zlib.error:
+                    return self._refuse(name, path, 400, "not a gzip body")
+                if len(body) > self.git.upload_max:
+                    body = None
             if body is None:
                 return self._refuse(name, path, 413, "request body too large")
             if git:
@@ -371,10 +380,8 @@ class Resource:
                "QUERY_STRING": query, "REQUEST_METHOD": request.method,
                "CONTENT_TYPE": request.headers.get("content-type", ""),
                "CONTENT_LENGTH": str(len(body)), "REMOTE_USER": name}
-        for header, variable in (("content-encoding", "HTTP_CONTENT_ENCODING"),
-                                 ("git-protocol", "GIT_PROTOCOL")):
-            if header in request.headers:
-                env[variable] = request.headers[header]
+        if "git-protocol" in request.headers:
+            env["GIT_PROTOCOL"] = request.headers["git-protocol"]
         process = await asyncio.create_subprocess_exec(
             "git", "-c", f"core.hooksPath={self.git.hooks}", "http-backend", env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

@@ -409,8 +409,8 @@ resources:
 - `/git/repo.git/...` goes to the team's repository (`resources.local_repo`, which needs the
   gateway) through `git http-backend`: Git's smart HTTP only (`info/refs`, `git-upload-pack`,
   `git-receive-pack`), with the agent's name as `REMOTE_USER` for the repository's hooks, a body
-  cap of the repository's `upload_max` (413) and 120 s per call, after which its processes are
-  killed. Agents get `LEGION_LOCAL_REPO_URL` and `LEGION_LOCAL_REPO_TOKEN` and send the token as
+  cap of the repository's `upload_max` (20 MiB by default; 413), also after inflating a gzip body,
+  and 120 s per call, after which its processes are killed. Agents get `LEGION_LOCAL_REPO_URL` and `LEGION_LOCAL_REPO_TOKEN` and send the token as
   `X-World-Token` (Git's `http.extraHeader`). Git calls share the world and board calls' cap.
 - Sandboxes keep the open web, and containers their task's network policy: a model server
   they reach without a key is not behind the gateway.

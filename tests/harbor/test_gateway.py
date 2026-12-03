@@ -3,6 +3,7 @@ against a real legion.world server, or an env world against a fake upstream API)
 inference route against a fake model server."""
 
 import asyncio
+import gzip
 import http.server
 import json
 import logging
@@ -279,6 +280,15 @@ async def test_git_goes_to_the_repository_as_the_tokens_agent(tmp_path, monkeypa
             big = await client.post("/git/repo.git/git-receive-pack", content=b"0" * (1 << 17),
                                     headers=auth)
             assert big.status_code == 413
+            # Git gzips a large fetch request: inflated here, under the same cap
+            pack = "/git/repo.git/git-upload-pack"
+            v2 = {**auth, "Content-Encoding": "gzip", "Git-Protocol": "version=2",
+                  "Content-Type": "application/x-git-upload-pack-request"}
+            refs = await client.post(pack, content=gzip.compress(b"0014command=ls-refs\n0000"),
+                                     headers=v2)
+            assert refs.status_code == 200 and b"refs/heads/main" in refs.content
+            bomb = await client.post(pack, content=gzip.compress(b"0" * (1 << 17)), headers=v2)
+            assert bomb.status_code == 413
         assert gw.inflight["agent-001"] == 0
     finally:
         await gw.stop()
