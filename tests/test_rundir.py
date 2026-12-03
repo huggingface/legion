@@ -8,8 +8,10 @@ import stat
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
+import httpx2
 import pytest
 import yaml
+from huggingface_hub.utils import HfHubHTTPError
 from typer.testing import CliRunner
 
 from legion import cli, rundir
@@ -268,6 +270,24 @@ def test_concurrent_init_probes_use_distinct_keys(tmp_path, monkeypatch):
     deletes = [path for op, path in bucket.ops if op == "del"]
     assert len(set(uploads)) == 2
     assert sorted(uploads) == sorted(deletes)
+
+
+def test_missing_probe_on_delete_is_not_a_missing_bucket(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    bucket = FakeBucket()
+
+    def missing(paths):
+        request = httpx2.Request("POST", "https://example.invalid")
+        response = httpx2.Response(404, request=request)
+        raise HfHubHTTPError("probe missing", response=response)
+
+    monkeypatch.setattr(bucket, "delete", missing)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    check = rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport())
+    assert check.ok is False
+    monkeypatch.setattr(bucket, "upload", missing)
+    check = rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport())
+    assert check.ok is True and "will be created" in check.detail
 
 
 def _result(ok, unverified=False):

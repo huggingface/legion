@@ -468,14 +468,17 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
         return Check("bucket", None, f"skipped: no HF token to check {spec.bucket_id} (set HF_TOKEN "
                                      "in run.env or `hf auth login`)")
     bucket_id = spec.bucket_id
+    phase = "resolve"
     try:
         def probe_bucket():
-            nonlocal bucket_id
+            nonlocal bucket_id, phase
             bucket_id = retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token)))
             store = bucket_store(bucket_id, token)
             probe = f"{PROBE}-{secrets.token_hex(16)}"
+            phase = "upload"
             with tempfile.NamedTemporaryFile() as f:
                 retry(lambda: store.upload([(Path(f.name), probe)]))
+            phase = "delete"
             retry(lambda: store.delete([probe]))
             return bucket_id
 
@@ -485,11 +488,12 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
             key = (spec.bucket_id, spec.namespace, token)
             bucket_id = cache.get("bucket", key, probe_bucket)
         b = bucket_store(bucket_id, token)
+        phase = "list"
         found = retry(lambda: b.first(f"{spec.swarm}/"))
     except HfHubHTTPError as e:
         if cache is not None and transient(e):
             raise
-        if e.response.status_code == 404 and "/" in bucket_id:
+        if e.response.status_code == 404 and "/" in bucket_id and phase in {"upload", "list"}:
             return Check("bucket", True, f"{bucket_id}: missing; will be created private by legion launch")
         return Check("bucket", False, f"{spec.bucket_id}: not writable: {type(e).__name__}: {e}")
     except Exception as e:
