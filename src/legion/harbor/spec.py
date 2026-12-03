@@ -326,10 +326,6 @@ class Spec(Config):
         if "local_repo" in self.resources and not gateway:
             raise ValueError("resources.local_repo needs resources.gateway: agents reach the "
                              "repository through it")
-        if gateway and (google := [n for n, r in self.roles().items()
-                                   if self.harness_of(r) == "antigravity"]):
-            raise ValueError(f"agents.roles.{google[0]}: harness antigravity cannot run behind "
-                             "resources.gateway, which does not relay Google's generateContent API")
         if (self.resources.get("world") or {}).get("transport") == "gateway" and not gateway:
             raise ValueError("resources.world transport gateway needs resources.gateway")
         if (self.resources.get("message_board") or {}).get("transport") == "gateway" and \

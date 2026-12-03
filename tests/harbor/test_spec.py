@@ -958,13 +958,12 @@ def test_a_gateway_runs_on_sandbox_hf_jobs_workers(tmp_path):
     swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
     assert {ts.resolved_model.inference.api_format for ts in swarm.types.values()} == {
         "anthropic_messages"}
-    # Google's generateContent is not one of them
+    # and Google's generateContent (Antigravity)
     google = {**claude, "harness": "antigravity",
               "inference": {"urls": ["https://generativelanguage.googleapis.com"],
                             "api_key_env": "GEM"}}
     (tmp_path / "spec.yaml").write_text(yaml.safe_dump(google))
-    with pytest.raises(ValueError, match="harness antigravity cannot run behind resources.gateway"):
-        Spec.load(tmp_path / "spec.yaml", env={})
+    Spec.load(tmp_path / "spec.yaml", env={})
     data["inference"] = inference
     data["environment"] = {"backend": "e2b"}
     env = {"name": "ants", "upstream": "http://u", "secret_env": "ANT_ENV_SECRET",

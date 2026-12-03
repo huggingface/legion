@@ -150,9 +150,13 @@ def build_trial_config(
 def behind_gateway(agent, harness):
     """The Trial's `agent` after resources.gateway took its route (its key variable now holds the
     gateway token): the harness also sends the token as TOKEN_HEADER, since the HF Jobs proxy
-    drops `Authorization`. Pi: in its models.json (legion.harbor.agent)."""
+    drops `Authorization`. Pi: in its models.json (legion.harbor.agent). Antigravity sends its key
+    as `x-goog-api-key` already."""
     key = agent.model_api_key_name
-    if harness == "claude-code":
+    if harness == "antigravity" and agent.base_url.startswith("http://"):
+        # agy sends its key to a plain-http URL (docker's, podman's host alias) only when allowed
+        agent.env["HARBOR_ALLOW_INSECURE_MODEL_BASE_URL"] = "true"
+    elif harness == "claude-code":
         agent.env["ANTHROPIC_CUSTOM_HEADERS"] = f"{TOKEN_HEADER}: {agent.env[key]}"
     elif harness == "codex":  # a provider entry of Codex's own config; Harbor adds its base_url
         agent.kwargs["config"] = {"model_provider": "legion", "model_providers": {"legion": {

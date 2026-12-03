@@ -43,7 +43,8 @@ CHUNKS = [b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
           b"data: [DONE]\n\n"]
 
 
-# A streamed Responses (Codex) and Messages (Claude Code) answer, each with its usage
+# A streamed Responses (Codex), Messages (Claude Code) and Gemini (Antigravity) answer, each with
+# its usage (Gemini's on every chunk, the last one whole)
 NATIVE = {
     "/v1/responses": [
         {"type": "response.created", "response": {"id": "r1", "status": "in_progress"}},
@@ -58,13 +59,21 @@ NATIVE = {
         {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
          "usage": {"output_tokens": 100}},
         {"type": "message_stop"}],
+    f"/v1beta/models/{MODEL}:streamGenerateContent": [
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}}],
+         "usageMetadata": {"promptTokenCount": 1500, "cachedContentTokenCount": 500,
+                           "candidatesTokenCount": 1}},
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": "!"}]},
+                         "finishReason": "STOP"}],
+         "usageMetadata": {"promptTokenCount": 1500, "cachedContentTokenCount": 500,
+                           "candidatesTokenCount": 60, "thoughtsTokenCount": 40}}],
 }
 
 
 class Model(http.server.BaseHTTPRequestHandler):
     """A fake chat completions server. Streamed: the first chunk, then the rest once `go` is set
-    (its usage line split in two writes); otherwise one JSON answer. Responses and Messages:
-    NATIVE's stream."""
+    (its usage line split in two writes); otherwise one JSON answer. Responses, Messages and
+    Gemini: NATIVE's stream (Gemini's `generateContent`: its last chunk)."""
 
     seen, go = [], threading.Event()
 
@@ -75,11 +84,14 @@ class Model(http.server.BaseHTTPRequestHandler):
         if events := NATIVE.get(self.path.split("?")[0]):
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            self.wfile.write(b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode()
+            self.wfile.write(b"".join((f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" if "type" in e
+                                       else f"data: {json.dumps(e)}\r\n\r\n").encode()
                                       for e in events))
             return
         if not body.get("stream"):
-            data = json.dumps({"choices": [], "usage": {"prompt_tokens": 10,
+            data = json.dumps(NATIVE[self.path.replace(":generateContent", ":streamGenerateContent")][-1]
+                              if self.path.endswith(":generateContent") else
+                              {"choices": [], "usage": {"prompt_tokens": 10,
                                                         "completion_tokens": 2}}).encode()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -519,12 +531,15 @@ async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
 @pytest.mark.parametrize("harness, api, key_env, upstream, path", [
     ("codex", "openai_responses", "OPENAI_API_KEY", "/v1", "/responses?stray=1"),
     ("claude-code", "anthropic_messages", "ANTHROPIC_API_KEY", "", "/v1/messages?beta=true"),
+    ("antigravity", "google_generate_content", "GEMINI_API_KEY", "",
+     f"/v1beta/models/{MODEL}:streamGenerateContent?alt=sse&stray=1"),
 ])
-async def test_codex_and_claude_code_go_through_the_gateway(
+async def test_codex_claude_code_and_antigravity_go_through_the_gateway(
         model, tmp_path, caplog, harness, api, key_env, upstream, path):
     """Each harness's own API to the role's upstream, with the real key added as the provider
     takes it: the Trial holds only its gateway token, which it also sends as X-World-Token (the
-    jobs proxy drops `Authorization`), and its harness is set up to send it on every call."""
+    jobs proxy drops `Authorization`) or, Antigravity, as Gemini's `x-goog-api-key`, and its
+    harness is set up to send it on every call."""
     from harbor.agents.factory import AgentFactory
 
     from legion.harbor import launch
@@ -550,14 +565,21 @@ async def test_codex_and_claude_code_go_through_the_gateway(
             assert config["model_providers"]["legion"] == {
                 "name": "legion", "env_key": key_env, "wire_api": "responses",
                 "env_http_headers": {TOKEN_HEADER: key_env}, "base_url": agent.base_url}
+        elif harness == "antigravity":  # GOOGLE_GEMINI_BASE_URL and GEMINI_API_KEY in the Trial
+            assert built.model_connection.execution_base_url == agent.base_url
+            assert built._resolve_api_key() == token
+            built._validate_base_url(agent.base_url)  # plain http: allowed by the opt-out
         else:
             assert built._resolve_auth_env()["ANTHROPIC_BASE_URL"] == agent.base_url
             assert agent.env["ANTHROPIC_CUSTOM_HEADERS"] == f"{TOKEN_HEADER}: {token}"
         ask = {"model": MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]}
-        # the upstream's path: only Claude Code's query goes on (Codex's, as Pi's, is dropped)
-        sent = "/v1" + path.removeprefix("/v1") if harness == "claude-code" else "/v1/responses"
-        async with httpx.AsyncClient(base_url=agent.base_url,
-                                     headers={TOKEN_HEADER: token}) as client:
+        # the upstream's path: only Claude Code's query goes on (Codex's, as Pi's, is dropped);
+        # Gemini's stream is always asked for as SSE
+        sent = {"codex": "/v1/responses", "claude-code": path,
+                "antigravity": path.split("?")[0] + "?alt=sse"}[harness]
+        gemini = harness == "antigravity"
+        async with httpx.AsyncClient(base_url=agent.base_url, headers={
+                "x-goog-api-key" if gemini else TOKEN_HEADER: token}) as client:
             r = await client.post(path, json=ask)
             assert r.status_code == 200
             assert r.text.count("data: ") == len(NATIVE[sent.split("?")[0]])  # all of it
@@ -565,6 +587,9 @@ async def test_codex_and_claude_code_go_through_the_gateway(
             assert seen["path"] == sent
             if harness == "codex":
                 assert seen["headers"]["Authorization"] == f"Bearer {KEY}"
+            elif gemini:
+                assert seen["headers"]["x-goog-api-key"] == KEY
+                assert "Authorization" not in seen["headers"]
             else:
                 assert seen["headers"]["x-api-key"] == KEY and "Authorization" not in seen["headers"]
                 assert seen["headers"]["anthropic-version"] == "2023-06-01"
@@ -572,8 +597,13 @@ async def test_codex_and_claude_code_go_through_the_gateway(
             assert events == [("agent-001", "usage", {
                 "input": 1000, "output": 100, "cache_read": 500,
                 "cache_write": 20 if harness == "claude-code" else 0,
-                "reasoning": 40 if harness == "codex" else 0})]
-            if harness == "codex":  # a call cut short (incomplete) or failed is billed too
+                "reasoning": 0 if harness == "claude-code" else 40})]
+            if gemini:  # not streamed: one answer, its usage the same
+                r = await client.post(f"/v1beta/models/{MODEL}:generateContent", json={"contents": []})
+                assert r.json()["usageMetadata"]["thoughtsTokenCount"] == 40
+                assert Model.seen[-1]["path"] == f"/v1beta/models/{MODEL}:generateContent"
+                assert events[-1] == events[0]
+            elif harness == "codex":  # a call cut short (incomplete) or failed is billed too
                 for kind in ("response.incomplete", "response.failed"):
                     assert gateway_module.api_usage(api, {"type": kind, "response": {"usage": {
                         "input_tokens": 9, "output_tokens": 2}}}) == TokenUsage(input=9, output=2)
@@ -582,12 +612,16 @@ async def test_codex_and_claude_code_go_through_the_gateway(
                     "input_tokens": None, "output_tokens": 7}}, TokenUsage(
                         input=1000, cache_read=500)) == TokenUsage(input=1000, cache_read=500,
                                                                    output=7)
-            assert (await client.post(path, json={**ask, "model": "other"})).status_code == 403
+            other = path.replace(MODEL, "other")  # Gemini's model is in the path
+            assert (await client.post(other, json={**ask, "model": "other"})).status_code == 403
             assert (await client.post("/chat/completions", json=ask)).status_code == 404
+            assert (await client.post(f"/v1beta/models/{MODEL}:countTokens", json=ask)
+                    ).status_code == 404
             assert (await client.post(path, json=ask, headers={TOKEN_HEADER: "x"})).status_code == 401
             gw.capped = lambda name: name == "agent-001"
             assert (await client.post(path, json=ask)).status_code == 402
-        assert len(Model.seen) == 1 and len(events) == 1  # refusals never reach the model
+        calls = 2 if gemini else 1  # refusals never reach the model
+        assert len(Model.seen) == calls and len(events) == calls
         assert KEY not in caplog.text
     finally:
         watching.cancel()

@@ -379,19 +379,25 @@ resources:
 - Each Trial gets a new token when it starts; its end, the next Trial's token and the agent
   leaving the worker revoke it. The gateway names the agent from the token, never from its headers. Agents
   send it as `X-World-Token` (Pi through its models.json headers, Codex through its provider's
-  `env_http_headers`, Claude Code through `ANTHROPIC_CUSTOM_HEADERS`): the jobs proxy drops
+  `env_http_headers`, Claude Code through `ANTHROPIC_CUSTOM_HEADERS`) or, Antigravity, as Gemini's
+  `x-goog-api-key`: the jobs proxy drops
   `Authorization` on public ports (docs/open-models.md). The harness's own key variable holds the
   token, never the key.
-- `POST /inference/chat/completions`, `/inference/responses` (Codex) or
-  `/inference/v1/messages` (Claude Code), the one of the agent's `inference.api_format`, goes to
-  the agent's own endpoint (`inference`) with its key as that API takes it (a bearer, or
-  Anthropic's `x-api-key`) and the router's bill-to header. Another API's path is 404. Only the
-  agent's model is allowed (403), in at most 16 MiB (413). The answer streams through; the
+- `POST /inference/chat/completions`, `/inference/responses` (Codex),
+  `/inference/v1/messages` (Claude Code) or `/inference/v1beta/models/<model>:generateContent`
+  and `:streamGenerateContent` (Antigravity), the one of the agent's `inference.api_format`,
+  goes to the agent's own endpoint (`inference`) with its key as that API takes it (a bearer,
+  Anthropic's `x-api-key` or Gemini's `x-goog-api-key`) and the router's bill-to header. Another
+  API's path is 404. Only the agent's model is allowed (403; Gemini's is in the path), in at most
+  16 MiB (413). The answer streams through; the
   gateway reads each call's usage (Chat Completions: it asks for it on the last chunk;
-  Responses: `response.completed`; Messages: `message_start` and `message_delta`) and counts it
+  Responses: `response.completed`; Messages: `message_start` and `message_delta`; Gemini: the
+  last `usageMetadata`, its stream always asked for as SSE, `alt=sse`) and counts it
   into the agent's tokens as it ends, so `legion status` and `limits.budget_usd` see a turn's cost while it runs
   (Pi's turn-end usage is then not counted again); a call the agent drops (a killed turn) ends
-  upstream too, its usage unknown. Once the agent's cost reaches its
+  upstream too, its usage unknown. Gemini's thinking tokens (`thoughtsTokenCount`) count as
+  output, as Gemini bills them, and as reasoning; its cached tokens as cache reads. Once the
+  agent's cost reaches its
   `loop.while.agent_usd` or `loop.while.agent_output_tokens`, further loop calls get 402.
   In the final round, `loop.final.agent_output_tokens` sets a separate optional cap.
 - `GET /world/manifest` and `POST /world/tools/<name>` go to the world with the world secret and

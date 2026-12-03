@@ -98,10 +98,14 @@ Legion tools stay shell commands, so every harness calls them the same way.
 With `resources.gateway` (docker and podman on any compute; e2b and hf-sandbox on
 `compute: hf-jobs`), every role's model key stays on the worker, Codex's and Claude Code's too
 ([gateway](world.md#gateway)).
-The agent's key variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) holds its gateway token, which
-the harness also sends as `X-World-Token`. The gateway relays each harness's own API (Responses,
-Anthropic Messages) to the role's upstream, still `api.openai.com` or `api.anthropic.com`, and
-counts every call's usage while the turn runs, so `loop.while.agent_usd` stops an agent mid-turn.
+The agent's key variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) holds its
+gateway token, which the harness also sends as `X-World-Token` (Antigravity: as Gemini's
+`x-goog-api-key`). The gateway relays each harness's own API (Responses, Anthropic Messages,
+Gemini's `generateContent`) to the role's upstream, still `api.openai.com`, `api.anthropic.com` or
+`generativelanguage.googleapis.com`, and counts every call's usage while the turn runs, so
+`loop.while.agent_usd` stops an agent mid-turn. Antigravity gets the gateway as
+`GOOGLE_GEMINI_BASE_URL`; on docker and podman that URL is plain http (the host alias), which agy
+accepts only with `HARBOR_ALLOW_INSECURE_MODEL_BASE_URL=true`, set there by legion.
 
 ## Backends per role
 
@@ -162,8 +166,7 @@ Harbor 0.25.0 starts agy; `tests/harbor/test_adapter.py` checks it, so a Harbor 
 changes it fails there.
 
 Antigravity speaks only Google's `generateContent` API, so it runs Gemini models, not open
-models on your own servers. The gateway does not relay that API yet, so an Antigravity role
-cannot run behind `resources.gateway` (launch refuses it).
+models on your own servers.
 
 ## Known gaps
 
@@ -173,7 +176,9 @@ cannot run behind `resources.gateway` (launch refuses it).
   recorded as `reasoning` but not priced: Gemini bills thinking as output, and it is not yet
   confirmed whether agy's `output_tokens` already includes it. A relaunched worker restoring
   agy's SQLite session is not yet run live.
-- Antigravity roles cannot run behind `resources.gateway`.
+- Behind `resources.gateway`, Antigravity's thinking is priced as output, from Gemini's own
+  `usageMetadata` (`thoughtsTokenCount`); not yet run live (docker's plain-http host alias, the
+  jobs proxy passing `x-goog-api-key`).
 - Derived latency ([export](export.md#derived-latency)) does not replay Antigravity's sessions
   (SQLite, not JSON lines): its agents count as `missing_sessions`.
 

@@ -6,14 +6,16 @@ by legion.harbor.resources.for_backend).
 
 - Each Trial gets a random token at `bind`, its only credential; the Trial's end (`end`), the
   next bind and `remove` revoke it. The gateway names the agent itself, never trusting its
-  headers. The token comes as `X-World-Token` (or a bearer): the jobs proxy drops
-  `Authorization`.
+  headers. The token comes as `X-World-Token`, Gemini's `x-goog-api-key` (or a bearer): the jobs
+  proxy drops `Authorization`.
 - `POST /inference/chat/completions`, `/inference/responses` (Codex), `/inference/v1/messages`
-  (Claude Code): the one of the agent's API (its `inference.api_format`), to the agent's own
+  (Claude Code), `/inference/v1beta/models/<model>:generateContent` or `:streamGenerateContent`
+  (Antigravity): the one of the agent's API (its `inference.api_format`), to the agent's own
   upstream (`route`: what the Trial would have called) with the real key added as that API takes
   it, only for the agent's model. The answer streams through as it arrives; each call's usage
   (Chat Completions: forced on with `stream_options.include_usage`; Responses: its
-  `response.completed`; Messages: `message_start` and `message_delta`) is emitted as a `usage`
+  `response.completed`; Messages: `message_start` and `message_delta`; Gemini: its last
+  `usageMetadata`, streamed as SSE, forced with `alt=sse`) is emitted as a `usage`
   event (`watch`), which the worker counts as the agent's, live.
   Once the agent reaches its current per-agent budget (`capped`, the worker's), 402,
   except in its final round.
@@ -68,7 +70,9 @@ GIT_SERVICES = ("service=git-upload-pack", "service=git-receive-pack")
 FORWARD_IN = ("content-type", "accept", "anthropic-version", "anthropic-beta")
 # `inference.api_format` -> its path, under /inference here and after the upstream's URL
 APIS = {"openai_chat_completions": "/chat/completions", "openai_responses": "/responses",
-        "anthropic_messages": "/v1/messages"}
+        "anthropic_messages": "/v1/messages", "google_generate_content": "/v1beta/models/"}
+GEMINI = APIS["google_generate_content"]  # then `<model>:<method>`, the model in the path
+GEMINI_METHODS = ("generateContent", "streamGenerateContent")
 ANTHROPIC_VERSION = "2023-06-01"
 FORWARD_OUT = ("content-type", "retry-after")
 log = logging.getLogger("legion.gateway")
@@ -147,6 +151,15 @@ def api_usage(api, data, last=None):
                           cache_read=kept("cache_read_input_tokens", last.cache_read),
                           cache_write=kept("cache_creation_input_tokens", last.cache_write),
                           output=kept("output_tokens", last.output))
+    if api == "google_generate_content":  # the prompt holds the cached; thinking billed as output
+        u = data.get("usageMetadata")
+        if not isinstance(u, dict):
+            return None
+        read, thoughts = u.get("cachedContentTokenCount") or 0, u.get("thoughtsTokenCount") or 0
+        return TokenUsage(input=max(0, (u.get("promptTokenCount") or 0) - read
+                                    + (u.get("toolUsePromptTokenCount") or 0)),
+                          cache_read=read, output=(u.get("candidatesTokenCount") or 0) + thoughts,
+                          reasoning=thoughts)
     u = _chunk_usage(data)
     return usage(u) if u else None
 
@@ -312,13 +325,14 @@ class Resource:
     async def _handle(self, request, started):
         scope = request.scope
         path = (scope.get("raw_path") or scope["path"].encode()).decode("latin-1")
-        token = (request.headers.get(TOKEN_HEADER)
+        token = (request.headers.get(TOKEN_HEADER) or request.headers.get("x-goog-api-key")
                  or request.headers.get("authorization", "").removeprefix("Bearer ").strip())
         name = self.names.get(token) if token else None
         if name is None:
             return self._refuse(None, path, 401, "no valid gateway token")
-        inference = (request.method == "POST"
-                     and path.split("?")[0].removeprefix("/inference") in APIS.values())
+        api_path = path.split("?")[0].removeprefix("/inference")
+        inference = request.method == "POST" and (api_path in APIS.values()
+                                                  or api_path.startswith(GEMINI))
         world = (path.startswith("/world/") and self.world is not None
                  and self.world.options.transport == "gateway")
         board = (path.startswith("/board/") and self.board is not None
@@ -412,7 +426,10 @@ class Resource:
         up = self.upstreams.get(name)
         if up is None:
             return self._refuse(name, path, 403, "no inference route for this agent")
-        if path != f"/inference{APIS[up.api]}":
+        gemini = up.api == "google_generate_content"
+        model, _, method = path.removeprefix(f"/inference{GEMINI}").rpartition(":")
+        known = method in GEMINI_METHODS if gemini else path == f"/inference{APIS[up.api]}"
+        if not known:
             return self._refuse(name, path, 404, f"the agent's API is {up.api}")
         if self.capped(name):
             return self._refuse(name, path, 402, "the agent's budget is used up")
@@ -422,9 +439,9 @@ class Resource:
             payload = None
         if not isinstance(payload, dict):
             return self._refuse(name, path, 400, "the body is not a JSON object")
-        if payload.get("model") != up.model:
+        if (model if gemini else payload.get("model")) != up.model:
             return self._refuse(name, path, 403, f"model must be {up.model}")
-        stream = bool(payload.get("stream"))
+        stream = method == "streamGenerateContent" if gemini else bool(payload.get("stream"))
         if stream and up.api == "openai_chat_completions":  # usage on the last chunk, also
             payload["stream_options"] = {**(payload.get("stream_options") or {}),  # unasked
                                          "include_usage": True}
@@ -432,11 +449,15 @@ class Resource:
         if up.api == "anthropic_messages":  # Anthropic's own key header
             headers |= {"x-api-key": up.key,
                         "anthropic-version": headers.get("anthropic-version", ANTHROPIC_VERSION)}
+        elif gemini:
+            headers["x-goog-api-key"] = up.key
         else:
             headers["Authorization"] = f"Bearer {up.key}"
         # only Claude Code's Messages calls need their query (`?beta=true`)
         url = f"{up.url}{APIS[up.api]}" + (
             f"?{query}" if query and up.api == "anthropic_messages" else "")
+        if gemini:  # its stream is SSE only when asked (`alt=sse`), which the usage needs
+            url = f"{up.url}{GEMINI}{up.model}:{method}" + ("?alt=sse" if stream else "")
         try:
             r = await self.client.send(self.client.build_request(
                 "POST", url, json=payload, headers=headers), stream=True)
@@ -464,7 +485,8 @@ class Relay(StreamingResponse):
     agent's turn may end on it). `close` (the app's, always) ends the upstream call too, so a
     client that goes away stops the generation; its usage is then unknown. A stream whose usage
     arrived was answered in full (usage comes on its last chunk): a client that hangs up after
-    it, before `[DONE]`, is not a broken-off call."""
+    it, before `[DONE]`, is not a broken-off call. Gemini reports usage on every chunk: a hang-up
+    mid-stream counts the usage so far and is logged as answered."""
 
     def __init__(self, gateway, name, response, stream, started,
                  api="openai_chat_completions", path="/inference/chat/completions"):
