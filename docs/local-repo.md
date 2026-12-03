@@ -51,8 +51,9 @@ The worker's own hooks enforce these rules. Nothing pushed can change them.
   (`node_modules/`, `.venv/`, build output) from those commits.
 - `upload_max` (default 100 MiB) caps one request's body.
 
-Every push, accepted or refused, is logged with the agent's name. Commit authors are chosen
-by the agents and prove nothing.
+Every push the hooks accept or refuse is logged with the agent's name. A push that passes
+the hooks but loses the race to update the branch (a teammate published first) is refused by
+Git and is not logged. Commit authors are chosen by the agents and prove nothing.
 
 ## Export
 
