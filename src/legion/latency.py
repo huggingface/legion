@@ -336,11 +336,11 @@ def cpus() -> int:
     return max(n, 1)
 
 
-def summarize_all(jobs: list[tuple]):
+def summarize_all(jobs: list[tuple], *, parallel: bool = True):
     """Every agent's summary, yielded in `jobs` order (`summarize`'s arguments) so a caller
     need not hold them all; a process pool for many, at most two summaries per worker ahead
     of the caller."""
-    if len(jobs) < POOL_MIN:
+    if not parallel or len(jobs) < POOL_MIN:
         yield from map(_summarize, jobs)
         return
     workers = min(len(jobs), cpus(), POOL_MAX)

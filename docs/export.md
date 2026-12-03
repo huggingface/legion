@@ -25,6 +25,9 @@ A run is one of:
   (`team4__0449505ca1df8892__sweep-...-r0`; a character other than letters, digits, `.`, `_`
   and `-` becomes `-`). Two runs that make the same job name stop the export.
 
+For large sweeps, runs are fetched and exported concurrently (16 workers by default).
+Set `--workers 1` for serial processing, or choose another positive worker count.
+
 `--out` must be a new or empty folder. An attempt the sweep had not settled (`preparing`,
 `running`) shows its cancelled Trials as running, not errors; one with no Trials is an empty
 job.

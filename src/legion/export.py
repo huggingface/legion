@@ -41,7 +41,8 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -277,6 +278,23 @@ def load_json(path: Path | None) -> Any:
 # ---------------------------------------------------------------------------------- sources
 
 
+def parallel_map[T, U](fn: Callable[[T], U], items: Sequence[T], workers: int = 16) -> list[U]:
+    """Run independent work concurrently, returning results in input order."""
+    if workers < 1:
+        raise ValueError("workers must be at least 1")
+    if not items:
+        return []
+    pool = ThreadPoolExecutor(max_workers=min(workers, len(items)))
+    futures = []
+    try:
+        futures = [pool.submit(fn, item) for item in items]
+        for future in as_completed(futures):
+            future.result()  # notice errors without waiting for earlier work
+        return [future.result() for future in futures]
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 class Bucket:
     """One bucket, listed and downloaded through one client."""
 
@@ -330,13 +348,14 @@ class Bucket:
                 return None
 
 
-def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = False) -> list[Source]:
+def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = False,
+          workers: int = 16) -> list[Source]:
     """The runs a bucket URL names: `hf://buckets/<ns>/<name>/<swarm>` (a glob in <swarm> unless
     `exact`, or none for every run)."""
     bucket = Bucket(url, token)
     pattern = bucket.prefix or "*"
     names = [pattern] if exact or not any(c in pattern for c in "*?[") else bucket.runs(pattern)
-    return [bucket.fetch(name, cache) for name in names]
+    return parallel_map(lambda name: bucket.fetch(name, cache), names, workers)
 
 
 def local_sources(path: Path) -> list[Source]:
@@ -646,6 +665,8 @@ def export_run(source: Source, out: Path, secrets: Secrets) -> list[dict]:
                 raise ValueError(f"{source.run_dir}: its run lies outside it, not exported")
     secrets = run_secrets(source, secrets)
     name = job_name(source)
+    if secrets.clean(name.encode()) != name.encode():
+        raise ValueError("job name contains a secret")
     job = out / name
     if job.exists() or job.is_symlink():
         raise ValueError(f"two runs make the same job {name}")
@@ -842,7 +863,7 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
     part = job / "latency.jsonl.part"  # each summary scrubbed as it streams by
 
     def summaries(f):
-        for summary in latency.summarize_all(jobs):
+        for summary in latency.summarize_all(jobs, parallel=False):
             summary[0]["parent"] = parents[summary[0]["agent"]]
             f.write(secrets.clean(latency.dumps(summary).encode()))  # whole lines: no secret spans two
             heads.append(summary[0])
@@ -863,14 +884,22 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
                       "skipped": skipped}
 
 
-def export(sources: list[Source], out: Path, secrets: Secrets) -> list[dict]:
+def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int = 16) -> list[dict]:
     """Every source as a job under `out` (an empty or new folder), then `index.jsonl`."""
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError(f"{out}: not an empty folder")
+    names = [job_name(source) for source in sources]
+    if len(set(names)) != len(names):
+        seen: set[str] = set()
+        for name in names:
+            if name in seen:
+                raise ValueError(f"two runs make the same job {name}")
+            seen.add(name)
+    if workers < 1:
+        raise ValueError("workers must be at least 1")
     out.mkdir(parents=True, exist_ok=True)
-    rows = []
-    for source in sources:
-        rows += export_run(source, out, secrets)
+    groups = parallel_map(lambda source: export_run(source, out, secrets), sources, workers)
+    rows = [row for group in groups for row in group]
     index = out / "index.jsonl"
     put(index, "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)
     if secrets.scrubber.found(index):  # every row was cleaned with its run's secrets already

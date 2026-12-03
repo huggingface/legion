@@ -587,6 +587,7 @@ def export_(
                                           "whatever their names (a run's run.env is read on "
                                           "its own, for its secret-named values). "
                                           "Repeatable.")] = None,
+    workers: int = typer.Option(16, "--workers", min=1, help="Maximum concurrent runs."),
     push_to: str | None = typer.Option(
         None, "--push", metavar="ORG/NAME",
         help="Upload the folder to this dataset, created private; a public one is refused."),
@@ -599,8 +600,8 @@ def export_(
     bucket or pushes."""
     from legion import export  # Harbor's models and converter: only this command needs them
 
+    values: set[str] = set()
     try:
-        values: set[str] = set()
         for path in secrets or []:  # fails closed: a missing or unreadable file stops here
             values |= export.Secrets.read(path, every_value=True)
         keep = export.Secrets(values)
@@ -612,20 +613,24 @@ def export_(
                 raise ValueError("--bucket takes a bucket, hf://buckets/NS/NAME, no path")
             for n, run in enumerate(runs):
                 if run.startswith("hf://"):
-                    sources += export.fetch(run, cache / str(n))
+                    sources += export.fetch(run, cache / str(n), workers=workers)
                     continue
                 local = export.local_sources(Path(run))
-                for source in local if side is not None else []:
-                    fetched = side.fetch(source.name, cache / str(n))
-                    source.bucket, source.spec = fetched.bucket, fetched.spec
+                if side is not None:
+                    fetched_runs = export.parallel_map(
+                        lambda item, run_cache=cache / str(n):
+                            side.fetch(item[1].name, run_cache / str(item[0])),
+                        list(enumerate(local)), workers)
+                    for source, fetched in zip(local, fetched_runs, strict=True):
+                        source.bucket, source.spec = fetched.bucket, fetched.spec
                 sources += local
-            rows = export.export(sources, out, keep)
+            rows = export.export(sources, out, keep, workers=workers)
         trials = sum(r['trial'] is not None for r in rows)
         typer.echo(f"{len(sources)} runs, {trials} trials -> {out}")
         if push_to:
             typer.echo(export.push(out, push_to))
     except (OSError, ValueError) as e:
-        _fail([str(e)])
+        _fail([safe_error(e, values)])
 
 
 @app.command(cls=_SpecCommand)
