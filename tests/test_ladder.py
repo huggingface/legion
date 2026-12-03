@@ -270,3 +270,24 @@ def test_raw_team_replays_board_and_sessions(tmp_path):
     assert expected > latency.derive(summaries)['latency_s']
     rows = load_paths([root])
     assert rows[0]['latency_s'] == expected
+
+
+def test_fractional_below_one_and_zero_latency():
+    team = [row('t', 'x', 'yes', 1, 5, 0)]
+    solo = [row('s1', 'x', 'yes', 1, 10, 2), row('s2', 'x', 'no', 0, 10, 4)]
+    result = score(team, solo)
+    assert result['axes']['output']['n_B'] == .5
+    assert result['vote_n_B'] == .5
+    assert result['pass_n_B'] == .5
+    assert result['latency']['straggler_latency']['mean'] == 3
+
+
+def test_missing_correct_answer_and_bad_values():
+    team, solo = [row('t', 'x', None, 1, 10, 1)], [row('s', 'x', 'yes', 1, 10, 1)]
+    with pytest.raises(ValueError, match='correct trial has no answer'):
+        score(team, solo)
+    team[0]['answer'] = 'yes'
+    for value in (True, -1, float('inf'), float('nan')):
+        team[0]['tokens']['output'] = value
+        with pytest.raises(ValueError, match='finite non-negative'):
+            score(team, solo)
