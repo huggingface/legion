@@ -50,6 +50,8 @@ The worker's own hooks enforce these rules. Nothing pushed can change them.
   every file, uncompressed. A push over it is refused with the total, so remove generated files
   (`node_modules/`, `.venv/`, build output) from those commits.
 - `upload_max` (default 20 MiB) caps one request's body.
+- The gateway ends every call after 2 minutes. What a killed push leaves behind (its temporary
+  objects, a branch lock) is removed by the next push once it is 3 minutes old.
 
 Every push the hooks accept or refuse is logged with the agent's name. A push that passes
 the hooks but loses the race to update the branch (a teammate published first) is refused by

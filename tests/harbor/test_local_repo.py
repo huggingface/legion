@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -224,6 +225,28 @@ async def test_the_quota_holds_when_a_post_receive_fails(tmp_path, team):
         hook.write_text(original)
     assert "over its quota of 100000" in pushed.stderr and pushed.returncode
     assert local_repo.size(resource.repository, "--all") < 100_000
+
+
+async def test_a_push_removes_what_killed_pushes_left(tmp_path, team):
+    """A push the gateway killed can leave its quarantine and a branch's ref lock behind: the
+    next push removes those older than 3 minutes, never a fresh one (a push in progress)."""
+    resource, url, _, _, as_agent = await team({"seed.txt": "seed\n"})
+    objects, heads = resource.repository / "objects", resource.repository / "refs" / "heads"
+    old = [objects / "tmp_objdir-incoming-old", heads / "main.lock", heads / "team" / "x.lock"]
+    fresh = objects / "tmp_objdir-incoming-fresh"
+    (old[0] / "pack").mkdir(parents=True)
+    fresh.mkdir()
+    old[2].parent.mkdir()
+    for lock in old[1:]:
+        lock.write_text("0" * 40 + "\n")
+    hour_ago = time.time() - 3600
+    for path in old:
+        os.utime(path, (hour_ago, hour_ago))
+    clone = tmp_path / "clone"
+    await as_agent("agent-001", "clone", "-q", url, str(clone))
+    git_out("-C", str(clone), "commit", "-q", "--allow-empty", "-m", "after a killed push")
+    await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:main")  # no lock
+    assert not any(path.exists() for path in old) and fresh.is_dir()
 
 
 async def test_the_quota_counts_history_and_many_small_blobs(tmp_path, team):

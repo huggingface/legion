@@ -16,7 +16,8 @@ as `REMOTE_USER`. The host hooks live in a temporary directory no Trial mounts:
   `fsckObjects` stay on as well), and refuses a push after which all branches would reach more
   than `quota` bytes (every version of every file, uncompressed). It checks under a lock,
   recounting whenever the refs changed since the last count, and reserves what it admits until
-  post-receive, so concurrent pushes cannot overshoot together.
+  post-receive, so concurrent pushes cannot overshoot together. It also removes what pushes
+  killed mid-way left: quarantine directories and branch ref locks older than 3 minutes.
 - post-receive logs one JSON line per push: the agent (`REMOTE_USER`) and the refs it changed.
   Refused pushes are logged by pre-receive. Ref updates are compare-and-swap, so of two racing
   pushes from the same base only the first lands; the other is refused by Git after the hooks
@@ -53,6 +54,7 @@ from legion.harbor.results import write_json
 GIT_DIR_TARGET = "/tmp/legion-team-git"
 GIT_TIMEOUT = 120  # s for one host Git process (the gateway's http-backend call too)
 RESERVE_S = GIT_TIMEOUT + 60  # an admitted push's reservation outlives its receive-pack
+STALE_S = 180  # a killed push's leftovers: the gateway ends every call at GIT_TIMEOUT
 GIT_MIN = (2, 39, 1)
 MIB = 1 << 20
 # Each hook runs this module (host-only, as is the hooks directory) with the state and quota.
@@ -143,6 +145,18 @@ def _usage(state):
     return usage
 
 
+def _sweep(repository):
+    """Remove what pushes killed mid-way left (call under the lock): quarantine directories and
+    branch ref locks older than STALE_S. The current push's own quarantine is fresh."""
+    cutoff = time.time() - STALE_S
+    for path in (repository / "objects").glob("tmp_objdir-*"):
+        if path.is_dir() and not path.is_symlink() and path.lstat().st_mtime < cutoff:
+            shutil.rmtree(path, ignore_errors=True)
+    for path in (repository / "refs" / "heads").rglob("*.lock"):
+        if path.lstat().st_mtime < cutoff:
+            path.unlink(missing_ok=True)
+
+
 def _log(state, entry):
     with (state / "pushes.jsonl").open("a") as log:
         log.write(json.dumps({"at": datetime.now(UTC).isoformat(), **entry}) + "\n")
@@ -168,6 +182,7 @@ def hook(name, state, quota):
             write_json(state / "quota.json", usage)
             _log(state, {"agent": agent, "accepted": True, "changed": changed})
             return 0
+        _sweep(repository)
         denied = []
         for old, new, ref in updates:
             if not ref.startswith("refs/heads/") or ref == "refs/heads/":
@@ -328,7 +343,8 @@ class Resource:
             files = {"program": "program.tar"}
         write_json(directory / "commit.json", submission)
         log = self.state_dir / "pushes.jsonl"
-        pushes = [json.loads(line) for line in log.read_text().splitlines()] if log.is_file() else []
+        pushes = ([json.loads(line) for line in log.read_text().splitlines()]
+                  if log.is_file() else [])
         write_json(directory / "repository.json", {**self.metadata, "refs": current, "main": main,
                                                    "pushes": pushes})
         return files
