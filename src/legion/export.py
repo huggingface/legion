@@ -818,10 +818,10 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
     jobs, missing, parents = [], [], {}
     for agent in found.values():
         sessions = safe_dir(agent.home, "harness/sessions") if agent.home else None
-        if sessions is None:
+        harness = harnesses[agent.name]
+        if sessions is None or harness not in latency.REPLAYED:
             missing.append(agent.name)
             continue
-        harness = harnesses[agent.name]
         jobs.append((agent.name, harness, sessions, load(HARNESSES[harness].agent).SESSION_GLOB))
         events = safe_file(agent.home, f"sessions/{agent.name}.jsonl")
         parents[agent.name] = latency.parent_of(events) if events else None

@@ -504,9 +504,12 @@ async def test_native_harness_turns_resume_their_sessions(
     assert (evs[-2].model, u.input, u.cache_read, u.output) == ("native-model", 1000, 500, 100)
     await a.stop()  # the burst ends: its sessions (pulled when unmounted), then their summary
     assert (await read(events, "exited"))[-1].kind == "exited"
-    record = latency.recorded(a.home, a._latency.glob)  # fresh: it read all of every session
-    assert record and list(record[0]["sources"]) == [session]
-    assert a.home / latency.RECORD in a.artifact_files()
+    if harness in latency.REPLAYED:
+        record = latency.recorded(a.home, a._latency.glob)  # fresh: it read all of every session
+        assert record and list(record[0]["sources"]) == [session]
+        assert a.home / latency.RECORD in a.artifact_files()
+    else:  # Antigravity's SQLite sessions are not replayed: no summary, the burst still ends
+        assert a._latency is None and not (a.home / latency.RECORD).exists()
     await start(a, sid)
     events = a.events()
     await a.send("Second.")

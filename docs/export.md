@@ -74,7 +74,7 @@ it can exceed the run's real duration (a fast endpoint) or fall short of it (a s
 
 `latency.json` holds `latency_s` (the run's), each agent's clock under `agents`, the
 `critical_agent`, the rates, and what the value lacks: `missing_sessions` (agents that kept no
-sessions), `board` (false: the board export is missing, so no message counted) and `skipped`
+sessions, and Antigravity agents: their sessions are SQLite files, not replayed yet), `board` (false: the board export is missing, so no message counted) and `skipped`
 (per agent, and `board.jsonl`, the lines or fields that could not be read). With missing
 sessions or no board, `latency_s` is a lower bound. If the computation fails, `latency.json`
 holds `latency_s: null` and the `error`, and the export goes on. Each index row has the run's

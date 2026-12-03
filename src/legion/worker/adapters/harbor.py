@@ -491,7 +491,7 @@ class HarborAdapter:
         # shortcut: two runs of one swarm name on one host still share names; add a run id then
         tc.trial_name = f"{swarm + '-' if swarm else ''}{self.agent}-t{self.attempt}"
         tc.agent.name, tc.agent.import_path = None, HARNESSES[config.harness].agent
-        if self._latency is None:
+        if self._latency is None and config.harness in latency.REPLAYED:
             self._latency = latency.Recorder(self.agent, config.harness, self.home / "sessions",
                                              load(tc.agent.import_path).SESSION_GLOB)
         # the turn server serves turns for trial_hours; its last turn may take a turn_timeout more

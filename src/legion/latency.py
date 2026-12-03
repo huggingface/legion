@@ -47,6 +47,9 @@ NAME = re.compile(r'\\*"name\\*":\s*\\*"([\w.-]+)')  # spawn.spawn's ack
 COMMAND = re.compile(r"legion-tool\s+([\w.]+)")  # the legion tool a command runs (the first)
 TARGET = re.compile(r'\\*"agent\\*":\s*\\*"([\w.-]+)')  # spawn.prompt's argument
 THREADS = re.compile(r"threads? (\d+(?:, \d+)*)")
+# harnesses whose sessions pass 1 replays; Antigravity's are SQLite files, not JSON lines, so its
+# agents count as missing sessions (the run's latency is then a lower bound)
+REPLAYED = ("pi", "codex", "claude-code")
 
 
 def _ts(value) -> float:

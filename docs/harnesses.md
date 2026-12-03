@@ -171,6 +171,8 @@ cannot run behind `resources.gateway` (launch refuses it).
   print mode, and whether its `stream-json` counts cache reads inside `input_tokens` (legion
   follows Harbor: they are separate).
 - Antigravity roles cannot run behind `resources.gateway`.
+- Derived latency ([export](export.md#derived-latency)) does not replay Antigravity's sessions
+  (SQLite, not JSON lines): its agents count as `missing_sessions`.
 
 - Harness versions are Harbor's defaults for Codex and Claude Code; only Pi's is pinned.
 - No LiteLLM or OpenRouter connections; without `resources.gateway`, Codex and Claude Code call
