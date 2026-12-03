@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 import typer
 import yaml
 from pydantic import ValidationError
@@ -458,15 +459,27 @@ def ladder_(
     seed: int = typer.Option(0, "--seed", help="Monte Carlo and bootstrap seed."),
     threshold: float = typer.Option(1.0, "--threshold", help="Minimum reward for correctness."),
     json_output: bool = typer.Option(False, "--json", help="Print structured JSON."),
+    selector: str | None = typer.Option(None, "--selector", metavar="MODEL", help="Select solo trajectories with this model."),
+    selector_url: str | None = typer.Option(None, "--selector-url", metavar="URL", help="OpenAI-compatible base URL."),
+    selector_api_key_env: str | None = typer.Option(None, "--selector-api-key-env", metavar="ENV", help="Environment variable containing the API key."),
+    selector_artifact: Annotated[list[str] | None, typer.Option("--selector-artifact", metavar="PATH", help="Candidate artifact path; repeatable.")] = None,
+    selector_cache: Annotated[Path | None, typer.Option("--selector-cache", metavar="PATH", help="JSONL selection cache.")] = None,
 ) -> None:
     """Compare teams with equal-budget solo voting and latency (docs/ladder.md). Offline: no controller."""
     from legion import ladder  # Only this offline command needs the export and scoring stack.
 
     try:
-        data = ladder.score(ladder.load_paths(team, threshold=threshold), ladder.load_paths(solo, threshold=threshold),
-                            ladder.load_paths(serial, threshold=threshold) if serial is not None else None, size=size, seed=seed, threshold=threshold)
+        if selector is None and (selector_url or selector_api_key_env or selector_artifact or selector_cache):
+            raise ValueError("selector options require --selector")
+        artifacts = (selector_artifact or []) if selector else None
+        options = {'model': selector, 'url': selector_url, 'api_key_env': selector_api_key_env,
+                   'cache': selector_cache} if selector else None
+        data = ladder.score(ladder.load_paths(team, threshold=threshold, selector_artifacts=artifacts),
+                            ladder.load_paths(solo, threshold=threshold, selector_artifacts=artifacts),
+                            ladder.load_paths(serial, threshold=threshold, selector_artifacts=artifacts) if serial is not None else None,
+                            size=size, seed=seed, threshold=threshold, selector=options)
         encoded = json.dumps(data, indent=2, allow_nan=False)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, httpx.HTTPError) as e:
         _fail([str(e)])
     if json_output:
         typer.echo(encoded)
@@ -475,6 +488,10 @@ def ladder_(
         _table([[name, f"{data[key]:.4f}" if data[key] is not None else "insufficient pool"] for name, key in
                 (("Team", "team"), ("V(1)", "v1"), (f"Vote@{size}", "vote_N"),
                  ("Vote@n_B", "vote_n_B"), ("Pass@n_B", "pass_n_B"))], ["measure", "accuracy"])
+        if 'selector' in data:
+            for label, key in ((f'Select@{size}', 'select_N'), ('Select@n_B', 'select_n_B')):
+                value = data['selector'][key]
+                typer.echo(f"{label}: {value['mean']:.4f} (tasks={value['tasks']})" if value['mean'] is not None else f'{label}: unscored')
         for name, value in data['latency'].items():
             if value is not None:
                 typer.echo(f"{name}: mean={value['mean']:.3f}s median={value['median']:.3f}s")

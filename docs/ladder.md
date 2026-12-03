@@ -45,3 +45,46 @@ synchronization when available. Export latency and unique-context budgets requir
 summaries; missing sessions, skipped records, and missing team boards suppress latency. Parallel voting latency is the exact expected maximum across sampled solo rollouts, including
 abstentions. A capped straggler estimate is a lower bound. The serial speedup is mean serial latency divided by mean
 team latency over paired tasks with complete data.
+
+## Model selection
+
+Add `--selector MODEL` to compare solo trajectories with an OpenAI-compatible chat completions
+server. This also works for proof, code, and open-ended tasks; the selected trial inherits its
+existing verifier reward. For example, for AoPS math:
+
+```sh
+legion ladder --team aops-team --solo aops-solo --selector my-model \
+  --selector-url http://localhost:8000/v1 --selector-cache aops-select.jsonl --json
+```
+
+For IMO-ProofBench, specify the submitted proof when it is available:
+
+```sh
+legion ladder --team imo-team --solo imo-solo --selector my-model \
+  --selector-url http://localhost:8000/v1 --selector-artifact /app/proof.md \
+  --selector-cache imo-select.jsonl --json
+```
+
+`--selector-artifact` is repeatable, relative to a trial or its `artifacts/` directory (a leading
+slash denotes a container path). The first nonempty file wins, followed by the standard answer,
+extracted answer, and final assistant trajectory message. The first user trajectory message is
+included as problem context when available. Candidate text is truncated to fit a bounded prompt.
+The server URL defaults to `OPENAI_BASE_URL`, then `https://api.openai.com/v1`;
+`--selector-api-key-env NAME` reads an optional bearer key from that environment variable. Without
+it requests have no authorization header, suitable for local vLLM. No model requests occur without
+`--selector`.
+
+Selection samples 16 subsets per task and size without replacement, shuffles their numbering with
+`--seed`, and asks for a single candidate number. A malformed response is retried once; a draw
+that remains malformed is unscored. `select_N` and `select_n_B` report task-weighted accuracy and
+bootstrap intervals, with per-task draw counts. Fractional `n_B` interpolates adjacent sizes and
+is capped at the pool size. The JSONL cache records completed draws, including their usage and
+latency; reusing it avoids repeat calls for the same model, endpoint, prompt, seed and draw. Cache
+files contain candidate text indirectly through a hash and selector responses and should be kept
+with the evidence. Selection latency combines the maximum sampled candidate latency with the
+selector request time, including retries; missing candidate latency leaves it unavailable.
+
+In selector mode, a trial without an extracted answer is treated as a distinct vote for the
+existing vote-based ladder calculations, so proof or open-ended evidence does not prevent selection.
+Those vote-based comparisons depend on answer extraction and should not be interpreted as proof
+agreement. Selection itself uses the candidate text and the chosen trial's verifier reward.
