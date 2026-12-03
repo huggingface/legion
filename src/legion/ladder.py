@@ -59,8 +59,8 @@ def canonical(answer: str | None) -> str:
     text = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', text)
     frac = re.fullmatch(r'([+-]?)\s*\\frac\s*\{\s*([+-]?\d+)\s*\}\s*\{\s*([+-]?\d+)\s*\}', text)
     if frac:
-        sign = '-' if frac.group(1) == '-' else ''
-        text = f'{sign}{frac.group(2)}/{frac.group(3)}'
+        numerator = int(frac.group(2)) * (-1 if frac.group(1) == '-' else 1)
+        text = f'{numerator}/{frac.group(3)}'
     text = re.sub(r'(?<=\d)\s*/\s*(?=[+-]?\d)', '/', text)
     try:
         if re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+|\d+/[+-]?\d+)', text):

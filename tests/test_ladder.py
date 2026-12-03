@@ -316,7 +316,8 @@ def test_paired_roundoff_and_invalid_inputs():
 
 
 @pytest.mark.parametrize(('answer', 'expected'), [
-    (r'-\frac{1}{2}', '-1/2'), (r'\frac{ 1 }{ 2 }', '1/2'), ('.5', '1/2'),
+    (r'-\frac{1}{2}', '-1/2'), (r'-\frac{-1}{2}', '1/2'),
+    (r'\frac{ 1 }{ 2 }', '1/2'), ('.5', '1/2'),
     ('1 / 2', '1/2'), (r'\boxed{42}.', '42'), (r'$\boxed{0.5}$.', '1/2'),
     (r'\boxed{1} + \boxed{2}', r'\boxed{1} + \boxed{2}'),
     ('$1$ and $2$', '$1$ and $2$'),
