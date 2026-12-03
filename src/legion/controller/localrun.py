@@ -159,6 +159,11 @@ def _bind(host: str) -> socket.socket:
     return sock
 
 
+def self_driven(spec: SwarmSpec) -> bool:
+    """Every type has a `loop:`: the run ends by itself once the loops are over (docs/live.md)."""
+    return all(ts.loop for ts in spec.types.values())
+
+
 def loops_settled(spec: SwarmSpec, status: SwarmStatus) -> bool:
     """Every type with a `loop:` has a loop that is over (docs/loop.md): `done` after its final
     round, or stopped without one (max_rounds, `until`, budget, `legion stop --final`). A loop not
@@ -192,8 +197,8 @@ class Tracker:
     """What the view and the stop conditions need, read from the store each tick: agent and
     worker states, turns from the event streams (incremental per agent), cost, tokens."""
 
-    def __init__(self, store: Store, swarm: str) -> None:
-        self.store, self.swarm = store, swarm
+    def __init__(self, store: Store, swarm: str, view: bool = True) -> None:
+        self.store, self.swarm, self.view = store, swarm, view  # view: build `new_lines`
         self.cursor: dict[str, int] = {}
         self.open_turns: dict[str, str] = {}  # agent -> turn id started and not ended
         self.completed: Counter[str] = Counter()  # agent -> turns ended
@@ -224,7 +229,7 @@ class Tracker:
                     self.open_turns.pop(name, None)
                     if kind == "turn_ended":
                         self.completed[name] += 1
-                if kind in QUIET_EVENTS:
+                if kind in QUIET_EVENTS or not self.view:
                     continue
                 line = f"{name:<16} {pretty_event(normalise(ev, self.swarm, a))}"
                 self.new_lines.append(line)
@@ -278,6 +283,41 @@ class Tracker:
         if any(self.completed[n] < 1 and n not in done for n in self.prompted):
             return False
         return snap["completed"] >= 1 or bool(done)
+
+
+END_STREAK = 2  # idle checks in a row: a just-delivered prompt shows up by the second
+
+
+def release_when_over(store: Store, loops, jobs, trackers: dict[str, Tracker],
+                      streak: Counter[str], now: float) -> None:
+    """`--until idle` for a controller on any compute (docs/live.md "Lifecycle"), one check: a
+    self-driven swarm whose loops are over and whose agents are idle (`Tracker.idle`) on
+    END_STREAK checks in a row is released, as `legion stop --release` releases it (the same
+    `pause`). A worker still running `stop_grace` s after a release by the controller is
+    cancelled, as a local run kills its workers after that grace. Each swarm on its own."""
+    for spec in (sw["spec"] for sw in store.list_swarms()):
+        name = spec.swarm
+        released = store.swarm_flags(name).get("released")
+        if released:
+            trackers.pop(name, None)
+            streak.pop(name, None)
+            if released.get("by") != "controller" or now - released["since"] <= spec.stop_grace:
+                continue
+            for w in store.list_workers(name):
+                if w["job_id"] is not None:
+                    try:
+                        jobs.cancel(w["job_id"], namespace=spec.namespace)
+                    except Exception as e:  # noqa: BLE001 - e.g. gone already: reconcile sees it
+                        log.warning("cancel %s after the release grace: %s", w["id"], e)
+            continue
+        if not self_driven(spec):
+            continue
+        t = trackers.setdefault(name, Tracker(store, name, view=False))
+        snap = t.snapshot(spec, now)
+        streak[name] = streak[name] + 1 if t.idle(snap) else 0
+        if streak[name] >= END_STREAK:
+            log.info("%s: every loop is over and every agent idle: releasing", name)
+            loops.pause(name, release=True, reason="idle", by="controller")
 
 
 def status_line(snap: dict[str, Any], elapsed: float) -> str:

@@ -17,6 +17,7 @@ import logging
 import os
 import signal
 import time
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -36,6 +37,7 @@ DEFAULT_ALIAS = "controller"
 DEFAULT_STATUS_PORT = 7861
 STATUS_ROUTES = frozenset({"/", "/healthz"})
 GRACEFUL_SHUTDOWN = 5.0  # s for open requests (parked long-polls) once listeners are closed
+END_CHECK_S = 30.0  # s between checks for self-driven swarms that are over (LEGION_END_CHECK_S)
 FINAL_PUSH_TIMEOUT = 30.0  # s; LEGION_FINAL_PUSH_TIMEOUT overrides
 
 
@@ -239,6 +241,21 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
     health_every = float(env.get("LEGION_HEALTH_INTERVAL", SAMPLE_S))
 
     loops: list[asyncio.Task] = []  # cancelled by `halt` on shutdown, before the final push
+    end_every = float(env.get("LEGION_END_CHECK_S", END_CHECK_S))  # 0: off (sweep attempts)
+
+    async def release_when_over() -> None:
+        """A self-driven run releases itself once it is over (docs/live.md "Lifecycle")."""
+        from legion.controller import localrun
+
+        trackers: dict = {}
+        streak: Counter[str] = Counter()
+        while True:
+            await asyncio.sleep(end_every)
+            try:
+                await asyncio.to_thread(localrun.release_when_over, store, app.state.loops, jobs,
+                                        trackers, streak, time.time())
+            except Exception:
+                log.exception("end check failed")
 
     async def background(notifier: Notifier) -> None:
         loops.append(asyncio.current_task())
@@ -249,6 +266,8 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
             tasks.append(asyncio.create_task(follow_worlds()))
         if state is not None:
             tasks.append(asyncio.create_task(sync_state()))
+        if end_every > 0:
+            tasks.append(asyncio.create_task(release_when_over()))
         loops.extend(tasks)
         try:
             await run_reconciler(

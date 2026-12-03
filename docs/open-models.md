@@ -335,8 +335,9 @@ servers Qwen/Qwen3.8-27B (hf_jobs a100-large, namespace you, types agent, contex
   apply drops failed groups the spec no longer uses from the status. A job that ends
   during the run marks its server `failed` in `legion status` (the verdict is failing); legion does
   not replace it.
-- **Not cancelled:** `legion stop --release` keeps the servers (the run is held, not over), and a
-  controller killed outright leaves them to their `timeout`. A `legion launch` of the same spec
+- **Not cancelled:** `legion stop --release` keeps the servers (the run is held, not over), as
+  does the release a self-driven run makes itself on HF Jobs or Slurm, and a controller killed
+  outright (or ended by its job timeout) leaves them to their `timeout`. A `legion launch` of the same spec
   afterwards reuses them.
 - **Cost.** The flavor's hourly price while the job runs (`hf jobs hardware`). legion prices the
   tokens as for `urls` ($0 unless the spec sets `pricing`) and does not count GPU time.

@@ -42,7 +42,10 @@ or running, with `-o logs/%x-%j.out`, `-p` from `WORLD_PARTITION` / `CTL_PARTITI
 node may have to scale up). The controller restores its checkpoint (`<bucket>/controller/<run>`,
 or `LEGION_STATE_URL` in run.env) at every start, and sbatch'es the workers with
 `slurm/worker.sbatch`. `legion stop --release` sends a running world `scancel --signal=TERM
---batch` and waits up to 11 min for it to end, then `scancel -n` both names.
+--batch` and waits up to 11 min for it to end, then `scancel -n` both names; `--delete` does the
+same once the swarm is gone. A self-driven run (every type has a `loop:`) releases itself once
+every loop is over and every agent idle (docs/live.md "Lifecycle"): its workers end, and the
+controller and world jobs stay until `legion stop --release` or their time limit.
 
 The world job runs the spec's `world.command` in `world.dir` on its node (no container), the way
 a local run starts it (docs/world.md): `{port}` and `LEGION_WORLD_PORT` are a free port,

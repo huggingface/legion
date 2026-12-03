@@ -116,7 +116,27 @@ ended), the world's clean stop (SIGTERM: it saves and exits), then the jobs. A l
 controller the run has no job for, or one serving other swarms that are not released keeps
 running. `legion launch FOLDER` with no controller answering (`ops.up`) starts them again, waits
 until the controller answers (it restores its checkpoint) and the world serves, then creates or
-resumes.
+resumes. On HF Jobs the job cancelled is the one `LEGION_URL` names (`https://<job>--7860.hf.jobs`),
+whatever `LEGION_NETWORK_GROUP` the shell has. The command reports it ended only once the job is
+gone; one still running 11 min after its cancel is an error naming it (`hf jobs cancel <job>`).
+
+`legion stop S --delete` drains the swarm and drops it from the controller. When a job of this run
+serves it and no other swarm, the command waits until the swarm is gone, then ends the controller
+and world jobs as a release does.
+
+A self-driven run (every type has a `loop:`) releases itself on every compute. When every loop is
+over and every agent is idle (or stuck after a turn timeout with no resume left) on two checks in
+a row (every 30 s, `LEGION_END_CHECK_S`; `0` turns it off, as each sweep attempt's run.env does:
+the sweep releases its attempts itself), the controller releases the swarm exactly as `legion stop
+S --release` does (`status.released`: reason `idle`, by `controller`): the workers drain and end,
+their sandboxes with them, and `legion launch S` resumes it. Workers still running the spec's
+`stop_grace` (the verifiers' wait) later are cancelled. As after any release, the controller keeps
+running, and so do the run's `hf_jobs` model servers ([open-models.md](open-models.md)), until
+`legion stop S --release` (which then ends the controller and world jobs) or `--delete`, or their
+own job timeouts: on HF Jobs the controller job's timeout follows the loops' `until`
+([deploy-job.md](deploy-job.md#deploy)), on Slurm it is the job's time limit. A local run ends
+completely, through `localrun --until idle` ([local.md](local.md)).
+
 `legion launch FOLDER --hold` (Slurm, no controller up) stops there: it writes
 `RUN_DIR/controller.hold`, and the controller job started with it restores every swarm held and
 released, as `legion stop --release` leaves it (`LEGION_HOLD_ON_START=1`), pushes that checkpoint,

@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import Counter
 from datetime import datetime, timedelta
 
 import httpx
 import pytest
 
 from legion.controller.api import create_app
+from legion.controller.localrun import release_when_over
 from legion.models import AgentHeartbeat, SwarmSpec, TokenUsage
 
 from .conftest import HB, PRICED, TOKEN, make_spec, wire
@@ -110,6 +112,37 @@ def prompts(cmds: list[dict]) -> dict[str, dict]:
             assert c["agent"] not in out, "two prompts for one agent in one batch"
             out[c["agent"]] = c
     return out
+
+
+async def test_a_self_driven_swarm_releases_itself_once_over_on_any_compute(sim, jobs):
+    # the controller's `--until idle` (hf-jobs, Slurm): released as by `stop --release`
+    await sim.apply({"prompt": "p", "every": "10s", "while": {"max_rounds": 1},
+                     "final": {"prompt": "fin"}})
+    trackers, streak = {}, Counter()
+
+    def check() -> dict | None:
+        release_when_over(sim.store, sim.loops, jobs, trackers, streak, sim.clock().timestamp())
+        return sim.store.swarm_flags("demo").get("released")
+
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    for a in (A0, A1):
+        await sim.turn(a, got[a])
+    sim.tick(10)
+    fin = prompts(await sim.commands())
+    assert not check() and not check()  # the final round is still to come
+    for a in (A0, A1):
+        await sim.turn(a, fin[a])
+    await sim.heartbeat()
+    sim.tick()
+    assert not check()  # idle once
+    assert check()["reason"] == "idle" and check()["by"] == "controller"  # twice: released
+    spec = sim.store.get_swarm("demo")["spec"]
+    sim.store.put_swarm(make_spec("aaa"), sim.clock().timestamp())  # another swarm, listed first
+    sim.clock.advance(spec.stop_grace + 1)  # a worker still there after the grace is cancelled
+    check()
+    assert jobs.cancels == [jobs.job_for(W0)]
 
 
 async def test_duration_loop_rounds_then_final(sim):

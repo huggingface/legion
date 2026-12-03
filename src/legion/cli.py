@@ -511,8 +511,8 @@ def stop(
     """Stop a swarm, keeping everything (docs/live.md "Lifecycle"). Default: hold, no new
     prompts or loop rounds, running turns finish, workers stay. `legion launch SWARM` resumes.
     A local run (`compute: local`) ends its background controller (and writes its bundle) on
-    --delete only; --release ends a run's Slurm or HF Jobs controller and world after a
-    checkpoint (`legion launch FOLDER` starts them again)."""
+    --delete only; --release (and --delete, once the swarm is gone) ends a run's Slurm or HF
+    Jobs controller and world after a checkpoint (`legion launch FOLDER` starts them again)."""
     try:
         done = ops.stop(_api(), swarm, types=type_, agents=agent, interrupt=interrupt,
                         reason=reason, release=release, final=final, delete=delete,
@@ -520,8 +520,8 @@ def stop(
                             f"delete swarm {swarm} from the controller (agents drained, state "
                             "gone; the bucket keeps its copies)?", abort=True),
                         progress=lambda n: typer.echo(
-                            f"  releasing: {n} workers still running (every agent syncs; "
-                            "Ctrl-C stops waiting, not the release)"))
+                            f"  {'deleting' if delete else 'releasing'}: {n} workers still "
+                            "running (every agent syncs; Ctrl-C stops waiting, not the stop)"))
     except SpecError as e:
         for name, err in sorted((e.done.get("unsynced") or {}).items()):
             typer.echo(f"NOT synced: {name}: {err}", err=True)
@@ -543,7 +543,7 @@ def stop(
         _fail([*(f"NOT synced: {n}: {e}" for n, e in sorted(unsynced.items())),
                (f"released, but {len(unsynced)} agents' final sync failed: their bucket copies "
                "are older than their last turns")])
-    if down.get("ended"):
+    if down.get("ended") and "deleted" not in done:
         typer.echo("released: every agent synced, controller checkpointed, nothing runs; "
                    + ("this swarm succeeded; launch a new run" if done.get("success") else
                       "`legion launch FOLDER` starts it again and resumes"))

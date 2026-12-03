@@ -76,7 +76,8 @@ used internally by `legion launch`, which supplies its already prepared checkpoi
 - `legion stop <swarm>` holds the swarm; `legion stop <swarm> --release` drains the workers and keeps
   the controller (`legion launch <swarm>` resumes); `legion stop <swarm> --delete` ends the
   controller and writes the bundle. A run also ends at the spec's `limits.budget_usd`, and a run
-  whose every type has a `loop:` ends by itself once every loop is over and every agent is idle (or stuck after a turn timeout with no resume left). The test harness (`python -m legion.controller.localrun`) additionally has
+  whose every type has a `loop:` ends by itself once every loop is over and every agent is idle (or stuck after a turn timeout with no resume left); on HF Jobs and Slurm
+  such a run releases itself ([live.md](live.md#lifecycle-legion-launch-and-legion-stop)). The test harness (`python -m legion.controller.localrun`) additionally has
   `--until idle|10m` and `--grace S`.
 - The spec's `tools_dir` and `resources_dir` are packed, uploaded and named in the spec by
   their hash before the run starts, as `legion launch` does.

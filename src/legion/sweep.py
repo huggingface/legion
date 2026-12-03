@@ -355,11 +355,16 @@ def _keep_exported(plan: Plan, cell: Cell, run: Path, secrets_file: Path | None)
     if exported:
         rundir.write_run_env(run / rundir.RUN_ENV, cell.raw, str(plan.source.parent), {},
                              rundir.InitReport(), exported)
-    # Sweep attempts fail over via infrastructure_retries, never via Slurm controller requeue.
+    # Sweep attempts fail over via infrastructure_retries, never via Slurm controller requeue,
+    # and the sweep releases each attempt itself: its controller's own release on idle is off
+    # (docs/live.md; run.env is sourced last, so a profile cannot turn it back on)
     run_env = run / rundir.RUN_ENV
-    if "CTL_NO_REQUEUE" not in later and "CTL_NO_REQUEUE" not in read_env_file(run_env):
+    have = read_env_file(run_env)
+    if add := [line for k, line, profile in (("CTL_NO_REQUEUE", "CTL_NO_REQUEUE=1\n", later),
+                                             ("LEGION_END_CHECK_S", "LEGION_END_CHECK_S=0\n", {}))
+               if k not in profile and k not in have]:
         with run_env.open("a", encoding="utf-8") as handle:
-            handle.write("CTL_NO_REQUEUE=1\n")
+            handle.writelines(add)
         run_env.chmod(0o600)
 
 

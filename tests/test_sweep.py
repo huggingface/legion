@@ -458,7 +458,7 @@ def test_an_attempt_keeps_shell_values_but_never_secrets(matrix, tmp_path, monke
     assert not {"QUOTED", "LINES", "RETURN", "SEPARATOR", "FROM_PROFILE", "DUPLICATE",
                 "MY_PROVIDER_BEARER"} & values.keys()
     assert read_env_file(run / "cluster.env")["FROM_PROFILE"] == "profile-value-1"
-    assert values["CTL_NO_REQUEUE"] == "1"
+    assert values["CTL_NO_REQUEUE"] == "1" and values["LEGION_END_CHECK_S"] == "0"  # sweep ends it
 
 
 def test_sweep_ends_stuck_agent_after_loop_stopped_and_scores_completed(matrix, tmp_path, monkeypatch):

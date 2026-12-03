@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import getpass
 import json
+import math
 import os
 import signal
 import subprocess
@@ -35,6 +36,7 @@ from legion.models import (
     SwarmSpec,
     loop_refusals,
     parse_duration,
+    until_deadline,
 )
 from legion.specrender import render, source_of
 
@@ -633,7 +635,9 @@ def stop(api: Client, swarm: str, *, types: list[str] | None = None,
     drains every worker and waits (`release_wait`) -> plus {"unsynced": name -> error}.
     `final`: stop the loops of `types` (default every type with one) after a final round ->
     {"loops": replies}. `delete` (after `confirm()`): drop the swarm from the controller ->
-    {"deleted": reply}, or end this directory's local run of it -> {"ended": its record}.
+    {"deleted": reply}; when `down` would end a job of this run, wait until the swarm is gone
+    (`progress` gets its workers) and `down` -> plus {"down": its reply}. Or end this
+    directory's local run of it -> {"ended": its record}.
     `release`, once no worker runs: `down` -> plus {"down": its reply}; its SpecError (a failed
     final checkpoint: nothing ended) carries the keys so far. Flags that do not combine raise
     SpecError."""
@@ -645,7 +649,19 @@ def stop(api: Client, swarm: str, *, types: list[str] | None = None,
         if (run := local_run(api.env)) is not None and run.get("swarm") == swarm:
             end_local(run, api.env, live_spec(api, swarm))  # no DELETE first: the bundle is
             return {"ended": run}  # written from the rows it would drop
-        return {"deleted": api.delete(swarm)}
+        spec = api.swarm(swarm)["spec"]
+        done = {"deleted": api.delete(swarm)}
+        if _kept(api, swarm, spec):  # no job of this run to end
+            return done
+        while left := [s for s in api.swarms() if s["swarm"] == swarm]:  # its workers drain
+            if progress is not None:
+                progress(left[0].get("workers_total", 0))
+            _sleep(RELEASE_POLL)
+        try:  # nothing left for the run's controller job: it ends too
+            done["down"] = down(api, swarm, spec)
+        except SpecError as e:
+            raise SpecError(e.lines, done) from None
+        return done
     if final:
         if release or interrupt or agents:
             raise SpecError(["--final takes only --type"])
@@ -702,13 +718,13 @@ def start_local(spec: SwarmSpec, spec_file: str, env_files=(),
                               f"`legion stop {run.get('swarm')} --release` first")])
         return None
     # Local startup loads the controller only on this path; keep ordinary CLI imports small.
-    from legion.controller.localrun import state_env
+    from legion.controller.localrun import self_driven, state_env
 
     env, _ = state_env(env, spec)  # the controller's source YAML can still have a bare bucket_id
     LOCAL_DIR.mkdir(exist_ok=True)
     cmd = [sys.executable, "-m", "legion.controller.localrun", spec_file, "--no-apply",
            "--data-dir", str(LOCAL_DIR), *(a for f in env_files for a in ("--env", f))]
-    if all(ts.loop for ts in spec.types.values()):  # self-driven: end when every loop is over
+    if self_driven(spec):  # end when every loop is over
         # its stop's drain grace covers the tasks' verifiers (SwarmSpec.stop_grace)
         cmd += ["--until", "idle"]
     with (LOCAL_DIR / "launch.log").open("w") as out:
@@ -901,12 +917,16 @@ def _up_hf(api: Client, spec: SwarmSpec, vals: Mapping[str, str], say) -> dict:
         hf = _hf_api(vals)
         ns = spec.namespace or hf.whoami()["name"]
         group = vals.get("LEGION_NETWORK_GROUP") or jd.DEFAULT_GROUP
+        if not vals.get("LEGION_NETWORK_GROUP"):  # another run's controller may be in it
+            say(f"LEGION_NETWORK_GROUP is unset: network group {group!r}, the default")
         if running := jd._running_controllers(hf, ns, group):
             job = running[0].id  # still starting: wait for it, never two in one group
+            say(f"using controller job {job} (group {group})")
         else:
             secrets = jd.collect_secrets(vals, [n for n in _secret_names(spec) if vals.get(n)])
             job = hf.run_job(**jd.run_job_args(
-                wheel_url=wheel, group=group, namespace=ns, flavor="cpu-upgrade", timeout="48h",
+                wheel_url=wheel, group=group, namespace=ns, flavor="cpu-upgrade",
+                timeout=controller_timeout(spec),
                 state_url=vals.get("LEGION_STATE_URL") or jd.default_state_url(wheel, group),
                 job_labels=vals.get("JOB_LABELS", ""), secrets=secrets,
                 public_status=vals.get("LEGION_PUBLIC_STATUS") == "1")).id
@@ -928,29 +948,23 @@ def _up_hf(api: Client, spec: SwarmSpec, vals: Mapping[str, str], say) -> dict:
     return {"jobs": {"controller": job}, "url": url}
 
 
-def down(api: Client, swarm: str) -> dict[str, Any]:
-    """End what serves `swarm` once it is released (`legion stop --release`), in this order:
+def down(api: Client, swarm: str, spec: dict | None = None) -> dict[str, Any]:
+    """End what serves `swarm` once it is released (`legion stop --release`) or deleted (then
+    `spec` is the spec it had), in this order:
     1. a final controller checkpoint (POST /checkpoint). When it fails, SpecError and nothing
        is ended: the controller holds the only copy of its state;
     2. the world's clean stop (Slurm: a running legion-world-<run> gets `scancel --signal=TERM
        --batch` and is waited for: the world saves on SIGTERM);
-    3. the jobs cancelled (Slurm: by name; HF Jobs: the controller job of the network group,
-       jobdeploy's cancel and wait), the host files removed so `launch` waits for new ones.
+    3. the jobs cancelled (Slurm: by name; HF Jobs: the controller job LEGION_URL names,
+       SIGTERM: one more final push, waited for), the host files removed so `launch` waits for
+       new ones. An HF job still running after STOP_WAIT_S is a SpecError naming it.
     Returns {"checkpoint": files pushed, "ended": [what]}, or {"kept": why}: a local run (its
     agents' workdirs live only in its run directory), a controller this run has no job for
     (Slurm legion-ctl-<run>, an HF Job URL), or one serving swarms that are not released."""
-    spec = api.swarm(swarm)["spec"]
+    spec = spec or api.swarm(swarm)["spec"]
+    if kept := _kept(api, swarm, spec):
+        return {"kept": kept}
     kind, d = spec["compute"]["kind"], _run_dir(api)
-    if kind == "local":
-        return {"kept": "a local run keeps its controller (`legion stop --delete` ends it)"}
-    if kind == "hf-jobs":
-        ours = (urlsplit(api.env.get("LEGION_URL") or "").hostname or "").endswith(".hf.jobs")
-    else:
-        ours = d is not None and bool(_state(_job_name("controller", d)))
-    if not ours:
-        return {"kept": "no job of this run serves it (Slurm legion-ctl-<run>, an HF Job URL)"}
-    if others := [s["swarm"] for s in api.swarms() if s["swarm"] != swarm and not s.get("released")]:
-        return {"kept": f"it also serves {', '.join(others)}"}
     try:
         files = api.checkpoint()["files"]
     except ClientError as e:
@@ -971,20 +985,62 @@ def down(api: Client, swarm: str) -> dict[str, Any]:
         for role in SLURM_ROLES:
             (d / "hosts" / f"{role}.host").unlink(missing_ok=True)
     else:
-        from legion.controller import jobdeploy as jd
-
+        # the job LEGION_URL names (https://<job>--7860.hf.jobs), not a lookup by network group:
+        # that one depends on the shell's LEGION_NETWORK_GROUP and can miss it, or find another
+        job = (urlsplit(api.env["LEGION_URL"]).hostname or "").split("--")[0]
         vals = environment(api, api.env_files)
-        group = vals.get("LEGION_NETWORK_GROUP") or jd.DEFAULT_GROUP
         try:
             hf = _hf_api(vals)
-            gone = jd._cancel_and_wait(hf, spec.get("namespace") or hf.whoami()["name"], group,
-                                       say=lambda _: None)  # SIGTERM: one more final push
+            ns = spec.get("namespace") or hf.whoami()["name"]
+            hf.cancel_job(job_id=job, namespace=ns)  # SIGTERM: one more final push
+            gone = _ends(lambda: _hf_stage(hf.inspect_job(job_id=job, namespace=ns))
+                         in ("SCHEDULING", "RUNNING"))
         except Exception as e:  # noqa: BLE001 - a Hub error: say so, the checkpoint is pushed
-            raise SpecError([f"cancel group {group}'s controller: {type(e).__name__}: {e}"]) from None
-        ended.append(f"group {group}'s controller job" + ("" if gone else " (still running)"))
+            raise SpecError([f"cancel controller job {job}: {type(e).__name__}: {e}",
+                             f"check it: `hf jobs inspect {job}`"]) from None
+        if not gone:
+            raise SpecError([f"controller job {job} still running after its cancel",
+                             f"end it: `hf jobs cancel {job}`"])
+        ended.append(f"controller job {job}")
         if d is not None:
             (d / "hosts" / "controller.host").unlink(missing_ok=True)
     return {"checkpoint": files, "ended": ended}
+
+
+def _kept(api: Client, swarm: str, spec: dict) -> str | None:
+    """Why `down` keeps what serves `swarm` (None: it ends it)."""
+    kind, d = spec["compute"]["kind"], _run_dir(api)
+    if kind == "local":
+        return "a local run keeps its controller (`legion stop --delete` ends it)"
+    if kind == "hf-jobs":
+        ours = (urlsplit(api.env.get("LEGION_URL") or "").hostname or "").endswith(".hf.jobs")
+    else:
+        ours = d is not None and bool(_state(_job_name("controller", d)))
+    if not ours:
+        return "no job of this run serves it (Slurm legion-ctl-<run>, an HF Job URL)"
+    if others := [s["swarm"] for s in api.swarms() if s["swarm"] != swarm and not s.get("released")]:
+        return f"it also serves {', '.join(others)}"
+    return None
+
+
+def _hf_stage(job) -> str:
+    return str(getattr(job.status.stage, "value", job.status.stage))
+
+
+CONTROLLER_SLACK_S = 3600.0  # s past the loops' `until`: startup (wheel, worker queue), margin
+
+
+def controller_timeout(spec: SwarmSpec) -> str:
+    """The HF Jobs controller job's timeout: 48 h, or, when every type's loop has a `while.until`
+    counted from the loop's start, the latest until + the drain grace + CONTROLLER_SLACK_S (at
+    most 48 h). The backstop for a run that released itself: its idle controller ends there."""
+    loops = [ts.loop for ts in spec.types.values()]
+    if any(lp is None or lp.while_.until is None or lp.while_.until_from == "first_turn"
+           for lp in loops):
+        return "48h"
+    now = time.time()
+    left = max(0.0, *(until_deadline(lp.while_.until, now) - now for lp in loops))
+    return f"{min(48 * 60, math.ceil((left + spec.stop_grace + CONTROLLER_SLACK_S) / 60))}m"
 
 
 def _ends(alive: Callable[[], Any]) -> bool:
