@@ -242,8 +242,9 @@ class FakeEnv:
                           "step_index": 2, "state": "DONE", "step_type": "tool",
                           "tool_name": "run_command", "usage": {"input_tokens": 7}}},
                       {"event": "result", "result": {"status": "SUCCESS", "usage": {
-                          "input_tokens": 1000, "cache_read_tokens": 500,
-                          "output_tokens": 100}}}]
+                          # under --continue, the conversation's running total
+                          "input_tokens": 1000 * n, "cache_read_tokens": 500 * n,
+                          "output_tokens": 100 * n}}}]
         else:
             out, session = "claude-code.txt", "sessions/projects/-app/s.jsonl"
             events = [{"type": "assistant", "message": {"content": [
@@ -513,7 +514,8 @@ async def test_native_harness_turns_resume_their_sessions(
     await start(a, sid)
     events = a.events()
     await a.send("Second.")
-    await read(events, "turn_ended")
+    u = next(e for e in await read(events, "turn_ended") if e.kind == "usage").usage
+    assert (u.input, u.cache_read, u.output) == (1000, 500, 100)  # the call's own, not the total
     assert resume not in fakes.pi[0] and "TASK" in fakes.prompts[0]
     assert resume in fakes.pi[1] and "TASK" not in fakes.prompts[1]
     url = {"codex": ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
@@ -2012,11 +2014,30 @@ def test_a_trials_own_turns_are_not_copied_context(tmp_path, monkeypatch):
     assert context.model_usage == {} and pi.logs_dir == logs  # {}: Harbor reads none either
 
 
-def test_agy_usage_keeps_thinking_tokens_as_reasoning():
+def test_agy_usage_keeps_thinking_tokens_as_reasoning(tmp_path):
     """agy's `thinking_tokens` is recorded as reasoning (reported, not priced); cache reads stay
-    separate from input, as agy's `result` usage reports them (total = input + output)."""
-    from legion.harbor.agent import _agy_usage
+    separate from input, as agy's `result` usage reports them (total = input + output). Under
+    `--continue` each `result` restates the conversation's running total: a call counts the
+    difference, the whole total in a new conversation or once it went down."""
+    from legion.harbor.agent import _agy_usage, antigravity_turn
     u = _agy_usage({"input_tokens": 28168, "output_tokens": 1719, "thinking_tokens": 1148,
                     "cache_read_tokens": 75947, "total_tokens": 29887})
     assert (u.input, u.output, u.cache_read, u.reasoning) == (28168, 1719, 75947, 1148)
     assert _agy_usage({"input_tokens": 3}).reasoning == 0
+
+    def call(conversation, n_in, n_out, cached, thinking):
+        path = tmp_path / "antigravity-stream.jsonl"
+        path.write_text(json.dumps({"event": "init", "conversation_id": conversation}) + "\n"
+                        + json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {
+                            "input_tokens": n_in, "output_tokens": n_out,
+                            "cache_read_tokens": cached, "thinking_tokens": thinking}}}) + "\n")
+        u = antigravity_turn(path, last)[1]
+        return u.input, u.output, u.cache_read, u.reasoning
+
+    last = {}
+    assert [call("c", 47368, 900, 1000, 300), call("c", 74323, 1500, 30000, 500),
+            call("c", 88177, 2100, 52000, 800)] == [
+        (47368, 900, 1000, 300), (26955, 600, 29000, 200), (13854, 600, 22000, 300)]
+    assert call("d", 5000, 100, 0, 0) == (5000, 100, 0, 0)  # another conversation: its own
+    assert call("c", 4000, 50, 0, 0) == (4000, 50, 0, 0)  # went down: a reset
+    assert call("c", 4500, 80, 0, 0) == (500, 30, 0, 0)

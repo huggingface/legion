@@ -225,14 +225,19 @@ def claude_turn(path):
     return messages, usage, error, ended
 
 
-def antigravity_turn(path):
+def antigravity_turn(path, last=None):
     """(messages, usage, error, ended) of one `agy --output-format stream-json` call: its steps
     in order, tool steps as legion's toolCall and its replies as text (the `result`'s response
     when nothing streamed), the `result` usage (else each step's, the largest seen per step: a
     repeat restates a running total, as Harbor reads it; cache reads are not part of
-    input_tokens), and the `result` status."""
-    steps, usage, result = {}, {}, None
+    input_tokens), and the `result` status. Under `--continue` the `result` usage is the
+    conversation's running total: with `last` (each conversation's last total, updated here)
+    the call's own is the difference, the whole total for a conversation not seen before or
+    whose total went down (a reset)."""
+    steps, usage, result, conversation = {}, {}, None, None
     for event in _events(path):
+        if event.get("event") == "init":
+            conversation = event.get("conversation_id")
         if event.get("event") == "result":
             result = event.get("result") if isinstance(event.get("result"), dict) else {}
             continue
@@ -259,6 +264,11 @@ def antigravity_turn(path):
     messages = [{"role": "assistant", "content": [b]} for b in blocks]
     if result is not None and isinstance(result.get("usage"), dict):
         total = _agy_usage(result["usage"])
+        if last is not None and isinstance(conversation, str):
+            seen, now = last.get(conversation) or {}, total.model_dump()
+            last[conversation] = now
+            if seen and all(now[k] >= seen.get(k, 0) for k in now):
+                total = TokenUsage(**{k: now[k] - seen.get(k, 0) for k in now})
     else:
         total = sum(usage.values(), TokenUsage())
     if result is None:  # cut off: Harbor's exec error (with agy's AGY_ERROR line) says why
@@ -271,7 +281,7 @@ def antigravity_turn(path):
 
 def _agy_usage(u):
     """agy's usage block. Its `thinking_tokens` is kept as `reasoning` (reported, not priced):
-    whether `output_tokens` already includes them is not documented."""
+    `output_tokens` already includes them."""
     return TokenUsage(input=int(u.get("input_tokens") or 0), output=int(u.get("output_tokens") or 0),
                       cache_read=int(u.get("cache_read_tokens") or 0),
                       reasoning=int(u.get("thinking_tokens") or 0))
@@ -765,7 +775,16 @@ class LegionAntigravity(TurnServer, AntigravityCli):
         return await super().exec_as_agent(environment, command, *args, **kwargs)
 
     def read_turn(self, path):
-        return antigravity_turn(path)
+        # each conversation's last running total, in the agent's home: a restored one goes on
+        kept = self.channel.home / "agy-usage.json"
+        try:
+            last = json.loads(kept.read_text())
+        except (OSError, ValueError):
+            last = {}
+        turn = antigravity_turn(path, last)
+        with suppress(OSError):
+            kept.write_text(json.dumps(last))
+        return turn
 
     def _saved(self):
         return shlex.quote((self.environment_logs_dir / self.SESSIONS / "conversations").as_posix())
