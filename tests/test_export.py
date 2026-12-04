@@ -333,6 +333,146 @@ def test_push_creates_a_private_dataset_and_refuses_a_public_one(monkeypatch, tm
                      ("create", "org/runs-public", True)]
 
 
+SPEC = ("name: {name}\nmodel: org/m\nagents:\n  count: 1\n{extra}task:\n"
+        "  repo: https://huggingface.co/datasets/org/bench\n  selector: {problem}\n"
+        f"  revision: {'a' * 40}\n")
+
+
+def tracked_sweep(root: Path) -> Path:
+    """A settled sweep: two seeds and two problems of one solo config (solo-s2 wrong, without an
+    answer), an arm whose spec differs, each attempt started at its own time, and a cell whose
+    setup failed before staging its experiment."""
+    rows = []
+    for n, (arm, problem, extra, reward) in enumerate([
+            ("solo-s1", "p1", "", 1.0), ("solo-s2", "p1", "", 0.0), ("solo-s1", "p2", "", 1.0),
+            ("short", "p1", "limits:\n  agent_max_turns: 7\n", 1.0), ("broken", "p1", None, None)]):
+        name = f"sweep-abc-c{n}-r0"
+        attempt = root / f"c{n}" / name
+        phase = "completed" if extra is not None else "setup_failed"
+        write(attempt / "attempt.json", json.dumps({"phase": phase, "started": 1e9 + n}))
+        rows.append({"axes": {"arm": arm, "problem": problem}, "status": phase,
+                     "selected_attempt": f"c{n}/{name}", "attempts": [
+                         {"run": f"c{n}/{name}", "attempt_id": name, "status": phase}]})
+        if extra is None:
+            continue
+        write(attempt / "experiment/spec.yaml", SPEC.format(name=name, extra=extra, problem=problem))
+        trial = attempt / "results" / name / "agent-001/trials" / f"{name}-agent-001-t1"
+        trial_result(trial, f"{name}-agent-001-t1", reward=reward)
+        if reward:
+            write(trial / "verifier/grade.json", json.dumps({"submission": str(2 + n)}))
+    write(root / "rows.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+    return root
+
+
+def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
+    """Seeds and problems share a leaf, another config gets its own, a run without a spec is
+    skipped; summary.json goes last; tracking again is a no-op; a leaf without summary.json is
+    uploaded again; other runs' leaf is refused."""
+    from legion import tracker
+    from tests.worker_fakes import MemoryStore
+
+    store, urls = MemoryStore(), []
+    store.public = False
+
+    def bucket(url, token=None):
+        urls.append(url)
+        store.bucket_id = url
+        store.api = type("Api", (), {"bucket_info": lambda _, b: type(
+            "Info", (), {"private": not store.public})()})()
+        return store
+
+    monkeypatch.setattr(tracker, "HubBucketStore", bucket)
+    root = tracked_sweep(tmp_path / "sweep")
+
+    def track(*flags, out="out"):
+        return CliRunner().invoke(cli.app, ["export", str(root), "--out", str(tmp_path / out),
+                                            *flags])
+
+    res = track("--track")
+    assert res.exit_code == 0, res.output
+    assert urls == [tracker.DEFAULT] and "not tracked: sweep-abc-c4-r0 (no spec)" in res.output
+    seeds = "org/m/main/bench/solo/2001-09-09T01:46:42.000"  # solo-s1 p2 started last
+    other = "org/m/main/bench/solo/2001-09-09T01:46:43.000"
+    assert {k.rsplit("/", 1)[-1] for k in store.files if k.startswith(seeds + "/")} >= {
+        "summary.json", "manifest.json", "index.jsonl", "spec.yaml", "result.json"}
+    batches = [b for b in store.uploads if b[0].startswith(seeds)]
+    assert batches[-1] == [f"{seeds}/summary.json"] and len(batches) == 2  # last: complete
+    summary = json.loads(store.files[f"{seeds}/summary.json"])
+    meta = summary["metadata"]
+    assert (meta["model_id"], meta["mode"], meta["arms"], meta["total_samples"]) == (
+        "org/m", "solo", ["solo-s1", "solo-s2"], 3)
+    assert meta["started_at"].startswith("2001-09-09T01:46:40")
+    assert (summary["primary_metric"]["reducer"], summary["primary_metric"]["value"]) == (
+        "maj@1", pytest.approx(2 / 3))  # solo-s2 has no answer: a wrong vote, still maj@1
+    other_meta = json.loads(store.files[f"{other}/summary.json"])["metadata"]
+    assert other_meta["arms"] == ["short"] and other_meta["spec_digest"] != meta["spec_digest"]
+    assert json.loads(store.files[f"{seeds}/manifest.json"])["spec"]["types"]
+    assert len((store.files[f"{seeds}/index.jsonl"]).splitlines()) == 3
+
+    res = track("--track-to", "hf://buckets/me/evals", out="again")
+    assert res.exit_code == 0 and res.output.count("already tracked") == 2, res.output
+    assert urls[-1] == "hf://buckets/me/evals" and len(store.uploads) == 4  # nothing new
+    del store.files[f"{other}/summary.json"]  # an upload that stopped before its end
+    res = track("--track", out="retry")
+    assert res.exit_code == 0 and f"tracked: {tracker.DEFAULT}/{other}" in res.output
+    store.files[f"{seeds}/summary.json"] = json.dumps({"legion": {"digest": "other"}}).encode()
+    res = track("--track", out="taken")
+    assert res.exit_code == 1 and "not overwritten" in res.output
+    store.public = True
+    res = track("--track", out="public")
+    assert res.exit_code == 1 and "public" in res.output
+
+
+def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_path):
+    """A sweep with cells still running, or a running attempt given alone, is refused before any
+    export; a local bundle exports as a run dir with its compiled spec; each mode and the config
+    digest follow from the compiled spec as legion launch pins it."""
+    import yaml
+
+    from legion import tracker
+    from legion.buckets import validate_track_url
+    from legion.harbor.spec import Spec, compile_spec
+    from tests.test_results import local_bundle
+
+    running = sweep / "c2" / "sweep-abc-c2-r0"
+    for path, message in ((sweep, "finish the sweep"), (running, "not settled")):
+        res = CliRunner().invoke(cli.app, ["export", str(path), "--out", str(tmp_path / "out"),
+                                           "--track"])
+        assert res.exit_code == 1 and message in res.output
+        assert not (tmp_path / "out").exists()
+    bundle = local_bundle(tmp_path / "local", [(1, ["a", "b"], "drained")], workers={"w0": 0})
+    (source,) = export.local_sources(bundle)
+    assert source.run_dir == bundle and tracker.compiled(source)["types"]["agent"]["replicas"] == 2
+
+    def describe(extra="", problem="p1", commit="b" * 40):
+        text = SPEC.format(name="r", extra=extra, problem=problem)
+        spec = Spec.model_validate(yaml.safe_load(text.replace(
+            "agents:\n  count: 1\n", "") if "agents:" in extra else text))
+        pinned = {"registry_commit": "a" * 40, "dataset": "org/bench@1", "verify_wait": 30,
+                  "task": {"git_url": "https://huggingface.co/datasets/org/bench",
+                           "path": f"tasks/{problem}", "git_commit_id": commit}}
+        compiled = compile_spec(spec, pinned).model_dump(mode="json", by_alias=True,
+                                                         exclude_none=True)
+        return compiled, *tracker.describe(compiled)
+
+    spec, parts, config = describe()
+    assert parts == ("org", "m", "main", "bench", "solo")
+    assert describe(problem="p2")[2]["spec_digest"] == config["spec_digest"]  # one leaf
+    assert describe(commit="c" * 40)[2]["spec_digest"] != config["spec_digest"]  # other data
+    forced = "loop:\n  every: turn_end\n  prompt: go\n  while:\n    until: 10m\n"
+    assert describe(forced)[1][-1] == "solo-forced"
+    mixed = describe("agents:\n  roles:\n    a: {count: 2, model: o/m}\n"
+                     "    b: {count: 2, model: o/n}\n")[1]
+    assert mixed[0] == "mixed" and mixed[-1] == "team@4"
+    spec["types"]["agent"]["replicas"] = 0  # only spawned
+    assert tracker.describe(spec)[0][-1] == "team@dynamic"
+    with pytest.raises(ValueError, match="task repo"):
+        tracker.describe({"types": {"a": {"model": "o/m", "replicas": 1}}})
+    for bad in ("hf://buckets/a/../b", "hf://buckets/a", "s3://a/b"):
+        with pytest.raises(ValueError, match="hf://buckets"):
+            validate_track_url(bad)
+
+
 def test_a_run_dir_with_a_linked_file_is_refused(sweep, tmp_path):
     """legion.results would read a linked attempt.json (or results/, experiment/) wherever it
     points: such a run is not exported."""

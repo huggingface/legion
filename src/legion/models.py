@@ -24,7 +24,7 @@ from pydantic import (
     model_validator,
 )
 
-from legion.buckets import BucketId
+from legion.buckets import BucketId, TrackUrl
 from legion.registry import COMPUTE, HARNESSES
 from legion.world.protocol import TOOL_NAME_RE as WORLD_TOOL_RE
 from legion.world.protocol import WorldManifest
@@ -1297,6 +1297,7 @@ class SwarmSpec(BaseModel):
     # stays empty in the stored spec, so the router never gets an inferred bill-to.
     namespace: Namespace = ""
     bucket_id: BucketId = ""
+    track: TrackUrl | None = None  # where `legion export --track` uploads (docs/export.md)
     # Where the types' models run (design.md 'Inference'), unless a type sets its own
     inference: Inference = Field(default_factory=Inference)
     stop_on_success: bool = False

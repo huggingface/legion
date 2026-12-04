@@ -390,7 +390,8 @@ def local_sources(path: Path) -> list[Source]:
                                   status=attempt.get("status")))
         return out
     if (path / "results").is_dir() or (path / "attempt.json").is_file() or (
-            path / "results").is_symlink() or (path / "attempt.json").is_symlink():
+            path / "results").is_symlink() or (path / "attempt.json").is_symlink() or (
+            path / "run.json").is_symlink() or results._bundle(path):  # a local run bundle
         check_run_dir(path)
         return [Source(check_name(results.load(path).swarm), run_dir=path)]
     if subdirs(path) and (any(safe_dir(path, f"{t.name}/{a.name}/harness") for t in subdirs(path)
@@ -846,6 +847,10 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         derived = {"latency_s": None, "error": f"{type(exc).__name__}: {exc}"}
     if derived is not None:
         put(job / "latency.json", json.dumps(derived, indent=2), secrets)
+    if spec := source.spec or (local_doc or {}).get("spec"):  # the compiled spec, else as written
+        put(job / "spec.yaml", yaml.safe_dump(spec, sort_keys=False), secrets)
+    elif source.run_dir is not None and (path := safe_file(source.run_dir, "experiment/spec.yaml")):
+        put(job / "spec.yaml", path, secrets)
     for row in rows:
         row |= {"tokens": run_usage.model_dump() if run_usage else None,
                 "agent_tokens": (u.model_dump() if (u := usage_by_agent.get(row.get("agent"))) else None),
