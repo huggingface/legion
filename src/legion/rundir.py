@@ -998,7 +998,9 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
                 retry(lambda: store.download(got), stop=cache.stop if cache else None)
                 return {r: json.loads(p.read_text(encoding="utf-8")) for r, p in got}
 
-            rows = cache.get("dashboard_rows", (d.registry, token), load_rows) if cache else load_rows()
+            # Other sweep processes can register a board while this sweep is running.
+            # Refresh the registry so their rows still participate in the collision check.
+            rows = load_rows()
             if taken := sorted(r for r, x in rows.items() if r != rel and row["board_id"]
                                and x.get("board_id") == row["board_id"]):
                 return Check("dashboard", False, f"board_id {row['board_id']} is already used in "
@@ -1008,10 +1010,6 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
             f = Path(t) / "row.json"
             f.write_text(json.dumps(row, indent=1) + "\n", encoding="utf-8")
             retry(lambda: store.upload([(f, rel)]), stop=cache.stop if cache else None)
-            if cache:
-                rows[rel] = row
-                with cache.lock:
-                    cache.values[("dashboard_rows", (d.registry, token))] = deepcopy(rows)
     except Exception as e:
         if raise_transient and transient(e):
             raise

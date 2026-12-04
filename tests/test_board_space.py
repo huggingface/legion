@@ -315,7 +315,7 @@ def test_dashboard_refuses_a_board_id_another_run_uses(monkeypatch):
     assert rundir.register_dashboard(_spec(comms=shared), {"HF_TOKEN": "t"}).ok
 
 
-def test_sweep_dashboard_cache_keeps_new_board_ids_visible(monkeypatch):
+def test_sweep_dashboard_detects_external_board_registration(monkeypatch):
     bucket = FakeBucket()
     original_list = bucket.list
     listings = []
@@ -328,11 +328,12 @@ def test_sweep_dashboard_cache_keeps_new_board_ids_visible(monkeypatch):
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
     cache = rundir.InitCache()
     shared = {"invite_env": "BOARD_INVITE", "channel": "general", "url": SHARED}
-    assert rundir.register_dashboard(_spec(comms=shared), {"HF_TOKEN": "t"}, cache=cache).ok
+    assert rundir.register_dashboard(_spec(), {"HF_TOKEN": "t"}, cache=cache).ok
+    bucket.files["runs/external.json"] = {"id": "external", "board_id": "demo"}
     other = _spec(comms=shared, dashboard={**DASH, "id": "demo-2"})
     check = rundir.register_dashboard(other, {"HF_TOKEN": "t"}, cache=cache)
     assert check.ok is False and "board_id demo is already used" in check.detail
-    assert listings == ["runs/"]
+    assert listings == ["runs/", "runs/"]
 
 
 def test_dashboard_write_failure_fails_the_check(monkeypatch):
