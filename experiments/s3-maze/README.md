@@ -24,5 +24,5 @@ uv run legion export .legion/s3-maze-parallel-YYYYMMDD-HHMMSS --out exports/maze
 uv run legion results exports/maze-parallel
 ```
 
-For Slurm, use the same specs with `--profile hfc-slurm --compute.kind slurm`. See the
-[task guide](../../docs/tasks.md#s3-maze) for cluster setup and the success check.
+The [task guide](../../docs/tasks.md#s3-maze) shows how to prepare a Slurm run directory,
+launch the team, and export it from the bucket.

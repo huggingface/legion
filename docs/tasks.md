@@ -375,8 +375,14 @@ For a Slurm run, supply a profile with a worker partition and a bucket, export `
 and set `SERVER_URL` to a model server the workers and controller can reach.
 
 ```sh
-uv run legion launch experiments/s3-maze/team.yaml --profile hfc-slurm --compute.kind slurm \
+mkdir -p runs/maze-team-source
+cp experiments/s3-maze/team.yaml runs/maze-team-source/spec.yaml
+cp experiments/s3-maze/team.md runs/maze-team-source/
+uv run legion init "$PWD/runs/maze-t01-team" --from runs/maze-team-source \
+  --profile hfc-slurm --secrets secrets.env --compute.kind slurm \
   --task.selector maze-t01 --name maze-t01-team
+export LEGION_RUN_DIR="$PWD/runs/maze-t01-team"
+uv run legion launch "$LEGION_RUN_DIR/experiment"
 uv run legion status maze-t01-team
 uv run legion stop maze-t01-team --release
 uv run legion export "hf://buckets/$BUCKET_ID/maze-t01-team" --out exports/maze-team
