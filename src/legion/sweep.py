@@ -44,6 +44,8 @@ _LAUNCH_ENV = re.compile(r"(.+)-([0-9a-f]{32})\.env")
 _POLL = 5.0
 _DRAIN_TIMEOUT = 15 * 60.0
 _CONTROLLER_LOST_GRACE = 60.0  # s to wait when a running controller stops answering while its job is still listed
+_PREP_TIMEOUT = 300.0
+_PREP_FAILURES = 4
 _TEARDOWN_TIMEOUT = 60.0  # s to confirm cancelled attempt jobs leave squeue before settling
 _OPEN = {"preparing", "launching", "running", "draining"}
 
@@ -347,6 +349,8 @@ class Attempt(BaseModel):
     note: str | None = None
     input_hash: str | None = None
     retry_at: float | None = None  # persisted so a driver restart honors Retry-After
+    preparation_deadline: float | None = None
+    preparation_failures: int = 0
     # the attempt's identity as legion.results reads it: the cell's run and this attempt's N
     run_id: str | None = None
     attempt: int | None = None
@@ -363,6 +367,10 @@ class _Paused(Exception):
 
 class _ControllerLost(Exception):
     """The attempt's controller died or stayed unreachable (infrastructure failure for this attempt)."""
+
+
+class _HubSetupTransient(Exception):
+    """A Hub failure before a new controller can have been submitted."""
 
 
 def _load(run: Path) -> Attempt:
@@ -578,11 +586,44 @@ def _launch(cell: Cell, run: Path, api: Client, fresh: bool, stop: Event,
     effective = Spec.model_validate(substitute(_yaml(path), ops.environment(api, api.env_files)))
     if effective.model_dump(exclude={"name"}) != cell.spec.model_dump(exclude={"name"}):
         raise _Paused("the attempt's resolved spec differs from the sweep plan")
-    spec = ops.read_spec(str(path), api.env_files, task_cache=cache)
+    try:
+        spec = ops.read_spec(str(path), api.env_files, task_cache=cache)
+    except Exception as exc:
+        if transient(exc):
+            raise _HubSetupTransient(str(exc)) from exc
+        raise
     if spec.swarm != run.name or sum(t.replicas for t in spec.types.values()) != cell.agents:
         raise _Paused("the compiled swarm does not match the attempt's name or agent reservation")
-    ops.launch(api, spec, str(path), env_files=api.env_files, start_controller=fresh,
-               say=lambda _: _check_stop(stop))
+    try:
+        ops.launch(api, spec, str(path), env_files=api.env_files, start_controller=fresh,
+                   say=lambda _: _check_stop(stop), init_cache=cache)
+    except ops.BucketPreparationError as exc:
+        if transient(exc):
+            raise _HubSetupTransient(str(exc)) from exc
+        raise
+
+
+def _retry_launch(plan, cell, run, api, fresh, stop, attempt, cache):
+    if attempt.preparation_deadline is None:
+        attempt.preparation_deadline = time.time() + _PREP_TIMEOUT
+    while True:
+        _check_stop(stop)
+        if (attempt.preparation_failures >= _PREP_FAILURES
+                or time.time() >= attempt.preparation_deadline):
+            raise _Paused("Hub launch retry budget exhausted; reconcile this attempt")
+        while attempt.retry_at and (remaining := attempt.retry_at - time.time()) > 0:
+            if attempt.retry_at > attempt.preparation_deadline:
+                raise _Paused("Hub Retry-After exceeds the launch retry deadline")
+            _check_stop(stop, min(remaining, 60))
+        try:
+            _launch(cell, run, api, fresh, stop, attempt.input_hash, cache)
+            attempt.retry_at = None
+            return
+        except _HubSetupTransient as exc:
+            attempt.retry_at = time.time() + retry_delay(exc, attempt.preparation_failures)
+            attempt.preparation_failures += 1
+            attempt.note = _sweep_error(exc, plan.credentials)
+            _save(run, attempt)
 
 
 def _remember(run: Path, attempt: Attempt, api: Client) -> None:
@@ -859,9 +900,21 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         fresh = attempt.phase == "preparing"
         if fresh:
             _check_stop(stop)
-            failures = 0
+            if attempt.preparation_deadline is None:
+                attempt.preparation_deadline = time.time() + _PREP_TIMEOUT
+                _save(run, attempt)
             while True:
+                _check_stop(stop)
+                if (attempt.preparation_failures >= _PREP_FAILURES
+                        or time.time() >= attempt.preparation_deadline):
+                    attempt.note = "Hub preparation retry budget exhausted; abandon this attempt to retry"
+                    _save(run, attempt)
+                    return False
                 while attempt.retry_at and (remaining := attempt.retry_at - time.time()) > 0:
+                    if attempt.retry_at > attempt.preparation_deadline:
+                        attempt.note = "Hub Retry-After exceeds the preparation retry deadline"
+                        _save(run, attempt)
+                        return False
                     _check_stop(stop, min(remaining, 60))
                 try:
                     attempt.input_hash = _prepare(plan, cell, run, profile, secrets_file, cache)
@@ -869,18 +922,23 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     break
                 except Exception as exc:
                     if transient(exc):
-                        attempt.retry_at = time.time() + retry_delay(exc, failures)
-                        failures += 1
+                        attempt.retry_at = time.time() + retry_delay(exc, attempt.preparation_failures)
+                        attempt.preparation_failures += 1
                         attempt.note = _sweep_error(exc, plan.credentials)
                         _save(run, attempt)
+                        _check_stop(stop)
                         continue
+                    _check_stop(stop)
                     if not isinstance(exc, (OSError, TypeError, ValueError, ops.SpecError)):
                         raise
                     attempt.phase = "setup_failed"
+                    attempt.retry_at = None
                     attempt.note = _sweep_error(exc, plan.credentials)
                     _save(run, attempt)
                     return True
             attempt.phase = "launching"
+            attempt.preparation_deadline = None
+            attempt.preparation_failures = 0
             attempt.started = time.time()
             _save(run, attempt)
         if attempt.phase == "launching":
@@ -890,7 +948,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 attempt.selector_server_held = True
                 _save(run, attempt)
             try:
-                _launch(cell, run, _client(run), fresh, stop, attempt.input_hash, cache)
+                _retry_launch(plan, cell, run, _client(run), fresh, stop, attempt, cache)
             except ops.SpecError as exc:
                 controller = _control_jobs(run)[0]
                 if (fresh and "ended before it came up" in str(exc)
@@ -1060,7 +1118,7 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event,
     try:
         api = _client(run)
         if attempt.phase == "launching":
-            _launch(cell, run, api, False, stop, attempt.input_hash, cache)
+            _retry_launch(plan, cell, run, api, False, stop, attempt, cache)
             attempt.phase = "running"
         if attempt.phase == "running":
             _running_status(_client(run), run, stop)
@@ -1134,6 +1192,7 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
                     raise ValueError(f"{aid}: {attempt.note}") from None
                 attempt.phase = "infrastructure_failure"
                 attempt.failure = "abandoned"
+                attempt.retry_at = None
                 attempt.note = reason
                 _save(run, attempt)
                 say(f"{aid}: abandoned")
@@ -1196,7 +1255,8 @@ def execute(plan: Plan, root: Path, *, profile: Path | None = None, secrets_file
 
 def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secrets_file: Path | None,
               say: Callable[[str], None]) -> list[dict]:
-    stop, cache = Event(), rundir.InitCache()
+    stop = Event()
+    cache = rundir.InitCache(stop=stop, sweep_id=sweep_id)
     active = {}
     pending = _pending(root, plan)
     reconciled_settled = False

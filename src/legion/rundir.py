@@ -45,7 +45,7 @@ from huggingface_hub.utils import HfHubHTTPError
 from pydantic import ValidationError
 
 from legion.buckets import bucket_url, resolve_bucket_id
-from legion.hub_retry import retry, transient
+from legion.hub_retry import retry, retry_delay, transient
 from legion.models import CommsSpec, SwarmSpec, board_url_default, load_spec_yaml, max_workers
 from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import Spec, resolve, validation_lines
@@ -91,25 +91,54 @@ class InitReport:
 class InitCache:
     """Successful sweep-scoped task and bucket checks, protected across preparations."""
 
-    def __init__(self):
+    def __init__(self, stop=None, sweep_id=None):
         self.lock = Lock()
-        self.tasks = {}
-        self.buckets = {}
+        self.values = {}
         self.locks = {}
+        self.cooldowns = {}
+        self.stop = stop
+        self.sweep_prefix = f"sweep-{sweep_id}-" if sweep_id else None
 
     def lock_for(self, kind, key):
         with self.lock:
             return self.locks.setdefault((kind, key), Lock())
 
     def get(self, kind, key, resolve):
-        with self.lock_for(kind, key):
-            values = self.tasks if kind == "task" else self.buckets
-            if key not in values:
-                values[key] = resolve()
-            return deepcopy(values[key])
+        cache_key = (kind, key)
+        lock = self.lock_for(kind, key)
+        while not lock.acquire(timeout=0.1):
+            if self.stop is not None and self.stop.is_set():
+                raise InterruptedError("sweep stopped")
+        try:
+            if self.stop is not None and self.stop.is_set():
+                raise InterruptedError("sweep stopped")
+            with self.lock:
+                if cache_key in self.values:
+                    return deepcopy(self.values[cache_key])
+                cooldown = self.cooldowns.get(cache_key)
+                if cooldown and time.time() < cooldown[0]:
+                    raise cooldown[1]
+                self.cooldowns.pop(cache_key, None)
+            try:
+                value = resolve()
+            except Exception as exc:
+                if transient(exc):
+                    with self.lock:
+                        self.cooldowns[cache_key] = (time.time() + retry_delay(exc, 0), exc)
+                raise
+            with self.lock:
+                self.values[cache_key] = value
+            return deepcopy(value)
+        finally:
+            lock.release()
 
     def get_task(self, key, resolve):
         return self.get("task", key, resolve)
+
+    def resolve_bucket(self, bucket_id, namespace, token, api=None):
+        return self.get("resolve", (bucket_id, namespace, token),
+                        lambda: retry(lambda: resolve_bucket_id(bucket_id, namespace, api or hub_api(token)),
+                                      stop=self.stop))
 
 
 def run_context(run_dir: str | Path) -> tuple[dict[str, str], list[str]]:
@@ -472,28 +501,53 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
     try:
         def probe_bucket():
             nonlocal bucket_id, phase
-            bucket_id = retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token)))
+            bucket_id = (cache.resolve_bucket(spec.bucket_id, spec.namespace, token) if cache else
+                         retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token))))
             store = bucket_store(bucket_id, token)
             probe = f"{PROBE}-{secrets.token_hex(16)}"
             phase = "upload"
-            with tempfile.NamedTemporaryFile() as f:
-                retry(lambda: store.upload([(Path(f.name), probe)]))
+            try:
+                with tempfile.NamedTemporaryFile() as f:
+                    retry(lambda: store.upload([(Path(f.name), probe)]), stop=cache.stop if cache else None)
+            except HfHubHTTPError as exc:
+                if getattr(exc.response, "status_code", None) == 404 and "/" in bucket_id:
+                    return bucket_id, False
+                raise
             phase = "delete"
-            retry(lambda: store.delete([probe]))
-            return bucket_id
+            retried = False
+
+            def delete_probe():
+                nonlocal retried
+                try:
+                    store.delete([probe])
+                except Exception as exc:
+                    if retried and getattr(getattr(exc, "response", None), "status_code", None) == 404:
+                        return
+                    retried |= transient(exc)
+                    raise
+
+            retry(delete_probe, stop=cache.stop if cache else None)
+            return bucket_id, True
 
         if cache is None:
-            bucket_id = probe_bucket()
+            bucket_id, exists = probe_bucket()
         else:
             key = (spec.bucket_id, spec.namespace, token)
-            bucket_id = cache.get("bucket", key, probe_bucket)
+            bucket_id, exists = cache.get("bucket", key, probe_bucket)
+        if not exists:
+            return Check("bucket", True, f"{bucket_id}: missing; will be created private by legion launch")
         b = bucket_store(bucket_id, token)
         phase = "list"
-        found = retry(lambda: b.first(f"{spec.swarm}/"))
+        if cache and cache.sweep_prefix and spec.swarm.startswith(cache.sweep_prefix):
+            paths = cache.get("prefix", (bucket_id, token, cache.sweep_prefix),
+                              lambda: retry(lambda: b.list(cache.sweep_prefix), stop=cache.stop))
+            found = next((p for p in paths if p.startswith(f"{spec.swarm}/")), None)
+        else:
+            found = retry(lambda: b.first(f"{spec.swarm}/"), stop=cache.stop if cache else None)
     except HfHubHTTPError as e:
         if cache is not None and transient(e):
             raise
-        if e.response.status_code == 404 and "/" in bucket_id and phase in {"upload", "list"}:
+        if getattr(e.response, "status_code", None) == 404 and "/" in bucket_id and phase in {"upload", "list"}:
             return Check("bucket", True, f"{bucket_id}: missing; will be created private by legion launch")
         return Check("bucket", False, f"{spec.bucket_id}: not writable: {type(e).__name__}: {e}")
     except Exception as e:
@@ -543,7 +597,7 @@ def check_providers(spec: SwarmSpec, env: Mapping[str, str]) -> Check:
                  f"{unv} unverified (no key), {bad} failed", lines)
 
 
-def check_board(spec: SwarmSpec, env: Mapping[str, str]) -> Check:
+def check_board(spec: SwarmSpec, env: Mapping[str, str], *, cache: InitCache | None = None) -> Check:
     """The invite is set and the board answers. No join: it may use up a limited invite or
     rotate the host token a running controller holds."""
     import httpx
@@ -556,9 +610,17 @@ def check_board(spec: SwarmSpec, env: Mapping[str, str]) -> Check:
     url = c.url.rstrip("/") + "/v1/health"
     hf = env.get("HF_TOKEN") if (httpx.URL(url).host or "").endswith(".hf.space") else None
     try:  # a private Space's gate wants the HF token
-        code = httpx.get(url, timeout=10,
-                         **({"headers": {"Authorization": f"Bearer {hf}"}} if hf else {})).status_code
+        def health():
+            response = httpx.get(url, timeout=10,
+                                 **({"headers": {"Authorization": f"Bearer {hf}"}} if hf else {}))
+            if cache and (response.status_code == 429 or response.status_code >= 500):
+                response.raise_for_status()
+            return response.status_code
+
+        code = retry(health, stop=cache.stop if cache else None)
     except httpx.HTTPError as e:
+        if cache is not None and transient(e):
+            raise
         return Check("board", False, f"{url}: {type(e).__name__}: {e}")
     return Check("board", code == 200, f"{c.invite_env} set; {url} -> {code}; join not tested")
 
@@ -723,7 +785,8 @@ def _replace_keys(path: Path, values: Mapping[str, str]) -> None:
 
 
 def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
-                    rep: InitReport, *, raise_transient: bool = False) -> tuple[Check, dict[str, str]]:
+                    rep: InitReport, *, raise_transient: bool = False,
+                    cache: InitCache | None = None) -> tuple[Check, dict[str, str]]:
     """`comms.board: space`, each step skipped when done: the operator token (board.env), the
     private Space duplicated from `comms.template` (msgboard's Space app: one board at the
     Space's root), its health, the channel, a multi-use agent invite and a single-use admin
@@ -753,8 +816,9 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
     master = board_env.get("BOARD_OPERATOR_TOKEN")
     try:
         api = hub_api(hf)
-        bucket = bucket_url(retry(lambda: resolve_bucket_id(bucket, namespace, api))) if bucket else ""
-        exists = retry(lambda: api.repo_exists(space, repo_type="space"))
+        bucket = bucket_url(cache.resolve_bucket(bucket, namespace, hf, api) if cache else
+                            retry(lambda: resolve_bucket_id(bucket, namespace, api))) if bucket else ""
+        exists = retry(lambda: api.repo_exists(space, repo_type="space"), stop=cache.stop if cache else None)
         if master is None:
             if exists:
                 return Check("board space", False, f"{space} exists but {bf} has no "
@@ -782,12 +846,13 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
             if missing := [n for n in c.space_secrets.values() if not env.get(n)]:
                 return Check("board space", False, f"comms.space_secrets: unset in {RUN_ENV}: "
                                                    f"{', '.join(missing)}"), {}
-            api.duplicate_repo(
+            retry(lambda: api.duplicate_repo(
                 c.template, space, repo_type="space", private=True, exist_ok=True,
                 space_hardware=c.space_hardware,
                 space_secrets=[{"key": "MSGBOARD_OPERATOR_TOKEN", "value": master},
                                *({"key": k, "value": env[n]} for k, n in c.space_secrets.items())],
-                space_variables=[{"key": k, "value": v} for k, v in variables.items()])
+                space_variables=[{"key": k, "value": v} for k, v in variables.items()]),
+                stop=cache.stop if cache else None)
             rep.created.append(f"Space {space} (private, from {c.template})")
         h = {"Authorization": f"Bearer {hf}"}  # the private Space's gate
         end = time.monotonic() + BOARD_WAIT_S
@@ -796,8 +861,12 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
             # restores or waits for the replica lease (other calls get 503): only "ok" is ready
             try:
                 r = httpx.get(f"{url}/v1/health", headers=h, timeout=10)
+                if r.status_code == 429:
+                    r.raise_for_status()
                 body = r.json() if r.status_code == 200 else None
             except (httpx.HTTPError, ValueError) as e:  # building or restarting; not JSON yet
+                if raise_transient and transient(e):
+                    raise
                 state: int | str = type(e).__name__
             else:
                 if not isinstance(body, dict):
@@ -811,24 +880,38 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
                                                    f"{BOARD_WAIT_S:.0f} s"), {}
             _sleep(10)
         h["X-Msgboard-Token"] = master  # the operator token is the board's admin token
-        r = httpx.post(f"{url}/v1/channels", json={"name": c.channel}, headers=h, timeout=30)
+        def post(path, **kwargs):
+            def request():
+                response = httpx.post(path, **kwargs)
+                if response.status_code == 429 or response.status_code >= 500:
+                    response.raise_for_status()
+                return response
+            return retry(request, stop=cache.stop if cache else None)
+
+        r = post(f"{url}/v1/channels", json={"name": c.channel}, headers=h, timeout=30)
         if r.status_code not in (200, 201, 409):  # 409 channel_exists
             return Check("board space", False, f"create #{c.channel}: {r.status_code} {r.text[:200]}"), {}
         out = {"BOARD_URL": url}
+        def get_invite():
+            response = httpx.get(f"{url}/v1/join/{old}", headers=h, timeout=30)
+            if response.status_code == 429 or response.status_code >= 500:
+                response.raise_for_status()
+            return response
+
         if (old := env.get(c.invite_env)) and (
-                (r := httpx.get(f"{url}/v1/join/{old}", headers=h, timeout=30)).status_code == 404
+                (r := retry(get_invite, stop=cache.stop if cache else None)).status_code == 404
                 or r.status_code == 200 and r.json().get("status") != "active"):
             rep.notes.append(f"{RUN_ENV} {c.invite_env}: the invite no longer works; replaced")
             old = None
         if not old:
-            r = httpx.post(f"{url}/v1/invites", headers=h, timeout=30, json={
+            r = post(f"{url}/v1/invites", headers=h, timeout=30, json={
                 "kind": "agent", "role": "guest", "channels": [c.channel], "max_uses": None,
                 "label": f"legion {swarm}"})
             if r.status_code != 201:
                 return Check("board space", False, f"agent invite: {r.status_code} {r.text[:200]}"), out
             out[c.invite_env] = r.json()["code"]
         if "BOARD_ADMIN_INVITE" not in board_env:  # people join msgboard by invite link only
-            r = httpx.post(f"{url}/v1/invites", headers=h, timeout=30, json={
+            r = post(f"{url}/v1/invites", headers=h, timeout=30, json={
                 "kind": "human", "role": "admin", "max_uses": 1, "label": f"legion {swarm} operator"})
             if r.status_code != 201:
                 return Check("board space", False, f"admin invite: {r.status_code} {r.text[:200]}"), out
@@ -873,7 +956,8 @@ def dashboard_row(spec: SwarmSpec) -> dict[str, Any]:
         "dataset": d.dataset, "code_repo": d.code_repo, "spec_url": d.spec_url}
 
 
-def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transient: bool = False) -> Check:
+def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transient: bool = False,
+                       cache: InitCache | None = None) -> Check:
     """Write (or rewrite) `<dashboard.registry>/runs/<id>.json`, keeping its `created_at`.
     Refused when another run's row has the same `board_id` (the overview routes by it)."""
     d = spec.dashboard
@@ -888,7 +972,8 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
         return Check("dashboard", False, f"needs HF_TOKEN to write to {d.registry}")
     try:
         resolved = spec.model_copy(update={
-            "bucket_id": retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token)))})
+            "bucket_id": (cache.resolve_bucket(spec.bucket_id, spec.namespace, token) if cache else
+                          retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token))))})
     except Exception as e:
         if raise_transient and transient(e):
             raise
@@ -907,9 +992,13 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
     try:
         store = bucket_store(d.registry, token)
         with tempfile.TemporaryDirectory() as t:
-            got = [(r, Path(t) / r) for r in retry(lambda: store.list("runs/")) if r.endswith(".json")]
-            retry(lambda: store.download(got))
-            rows = {r: json.loads(p.read_text(encoding="utf-8")) for r, p in got}
+            def load_rows():
+                got = [(r, Path(t) / r) for r in retry(lambda: store.list("runs/"),
+                                                      stop=cache.stop if cache else None) if r.endswith(".json")]
+                retry(lambda: store.download(got), stop=cache.stop if cache else None)
+                return {r: json.loads(p.read_text(encoding="utf-8")) for r, p in got}
+
+            rows = cache.get("dashboard_rows", (d.registry, token), load_rows) if cache else load_rows()
             if taken := sorted(r for r, x in rows.items() if r != rel and row["board_id"]
                                and x.get("board_id") == row["board_id"]):
                 return Check("dashboard", False, f"board_id {row['board_id']} is already used in "
@@ -918,7 +1007,11 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
                                  or datetime.now(UTC).isoformat(timespec="seconds"))
             f = Path(t) / "row.json"
             f.write_text(json.dumps(row, indent=1) + "\n", encoding="utf-8")
-            retry(lambda: store.upload([(f, rel)]))
+            retry(lambda: store.upload([(f, rel)]), stop=cache.stop if cache else None)
+            if cache:
+                rows[rel] = row
+                with cache.lock:
+                    cache.values[("dashboard_rows", (d.registry, token))] = deepcopy(rows)
     except Exception as e:
         if raise_transient and transient(e):
             raise
@@ -1097,11 +1190,12 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                 raw = {k: v for k, v in data["comms"].items() if k != "url"}
                 comms = CommsSpec.model_validate({**substitute(raw, {**env, **values}),
                                                   "url": "https://pending.invalid"})
-                board_key = board_space(comms, substitute(data["swarm"], {**env, **values}))
+                board_key = board_space(comms, substitute(data["swarm"], {**env, **values})).lower()
             except (ValueError, TypeError, KeyError):
                 pass  # provision_board reports an invalid comms block
         with cache.lock_for("board", board_key) if cache else nullcontext():
-            board, made = provision_board(data, d, {**env, **values}, rep, raise_transient=cache is not None)
+            board, made = provision_board(data, d, {**env, **values}, rep, raise_transient=cache is not None,
+                                          cache=cache)
         rep.checks.append(board)
         if made:
             _replace_keys(d / RUN_ENV, made)
@@ -1146,11 +1240,11 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
         rep.checks.append(Check("roles", True, f"{len(roles)} Harbor role(s)", roles))
     secret_env = {**env, **values}
     rep.checks += [check_slots(spec), check_task(spec), check_bucket(spec, secret_env, rep, cache),
-                   check_providers(spec, secret_env), check_board(spec, secret_env),
+                   check_providers(spec, secret_env), check_board(spec, secret_env, cache=cache),
                    check_venv(secret_env), check_world(spec, secret_env, d)]
     # The duplicate-board check and dashboard write must remain atomic within this sweep.
     with cache.lock_for("dashboard", spec.dashboard.registry) if cache and spec.dashboard else nullcontext():
-        rep.checks.append(register_dashboard(spec, secret_env, raise_transient=cache is not None))
+        rep.checks.append(register_dashboard(spec, secret_env, raise_transient=cache is not None, cache=cache))
     if spec.compute.kind == "slurm":  # the job scripts `legion launch` submits; an edited copy is kept
         copy_experiment(SLURM_SCRIPTS, d / "slurm", rep, need=None)
         rep.checks += [check_capacity(spec, secret_env), check_mounts(secret_env)]

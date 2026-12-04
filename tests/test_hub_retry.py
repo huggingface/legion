@@ -1,9 +1,17 @@
 import subprocess
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+from threading import Event
 
 import httpx2
 import pytest
 
 from legion import hub_retry
+
+
+@pytest.fixture(autouse=True)
+def no_jitter(monkeypatch):
+    monkeypatch.setattr(hub_retry.random, "uniform", lambda a, b: 0)
 
 
 def test_retry_after_and_permanent_errors(monkeypatch):
@@ -46,6 +54,25 @@ def test_retry_after_above_bound_does_not_retry_early(monkeypatch):
     assert delays == []
 
 
+def test_retry_stops_before_call_or_during_backoff():
+    stop = Event()
+    stop.set()
+    calls = []
+    with pytest.raises(InterruptedError):
+        hub_retry.retry(lambda: calls.append(1), stop=stop)
+    assert not calls
+
+    stop.clear()
+    request = httpx2.Request("GET", "https://example.invalid")
+
+    def interrupted():
+        stop.set()
+        raise httpx2.ConnectError("offline", request=request)
+
+    with pytest.raises(InterruptedError):
+        hub_retry.retry(interrupted, stop=stop)
+
+
 @pytest.mark.parametrize(("status", "retryable"), [
     (401, False), (403, False), (404, False), (429, True), (500, True), (503, True),
 ])
@@ -65,6 +92,18 @@ def test_wrapped_hub_error_retains_retry_after():
     assert hub_retry.retry_delay(error, 0) == 90
 
 
+@pytest.mark.parametrize("naive", [False, True])
+def test_retry_after_http_date_and_invalid_header(naive):
+    request = httpx2.Request("GET", "https://example.invalid")
+    date = datetime.now(UTC) + timedelta(seconds=90)
+    header = date.strftime("%a %b %d %H:%M:%S %Y") if naive else format_datetime(date, usegmt=True)
+    response = httpx2.Response(429, headers={"Retry-After": header}, request=request)
+    error = httpx2.HTTPStatusError("limited", request=request, response=response)
+    assert 88 <= hub_retry.retry_delay(error, 0) <= 90
+    response.headers["Retry-After"] = "invalid"
+    assert hub_retry.retry_delay(error, 0) == 0.25
+
+
 @pytest.mark.parametrize(("stderr", "retryable"), [
     (b"fatal: The requested URL returned error: 429", True),
     (b"fatal: The requested URL returned error: 503", True),
@@ -73,4 +112,10 @@ def test_wrapped_hub_error_retains_retry_after():
 ])
 def test_git_task_fetch_failures(stderr, retryable):
     error = subprocess.CalledProcessError(128, ["git", "fetch"], stderr=stderr)
+    assert hub_retry.transient(error) is retryable
+
+
+@pytest.mark.parametrize(("status", "retryable"), [(404, False), (429, True), (503, True)])
+def test_xet_http_error_without_response(status, retryable):
+    error = ConnectionError(f"Network error: HTTP status client error ({status} error)")
     assert hub_retry.transient(error) is retryable

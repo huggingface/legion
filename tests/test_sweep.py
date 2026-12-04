@@ -121,6 +121,15 @@ def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, 
     assert calls == ["task-a"]
 
 
+def test_read_spec_preserves_transient_oserror_for_sweep(monkeypatch, tmp_path):
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("Hub timed out")
+
+    monkeypatch.setattr(ops, "render", unavailable)
+    with pytest.raises(TimeoutError):
+        ops.read_spec(str(tmp_path / "spec.yaml"), task_cache=rundir.InitCache())
+
+
 def test_staging_excludes_designated_secrets_in_linked_directories(matrix, tmp_path):
     tools = tmp_path / "shared-tools"
     tools.mkdir()
@@ -451,13 +460,15 @@ def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_pat
     assert row["status"] == "completed" and results.load(runs[1]).agent("agent-001").reward == 0.0
 
 
-def test_rate_limited_preparation_uses_infrastructure_retry(matrix, tmp_path, monkeypatch):
-    matrix.write_text("infrastructure_retries: 1\nrun_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
+def test_rate_limited_preparation_retries_in_place(matrix, tmp_path, monkeypatch):
+    matrix.write_text("infrastructure_retries: 0\nrun_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
                       "      task:\n        selector: task-a\n")
     root = tmp_path / "runs"
     _fake_cluster(monkeypatch, root, crash=False)
     monkeypatch.setenv("HF_TOKEN", "test-only")
-    monkeypatch.setattr(hub_retry.time, "sleep", lambda _: None)
+    monkeypatch.setattr(hub_retry, "retry_delay", lambda exc, attempt: 0)
+    monkeypatch.setattr(sweep, "retry_delay", lambda exc, attempt: 0)
+    monkeypatch.setattr(rundir, "retry_delay", lambda exc, attempt: 0)
     bucket = FakeBucket()
     calls = []
     original_upload = bucket.upload
@@ -478,6 +489,134 @@ def test_rate_limited_preparation_uses_infrastructure_retry(matrix, tmp_path, mo
     phases = [json.loads((root / attempt["run"] / "attempt.json").read_text())["phase"]
               for attempt in row["attempts"]]
     assert phases == ["completed"]
+    assert len(calls) == 5
+
+
+def test_launch_reuses_bucket_creation_and_pinned_task(matrix, tmp_path, monkeypatch):
+    matrix.write_text("run_timeout: 10s\nmax_runs: 1\nmatrix:\n  trial:\n    a:\n"
+                      "      task:\n        selector: task-a\n    b:\n"
+                      "      task:\n        selector: task-a\n")
+    root = tmp_path / "runs"
+    _fake_cluster(monkeypatch, root, crash=False)
+    creates, pins = [], []
+
+    def create(*args, **kwargs):
+        creates.append(1)
+
+    async def resolve(settings):
+        pins.append(1)
+        return await fake_worker.resolve(settings)
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "create_bucket", create)
+    monkeypatch.setattr(sources, "resolve_task", resolve)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+    rows = [json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines()]
+    assert [row["status"] for row in rows] == ["completed", "completed"]
+    assert len(creates) == len(pins) == 1
+
+
+def test_transient_bucket_creation_is_retried_before_launch(matrix, tmp_path, monkeypatch):
+    matrix.write_text("run_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
+                      "      task:\n        selector: task-a\n")
+    root = tmp_path / "runs"
+    _fake_cluster(monkeypatch, root, crash=False)
+    monkeypatch.setattr(hub_retry, "retry_delay", lambda exc, attempt: 0)
+    monkeypatch.setattr(sweep, "retry_delay", lambda exc, attempt: 0)
+    monkeypatch.setattr(rundir, "retry_delay", lambda exc, attempt: 0)
+    calls = []
+
+    def create(*args, **kwargs):
+        calls.append(1)
+        if len(calls) <= 4:
+            request = httpx2.Request("POST", "https://example.invalid")
+            response = httpx2.Response(429, headers={"Retry-After": "0"}, request=request)
+            raise httpx2.HTTPStatusError("limited", request=request, response=response)
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "create_bucket", create)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 0, result.output
+    [row] = [json.loads(line) for line in (root / "rows.jsonl").read_text().splitlines()]
+    assert row["status"] == "completed"
+    assert len(calls) == 5
+
+
+def test_reconcile_retries_transient_prelaunch_hub_failure(matrix, tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    plan, run = _record(root, matrix, "launching")
+    request = httpx2.Request("POST", "https://example.invalid")
+    response = httpx2.Response(429, headers={"Retry-After": "0"}, request=request)
+    calls = []
+
+    def launch(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            try:
+                raise httpx2.HTTPStatusError("limited", request=request, response=response)
+            except httpx2.HTTPStatusError as exc:
+                raise sweep._HubSetupTransient("limited") from exc
+
+    monkeypatch.setattr(sweep, "_launch", launch)
+    monkeypatch.setattr(sweep, "_running_status", lambda *args: {})
+    monkeypatch.setattr(sweep, "retry_delay", lambda exc, attempt: 0)
+    assert sweep._reconcile(plan, plan.cells[0], run, Event(), rundir.InitCache()) is None
+    receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert receipt.phase == "running" and len(calls) == 2
+
+
+def test_preparation_retry_after_beyond_budget_pauses(matrix, tmp_path, monkeypatch):
+    plan = make_plan(matrix)
+    run = tmp_path / "run"
+    run.mkdir()
+    write_json(run / "attempt.json", Attempt().model_dump())
+    bucket = FakeBucket()
+    calls = []
+
+    def limited(files):
+        calls.append(1)
+        request = httpx2.Request("POST", "https://example.invalid")
+        response = httpx2.Response(429, headers={"Retry-After": "3600"}, request=request)
+        raise httpx2.HTTPStatusError("limited", request=request, response=response)
+
+    monkeypatch.setattr(bucket, "upload", limited)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
+    monkeypatch.setenv("HF_TOKEN", "test-only")
+    assert not sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
+    receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert receipt.phase == "preparing" and "exceeds" in receipt.note
+    assert receipt.retry_at > receipt.preparation_deadline
+    assert len(calls) == 1
+
+
+def test_persistent_preparation_failure_exhausts_budget(matrix, tmp_path, monkeypatch):
+    plan = make_plan(matrix)
+    run = tmp_path / "run"
+    run.mkdir()
+    write_json(run / "attempt.json", Attempt().model_dump())
+    bucket = FakeBucket()
+    calls = []
+
+    def limited(files):
+        calls.append(1)
+        request = httpx2.Request("POST", "https://example.invalid")
+        response = httpx2.Response(503, request=request)
+        raise httpx2.HTTPStatusError("unavailable", request=request, response=response)
+
+    monkeypatch.setattr(bucket, "upload", limited)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
+    monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
+    monkeypatch.setattr(hub_retry, "retry_delay", lambda exc, attempt: 0)
+    monkeypatch.setattr(sweep, "retry_delay", lambda exc, attempt: 0)
+    monkeypatch.setattr(rundir, "retry_delay", lambda exc, attempt: 0)
+    monkeypatch.setenv("HF_TOKEN", "test-only")
+    assert not sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
+    receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert receipt.phase == "preparing" and "budget exhausted" in receipt.note
+    assert receipt.preparation_failures == 4
+    assert len(calls) == 16
 
 
 def test_long_retry_after_is_saved_before_driver_stops(matrix, tmp_path, monkeypatch):

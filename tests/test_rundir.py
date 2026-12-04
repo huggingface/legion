@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import stat
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 
 import httpx2
 import pytest
@@ -216,6 +216,9 @@ class FakeBucket:
     def first(self, prefix):
         return self.found and prefix + self.found
 
+    def list(self, prefix):
+        return [prefix + self.found] if self.found else []
+
 
 def test_bucket_writable_reused_and_read_only(tmp_path, monkeypatch):
     spec = _spec(tmp_path)
@@ -288,6 +291,103 @@ def test_missing_probe_on_delete_is_not_a_missing_bucket(tmp_path, monkeypatch):
     monkeypatch.setattr(bucket, "upload", missing)
     check = rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport())
     assert check.ok is True and "will be created" in check.detail
+
+
+def test_cache_deduplicates_concurrent_resolution():
+    cache = rundir.InitCache()
+    entered, release = Event(), Event()
+    calls = []
+
+    def resolve():
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return {"value": 1}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(cache.get, "task", "key", resolve)
+        assert entered.wait(5)
+        second = pool.submit(cache.get, "task", "key", resolve)
+        release.set()
+        assert first.result() == second.result() == {"value": 1}
+    assert len(calls) == 1
+
+
+def test_cache_shares_transient_cooldown_without_caching_failure(monkeypatch):
+    cache = rundir.InitCache()
+    now = [100.0]
+    monkeypatch.setattr(rundir.time, "time", lambda: now[0])
+    monkeypatch.setattr(rundir, "retry_delay", lambda exc, attempt: 90)
+    request = httpx2.Request("GET", "https://example.invalid")
+    response = httpx2.Response(429, headers={"Retry-After": "90"}, request=request)
+    calls = []
+
+    def resolve():
+        calls.append(1)
+        if len(calls) == 1:
+            raise httpx2.HTTPStatusError("limited", request=request, response=response)
+        return "ok"
+
+    for _ in range(2):
+        with pytest.raises(httpx2.HTTPStatusError):
+            cache.get("task", "key", resolve)
+    assert len(calls) == 1
+    now[0] += 90
+    assert cache.get("task", "key", resolve) == "ok"
+    assert len(calls) == 2
+
+
+def test_sweep_lists_one_prefix_and_checks_each_swarm(tmp_path, monkeypatch):
+    bucket = FakeBucket()
+    calls = []
+
+    def list_prefix(prefix):
+        calls.append(prefix)
+        return ["sweep-deadbeef-first-r0/agent/file"]
+
+    monkeypatch.setattr(bucket, "list", list_prefix)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    cache = rundir.InitCache(sweep_id="deadbeef")
+    first = _spec(tmp_path).model_copy(update={"swarm": "sweep-deadbeef-first-r0"})
+    second = first.model_copy(update={"swarm": "sweep-deadbeef-second-r0"})
+    rep1, rep2 = rundir.InitReport(), rundir.InitReport()
+    assert rundir.check_bucket(first, {"HF_TOKEN": "t"}, rep1, cache).ok
+    assert rundir.check_bucket(second, {"HF_TOKEN": "t"}, rep2, cache).ok
+    assert calls == ["sweep-deadbeef-"]
+    assert rep1.notes and not rep2.notes
+
+
+def test_missing_bucket_is_cached_and_delete_retry_is_idempotent(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    bucket = FakeBucket()
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    request = httpx2.Request("POST", "https://example.invalid")
+    response = httpx2.Response(404, request=request)
+    calls = []
+
+    def missing(files):
+        calls.append(1)
+        raise HfHubHTTPError("missing", response=response)
+
+    monkeypatch.setattr(bucket, "upload", missing)
+    cache = rundir.InitCache()
+    assert rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport(), cache).ok
+    assert rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport(), cache).ok
+    assert len(calls) == 1
+
+    bucket = FakeBucket()
+    calls = []
+
+    def deleted(paths):
+        calls.append(1)
+        if len(calls) == 1:
+            raise httpx2.ReadTimeout("lost reply", request=request)
+        raise HfHubHTTPError("already deleted", response=response)
+
+    monkeypatch.setattr(bucket, "delete", deleted)
+    monkeypatch.setattr("legion.hub_retry.time.sleep", lambda delay: None)
+    assert rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport()).ok
+    assert len(calls) == 2
 
 
 def _result(ok, unverified=False):

@@ -50,6 +50,10 @@ class SpecError(Exception):
         self.lines, self.done = lines, done or {}
 
 
+class BucketPreparationError(SpecError):
+    """A bucket failure before the controller or workers are started."""
+
+
 def _read_rel(base: Path, rel: str, where: str) -> str:
     """The text of `rel` (relative to the spec's folder `base`); SpecError when missing."""
     src = base / rel  # an absolute `rel` replaces `base`
@@ -75,6 +79,8 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
         model = Spec if isinstance(data, dict) and "task" in data else SwarmSpec
         raise SpecError(validation_lines(e, model, spec_file)) from None
     except ValueError as e:  # an unset ${VAR}, a bad --env line
+        if task_cache is not None and transient(e):
+            raise
         raise SpecError([f"{spec_file}: {e}"]) from None
     except (OSError, yaml.YAMLError) as e:  # unreadable file, broken YAML (a save in progress)
         if task_cache is not None and transient(e):
@@ -128,15 +134,23 @@ def harbor_spec(path: Path, env_files=(), *, data=None, task_cache=None) -> Swar
     one_type = spec.naming == "consecutive-id" and not spec.agents.roles
     names = list(spec.agents.roster()) if one_type else []
     def resolve_task():
+        async def pin():
+            token = sources.dataset_cache.set(task_cache)
+            try:
+                return await sources.pin_tasks(spec.task, names)
+            finally:
+                sources.dataset_cache.reset(token)
+
         try:
-            task = retry(lambda: asyncio.run(sources.pin_tasks(spec.task, names)))
+            task = retry(lambda: asyncio.run(pin()), stop=task_cache.stop if task_cache else None)
         except Exception as e:
             if task_cache is not None and transient(e):
                 raise
             raise SpecError([(f"{path}: task: cannot pin {spec.task.repo} "
                               f"({spec.task.selector}@{spec.task.revision}): {e}")]) from e
         try:
-            task.update(retry(lambda: asyncio.run(sources.verify_waits(task))))
+            task.update(retry(lambda: asyncio.run(sources.verify_waits(task)),
+                              stop=task_cache.stop if task_cache else None))
         except Exception as e:
             if task_cache is not None and transient(e):
                 raise
@@ -144,7 +158,8 @@ def harbor_spec(path: Path, env_files=(), *, data=None, task_cache=None) -> Swar
                               f"({spec.task.selector}@{spec.task.revision}): {e}")]) from e
         return task
 
-    cache_key = json.dumps([spec.task.model_dump(mode="json"), names], sort_keys=True)
+    task_key = spec.task.model_dump(mode="json", exclude={"secrets"})
+    cache_key = json.dumps([task_key, names if not isinstance(spec.task.selector, str) else []], sort_keys=True)
     task = task_cache.get_task(cache_key, resolve_task) if task_cache is not None else resolve_task()
     bundle = None
     if spec.tools:
@@ -407,17 +422,24 @@ def is_swarm_name(target: str) -> bool:
         and not target.endswith((".yaml", ".yml"))
 
 
-def prepare_bucket(spec: SwarmSpec, env: Mapping[str, str]) -> None:
+def prepare_bucket(spec: SwarmSpec, env: Mapping[str, str], cache=None) -> None:
     """Resolve and create a configured bucket before launch, on every compute backend.
     The spec keeps only its qualified ID; the explicit billing namespace is unchanged."""
     if not spec.bucket_id:
         return
     try:
-        hf = _hf_api(env)
-        spec.bucket_id = resolve_bucket_id(spec.bucket_id, spec.namespace, hf)
-        hf.create_bucket(spec.bucket_id, private=True, exist_ok=True)
-    except Exception as e:  # noqa: BLE001 - refuse before starting any jobs or local processes
-        raise SpecError([f"bucket {spec.bucket_id}: {type(e).__name__}: {e}"]) from None
+        def prepare():
+            hf = _hf_api(env)
+            bucket_id = (cache.resolve_bucket(spec.bucket_id, spec.namespace, env.get("HF_TOKEN"), hf) if cache else
+                         retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hf)))
+            retry(lambda: hf.create_bucket(bucket_id, private=True, exist_ok=True),
+                  stop=cache.stop if cache else None)
+            return bucket_id
+
+        key = (spec.bucket_id, spec.namespace, env.get("HF_TOKEN"))
+        spec.bucket_id = cache.get("create", key, prepare) if cache else prepare()
+    except Exception as e:
+        raise BucketPreparationError([f"bucket {spec.bucket_id}: {type(e).__name__}: {e}"]) from e
 
 
 def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
@@ -425,7 +447,7 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
            preflight: bool | None = None, strict: bool = False,
            checked: tuple[Any, list[str]] | None = None,
            say: Callable[[str], None] = lambda _: None, hold: bool = False,
-           start_controller: bool = True, overrides: dict | None = None) -> dict[str, Any]:
+           start_controller: bool = True, overrides: dict | None = None, init_cache=None) -> dict[str, Any]:
     """`legion launch` (docs/live.md "Lifecycle") on a spec read with `read_spec`. First, when
     no controller answers (always with `compute: local`): `up` starts the run's controller
     (and world), which restores its checkpoint. Missing on the controller: created; refused
@@ -456,9 +478,9 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
                 raise SpecError([(f"--hold: a controller already serves this run: `legion stop "
                                  f"{spec.swarm} --release` first")], done)
             try:
-                prepare_bucket(spec, environment(api, env_files))
-            except SpecError as e:
-                raise SpecError(e.lines, done) from None
+                prepare_bucket(spec, environment(api, env_files), cache=init_cache)
+            except BucketPreparationError as e:
+                raise BucketPreparationError(e.lines, done) from e
             if spec.compute.kind == "local" or not api.answers():
                 if not start_controller:
                     raise SpecError(["the original controller is no longer reachable"], done)
