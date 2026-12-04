@@ -115,10 +115,10 @@ if [ -f "$RUN_DIR/cluster.env" ]; then
   # shellcheck disable=SC1091
   . "$RUN_DIR/cluster.env"
   set +a
-  export -n SLURM_PARTITION 2>/dev/null
 fi
 [ -z "${SECRETS_FILE:-}" ] || source_env_600 "$SECRETS_FILE"
 [ ! -f "$RUN_ENV" ] || source_env_600 "$RUN_ENV"   # `legion init`: the spec's ${VAR}s, its secrets, per-run tokens
+export -n SLURM_PARTITION 2>/dev/null
 require_var VENV
 
 # A role's own venv / checkout (run.env: CTL_VENV, WORLD_VENV, WORKER_VENV, and *_REPO); default

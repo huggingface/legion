@@ -252,8 +252,9 @@ and provide environment variables for placeholders and Slurm scripts. Do not put
 in YAML: use a mode-600 `secrets.env` with `init --secrets` or `sweep --secrets`. For export,
 `--profile` supplies the bucket when `--bucket` is omitted. Profile loading is explicit.
 
-Slurm jobs require `VENV` in the environment. With a YAML profile, export `VENV` and
-`SLURM_PARTITION` in the driver's shell, or set `CTL_PARTITION` and `WORLD_PARTITION`
-for the controller and world jobs. The spec's `compute.partition` controls worker jobs;
-it does not select the controller or world partition. An env profile can supply these
-machine settings instead; see [Slurm setup](docs/slurm.md).
+Slurm jobs require `VENV`. With a YAML profile, export it in the driver's shell: `init`
+copies it into `run.env` for Slurm jobs when neither run nor cluster configuration already
+sets it. Export `SLURM_PARTITION`, or set `CTL_PARTITION` and `WORLD_PARTITION`, for the
+controller and world jobs. The spec's `compute.partition` controls worker jobs; it does not
+select the controller or world partition. An env profile can supply these machine settings
+instead; see [Slurm setup](docs/slurm.md).

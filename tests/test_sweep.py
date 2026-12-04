@@ -1723,6 +1723,7 @@ def test_yaml_profile_overlaid_before_sweep_matrix(matrix, tmp_path):
 @pytest.mark.parametrize("profile_compute", ["compute: slurm", "compute:\n  kind: slurm"])
 def test_yaml_profile_compute_shorthand_through_prepare(matrix, tmp_path, monkeypatch, profile_compute):
     monkeypatch.delenv('HF_TOKEN', raising=False)
+    monkeypatch.setenv('VENV', sys.prefix)
     monkeypatch.setattr('huggingface_hub.get_token', lambda: None)
     monkeypatch.setattr(sources, 'resolve_task', fake_worker.resolve)
     monkeypatch.setattr(sources, 'task_configs', fake_worker.task_configs)
@@ -1746,6 +1747,8 @@ def test_yaml_profile_compute_shorthand_through_prepare(matrix, tmp_path, monkey
     data = yaml.safe_load((run / 'experiment/spec.yaml').read_text())
     assert data['compute'] == {'kind': 'slurm', 'partition': 'cpu', 'cpus': 2, 'mem': '3800M', 'time': '2:00:00'}
     assert read_env_file(run / 'run.env')['LEGION_END_CHECK_S'] == '0'
+    assert read_env_file(run / 'run.env')['VENV'] == sys.prefix
+    assert not (run / 'cluster.env').exists()
 
 
 @pytest.mark.parametrize('profile_compute', ['compute: slurm', 'compute:\n  kind: slurm'])
@@ -1955,8 +1958,6 @@ def test_sweep_executes_and_resumes_with_cli_overrides(matrix, tmp_path, monkeyp
     assert resumed.exit_code == 0, resumed.output
     changed = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root), '--bucket_id', 'example/new'])
     assert changed.exit_code != 0 and 'sweep inputs changed' in changed.output
-
-
 
 
 def test_preparation_budget_resets_on_resume_after_long_retry(matrix, tmp_path, monkeypatch):

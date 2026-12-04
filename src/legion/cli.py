@@ -638,11 +638,11 @@ def export_(
                     except ValueError:
                         raise first from None
                 bucket_id = substitute(config.get("bucket_id"), dict(os.environ))
-                if isinstance(bucket_id, str) and bucket_id and "/" not in bucket_id:
-                    namespace = substitute(config.get("namespace"), dict(os.environ))
-                    bucket_id = resolve_bucket_id(bucket_id, namespace or "", rundir.hub_api(None))
             else:
                 bucket_id = read_env_file(selected).get("BUCKET_ID")
+            if isinstance(bucket_id, str) and bucket_id and "/" not in bucket_id:
+                namespace = substitute(config.get("namespace"), dict(os.environ)) if is_yaml(selected) else None
+                bucket_id = resolve_bucket_id(bucket_id, namespace or "", rundir.hub_api(None))
             if bucket_id:
                 if not isinstance(bucket_id, str):
                     raise ValueError("profile bucket_id must be a string")

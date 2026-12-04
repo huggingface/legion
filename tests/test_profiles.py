@@ -72,6 +72,7 @@ def test_init_persists_overlay_and_cli_override(tmp_path):
                                  '--types.researcher.replicas', '3'])
     assert result.exit_code == 0, result.output
     saved = yaml.safe_load((run / 'experiment/spec.yaml').read_text())
+    assert 'with spec overrides' in result.output
     assert saved['types']['researcher']['model'] == 'profile-model'
     assert saved['types']['researcher']['replicas'] == 3
     assert not (run / 'cluster.env').exists()
@@ -212,6 +213,20 @@ def test_export_qualifies_profile_bucket(tmp_path, monkeypatch):
 def test_export_qualifies_profile_bucket_with_current_account(tmp_path, monkeypatch):
     profile = tmp_path / 'profile.yaml'
     profile.write_text('bucket_id: my-bucket\n')
+    class OfflineHub:
+        def whoami(self):
+            return {'name': 'my-account'}
+    monkeypatch.setattr('legion.rundir.hub_api', lambda token: OfflineHub())
+    def bucket(url):
+        raise ValueError('selected bucket: ' + url)
+    monkeypatch.setattr(export, 'Bucket', bucket)
+    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
+    assert result.exit_code != 0 and 'hf://buckets/my-account/my-bucket' in result.output
+
+
+def test_export_qualifies_env_profile_bucket_with_current_account(tmp_path, monkeypatch):
+    profile = tmp_path / 'cluster.env'
+    profile.write_text('BUCKET_ID=my-bucket\n')
     class OfflineHub:
         def whoami(self):
             return {'name': 'my-account'}

@@ -1190,7 +1190,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     def persist_overrides():
         if overrides:
             spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
-            rep.notes.append(f"updated {spec_file} with CLI overrides")
+            rep.notes.append(f"updated {spec_file} with spec overrides")
 
     derived: dict[str, str] = {}
     m = _VAR.fullmatch(str((data.get("world") or {}).get("dir") or ""))
@@ -1219,6 +1219,20 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                 rep.checks.append(Check("secrets file", False, str(e) if isinstance(e, RuntimeError)
                                         else f"{sf}: sourcing it with bash failed ({type(e).__name__})"))
     values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # the jobs' order
+    compute = data.get("compute")
+    kind = compute.get("kind") if isinstance(compute, dict) else compute
+    try:
+        kind = substitute(kind, {**env, **values})
+    except ValueError:
+        kind = None  # The normal spec check reports an unset compute placeholder.
+    if kind == "slurm" and "VENV" not in values and (venv := env.get("VENV")):
+        if "'" in venv or venv.splitlines() != [venv]:
+            rep.checks.append(Check("venv", False, "VENV cannot contain a quote or line break; set it in run.env"))
+        else:
+            with (d / RUN_ENV).open("a", encoding="utf-8") as handle:
+                handle.write(f"# Slurm job environment, captured from the driver\nVENV={_quote(venv)}\n")
+            rep.created.append(f"{RUN_ENV} VENV (from environment)")
+            values["VENV"] = venv
     space = (data.get("comms") or {}).get("board") == "space"
     if space:  # before the spec loads: it reads BOARD_URL
         # Provisioning may address the same explicitly named Space from multiple cells.

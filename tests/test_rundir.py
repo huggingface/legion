@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 
@@ -16,6 +17,7 @@ from typer.testing import CliRunner
 
 from legion import cli, rundir
 from legion.client import Client
+from legion.controller.slurm import scrubbed_env
 from legion.models import PreflightReport, PreflightResult
 from legion.ops import read_spec
 from legion.specrender import read_env_file
@@ -570,6 +572,34 @@ def test_run_env_is_the_first_env_file(tmp_path, monkeypatch):
 
 SLURM_SPEC = {**SPEC, "compute": {"kind": "slurm", "partition": "${SLURM_PARTITION:-}",
                                   "cpus": "${WORKER_CPUS:-4}", "mem": "7G"}}
+
+
+def test_slurm_captures_driver_venv_for_scrubbed_job(tmp_path, monkeypatch):
+    src, run = _folder(tmp_path, SLURM_SPEC), tmp_path / "r"
+    monkeypatch.setattr(rundir, "check_capacity", lambda spec, env: rundir.Check("slurm capacity", True))
+    rundir.init(run, src, env={"VENV": "/shared/my venv"})
+    assert read_env_file(run / "run.env")["VENV"] == "/shared/my venv"
+    with (run / "run.env").open("a") as handle:
+        handle.write("SLURM_PARTITION=cpu\n")
+    common = (run / "slurm/common.sh").read_text().split("\nrequire_var VENV\n", 1)[0]
+    job_env = scrubbed_env({**os.environ, "VENV": "/should/be/scrubbed", "SLURM_PARTITION": "cpu"})
+    job_env["RUN_DIR"] = str(run)
+    job = subprocess.run(["bash", "-c", common + '\nrequire_var VENV\nprintf "venv=%s\\n" "$VENV"\nenv\n'],
+                         env=job_env, text=True, capture_output=True, check=True)
+    assert "venv=/shared/my venv" in job.stdout
+    assert "SLURM_PARTITION=" not in job.stdout
+    rundir.init(run, env={"VENV": "/different"})
+    assert read_env_file(run / "run.env")["VENV"] == "/shared/my venv"
+
+
+def test_slurm_cluster_venv_takes_precedence(tmp_path, monkeypatch):
+    src, run = _folder(tmp_path, SLURM_SPEC), tmp_path / "r"
+    profile = tmp_path / "cluster.env"
+    profile.write_text("VENV=/cluster/venv\n")
+    monkeypatch.setattr(rundir, "check_capacity", lambda spec, env: rundir.Check("slurm capacity", True))
+    rundir.init(run, src, profile=profile, env={"VENV": "/driver/venv"})
+    assert "VENV" not in read_env_file(run / "run.env")
+    assert read_env_file(run / "cluster.env")["VENV"] == "/cluster/venv"
 
 
 def test_profile_is_copied_once_and_read_before_run_env(tmp_path, monkeypatch):

@@ -16,8 +16,9 @@ uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile hfc-slurm \
 ```
 
 Create the named YAML profile as described in [cluster profiles](../README.md#cluster-profiles);
-Slurm jobs require `VENV` in the driver's environment. With a YAML profile, export `VENV`
-and `SLURM_PARTITION` (or set `CTL_PARTITION` and `WORLD_PARTITION`) for controller and
+Slurm jobs require `VENV`. With a YAML profile, export it in the driver's environment;
+each attempt's `init` saves it in `run.env` unless the run or cluster already sets it.
+Export `SLURM_PARTITION` (or set `CTL_PARTITION` and `WORLD_PARTITION`) for controller and
 world jobs. The profile's `compute.partition` selects worker jobs. Alternatively,
 `--profile cluster.env` supplies these environment settings and `${VAR}` placeholders.
 Resume an existing sweep with its original profile and the same overrides.
