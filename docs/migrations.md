@@ -2,14 +2,21 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-04 · Single-mode AoPS specs
+
+The AoPS team spec is `experiments/aops-math/team.yaml`. Use `parallel.yaml` for
+independent candidates and `serial.yaml` for the extended-budget single agent. The
+three `sweep-<mode>.yaml` files select the same numeric tasks. The s3-maze specs
+default to local compute and Qwen/Qwen3.5-9B. To run on Slurm, supply a Slurm profile
+and `--compute.kind slurm`.
+
 ## 2026-12-04 · Derived-latency comparisons
 
 `legion ladder` is removed. Export each run or sweep with `legion export`, then compare
 exports with `legion results`, choosing a baseline with `--baseline`. Use repeatable
 `--vote K` or `--select K` for solo pools. Selector sweeps now calculate selection by
 explicit size and no longer compute equal-budget ladder levels. The `legion.ladder` Python module
-is removed; `legion.selector.select` accepts evidence-loaded solo runs and `sizes=[K]`. The aops-math sweep is now
-`experiments/aops-math/sweep-comparison.yaml`.
+is removed; `legion.selector.select` accepts evidence-loaded solo runs and `sizes=[K]`.
 
 ## 2026-12-04 · Experiment overrides and cluster profiles
 

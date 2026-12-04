@@ -344,46 +344,44 @@ uv run legion launch experiments/s3-aggregation/team.yaml
 Retain that value when resuming the same run. After all its workers have stopped, you may
 delete a board newly created for this run; leave pre-existing and shared boards in place.
 
+## Independent Trials
+
+A spec with `mode: parallel` runs a fixed role with at least two agents, a loop, and
+isolated Trials of the same task. Each Trial runs the task's own verifier. An optional
+top-level `selector` ranks finished candidates using Chat Completions. Set
+`selector: {}` to inherit the worker model and inference, or set `selector.model` and
+`selector.inference` to override them. The selector can read candidate files kept by Harbor
+via `selector.artifact`, for example `[/app/proof.md]`. It can also use kept trajectories
+and answers. The chosen Trial keeps its own verifier grade.
+
+A parallel search can use `stop_on_success: true` with a trusted sidecar check instead.
+The controller stops the run on the first reported success and Harbor verifies the
+Trials during drain. This execution mode reports Pass@k.
+
 ## s3-maze
 
 The [s3-maze dataset](https://huggingface.co/datasets/HuggingFaceSwarms/s3-maze) adapts
-the parallel-exploration task of [s³](https://arxiv.org/abs/2611.08615): each of N agents
-searches its own copy of one tree of rooms for the exit with `maze look` and `maze move ROOM`,
-on a budget of 210 moves that one agent rarely finds it in, and the board lets the team split
-the search. Each agent's Trial is a compose stack, its container and a `maze` service that alone
-holds the tree, so it runs on podman, not HF Sandboxes. The
-[example](../experiments/s3-maze/team.yaml) runs one team on the HF cluster: one Slurm worker
-on hopper-cpu in rootless podman, with a local
-board, and `stop_on_success` with the service's `success_check`, so the first agent out ends
-the run. Use `--task.selector` to choose a tree (default `maze-t01`); set `N` to change both
-the team size and agents per worker together (default 4), for example `export N=8`. The example includes a protocol hint in its team text (`team.md`, the spec's
-`team_file`), so each agent reads the board and claims a door before it goes through one; remove
-`team_file` for the neutral condition of the earlier sweep. Harbor fetches the task revision
-from the spec. The workers pull Docker Hub images through `mirror.gcr.io` with
-`scripts/slurm/registries.conf`. Set `HF_TOKEN` with bucket create/write access in your
-personal account and a separate `HF_INFERENCE_TOKEN` with personal Inference Providers
-permission for the agents.
+the parallel-exploration task of [s³](https://arxiv.org/abs/2611.08615). Each agent searches
+its own copy of one tree with `maze look` and `maze move ROOM` on a budget of 210 moves.
+Each Trial uses a compose stack with an agent container and a trusted `maze` sidecar that
+holds the tree. Run it with podman or local Docker.
 
-The example omits `namespace`, so router calls use the inference key's default personal
-billing account with no org bill-to header. Set `BUCKET_ID` to a bare name such as
-`legion-runs` (resolved under `HF_TOKEN`'s account) or a qualified `<your-username>/<name>`.
-Launch creates a missing bucket private and retains an existing bucket's visibility.
-See [billing and storage](billing.md) for personal permissions and optional org billing.
+The [three specs](../experiments/s3-maze/README.md) use the same pinned trees and model.
+The team shares a board and claims doors before exploring. The parallel and solo agents
+search independently. By default the sidecar signals the first exit and the controller
+drains the run.
+
+For a Slurm run, supply a profile with a worker partition and a bucket, export `VENV`,
+and set `SERVER_URL` to a model server the workers and controller can reach.
 
 ```sh
-printf 'SLURM_PARTITION=hopper-cpu\nSLURM_MAX_MEM_PER_CPU_MB=2000\nVENV=%s\n' "$PWD/.venv" > cluster.env
-# secrets.env (mode 600): HF_TOKEN, HF_INFERENCE_TOKEN, BUCKET_ID
-mkdir -p runs
-rm -rf runs/s3-maze-source
-cp -R experiments/s3-maze runs/s3-maze-source
-mv runs/s3-maze-source/team.yaml runs/s3-maze-source/spec.yaml
-uv run legion init $PWD/runs/maze-t01-n04 --from runs/s3-maze-source --profile cluster.env --secrets secrets.env --name maze-t01-n04
-export LEGION_RUN_DIR=$PWD/runs/maze-t01-n04
-uv run legion launch $LEGION_RUN_DIR/experiment
-uv run legion status maze-t01-n04            # STOPPED ON SUCCESS once an agent is out
-uv run legion stop maze-t01-n04 --release    # ends the controller, or a run nobody won
+uv run legion launch experiments/s3-maze/team.yaml --profile hfc-slurm --compute.kind slurm \
+  --task.selector maze-t01 --name maze-t01-team
+uv run legion status maze-t01-team
+uv run legion stop maze-t01-team --release
+uv run legion export "hf://buckets/$BUCKET_ID/maze-t01-team" --out exports/maze-team
+uv run legion results exports/maze-team
 ```
 
-The worker copies each agent's Harbor verifier result and move log, along with the board
-export, to `<run dir>/results/`. The dataset README covers the move budget, grader and
-standalone Harbor checks.
+The verifier result and move log are kept with each Trial. The team also exports its
+board. The dataset README covers the move budget, grader and standalone Harbor checks.

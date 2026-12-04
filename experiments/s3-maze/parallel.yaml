@@ -1,0 +1,35 @@
+# Independent searches on separate copies of the same maze.
+name: s3-maze-parallel
+mode: parallel
+model: Qwen/Qwen3.5-9B
+naming: consecutive-id
+inference:
+  api_format: vllm_chat_completions
+  urls: ${SERVER_URL:-http://localhost:8000/v1}
+  api_key_env: ${INFERENCE_API_KEY_ENV:-}
+  reasoning_effort: 'off'
+task:
+  repo: https://huggingface.co/datasets/HuggingFaceSwarms/s3-maze
+  selector: ${MAZE_TASK:-maze-t01}  # maze-t01 through maze-t32
+  revision: 0dfa43b3a7e996f3abdf6fa9286d900dfd128998
+agents:
+  count: ${N:-4}
+stop_on_success: ${STOP_ON_SUCCESS:-true}
+success_check:
+  service: maze
+  command: python3 -I -S /app/success.py
+environment:
+  backend: podman
+workers:
+  agents_per_worker: ${N:-4}
+  turn_timeout: 20m
+loop:
+  prompt: Continue the task until it is complete, then stop.
+  every: turn_end
+  while:
+    until: 45m
+    until_from: first_turn
+    max_rounds: 6
+limits:
+  run_timeout_seconds: 3600
+  agent_max_turns: 150

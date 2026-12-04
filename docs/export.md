@@ -17,6 +17,7 @@ A run is one of:
 - its bucket folder, `hf://buckets/<ns>/<name>/<swarm>`. A glob in `<swarm>` selects several
   runs (a sweep's attempts are `sweep-<id>-<cell>-rN`), and no `<swarm>` selects every run in the
   bucket. Agents' workdirs are not downloaded;
+- a finished local bundle, such as `.legion/parallel-4-YYYYMMDD-HHMMSS`;
 - a local copy of a run's bucket folder;
 - a Slurm run directory or sweep attempt ([run results](results.md)), with `--bucket
   hf://buckets/<ns>/<name>` to add each run's bucket side;
@@ -53,7 +54,7 @@ files and the board export are then only in the Slurm run directory: export the 
   board.md      the message board as one timeline; board.jsonl, channels.json as exported
 <out>/<job>/latency.json                     the run's derived latency (below)
 <out>/<job>/latency.jsonl                    every agent's latency summary (below), one after
-                                              another, also a spawned agent's without a Trial
+                                              another, including spawned agents and the optional selector
 <out>/index.jsonl                             one row per Trial: job, run, status (the sweep's),
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
@@ -78,9 +79,10 @@ it can exceed the run's real duration (a fast endpoint) or fall short of it (a s
 
 `latency.json` holds `latency_s` (the run's), each agent's clock under `agents`, the
 `critical_agent`, the rates, and what the value lacks: `missing_sessions` (agents that kept no
-sessions, and Antigravity agents: their sessions are SQLite files, not replayed yet), `board` (false: the board export is missing, so no message counted) and `skipped`
+sessions, and Antigravity agents: their sessions are SQLite files, not replayed yet), `board` (false: the no board messages were replayed) and `skipped`
 (per agent, and `board.jsonl`, the lines or fields that could not be read). With missing
-sessions or no board, `latency_s` is a lower bound. If the computation fails, `latency.json`
+sessions, or with a missing board in a communicating run, `latency_s` is a lower bound.
+An explicit `mode: parallel` needs only the independent worker streams. If the computation fails, `latency.json`
 holds `latency_s: null` and the `error`, and the export goes on. Each index row has the run's
 `latency_s` and its agent's clock, `agent_latency_s`.
 
@@ -98,13 +100,21 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    clock to the sender's clock at the send, if that is later than its own, when it is shown a
    board message (the board export gives its sender and `created_at`) or gets a `spawn.prompt`
    (a child's report to its parent, or a parent's prompt to a child).
-5. **Latency.** The run's is the largest clock over its agents.
+5. **Latency.** The run's is the largest clock over its agents. For a parallel run with a
+   selector, the controller adds a `_selector` stream. Its `after` field names the workers
+   whose completed clocks it joins. Its calls add prefill and output time to the largest
+   worker clock. Prefill subtracts the provider's reported cached prompt tokens when present.
+   The controller writes this stream to the run's `latency.jsonl` in the local bundle or
+   bucket. Export combines it with the worker streams and preserves the selected Trial ID.
+   Missing selector usage leaves Select@k latency unscored while worker metrics can still replay.
 
 The rates are the report's 15,000 (prefill) and 50 (decode) tokens per second. Each agent's
 summary in `<job>/latency.jsonl` counts tokens, so `legion.latency.derive` re-rates a run.
 Set `--prefill-rate` and `--decode-rate` on export to choose different speeds. The summary
 contains task-weighted accuracy, complete derived latency, output and total tokens, and bootstrap
-intervals. Sweep rows are grouped by `axes.arm`; ungrouped runs use a default arm.
+intervals. Declared modes supply their natural arms. Sweep rows use `axes.arm` for
+additional grouping. See [single-mode results](results.md#single-mode-results) for the
+metrics and a worked command.
 
 What each harness records, and what is approximated:
 
@@ -152,6 +162,7 @@ format:
 | line | fields |
 |---|---|
 | header (first) | `format`, `agent`, `harness`, `parent` (null in the worker's record; the export sets it from legion's event log), `skipped`, `sources` (bytes read of each session file) |
+| selector header | `format`, `agent: _selector`, `after` (workers to join), `model`, `selected` (agent and Trial ID), `sources`, `skipped` |
 | `call` | `ts` (the call ended), `new` (new prompt tokens), `out` (output tokens) |
 | `tool` | `start`, `ts`: tools ran then (disjoint; waits left out) |
 | `prompt` | `ts`, `notice` (the notice line, if any) |

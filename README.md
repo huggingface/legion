@@ -203,7 +203,7 @@ Spec fields can be supplied on `launch`, `init`, `update`, `serve`, and `sweep` 
 Overrides replace values before environment placeholders are expanded. For example:
 
 ```sh
-uv run legion launch experiments/aops-math/spec.yaml --dry-run --json \
+uv run legion launch experiments/aops-math/team.yaml --dry-run --json \
   --model Qwen/Qwen3.5-9B --inference.urls http://host:8000/v1 \
   --task.selector math-1e0f5b785c687e40
 uv run legion spec schema loop.final --json
@@ -240,7 +240,7 @@ and its matrix settings after it.
 For example, preview a Slurm run and an HF Jobs run without starting either:
 
 ```sh
-uv run legion launch experiments/aops-math/spec.yaml --profile hfc-slurm --dry-run --json \
+uv run legion launch experiments/aops-math/team.yaml --profile hfc-slurm --dry-run --json \
   --inference.urls http://model-host:8000/v1 --task.selector math-1e0f5b785c687e40
 uv run legion launch experiments/mini-swarm/team.yaml --resources.message_board.space_id example-board \
   --profile hf-jobs --dry-run --json

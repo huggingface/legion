@@ -12,7 +12,7 @@ from legion.profiles import profile_path
 from tests.test_rundir import _folder
 
 RUNNER = CliRunner()
-SPEC = Path(__file__).resolve().parents[1] / 'experiments/aops-math/spec.yaml'
+SPEC = Path(__file__).resolve().parents[1] / 'experiments/aops-math/team.yaml'
 BASE = ['--inference.urls', 'http://example/v1', '--task.selector', 'math-example']
 
 

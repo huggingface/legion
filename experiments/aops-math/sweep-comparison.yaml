@@ -1,10 +1,11 @@
 # Token-matched comparison: one team and 16 independent solo runs per numeric task.
-spec: spec.yaml
+spec: team.yaml
 max_runs: 8
 max_agents: 32
 infrastructure_retries: 1
 run_timeout: 2h
 overrides:
+  mode: null
   compute:
     kind: slurm
     partition: ${SLURM_PARTITION}

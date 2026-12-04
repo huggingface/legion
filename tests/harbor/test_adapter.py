@@ -213,7 +213,9 @@ class FakeEnv:
         sessions.mkdir(parents=True, exist_ok=True)
         with (sessions / "s.jsonl").open("a") as out:
             # the prompt too: the tiny runs' "what the model was told" (tests/tinyrun.py)
-            out.write(json.dumps({"call": n, "prompt": prompt}) + "\n")
+            out.write(json.dumps({"call": n, "prompt": prompt, "type": "message",
+                                  "timestamp": int(time.time() * 1000),
+                                  "message": message}) + "\n")
         return ExecResult(return_code=0)
 
 

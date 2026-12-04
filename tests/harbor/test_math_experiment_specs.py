@@ -169,7 +169,7 @@ def test_solo_math_spec(name, revision, filename):
 ])
 def test_aops_reasoning_policy(effort, expected):
     env = {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1"}
-    spec = load_with_flags(ROOT / "aops-math/spec.yaml", env, *effort)
+    spec = load_with_flags(ROOT / "aops-math/team.yaml", env, *effort)
     swarm = compile_spec(spec, {"repo": "example", "selector": "example", "revision": spec.task.revision})
     assert swarm.types["agent"].loop.final.agent_output_tokens == 2048
     assert swarm.types["agent"].resolved_model.inference.thinking_template_kwargs() == expected

@@ -10,7 +10,7 @@ from legion.cli import app
 from tests.test_rundir import _folder
 
 RUNNER = CliRunner()
-SPEC = Path(__file__).resolve().parents[1] / 'experiments/aops-math/spec.yaml'
+SPEC = Path(__file__).resolve().parents[1] / 'experiments/aops-math/team.yaml'
 BASE = ['launch', str(SPEC), '--dry-run', '--json', '--model', '0123',
         '--inference.urls', 'http://one/v1', '--task.selector', '1.0']
 

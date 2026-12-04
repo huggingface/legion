@@ -89,6 +89,19 @@ Each Trial's score is its Harbor verifier's reward; aggregate rewards across cel
 `legion.results`, not a per-experiment scorer ([grading](tasks.md#grade-in-the-verifier)).
 `legion results --vote` gives maj@k per cell or across seed cells ([majority vote](results.md#majority-vote)).
 
+## Single-mode sweeps
+
+Give each sweep its own base spec and output root. A matrix axis can point to a YAML
+mapping of choices relative to the sweep file. The
+[AoPS sweeps](../experiments/aops-math/README.md) share `numeric-tasks.yaml` on the problem
+axis and use `parallel.yaml`, `serial.yaml` and `team.yaml` as their respective specs.
+
+A parallel spec can set `selector: {}` to use the workers' model and inference settings
+for a controller-side selection after the Trials have finished and synced. The run
+stores its choice and call usage before the sweep tears down the controller. Export
+with the bucket and compare the resulting summaries using
+[`legion results`](results.md#single-mode-results).
+
 ## Trajectory selection
 
 Add an optional selector to the sweep YAML to select from completed single-agent cells while

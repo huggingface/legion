@@ -56,6 +56,34 @@ of draws in a cache when it differs from four. Use `--selector-seed` and repeata
 Missing latency remains missing. Accuracy uses verifier rewards of at least 1, and task means
 weight each task equally.
 
+### Single-mode results
+
+Declare `mode: parallel`, `mode: serial`, or `mode: team` in a Harbor spec. Export the
+finished runs or sweep roots, then pass their export directories to `legion results`.
+
+```sh
+legion export runs/aops-parallel --bucket "hf://buckets/$BUCKET_ID" --out exports/parallel
+legion export runs/aops-serial --bucket "hf://buckets/$BUCKET_ID" --out exports/serial
+legion export runs/aops-team --bucket "hf://buckets/$BUCKET_ID" --out exports/team
+legion results exports/parallel exports/serial exports/team --baseline S1
+```
+
+| Arm | Accuracy | Derived latency |
+| --- | --- | --- |
+| S1 | Mean verifier accuracy over the independent Trials in the run | Mean worker clock |
+| Vote@k | Majority vote among extracted answers, averaging tied choices | Largest worker clock |
+| Pass@k | At least one of the k Trials passes | Largest worker clock |
+| Select@k | The controller's chosen Trial passes | Largest worker clock plus selector calls |
+| serial | One extended-budget Trial's verifier accuracy | Its worker clock |
+| Team@k | Mean Trial accuracy for the collaborating team | Team critical path with message dependencies |
+
+Parallel exports include these metrics automatically. Vote@k requires answer evidence. A
+first-success parallel search reports Pass@k because a check can end the other searches
+early. First-success team runs also use any verified success for accuracy.
+Incomplete evidence leaves the affected task metrics unscored. Each task has equal weight
+in the arm summary. The selector's output tokens are included in Select@k. Both rate flags
+replay the recorded calls, including those from the selector.
+
 ## Outcomes
 
 `Outcome` is a string enum. `completed` is the only benchmark result. Every other value is an

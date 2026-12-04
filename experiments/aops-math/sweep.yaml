@@ -1,12 +1,13 @@
-# One agent alone (4 seeds, solo-s1 to solo-s4) and a team of 4 (team4, spec.yaml as is) on the 200 numeric problems,
+# One agent alone (4 seeds, solo-s1 to solo-s4) and a team of 4 (team4, team.yaml as is) on the 200 numeric problems,
 # on Slurm with a shared vLLM endpoint: 1000 runs.
 # How to run and score it: README.md, "Sweep".
-spec: spec.yaml
+spec: team.yaml
 max_runs: 8
 max_agents: 32
 infrastructure_retries: 1
 run_timeout: 2h       # from submission: Slurm queueing and startup, 30m, the last turn and the final round
 overrides:
+  mode: null
   compute:
     kind: slurm
     partition: ${SLURM_PARTITION}
@@ -25,7 +26,7 @@ matrix:
       compute:
         cpus: 4
         mem: 7G
-    # One agent alone, 4 seeds: spec.yaml with no board, no team.md and no tools. Nothing wakes it, so it gets its
+    # One agent alone, 4 seeds: team.yaml with no board, no team.md and no tools. Nothing wakes it, so it gets its
     # first round, then the final one once it has been idle 45 s (while.quiet).
     solo-s1: &solo
       agents:

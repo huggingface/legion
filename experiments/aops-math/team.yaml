@@ -1,15 +1,16 @@
 # A team of 4 on one AoPS problem, sharing a message board. What it needs and how to launch: README.md.
 name: team-4
+mode: team
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:
   api_format: vllm_chat_completions
-  urls:
-    - ${SERVER_URL}
+  urls: ${SERVER_URL:-http://localhost:8000/v1}
+  api_key_env: ${INFERENCE_API_KEY_ENV:-}
   reasoning_effort: 'off'
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench
-  selector: math-${TASK_ID}
+  selector: math-${TASK_ID:-1e0f5b785c687e40}
   revision: f23430e30973caa81e9ade628136ee39c376da49   # agents' network blocked except the model server
 agents:
   count: 4
@@ -39,6 +40,7 @@ loop:
     max: null
   while:
     until: 30m
+    until_from: first_turn
     quiet: 45s        # stop once every agent has been idle 45 s, then the final round
     max_rounds: 1000
     agent_output_tokens: 32768   # per agent, reasoning tokens included
