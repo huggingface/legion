@@ -161,7 +161,7 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
                 latencies = [run['latency'] for run in candidates]
                 outputs = [run['output'] for run in candidates]
                 row = {'accuracy': voting.vote_at(votes, size, seed=int.from_bytes(
-                           hashlib.sha256(f'{seed}:{task}:{size}'.encode()).digest()[:8], 'big')),
+                           hashlib.sha256(f'0:{task}:{size}'.encode()).digest()[:8], 'big')),
                        'latency_s': latency.straggler(latencies, size) if all(v is not None for v in latencies) else None,
                        'output_tokens': size * statistics.fmean(outputs) if all(v is not None for v in outputs) else None,
                        'total_tokens': None}

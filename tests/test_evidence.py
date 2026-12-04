@@ -389,3 +389,53 @@ def test_team_only_selection_has_no_eligible_arm(tmp_path):
     (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
     with pytest.raises(ValueError, match='no eligible solo runs'):
         comparison.compare([tmp_path], select=[2], selector_cache=tmp_path / 'missing')
+
+
+def test_trialless_unparented_agent_is_incomplete_in_export_and_rerate(tmp_path):
+    bucket = tmp_path / 'bucket'
+    trial_result(bucket / 'agent/a/harness/results/t1', 't1')
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+    write(bucket / 'agent/orphan/harness/sessions/s.jsonl', pi_session('safe'))
+    write(bucket / '_workers/w0/resources/message_board/board.jsonl', '')
+    out = tmp_path / 'out'
+    rows = export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False))
+    assert rows[0]['latency_complete'] is False
+    assert rows[0]['new_prefill'] is None
+    loaded = evidence.load_paths([out])
+    rerated = evidence.rerate(loaded, prefill_rate=100, decode_rate=10)
+    assert rerated[0]['latency_complete'] is False
+    assert rerated[0]['latency_s'] is None
+
+
+@respx.mock
+def test_vote_is_invariant_to_selector_seed(tmp_path):
+    rows = [{'job': f'j{i:02}', 'run': f'j{i:02}', 'agent': 'a', 'trial': 't', 'task': 'x',
+             'answer': 'yes' if i < 8 else 'no', 'reward': int(i < 8),
+             'tokens': {'output': 5, 'total_input': 10},
+             'latency_complete': False, 'new_prefill': None} for i in range(16)]
+    index = tmp_path / 'index.jsonl'
+    index.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    spec = tmp_path / 'selector.yaml'
+    spec.write_text('''name: run
+compute: slurm
+bucket_id: example/sweep
+task:
+  repo: https://huggingface.co/datasets/example/tasks
+  selector: sample
+  revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+model: test-model
+inference:
+  urls: [http://test/v1]
+''')
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '1'}}],
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+    results = []
+    for seed in (1, 7):
+        result = CliRunner().invoke(app, ['results', str(index), '--vote', '8', '--select', '8',
+                                         '--selector-spec', str(spec), '--selector-draws', '1',
+                                         '--selector-seed', str(seed), '--json'])
+        assert result.exit_code == 0, result.output
+        results.append(json.loads(result.output)['arms'][f'{tmp_path.name} Vote@8']['accuracy'])
+    assert results[0] == results[1]
+    assert route.call_count == 2

@@ -853,7 +853,8 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         put(job / "latency.json", json.dumps(derived, indent=2), secrets)
     record = job / "latency.jsonl"
     lines = [json.loads(line) for line in record.read_text().splitlines() if line.strip()] if record.is_file() else []
-    complete, new_prefill = latency.validate_summary(derived or {}, lines, set(found))
+    trial_agents = {r['agent'] for r in rows if r.get('agent') and r.get('trial')}
+    complete, new_prefill = latency.validate_summary(derived or {}, lines, trial_agents)
     if not trial_results or (run and (results._missing_agents(run) or {a.name for a in run.agents} != set(found))) or (
             local_doc and local_doc.get('removed_agents')):
         complete, new_prefill = False, None

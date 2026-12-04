@@ -500,7 +500,8 @@ def results_(
                     accuracy = pair['accuracy']
                     typer.echo(f"{pair['arm']} vs {pair['baseline']}: speedup {_num(speedup, '{:.2f}')}×; paired accuracy delta {_num(accuracy['delta'] if accuracy else None, '{:+.3f}')}, p={_num(accuracy['p_one_sided'] if accuracy else None, '{:.3g}')}")
                     typer.echo(f"  paired tasks {pair['paired_tasks']} (accuracy {accuracy['tasks'] if accuracy else 0}); "
-                               f"unmatched {pair['baseline_only_tasks']} / {pair['arm_only_tasks']}")
+                               f"unmatched {pair['arm']} {pair['arm_only_tasks']}, "
+                               f"{pair['baseline']} {pair['baseline_only_tasks']}")
             return
         if not paths:
             raise ValueError('at least one run directory is required')

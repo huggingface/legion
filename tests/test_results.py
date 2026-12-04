@@ -691,7 +691,7 @@ def test_compare_export_summaries_and_cli(tmp_path):
 
 def test_baseline_orientation_and_unmatched_tasks(tmp_path):
     rows = []
-    for arm, task, reward, seconds in [('team', 'x', 1, 2), ('team', 'y', 1, 2),
+    for arm, task, reward, seconds in [('team', 'x', 1, 2), ('team', 'y', 1, 2), ('team', 'w', 1, 2),
                                        ('solo', 'x', 0, 4), ('solo', 'z', 0, 4)]:
         rows.append({'job': f'{arm}-{task}', 'task': task, 'trial': 't1', 'agent': 'a',
                      'reward': reward, 'latency_complete': True, 'latency_s': seconds,
@@ -703,11 +703,11 @@ def test_baseline_orientation_and_unmatched_tasks(tmp_path):
     assert pair['baseline'] == 'team' and pair['arm'] == 'solo'
     assert pair['accuracy']['delta'] == -1 and pair['accuracy']['tasks'] == 1
     assert pair['latency']['delta'] == -2 and pair['speedup']['mean'] == .5
-    assert (pair['paired_tasks'], pair['baseline_only_tasks'], pair['arm_only_tasks']) == (1, 1, 1)
+    assert (pair['paired_tasks'], pair['baseline_only_tasks'], pair['arm_only_tasks']) == (1, 2, 1)
     result = CliRunner().invoke(app, ['results', str(tmp_path), '--baseline', 'team'])
     assert result.exit_code == 0, result.output
     assert 'solo vs team: speedup 0.50' in result.output
-    assert 'paired tasks 1' in result.output and 'unmatched 1 / 1' in result.output
+    assert 'paired tasks 1' in result.output and 'unmatched solo 1, team 2' in result.output
 
 
 @pytest.mark.parametrize('doc', [None, {}, [], [1], 'bad'])
