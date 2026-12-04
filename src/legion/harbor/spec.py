@@ -29,7 +29,7 @@ from pydantic import (
     model_validator,
 )
 
-from legion.buckets import BucketId
+from legion.buckets import BucketId, TrackUrl
 from legion.models import (
     DRAIN_HEADROOM_S,
     ComputeSpec,
@@ -185,6 +185,7 @@ class Spec(Config):
     compute: ComputeSpec = Field(default_factory=lambda: ComputeSpec(kind="local"))
     namespace: Namespace = ""  # bills Jobs, sandboxes and router calls (unset: each token's account)
     bucket_id: BucketId = ""
+    track: TrackUrl | None = None  # where `legion export --track` uploads (docs/export.md)
     dashboard: DashboardSpec | None = None
     spawn: dict[str, SpawnRule] = Field(default_factory=dict)
     # agent names: legion's random `<adjective>-<noun>` (words), or the upstream roster() names
@@ -594,6 +595,7 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
         "swarm": spec.name,
         "namespace": spec.namespace,
         "bucket_id": spec.bucket_id,
+        "track": spec.track,
         "inference": lifetime(run_inference),
         "types": types,
         "dashboard": spec.dashboard,

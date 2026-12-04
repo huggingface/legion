@@ -95,6 +95,10 @@ def test_plan_resolves_variants_without_creating_run_directories(matrix, tmp_pat
     assert [c["selector"] for c in cells] == ["task-a", "task-b"]
     assert all(c["agents"] == 1 and c["revision"] == "a" * 40 for c in cells)
     assert not root.exists()
+    tracked = runner.invoke(app, [*command, "--track", "hf://buckets/example/evals"])
+    assert tracked.exit_code == 0, tracked.output  # where results go never changes a cell
+    assert [c["fingerprint"] for c in json.loads(tracked.output)] == [
+        c["fingerprint"] for c in cells]
 
 
 def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, monkeypatch):
