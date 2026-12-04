@@ -50,7 +50,8 @@ The table gives accuracy, paired differences, complete derived latency and speed
 tokens. `--json` also includes aligned `per_task` data and all pairwise tests. Repeat `--vote K`
 for majority voting over solo runs and `--select K --selector-cache PATH` to replay cached
 selection; `--selector-spec PATH` permits live selection. Set `--selector-draws` to the number
-of draws in a cache when it differs from four. Change either replay rate with
+of draws in a cache when it differs from four. Use `--selector-seed` and repeatable
+`--selector-artifact` to match the settings that created it. Change either replay rate with
 `--prefill-rate` or `--decode-rate`. Re-rating requires the exported latency records and, when used, board records.
 Missing latency remains missing. Accuracy uses verifier rewards of at least 1, and task means
 weight each task equally.
@@ -118,7 +119,8 @@ with a note in `attempt.json` and loads as `completed` (scoreable).
     receipt records a failure, or planned agents are missing (or there are none). A receipt's
     `run_timeout` counts too: the sweep's drain still verifies the Trials it cut short, so they
     can read as completed.
-  - `started_at`, `ended_at`, `duration_s`, and a local run's `stop_reason`.
+  - `started_at`, `ended_at`, `duration_s`, a local run's `stop_reason`, and `latency_s`
+    when derived latency metadata is available.
   - `limits`: the spec's limits, `task` (repo, dataset, revision, selector) and
     `planned_agents`.
   - `agents`, `workers`, `exports` and `tokens` (including removed agents).

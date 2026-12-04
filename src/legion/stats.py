@@ -64,7 +64,7 @@ def paired(differences: list[float], seed: int = 0, draws: int = 10000) -> dict:
         rng = random.Random(seed)
         samples = sorted(statistics.fmean(rng.choices(differences, k=n)) for _ in range(draws))
         ci = [samples[int(.025 * (draws - 1))], samples[int(.975 * (draws - 1))]]
-    return {'delta': mean, 'se': se, 'p_one_sided': p, 'ci95': ci}
+    return {'delta': mean, 'se': se, 'p_one_sided': p, 'ci95': ci, 'tasks': n}
 
 
 def summary(values: list[float], seed: int = 0, draws: int = 10000) -> dict:

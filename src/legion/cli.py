@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -432,19 +433,21 @@ def init(
 def results_(
     run_dirs: Annotated[list[str] | None, typer.Argument(metavar="RUN_DIR...", help="Run or export directories.")] = None,
     vote: Annotated[list[str] | None, typer.Option("--vote", help="run/task for runs, or a repeatable size for exports.")] = None,
-    answer: Annotated[list[str] | None, typer.Option("--answer", metavar="PATH[:KEY]")] = None,
-    threshold: float | None = typer.Option(None, "--threshold"),
-    k: int | None = typer.Option(None, "--k"),
-    arm: Annotated[list[str] | None, typer.Option("--arm", metavar="NAME=PATH")] = None,
-    baseline: str | None = typer.Option(None, "--baseline"),
-    group_by: str = typer.Option("arm", "--group-by"),
-    select: Annotated[list[int] | None, typer.Option("--select")] = None,
-    selector_cache: Annotated[Path | None, typer.Option("--selector-cache")] = None,
-    selector_spec: Annotated[Path | None, typer.Option("--selector-spec")] = None,
-    selector_draws: int = typer.Option(4, "--selector-draws", min=1),
-    prefill_rate: float | None = typer.Option(None, "--prefill-rate"),
-    decode_rate: float | None = typer.Option(None, "--decode-rate"),
-    json_output: bool = typer.Option(False, "--json"),
+    answer: Annotated[list[str] | None, typer.Option("--answer", metavar="PATH[:KEY]", help="Run voting: answer source; repeatable.")] = None,
+    threshold: float | None = typer.Option(None, "--threshold", help="Run voting: minimum correct reward."),
+    k: int | None = typer.Option(None, "--k", help="Run voting: require exactly K voters."),
+    arm: Annotated[list[str] | None, typer.Option("--arm", metavar="NAME=PATH", help="Name a single-arm export; repeatable.")] = None,
+    baseline: str | None = typer.Option(None, "--baseline", help="Comparison baseline arm."),
+    group_by: str = typer.Option("arm", "--group-by", help="Sweep axis used to group arms."),
+    select: Annotated[list[int] | None, typer.Option("--select", help="Select K solo candidates; repeatable.")] = None,
+    selector_cache: Annotated[Path | None, typer.Option("--selector-cache", help="Selector cache; offline without a spec.")] = None,
+    selector_spec: Annotated[Path | None, typer.Option("--selector-spec", help="Spec for live selector calls.")] = None,
+    selector_artifact: Annotated[list[str] | None, typer.Option("--selector-artifact", help="Candidate artifact path; repeatable.")] = None,
+    selector_seed: int | None = typer.Option(None, "--selector-seed", help="Selection seed (default 0)."),
+    selector_draws: int | None = typer.Option(None, "--selector-draws", min=1, help="Draws per task and size (default 4)."),
+    prefill_rate: float | None = typer.Option(None, "--prefill-rate", help="Replay prefill tokens per second."),
+    decode_rate: float | None = typer.Option(None, "--decode-rate", help="Replay decode tokens per second."),
+    json_output: bool = typer.Option(False, "--json", help="Emit aligned comparison JSON."),
 ) -> None:
     """Inspect runs or compare exported arms by accuracy and derived latency."""
     paths = [Path(p) for p in (run_dirs or [])]
@@ -452,6 +455,7 @@ def results_(
     try:
         for item in arm or []:
             name, sep, path = item.partition('=')
+            name, path = name.strip(), path.strip()
             if not sep or not name or not path or name in named:
                 raise ValueError('--arm requires a unique NAME=PATH')
             named[name] = Path(path)
@@ -466,7 +470,8 @@ def results_(
             data = comparison.compare(paths, named=named, baseline=baseline, group_by=group_by,
                                       prefill_rate=prefill_rate, decode_rate=decode_rate, vote=vote_sizes,
                                       select=select, selector_cache=selector_cache, selector_spec=selector_spec,
-                                      selector_draws=selector_draws)
+                                      selector_draws=selector_draws, selector_artifacts=selector_artifact,
+                                      seed=selector_seed)
             if json_output:
                 typer.echo(json.dumps(data, indent=2))
             else:
@@ -483,20 +488,25 @@ def results_(
                     diffs = [b['accuracy'] - a['accuracy'] for a, b in paired
                              if a.get('accuracy') is not None and b.get('accuracy') is not None]
                     ratios = [a['latency_s'] / b['latency_s'] for a, b in paired
-                              if a.get('latency_s') is not None and b.get('latency_s') is not None and b['latency_s'] > 0]
+                              if a.get('latency_s') is not None and b.get('latency_s') is not None and b['latency_s'] > 0
+                              and math.isfinite(a['latency_s'] / b['latency_s'])]
                     delta = stats.paired(diffs)['delta'] if diffs else None
                     ratio = stats.summary(ratios)['mean'] if ratios else None
                     output = value['tokens']['output_mean']
-                    rows.append([name, interval(acc), _num(delta, '{:+.3f}'), interval(lat), _num(ratio, '{:.2f}'), _num(output, '{:.0f}')])
+                    rows.append([name, interval(acc), _num(delta, '{:+.3f}'), interval(lat, 's'), _num(ratio, '{:.2f}'), _num(output, '{:.0f}')])
                 _table(rows, ['Arm', 'Accuracy (95% CI)', 'Δ vs baseline', 'Latency (95% CI)', 'vs baseline (×)', 'Output Tok'])
                 for pair in data['pairwise']:
                     speedup = pair['speedup']['mean']
                     accuracy = pair['accuracy']
                     typer.echo(f"{pair['arm']} vs {pair['baseline']}: speedup {_num(speedup, '{:.2f}')}×; paired accuracy delta {_num(accuracy['delta'] if accuracy else None, '{:+.3f}')}, p={_num(accuracy['p_one_sided'] if accuracy else None, '{:.3g}')}")
+                    typer.echo(f"  paired tasks {pair['paired_tasks']} (accuracy {accuracy['tasks'] if accuracy else 0}); "
+                               f"unmatched {pair['baseline_only_tasks']} / {pair['arm_only_tasks']}")
             return
         if not paths:
             raise ValueError('at least one run directory is required')
-        if baseline or group_by != 'arm' or select or selector_cache or selector_spec or prefill_rate is not None or decode_rate is not None:
+        if (baseline is not None or group_by != 'arm' or select or selector_cache is not None or selector_spec is not None
+                or selector_draws is not None or selector_artifact is not None or selector_seed is not None
+                or prefill_rate is not None or decode_rate is not None):
             raise ValueError('comparison options require exported directories')
         if vote is None and (answer or threshold is not None or k is not None):
             raise ValueError('--answer, --threshold and --k need --vote')
@@ -511,15 +521,20 @@ def results_(
         else:
             typer.echo(json.dumps([results.load(d).model_dump(mode='json') for d in paths], indent=2))
     except (OSError, ValueError) as e:
-        secrets = [value for key, value in os.environ.items() if is_sensitive_env_key(key) and len(value) >= 4]
+        secrets = [value.strip() for key, value in os.environ.items()
+                   if is_sensitive_env_key(key) and len(value.strip()) >= MIN_SECRET]
         if selector_spec is not None:
             try:
+                # Load the selector key name only when redacting an error.
                 from legion.selector_config import from_spec
                 _, inference = from_spec(selector_spec)
-                if inference.api_key_env and (value := os.environ.get(inference.api_key_env)):
+                if inference.key_env and (value := os.environ.get(inference.key_env)) and len(value.strip()) >= MIN_SECRET:
                     secrets.extend([value, value.strip()])
             except (OSError, ValueError):
                 pass
+        if isinstance(e, ValidationError):
+            details = e.errors(include_url=False, include_input=False, include_context=False)
+            _fail([safe_error(ValueError(str(details)), secrets)])
         _fail([safe_error(e, secrets)])
 
 
@@ -557,6 +572,7 @@ def export_(
     values: set[str] = set()
     keep: export.Secrets | None = None
     try:
+        export.latency.validate_rates(prefill_rate, decode_rate)
         for path in secrets or []:  # fails closed: a missing or unreadable file stops here
             values |= export.Secrets.read(path, every_value=True)
         keep = export.Secrets(values)

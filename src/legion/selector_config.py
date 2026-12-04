@@ -78,26 +78,6 @@ def from_run(run, agent: str) -> tuple[str, Inference] | None:
     return role.model or spec.model, role.inference or spec.inference
 
 
-def infer(rows: list[dict]) -> tuple[str, Inference]:
-    found = []
-    for row in rows:
-        if row.get('selected') is False:
-            continue
-        value = row.get('_selector_config')
-        if not isinstance(value, (tuple, list)) or len(value) != 2:
-            raise ValueError('solo runs lack selector model/inference; use --selector-spec')
-        model, block = value
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError('solo runs have invalid selector model; use --selector-spec')
-        try:
-            found.append((model, Inference.model_validate(block)))
-        except ValueError:
-            raise ValueError('solo runs have invalid selector inference; use --selector-spec') from None
-    if not found or any(value != found[0] for value in found[1:]):
-        raise ValueError('solo runs disagree on selector model/inference; use --selector-spec')
-    return found[0]
-
-
 def from_spec(path) -> tuple[str, Inference]:
     """Read spec settings with Legion substitution without pinning or fetching tasks."""
     from legion.harbor.spec import Spec

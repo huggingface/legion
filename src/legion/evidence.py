@@ -147,13 +147,12 @@ def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[
         boards = [run.root / e.path for e in run.exports if e.path.name == 'board.jsonl']
         if (not has_removed and len(summaries) == len(run.agents) and not any(x[0].get('skipped') or not x[0].get('sources') for x in summaries)
                 and (len(run.agents) == 1 or len(boards) == 1)):
-            calls = [r for group in summaries for r in group[1:] if r.get('type') == 'call']
-            if calls and all(_number(r.get('new'), 'prefill') is not None for r in calls):
-                new = sum(r['new'] for r in calls)
-            if len(run.agents) == 1 or len(boards) == 1:
-                board = latency_module.Board(boards[0] if boards else None)
-                if not board.skipped:
-                    derived = latency_module.derive(summaries, board)['latency_s']
+            board = latency_module.Board(boards[0] if boards else None)
+            if not board.skipped:
+                calls = [r for group in summaries for r in group[1:] if r.get('type') == 'call']
+                if calls and all(_number(r.get('new'), 'prefill') is not None for r in calls):
+                    new = sum(r['new'] for r in calls)
+                derived = latency_module.derive(summaries, board)['latency_s']
     # A run may also carry the same complete derived files as an export job.
     meta_path, record = run.root / 'latency.json', run.root / 'latency.jsonl'
     if not has_removed and meta_path.is_file() and record.is_file():
@@ -220,6 +219,7 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
         row['_new_prefill'] = cache[name][0]
         if not cache[name][1]:
             row['latency_s'] = None
+            row['agent_latency_s'] = None
         row['_source'] = str(index.resolve())
         if selector_artifacts is not None:
             trial = export.safe_dir(index.parent / name, row.get('trial') or '')
@@ -266,9 +266,9 @@ def runs(rows: list[dict], threshold: float, *, selection: bool = False) -> list
         runs.append({'task': next(iter(tasks)), 'votes': votes,
                      'output': output, 'total': inp + output if inp is not None and output is not None else None,
                      'unique': new + output if new is not None and output is not None else None,
-                     'latency': latency, 'axes': selected[0].get('axes') or {}, **({'candidate': selected[0].get('_candidate'),
-                     'identity': (str(selected[0].get('run') or key[1]), str(selected[0]['trial']), str(selected[0]['agent']), str(key[0]))}
-                    if selection else {})})
+                     'latency': latency, 'axes': selected[0].get('axes') or {},
+                     'identity': (str(selected[0].get('run') or key[1]), str(selected[0]['trial']), str(selected[0]['agent']), str(key[0])),
+                     **({'candidate': selected[0].get('_candidate')} if selection else {})})
     return runs
 
 
@@ -278,8 +278,7 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
               decode_rate: float = latency_module.DECODE_RATE, seed: int = 0,
               draws: int = 10000) -> dict:
     """Aggregate task-weighted accuracy, latency and token evidence by sweep arm."""
-    if not all(math.isfinite(v) and v > 0 for v in (prefill_rate, decode_rate)):
-        raise ValueError('the prefill and decode rates must be finite and positive')
+    latency_module.validate_rates(prefill_rate, decode_rate)
     jobs = defaultdict(list)
     for row in rows:
         if row.get('selected') is not False:
@@ -288,27 +287,30 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
     for entries in jobs.values():
         latest = {}
         for row in entries:
-            if row.get('agent') and row.get('trial'):
+            if row.get('agent'):
                 agent = row['agent']
-                if agent not in latest or export.trial_order(row['trial']) > export.trial_order(latest[agent]['trial']):
+                if agent not in latest or (row.get('trial') and (not latest[agent].get('trial') or
+                        export.trial_order(row['trial']) > export.trial_order(latest[agent]['trial']))):
                     latest[agent] = row
         task_names = {r.get('task') for r in latest.values()} - {None, ''}
         for task in task_names:
             group = [r for r in latest.values() if r.get('task') == task]
             first = group[0]
             arm = str((first.get('axes') or {}).get('arm') or 'default')
-            complete = all(r.get('run_outcome') in (None, 'completed')
+            complete = (all(r.get('task') and r.get('trial') for r in latest.values())
+                        and all(r.get('status') not in export.UNSETTLED for r in entries)
+                        and all(r.get('run_outcome') in (None, 'completed')
                            and r.get('agent_outcome') in (None, 'completed')
                            and not r.get('exception_type')
                            and type(r.get('reward')) in (int, float)
-                           and math.isfinite(r['reward']) for r in group)
+                           and math.isfinite(r['reward']) for r in latest.values()))
             accuracy = statistics.fmean(float(r['reward'] >= 1) for r in group) if complete else None
             tokens = first.get('tokens') or {}
             output, inp = ((tokens.get('output'), tokens.get('total_input'))
-                           if len(task_names) == 1 else (None, None))
+                           if complete and len(task_names) == 1 else (None, None))
             total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
             tasks[arm, task].append({'accuracy': accuracy,
-                                     'latency_s': first.get('latency_s') if first.get('latency_complete') and len(task_names) == 1 else None,
+                                     'latency_s': first.get('latency_s') if complete and first.get('latency_complete') and len(task_names) == 1 else None,
                                      'output': output, 'total': total})
     aligned, arms = [], {}
     for (arm, task), records in sorted(tasks.items()):
@@ -326,7 +328,7 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
         latency = stats.summary(values('latency_s'), seed, draws)
         outputs, totals = values('output_tokens'), values('total_tokens')
         arms[arm] = {'kind': arm, 'tasks': len(group),
-                     'accuracy': {'mean': accuracy['mean'], 'ci95': accuracy['ci95']},
+                     'accuracy': {'mean': accuracy['mean'], 'ci95': accuracy['ci95'], 'tasks': accuracy['tasks']},
                      'latency_s': latency,
                      'tokens': {'output_mean': statistics.fmean(outputs) if outputs else None,
                                 'total_mean': statistics.fmean(totals) if totals else None}}
@@ -350,13 +352,15 @@ def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list
             continue
         if not source or Path(source).name != 'index.jsonl':
             raise ValueError(f'{name}: rate replay requires an exported index and latency records')
-        base = Path(source).parent / name
-        record = base / 'latency.jsonl'
-        meta_path = base / 'latency.json'
-        if not record.is_file() or not meta_path.is_file():
+        base = export.safe_dir(Path(source).parent, name) if isinstance(name, str) else None
+        record = export.safe_file(base, 'latency.jsonl') if base else None
+        meta_path = export.safe_file(base, 'latency.json') if base else None
+        if record is None or meta_path is None:
             raise ValueError(f'{name}: latency replay evidence is missing')
         meta, lines = json.loads(meta_path.read_text()), _rows(record)
-        agents = {r['agent'] for r in group if r.get('agent')}
+        if not isinstance(meta, dict):
+            raise ValueError(f'{meta_path}: latency metadata must be an object')  # noqa: TRY004
+        agents = {r['agent'] for r in group if r.get('agent') and r.get('trial')}
         complete, _ = latency_module.validate_summary(meta, lines, agents)
         if not complete:
             raise ValueError(f'{name}: latency replay evidence is incomplete')
@@ -374,13 +378,16 @@ def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list
                 if row.get('trial'):
                     trial = export.safe_dir(base, row['trial'])
                     if trial is not None:
-                        candidate = trial / 'artifacts' / 'legion' / 'board.jsonl'
-                        if candidate.is_file() and candidate.resolve().is_relative_to(trial.resolve()):
+                        candidate = export.safe_file(trial, 'artifacts/legion/board.jsonl')
+                        if candidate is not None:
                             board_path = candidate
                             break
             if board_path is None:
                 raise ValueError(f'{name}: board evidence is missing')
-        result = latency_module.derive(summaries, latency_module.Board(board_path), prefill_rate, decode_rate)
+        board = latency_module.Board(board_path)
+        if board.skipped:
+            raise ValueError(f'{name}: board evidence is malformed')
+        result = latency_module.derive(summaries, board, prefill_rate, decode_rate)
         output.extend({**row, 'latency_complete': True, 'latency_s': result['latency_s'],
                        'agent_latency_s': result['agents'].get(row.get('agent'))} for row in group)
     return output

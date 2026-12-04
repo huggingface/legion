@@ -58,9 +58,8 @@ files and the board export are then only in the Slurm run directory: export the 
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
                                               exception_type, steps, tokens, agent_tokens, trial_tokens,
-                                              latency_s, agent_latency_s, latency_complete,
-                                              new_prefill
-                                              (null without sessions; seconds at the rates);
+                                              latency_s, agent_latency_s (seconds at the rates;
+                                              null without sessions), latency_complete, new_prefill;
                                               an empty job's row has trial: null
 <out>/summary.json                            task-aligned arm summaries (legion-summary/1)
 ```

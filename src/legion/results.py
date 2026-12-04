@@ -216,7 +216,11 @@ def load(path: str | Path) -> RunResult:
 
 def _with_latency(run: RunResult) -> RunResult:
     """Attach an available derived latency without replaying the run."""
-    doc = _read(run.root / "latency.json")
+    # Defer the redaction stack until a run is loaded; CLI startup stays lightweight.
+    from legion.redact import safe_file
+
+    path = safe_file(run.root, "latency.json")
+    doc = _read(path) if path else None
     value = doc.get("latency_s") if isinstance(doc, dict) else None
     if type(value) in (int, float) and math.isfinite(value) and value >= 0:
         run.latency_s = value

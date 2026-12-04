@@ -218,7 +218,7 @@ def test_aops_sweep_arms_inherit_final_budget(monkeypatch):
                if cell.labels["arm"] in {"team4", "solo-s1"})
 
 
-def test_aops_ladder_and_forced_sweeps(monkeypatch):
+def test_aops_comparison_and_forced_sweeps(monkeypatch):
     env = {"TEAM_MODEL": "team-model", "TEAM_SERVER_URL": "https://team.example/v1",
            "SOLO_MODEL": "solo-model", "SOLO_SERVER_URL": "https://solo.example/v1",
            "SLURM_PARTITION": "cpu", "BUCKET_ID": "example/results"}
@@ -242,15 +242,15 @@ def test_aops_ladder_and_forced_sweeps(monkeypatch):
     assert loop.while_.quiet is None and loop.while_.until == "90m"
     assert loop.while_.agent_output_tokens == 65536 and loop.final.agent_output_tokens == 2048
     assert swarm.types["agent"].resolved_model.inference.thinking_template_kwargs() == {"enable_thinking": False}
-    ladder = make_plan(path / "sweep-comparison.yaml")
+    comparison = make_plan(path / "sweep-comparison.yaml")
     forced_plan = make_plan(path / "sweep-solo-forced.yaml")
     arms = {"team4", *(f"solo-s{i}" for i in range(1, 17))}
-    problems = {c.labels["problem"] for c in ladder.cells}
-    assert len(problems) == 200 and len(ladder.cells) == 200 * 17
-    assert {c.labels["arm"] for c in ladder.cells} == arms
+    problems = {c.labels["problem"] for c in comparison.cells}
+    assert len(problems) == 200 and len(comparison.cells) == 200 * 17
+    assert {c.labels["arm"] for c in comparison.cells} == arms
     assert {c.labels["problem"] for c in forced_plan.cells} == problems
     assert len(forced_plan.cells) == 200
-    for cell in ladder.cells:
+    for cell in comparison.cells:
         spec = cell.spec
         assert spec.task.revision == "f23430e30973caa81e9ade628136ee39c376da49"
         assert spec.task.selector == f"math-{cell.labels['problem']}"

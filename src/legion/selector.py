@@ -517,7 +517,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
         outputs = field('output_tokens')
         by_size[n] = {'accuracy': stats.summary(field('accuracy'), seed),
                       'latency_s': stats.summary(field('latency'), seed),
-                      'output_tokens': statistics.fmean(outputs) if outputs and len(outputs) == len(task_values) else None,
+                      'output_tokens': statistics.fmean(outputs) if outputs and len(outputs) == sum(value is not None for value in task_values) else None,
                       'insufficient_pool_tasks': sum(value is None for value in task_values)}
     return {'model': model, 'draws': draws, 'sizes': by_size,
             'tokens_by_size': {n: _telemetry(records) for n, records in sorted(calls_by_size.items())},

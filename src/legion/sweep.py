@@ -1359,18 +1359,16 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
 
 def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str], None], *, profile: Path | None = None, secrets_file: Path | None = None) -> None:
     """Select verified solo candidates once all requested cells have settled."""
+    # Only sweeps with selection need the evidence and selector modules.
     from legion import evidence, export
     from legion.selector import select
 
     cfg = plan.config.selector
-    solo_cells, team_cells = _selector_cells(cfg, plan.cells)
+    solo_cells, _ = _selector_cells(cfg, plan.cells)
     by_cell = {row['cell']: row for row in rows}
     if any(by_cell[c.key]['status'] != 'completed' for c in solo_cells):
         say('selector: selected solo cells are incomplete; selection skipped')
         return
-    if any(by_cell[c.key]['status'] != 'completed' for c in team_cells):
-        say('selector: team cells are incomplete; computing Select@N only')
-        team_cells = []
     def paths(cells):
         selected = []
         for cell in cells:

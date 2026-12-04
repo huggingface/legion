@@ -35,7 +35,6 @@ import contextlib
 import fnmatch
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -239,7 +238,7 @@ def safe_dir(root: Path, rel: str | Path) -> Path | None:
 
 # what legion.results reads in a run dir: a local run's run.json, .legion/ and agents/ too
 RUN_PARTS = ("results", "attempt.json", "experiment", "launch", "hosts", "run.json", ".legion",
-             "agents", "events", *ENV_FILES)
+             "agents", "events", "latency.json", *ENV_FILES)
 
 
 def check_run_dir(run_dir: Path) -> None:
@@ -855,7 +854,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     record = job / "latency.jsonl"
     lines = [json.loads(line) for line in record.read_text().splitlines() if line.strip()] if record.is_file() else []
     complete, new_prefill = latency.validate_summary(derived or {}, lines, set(found))
-    if (run and (results._missing_agents(run) or {a.name for a in run.agents} != set(found))) or (
+    if not trial_results or (run and (results._missing_agents(run) or {a.name for a in run.agents} != set(found))) or (
             local_doc and local_doc.get('removed_agents')):
         complete, new_prefill = False, None
     for row in rows:
@@ -929,8 +928,7 @@ def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int =
            prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE) -> list[dict]:
     """Every source as a job under `out` (an empty or new folder), then `index.jsonl`."""
     validate_workers(workers)
-    if not all(math.isfinite(v) and v > 0 for v in (prefill_rate, decode_rate)):
-        raise ValueError("the prefill and decode rates must be finite and positive")
+    latency.validate_rates(prefill_rate, decode_rate)
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError(f"{out}: not an empty folder")
     for source in sources:
@@ -951,15 +949,20 @@ def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int =
         source, out, secrets, parallel_latency=parallel_latency,
         prefill_rate=prefill_rate, decode_rate=decode_rate), sources, workers)
     rows = [row for group in groups for row in group]
-    index = out / "index.jsonl"
-    put(index, "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)
-    if secrets.scrubber.found(index):  # every row was cleaned with its run's secrets already
-        index.unlink()
-        raise ValueError(f"{index}: secrets remain, removed")
     from legion import evidence  # Deferred to avoid the export/evidence import cycle.
 
     summary = evidence.summarize(rows, prefill_rate=prefill_rate, decode_rate=decode_rate)
-    put(out / "summary.json", json.dumps(summary, indent=2), secrets)
+    index, summary_path = out / "index.jsonl", out / "summary.json"
+    try:
+        put(index, "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)
+        put(summary_path, json.dumps(summary, indent=2), secrets)
+        for path in (index, summary_path):
+            if secrets.scrubber.found(path):
+                raise ValueError(f"{path}: secrets remain, removed")
+    except BaseException:
+        index.unlink(missing_ok=True)
+        summary_path.unlink(missing_ok=True)
+        raise
     return rows
 
 

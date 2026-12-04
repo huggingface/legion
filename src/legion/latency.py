@@ -449,8 +449,7 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
     """Pass 2: merge the summaries in wall-clock order under the five rules. Returns the
     latency, each agent's clock and the critical agent. `summaries` may be a generator: each
     summary is reduced to flat arrays (`_Items`) as it comes and not kept."""
-    if not (prefill_rate > 0 and decode_rate > 0):
-        raise ValueError("the prefill and decode rates must be positive")
+    validate_rates(prefill_rate, decode_rate)
     board = board or Board(None)
     heads, prompts, first, items = {}, {}, {}, {}
     names: dict[str, int] = {}  # every sender a step refers to -> its index
@@ -526,18 +525,23 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
 def straggler(latencies: list[float], n: int) -> float:
     """Expected maximum of n uniformly sampled latencies, without replacement."""
     m = len(latencies)
-    if not 1 <= n <= m:
+    if type(n) is not int or not 1 <= n <= m:
         raise ValueError('straggler requires 1 <= n <= m')
-    return sum(value * math.comb(i - 1, n - 1) / math.comb(m, n)
+    return sum(value * (math.comb(i - 1, n - 1) / math.comb(m, n))
                for i, value in enumerate(sorted(latencies), 1) if i >= n)
+
+
+def validate_rates(prefill_rate: float, decode_rate: float) -> None:
+    """Reject invalid replay rates before reading or downloading evidence."""
+    if not all(type(v) in (int, float) and math.isfinite(v) and v > 0
+               for v in (prefill_rate, decode_rate)):
+        raise ValueError('the prefill and decode rates must be finite and positive')
 
 
 def selector_call_latency(usage: list[dict], prefill_rate: float = PREFILL_RATE,
                           decode_rate: float = DECODE_RATE) -> float | None:
     """Replay selector calls from their prompt and completion token counts."""
-    if not (math.isfinite(prefill_rate) and math.isfinite(decode_rate)
-            and prefill_rate > 0 and decode_rate > 0):
-        raise ValueError('the prefill and decode rates must be finite and positive')
+    validate_rates(prefill_rate, decode_rate)
     total = 0.0
     for call in usage:
         prompt, completion = call.get('prompt_tokens'), call.get('completion_tokens')
@@ -550,10 +554,28 @@ def selector_call_latency(usage: list[dict], prefill_rate: float = PREFILL_RATE,
 
 def validate_summary(meta: dict, lines: list[dict], agents: set[str]) -> tuple[bool, int | None]:
     """Return completeness and new-prefill tokens for a replay summary."""
+    if (not isinstance(meta, dict) or not isinstance(lines, list) or not lines
+            or not all(isinstance(line, dict) for line in lines)
+            or lines[0].get('format') != FORMAT
+            or any('format' in line and line['format'] != FORMAT for line in lines)):
+        return False, None
+    value = meta.get('latency_s')
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        return False, None
     headers = [line for line in lines if line.get('format') == FORMAT]
     names = [h.get('agent') for h in headers]
-    complete = bool(meta and headers and agents and len(names) == len(set(names))
-                    and agents == set(names) and (len(agents) == 1 or meta.get('board') is True)
+    if not agents or any(not isinstance(name, str) or not name for name in names) or len(names) != len(set(names)):
+        return False, None
+    parents = {h['agent']: h.get('parent') for h in headers}
+    known = set(names)
+    # Extra replayed agents must descend from an agent represented by a Trial.
+    reachable = set(agents) & known
+    while True:
+        extended = reachable | {name for name, parent in parents.items() if isinstance(parent, str) and parent in reachable}
+        if extended == reachable:
+            break
+        reachable = extended
+    complete = bool(agents <= known and known == reachable and (len(known) == 1 or meta.get('board') is True)
                     and all(h.get('sources') and not h.get('skipped') for h in headers)
                     and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error')))
     calls = [line for line in lines if line.get('type') == 'call']

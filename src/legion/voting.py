@@ -81,7 +81,7 @@ def vote_at(votes: list[tuple[str | None, bool]], n: int, seed: int = 0,
             draws: int = 2000) -> float:
     m = len(votes)
     _validate_votes(votes)
-    if not 1 <= n <= m or draws < 2000:
+    if type(n) is not int or type(draws) is not int or not 1 <= n <= m or draws < 2000:
         raise ValueError('vote_at requires 1 <= n <= m and at least 2000 draws')
     if math.comb(m, n) <= 2000:
         samples = itertools.combinations(votes, n)

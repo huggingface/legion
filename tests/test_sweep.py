@@ -18,13 +18,14 @@ from huggingface_hub.utils import httpx as hf_httpx
 from typer.testing import CliRunner
 
 import legion
-from legion import client, hub_retry, ops, results, rundir, sweep
+from legion import client, evidence, hub_retry, ops, results, rundir, sweep
 from legion.cli import app
 from legion.controller.preflight import PreflightReport
 from legion.harbor import sources
 from legion.harbor.results import write_json
 from legion.models import SwarmSpec
 from legion.results import Outcome
+from legion.selector import select
 from legion.specrender import read_env_file
 from legion.sweep import Attempt, make_plan
 
@@ -1450,7 +1451,7 @@ def test_managed_sweep_runs_selection_before_server_cleanup(matrix, tmp_path, mo
         assert route.call_count == 1
 
 
-def test_managed_sweep_with_team_scores_equal_budget(matrix, tmp_path, monkeypatch, respx_mock):
+def test_managed_sweep_selector_with_team_cells(matrix, tmp_path, monkeypatch, respx_mock):
     spec = matrix.parent / 'spec.yaml'
     spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
         '  api_key_env: HF_INFERENCE_TOKEN\n  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
@@ -1475,9 +1476,6 @@ selector:
     rows = [json.loads(line) for line in (root / 'rows.jsonl').read_text().splitlines()]
     plan = make_plan(matrix)
     by_cell = {cell.key: cell for cell in plan.cells}
-    from legion import evidence
-    from legion.selector import select
-
     solo = [root / row['selected_attempt'] for row in rows if by_cell[row['cell']].agents == 1]
     records = evidence.load_paths(solo, selector_artifacts=[])
     result = select(evidence.runs(records, 1.0, selection=True), sizes=[2], draws=1,
@@ -1665,7 +1663,7 @@ def test_public_sweep_scores_completed_solo_when_team_incomplete(matrix, tmp_pat
     notes = []
     rows = sweep.execute(plan, root, say=notes.append)
     assert [row['status'] for row in rows] == ['completed', 'infrastructure_failure']
-    assert any('team cells are incomplete' in line for line in notes)
+    assert not any('team cells are incomplete' in line for line in notes)
     assert (root / 'selector-cache.jsonl').is_file()
     assert not respx_mock.calls
 

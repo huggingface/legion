@@ -105,9 +105,15 @@ selector:
 ```
 
 Single-agent cells supply the solo pool. `solo` and `team` can select cell keys or matrix
-choice labels. `model` and `inference` may override the solo configuration. `--plan` reports the
-selector without contacting a model. The cache is relative to the sweep root; replay it with
-`legion results <solo-export> --select 4 --selector-cache <cache>`.
+choice labels; `team` is retained for sweep configuration compatibility and does not affect selection.
+`model` and `inference` may override the solo configuration. `--plan` reports the
+selector without contacting a model. The cache is relative to the sweep root. Match the seed,
+artifacts and draws when replaying it:
+
+```sh
+legion results runs/solo-export --select 4 --selector-cache runs/selector-cache.jsonl \
+  --selector-seed 0 --selector-artifact /app/proof.md
+```
 Managed inference servers are kept until selection finishes, then cancelled before their
 controllers are shut down. A complete cache resumes offline; an incomplete managed-server cache
 starts a selector-only server and cancels it after selection. If cancellation cannot be confirmed,

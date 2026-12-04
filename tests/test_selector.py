@@ -5,8 +5,10 @@ import httpx
 import pytest
 import respx
 import yaml
+from typer.testing import CliRunner
 
 from legion import evidence, export, results
+from legion.cli import app
 from legion.evidence import load_paths
 from legion.harbor.results import safe_error
 from legion.models import Inference
@@ -36,6 +38,10 @@ def test_sizes_use_replay_rates_and_end_to_end_tokens(tmp_path):
     again = select(runs, sizes=[1, 2, 3], seed=4, cache=cache, draws=2,
                    prefill_rate=100, decode_rate=10, offline=True)
     assert again == result
+    rerated = select(runs, sizes=[2], seed=4, cache=cache, draws=2,
+                     prefill_rate=200, decode_rate=20, offline=True)
+    assert rerated['sizes'][2]['latency_s']['mean'] == pytest.approx(3.5)
+    assert route.call_count == 2
 
 
 def test_sizes_reject_invalid_values():
@@ -294,10 +300,6 @@ def test_selector_cancels_queued_draws_after_fatal_error():
 
 
 def test_results_redacts_selector_key_on_client_setup_failure(tmp_path, monkeypatch):
-    from typer.testing import CliRunner
-
-    from legion.cli import app
-
     sources = []
     for name in ('a', 'b'):
         bucket = tmp_path / name
@@ -329,3 +331,64 @@ inference:
     assert result.exit_code != 0
     assert secret not in result.output
     assert '[redacted]' in result.output
+
+
+@respx.mock
+def test_partial_insufficient_pools_keep_eligible_token_mean():
+    pool = _solo_pool()
+    short = {**pool[0], 'task': 'short', 'identity': ('short',)}
+    respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '1'}}],
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+    result = select([*pool, short], sizes=[2], model='m', url='http://test/v1', draws=1)
+    assert result['sizes'][2]['insufficient_pool_tasks'] == 1
+    assert result['sizes'][2]['accuracy']['tasks'] == 1
+    assert result['sizes'][2]['output_tokens'] == 32
+
+
+@respx.mock
+def test_retry_rotates_endpoints_and_discards_thinking(monkeypatch):
+    monkeypatch.setattr('legion.selector.time.sleep', lambda _: None)
+    first = respx.post('http://a/v1/chat/completions').respond(503, text='busy')
+    seen = []
+    def reply(request):
+        seen.append(json.loads(request.content))
+        content = 'hidden</think><think>secret</think>bad' if len(seen) == 1 else '<think>x</think><choice>2</choice>'
+        return httpx.Response(200, json={'choices': [{'message': {'content': content}}]})
+    second = respx.post('http://b/v1/chat/completions').mock(side_effect=reply)
+    inference = Inference(urls=['http://a/v1', 'http://b/v1'], api_format='vllm_chat_completions',
+                          reasoning_effort='high')
+    result = select(_solo_pool(), sizes=[2], model='m', inference=inference, draws=1)
+    assert result['sizes'][2]['accuracy']['mean'] is not None
+    assert first.call_count == second.call_count == 2
+    assert seen[1]['messages'][-2]['content'] == 'bad'
+
+
+@respx.mock
+def test_cache_replays_from_local_to_export(tmp_path):
+    def bundle(name, reward):
+        root = tmp_path / name
+        root.mkdir()
+        (root / 'run.json').write_text(json.dumps({
+            'swarm': name, 'started_at': '2026-11-27T10:00:00+00:00',
+            'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
+            'spec': {'inference': {'urls': ['http://test/v1']}, 'types': {'agent': {
+                'model': 'm', 'replicas': 1, 'harbor': {'config': {'task': {}}}}}},
+            'agents': [{'name': 'a', 'type': 'agent', 'worker': 'w0'}],
+            'workers': [{'id': 'w0', 'crashes': 0}]}))
+        trial = root / 'agents/_harbor/a/trials/t1'
+        trial_result(trial, 't1', reward=reward)
+        write(trial / 'verifier/grade.json', json.dumps({'submission': name}))
+        return root
+    solos = [bundle('s1', 1), bundle('s2', 0)]
+    local = evidence.runs(load_paths(solos, selector_artifacts=[]), 1.0, selection=True)
+    cache = tmp_path / 'selection.jsonl'
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '1'}}], 'usage': {'prompt_tokens': 2, 'completion_tokens': 3}})
+    live = select(local, sizes=[2], model='m', url='http://test/v1', cache=cache, draws=2)
+    out = tmp_path / 'export'
+    export.export([export.Source(path.name, run_dir=path) for path in solos], out, export.Secrets(shell=False))
+    exported = evidence.runs(load_paths([out], selector_artifacts=[]), 1.0, selection=True)
+    replay = select(exported, sizes=[2], cache=cache, draws=2, offline=True)
+    assert replay['sizes'][2]['accuracy'] == live['sizes'][2]['accuracy']
+    assert route.call_count == 2

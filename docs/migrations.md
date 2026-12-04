@@ -7,7 +7,8 @@ Spec changes that need you to edit a spec or a stored swarm, newest first.
 `legion ladder` is removed. Export each run or sweep with `legion export`, then compare
 exports with `legion results`, choosing a baseline with `--baseline`. Use repeatable
 `--vote K` or `--select K` for solo pools. Selector sweeps now calculate selection by
-explicit size and no longer compute equal-budget ladder levels. The aops-math sweep is now
+explicit size and no longer compute equal-budget ladder levels. The `legion.ladder` Python module
+is removed; `legion.selector.select` accepts evidence-loaded solo runs and `sizes=[K]`. The aops-math sweep is now
 `experiments/aops-math/sweep-comparison.yaml`.
 
 ## 2026-12-04 · Experiment overrides and cluster profiles

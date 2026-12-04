@@ -1,9 +1,14 @@
 import json
 
+import httpx
 import pytest
+import respx
+from typer.testing import CliRunner
 
-from legion import evidence, export, latency
+from legion import comparison, evidence, export, latency
+from legion.cli import app
 from legion.evidence import load_paths
+from legion.selector import select
 from tests.evidence_helpers import make_two_agent_bundle, row
 from tests.test_export import T0, jsonl, pi_entries, pi_session, trial_result, write
 
@@ -53,31 +58,26 @@ def test_sweep_axes_are_preserved(tmp_path):
 
 
 def test_results_votes_and_cached_selection(tmp_path):
-    import httpx
-    import respx
-    from typer.testing import CliRunner
-
-    from legion.cli import app
-    from legion.selector import select
-
     sources = []
     for name, reward in [('a', 1), ('b', 0)]:
         bucket = tmp_path / name
         trial = bucket / 'agent/agent-001/harness/results' / f'{name}-agent-001-t1'
         trial_result(trial, trial.name, reward=reward)
         write(trial / 'artifacts/app/answer.txt', name)
+        write(trial / 'artifacts/app/proof.md', f'proof {name}')
         sources.append(export.Source(name, bucket=bucket))
     out = tmp_path / 'out'
     export.export(sources, out, export.Secrets(shell=False), workers=1)
-    rows = evidence.load_paths([out], selector_artifacts=[])
+    rows = evidence.load_paths([out], selector_artifacts=['/app/proof.md'])
     cache = tmp_path / 'selector.jsonl'
     with respx.mock:
         respx.post('http://test/v1/chat/completions').mock(return_value=httpx.Response(200, json={
             'choices': [{'message': {'content': '1'}}],
             'usage': {'prompt_tokens': 10, 'completion_tokens': 2}}))
-        select(evidence.runs(rows, 1.0, selection=True), sizes=[2], model='m', url='http://test/v1', cache=cache)
+        select(evidence.runs(rows, 1.0, selection=True), sizes=[2], model='m', url='http://test/v1', cache=cache, seed=7)
     result = CliRunner().invoke(app, ['results', str(out), '--vote', '2', '--select', '2',
-                                       '--selector-cache', str(cache), '--json'])
+                                       '--selector-cache', str(cache), '--selector-seed', '7',
+                                       '--selector-artifact', '/app/proof.md', '--json'])
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)
     assert set(data['arms']) == {'out', 'out Vote@2', 'out Select@2'}
@@ -135,6 +135,10 @@ def test_raw_team_replays_board_and_sessions(tmp_path):
     assert expected > latency.derive(summaries)['latency_s']
     rows = load_paths([root])
     assert rows[0]['latency_s'] == expected
+    with board.open('a') as f:
+        f.write('bad json\n')
+    rows = load_paths([root])
+    assert all(r['latency_s'] is None and r['new_prefill'] is None for r in rows)
 
 
 def test_sweep_selected_attempt_and_invalid_rows(tmp_path):
@@ -211,8 +215,6 @@ def test_single_valid_bundle_with_unrelated_run_json(tmp_path):
 
 
 def test_mixed_arm_comparison_and_axis_grouping(tmp_path):
-    from legion import comparison
-
     rows = []
     for task in ('x', 'y'):
         for arm, latency_s, correct in [('solo', 4, 0), ('team', 2, 1)]:
@@ -237,3 +239,153 @@ def test_latest_trial_selected_for_each_agent():
     current = {**old, 'trial': 't2', 'answer': None, 'reward': 1}
     result = evidence.runs([current, old], 1.0)
     assert result[0]['votes'] == [(None, True)]
+
+
+@pytest.mark.parametrize('bad', ['running', 'missing_task', 'failed'])
+def test_incomplete_jobs_do_not_contribute_metrics(bad):
+    first = {'job': 'one', 'task': 'x', 'agent': 'a', 'trial': 't1', 'reward': 1,
+             'tokens': {'output': 20, 'total_input': 10}, 'latency_s': 4, 'latency_complete': True}
+    second = {**first, 'agent': 'b'}
+    if bad == 'running':
+        first['status'] = 'running'
+    elif bad == 'missing_task':
+        second['task'] = None
+    else:
+        second['agent_outcome'] = 'harness_error'
+    data = evidence.summarize([first, second])
+    arm = data['arms']['default']
+    assert arm['accuracy']['mean'] is None
+    assert arm['accuracy']['tasks'] == 0
+    assert arm['latency_s']['tasks'] == 0
+    assert arm['tokens']['output_mean'] is None
+
+
+def test_rerate_spawned_helper_and_reject_unsafe_or_corrupt_files(tmp_path):
+    root = tmp_path / 'out'
+    job = root / 'job'
+    job.mkdir(parents=True)
+    index = root / 'index.jsonl'
+    index.write_text('')
+    rows = [{'_source': str(index), 'job': 'job', 'agent': a, 'trial': f't-{a}', 'latency_complete': True}
+            for a in ('a', 'b')]
+    lines = []
+    for agent, parent in [('a', None), ('b', None), ('child', 'a')]:
+        lines += [{'format': latency.FORMAT, 'agent': agent, 'parent': parent, 'sources': {'s': 1}},
+                  {'type': 'call', 'ts': 1, 'new': 100, 'out': 10}]
+    (job / 'latency.json').write_text(json.dumps({'latency_s': 2, 'board': True}))
+    (job / 'latency.jsonl').write_text(''.join(json.dumps(line) + '\n' for line in lines))
+    board = job / 't-a/artifacts/legion/board.jsonl'
+    write(board, '')
+    rerated = evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+    assert all(r['latency_s'] == 2 for r in rerated)
+    board.write_text('not json\n')
+    with pytest.raises(ValueError, match='board evidence is malformed'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+    board.unlink()
+    outside = tmp_path / 'outside'
+    outside.write_text('')
+    board.symlink_to(outside)
+    with pytest.raises(ValueError, match='board evidence is missing'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+    board.unlink()
+    write(board, '')
+    (job / 'latency.json').write_text('[]')
+    with pytest.raises(ValueError, match='metadata must be an object'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+    (job / 'latency.json').unlink()
+    (job / 'latency.json').symlink_to(outside)
+    with pytest.raises(ValueError, match='evidence is missing'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+
+
+def test_export_summary_is_atomic_on_failure(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise ValueError('summary failed')
+    monkeypatch.setattr(evidence, 'summarize', fail)
+    out = tmp_path / 'out'
+    with pytest.raises(ValueError, match='summary failed'):
+        export.export([export.Source('empty')], out, export.Secrets(shell=False))
+    assert not (out / 'index.jsonl').exists()
+    assert not (out / 'summary.json').exists()
+
+
+def test_export_and_rerate_trialless_spawned_helper(tmp_path):
+    bucket = tmp_path / 'bucket'
+    trial = bucket / 'agent/a/harness/results/t1'
+    trial_result(trial, 't1')
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+    write(bucket / 'agent/child/harness/sessions/s.jsonl', pi_session('safe'))
+    write(bucket / 'agent/child/sessions/child.jsonl', json.dumps({
+        'type': 'custom', 'customType': 'session_started',
+        'timestamp': '2026-11-30T01:00:00.000Z', 'data': {'parent': 'a'}}) + '\n')
+    write(bucket / '_workers/w0/resources/message_board/board.jsonl', '')
+    out = tmp_path / 'out'
+    rows = export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False))
+    assert rows[0]['latency_complete'] is True
+    loaded = evidence.load_paths([out])
+    assert evidence.rerate(loaded, prefill_rate=100, decode_rate=10)[0]['latency_complete'] is True
+
+
+def test_no_phantom_vote_arms_and_stable_sampling(tmp_path):
+    rows = []
+    for i in range(16):
+        rows.append({'job': f'j{i:02}', 'run': f'j{i:02}', 'agent': 'a', 'trial': 't', 'task': 'x',
+                     'answer': 'yes' if i < 8 else 'no', 'reward': int(i < 8),
+                     'latency_complete': True, 'new_prefill': 10, 'latency_s': 1})
+    index = tmp_path / 'index.jsonl'
+    index.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    first = comparison.compare([tmp_path], vote=[8, 20])
+    assert set(first['arms']) == {tmp_path.name, f'{tmp_path.name} Vote@8'}
+    index.write_text(''.join(json.dumps(r) + '\n' for r in reversed(rows)))
+    second = comparison.compare([tmp_path], vote=[8])
+    assert first['arms'][f'{tmp_path.name} Vote@8']['accuracy'] == second['arms'][f'{tmp_path.name} Vote@8']['accuracy']
+    with pytest.raises(ValueError, match='no eligible solo runs'):
+        comparison.compare([tmp_path], vote=[20])
+    team = [{**rows[0], 'job': 'team', 'agent': agent} for agent in ('a', 'b')]
+    index.write_text(''.join(json.dumps(r) + '\n' for r in team))
+    with pytest.raises(ValueError, match='no eligible solo runs'):
+        comparison.compare([tmp_path], vote=[2])
+
+
+def test_export_summary_scrub_check_removes_index(tmp_path, monkeypatch):
+    secrets = export.Secrets(shell=False)
+    original = type(secrets.scrubber).found
+    def found(scrubber, path):
+        return path.name == 'summary.json' or original(scrubber, path)
+    monkeypatch.setattr(type(secrets.scrubber), 'found', found)
+    out = tmp_path / 'out'
+    with pytest.raises(ValueError, match='secrets remain'):
+        export.export([export.Source('empty')], out, secrets)
+    assert not (out / 'index.jsonl').exists()
+    assert not (out / 'summary.json').exists()
+
+
+def test_empty_job_with_sessions_is_not_latency_complete(tmp_path):
+    bucket = tmp_path / 'bucket'
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+    out = tmp_path / 'out'
+    rows = export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False))
+    assert rows[0]['trial'] is None
+    assert rows[0]['latency_complete'] is False
+    assert rows[0]['new_prefill'] is None
+
+
+def test_rerate_rejects_symlinked_job_folder(tmp_path):
+    root = tmp_path / 'out'
+    root.mkdir()
+    index = root / 'index.jsonl'
+    index.write_text('')
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (root / 'job').symlink_to(outside, target_is_directory=True)
+    rows = [{'_source': str(index), 'job': 'job', 'agent': 'a', 'trial': 't', 'latency_complete': True}]
+    with pytest.raises(ValueError, match='evidence is missing'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+
+
+def test_team_only_selection_has_no_eligible_arm(tmp_path):
+    rows = [{**row('team', 'x', name, 1, 10, 1), 'agent': name,
+             'latency_complete': False, 'new_prefill': None} for name in ('a', 'b')]
+    (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    with pytest.raises(ValueError, match='no eligible solo runs'):
+        comparison.compare([tmp_path], select=[2], selector_cache=tmp_path / 'missing')
