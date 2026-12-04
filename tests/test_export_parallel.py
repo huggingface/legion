@@ -45,9 +45,9 @@ def test_export_concurrent_order_and_scrubbing(tmp_path, monkeypatch):
     original = export.export_run
     secret = 'secret-value-123456'
 
-    def run(source, out, secrets, *, parallel_latency=True):
+    def run(source, out, secrets, *, parallel_latency=True, **rates):
         barrier.wait()
-        result = original(source, out, secrets, parallel_latency=parallel_latency)
+        result = original(source, out, secrets, parallel_latency=parallel_latency, **rates)
         if source.name == 'first':
             assert second_finished.wait(10)
         else:
@@ -257,12 +257,12 @@ def test_multi_run_failure_cleans_stages_and_leaves_no_index(tmp_path, monkeypat
     barrier = threading.Barrier(2, timeout=10)
     original = export.build_job
 
-    def build(source, run, job, name, secrets, *, parallel_latency=True):
+    def build(source, run, job, name, secrets, *, parallel_latency=True, **rates):
         barrier.wait()
         if source.name == 'bad':
             write(job / 'partial', 'partial')
             raise ValueError('broken run')
-        return original(source, run, job, name, secrets, parallel_latency=parallel_latency)
+        return original(source, run, job, name, secrets, parallel_latency=parallel_latency, **rates)
 
     monkeypatch.setattr(export, 'build_job', build)
     out = tmp_path / 'out'
@@ -299,9 +299,9 @@ def test_latency_pool_follows_run_concurrency(tmp_path, monkeypatch, count, work
     original = export.export_run
     modes = []
 
-    def run(source, out, secrets, *, parallel_latency=True):
+    def run(source, out, secrets, *, parallel_latency=True, **rates):
         modes.append(parallel_latency)
-        return original(source, out, secrets, parallel_latency=parallel_latency)
+        return original(source, out, secrets, parallel_latency=parallel_latency, **rates)
 
     monkeypatch.setattr(export, 'export_run', run)
     export.export([export.Source(f'run{i}') for i in range(count)], tmp_path / 'out',

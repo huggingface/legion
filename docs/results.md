@@ -36,6 +36,25 @@ gives the same result, and a saved result stays valid next to its run.
 
 Read a Slurm run after `legion stop --release`. Its Trials are verified as the workers drain.
 
+## Export comparisons
+
+`legion results` accepts export directories, `index.jsonl` and `summary.json` files. A sweep
+export is grouped by `axes.arm`; use `--group-by` for a different axis. Named single-arm exports
+can be compared with `--arm NAME=PATH` and `--baseline NAME`:
+
+```sh
+legion results --arm solo=runs/solo-export --arm team=runs/team-export --baseline solo --json
+```
+
+The table gives accuracy, paired differences, complete derived latency and speedups, and output
+tokens. `--json` also includes aligned `per_task` data and all pairwise tests. Repeat `--vote K`
+for majority voting over solo runs and `--select K --selector-cache PATH` to replay cached
+selection; `--selector-spec PATH` permits live selection. Set `--selector-draws` to the number
+of draws in a cache when it differs from four. Change either replay rate with
+`--prefill-rate` or `--decode-rate`. Re-rating requires the exported latency records and, when used, board records.
+Missing latency remains missing. Accuracy uses verifier rewards of at least 1, and task means
+weight each task equally.
+
 ## Outcomes
 
 `Outcome` is a string enum. `completed` is the only benchmark result. Every other value is an
@@ -289,5 +308,5 @@ Keeping Trial results across a relaunch is still open
 ([#121](https://github.com/huggingface/legion/issues/121)). Until it lands, the affected agents
 are reported as `preempted` or `worker_replaced` rather than scored.
 
-For equal-budget solo voting, pass-rate and derived-latency comparisons, see the
-[equal-budget ladder](ladder.md).
+Compare exported arms with `legion results <export1> <export2> --baseline <arm>`. Add
+`--json` for task-aligned accuracy, derived latency, token and paired comparison data.

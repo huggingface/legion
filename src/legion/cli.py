@@ -63,7 +63,7 @@ def _main(ctx: typer.Context, run: str = typer.Option(
         help="Run every command against RUN_DIR (`legion init`): its cluster.env and run.env as "
              "the first --env files, its controller (hosts/controller.host) and token. Also LEGION_RUN_DIR, which "
              "an exported LEGION_URL beats; --run beats LEGION_URL.")) -> None:
-    _API[:] = [] if ctx.invoked_subcommand in ("init", "results", "export", "sweep", "world", "ladder", "spec") else [
+    _API[:] = [] if ctx.invoked_subcommand in ("init", "results", "export", "sweep", "world", "spec") else [
         Client.for_run(run, need_host=ctx.invoked_subcommand not in ("launch", "serve", "update"))]
 
 
@@ -430,166 +430,97 @@ def init(
 
 @app.command(name="results")
 def results_(
-    run_dirs: Annotated[list[str], typer.Argument(
-        metavar="RUN_DIR...", help="A local run bundle (.legion/<swarm>-<time>/), a folder "
-                                   "holding one, or a Slurm run directory.")],
-    vote: str | None = typer.Option(
-        None, "--vote", metavar="run|task",
-        help="Print maj@k instead: over each run's agents (run: a team), or over every agent "
-             "of the given runs that ran the same task (task: k solo seeds)."),
-    answer: Annotated[list[str] | None, typer.Option(
-        "--answer", metavar="PATH[:KEY]",
-        help="--vote: where a Trial's answer is, relative to its Trial directory: a file, or "
-             "a JSON file's field. Repeatable; the first present wins. Default: "
-             + ", ".join(results.ANSWER) + ".")] = None,
-    threshold: float | None = typer.Option(
-        None, "--threshold", help="--vote: the reward a correct answer has at least (default 1)."),
-    k: int | None = typer.Option(
-        None, "--k", metavar="N",
-        help="--vote: score only votes with exactly N voters; a shorter or longer one is "
-             "unscored, with its reason."),
+    run_dirs: Annotated[list[str] | None, typer.Argument(metavar="RUN_DIR...", help="Run or export directories.")] = None,
+    vote: Annotated[list[str] | None, typer.Option("--vote", help="run/task for runs, or a repeatable size for exports.")] = None,
+    answer: Annotated[list[str] | None, typer.Option("--answer", metavar="PATH[:KEY]")] = None,
+    threshold: float | None = typer.Option(None, "--threshold"),
+    k: int | None = typer.Option(None, "--k"),
+    arm: Annotated[list[str] | None, typer.Option("--arm", metavar="NAME=PATH")] = None,
+    baseline: str | None = typer.Option(None, "--baseline"),
+    group_by: str = typer.Option("arm", "--group-by"),
+    select: Annotated[list[int] | None, typer.Option("--select")] = None,
+    selector_cache: Annotated[Path | None, typer.Option("--selector-cache")] = None,
+    selector_spec: Annotated[Path | None, typer.Option("--selector-spec")] = None,
+    selector_draws: int = typer.Option(4, "--selector-draws", min=1),
+    prefill_rate: float | None = typer.Option(None, "--prefill-rate"),
+    decode_rate: float | None = typer.Option(None, "--decode-rate"),
+    json_output: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Print a finished run's result as JSON (docs/results.md): its outcome, each agent's and
-    Trial's outcome and reward, and the paths of Harbor's result.json and verifier files; a list
-    for several runs. With --vote, their majority vote (maj@k) per task and its means. Read a
-    Slurm run after `legion stop --release`. Offline: no controller."""
-    if vote is None and (answer or threshold is not None or k is not None):
-        _fail(["--answer, --threshold and --k need --vote"])
+    """Inspect runs or compare exported arms by accuracy and derived latency."""
+    paths = [Path(p) for p in (run_dirs or [])]
+    named = {}
     try:
-        if vote is not None:
-            summary = results.majority_vote(
-                run_dirs, by=vote, answer=answer or results.ANSWER,
-                threshold=1.0 if threshold is None else threshold, k=k)
+        for item in arm or []:
+            name, sep, path = item.partition('=')
+            if not sep or not name or not path or name in named:
+                raise ValueError('--arm requires a unique NAME=PATH')
+            named[name] = Path(path)
+        exported = bool(named) or any(p.name in ('index.jsonl', 'summary.json') or (p / 'index.jsonl').is_file() or (p / 'summary.json').is_file() for p in paths)
+        if exported:
+            # Offline export comparisons load the evidence stack on demand.
+            from legion import comparison
+
+            if answer or threshold is not None or k is not None:
+                raise ValueError('--answer, --threshold and --k are for run-directory voting')
+            vote_sizes = [int(value) for value in vote or []]
+            data = comparison.compare(paths, named=named, baseline=baseline, group_by=group_by,
+                                      prefill_rate=prefill_rate, decode_rate=decode_rate, vote=vote_sizes,
+                                      select=select, selector_cache=selector_cache, selector_spec=selector_spec,
+                                      selector_draws=selector_draws)
+            if json_output:
+                typer.echo(json.dumps(data, indent=2))
+            else:
+                def interval(value, suffix=''):
+                    mean, ci = value['mean'], value['ci95']
+                    return '—' if mean is None else f"{mean:.3f}{suffix}" + (f" [{ci[0]:.3f}, {ci[1]:.3f}]" if ci else '')
+                from legion import stats  # Paired deltas use only tasks shared with the baseline.
+
+                rows = []
+                for name, value in data['arms'].items():
+                    acc, lat = value['accuracy'], value['latency_s']
+                    paired = [(item['arms'][data['baseline']], item['arms'][name]) for item in data['per_task']
+                              if data['baseline'] in item['arms'] and name in item['arms']]
+                    diffs = [b['accuracy'] - a['accuracy'] for a, b in paired
+                             if a.get('accuracy') is not None and b.get('accuracy') is not None]
+                    ratios = [a['latency_s'] / b['latency_s'] for a, b in paired
+                              if a.get('latency_s') is not None and b.get('latency_s') is not None and b['latency_s'] > 0]
+                    delta = stats.paired(diffs)['delta'] if diffs else None
+                    ratio = stats.summary(ratios)['mean'] if ratios else None
+                    output = value['tokens']['output_mean']
+                    rows.append([name, interval(acc), _num(delta, '{:+.3f}'), interval(lat), _num(ratio, '{:.2f}'), _num(output, '{:.0f}')])
+                _table(rows, ['Arm', 'Accuracy (95% CI)', 'Δ vs baseline', 'Latency (95% CI)', 'vs baseline (×)', 'Output Tok'])
+                for pair in data['pairwise']:
+                    speedup = pair['speedup']['mean']
+                    accuracy = pair['accuracy']
+                    typer.echo(f"{pair['arm']} vs {pair['baseline']}: speedup {_num(speedup, '{:.2f}')}×; paired accuracy delta {_num(accuracy['delta'] if accuracy else None, '{:+.3f}')}, p={_num(accuracy['p_one_sided'] if accuracy else None, '{:.3g}')}")
+            return
+        if not paths:
+            raise ValueError('at least one run directory is required')
+        if baseline or group_by != 'arm' or select or selector_cache or selector_spec or prefill_rate is not None or decode_rate is not None:
+            raise ValueError('comparison options require exported directories')
+        if vote is None and (answer or threshold is not None or k is not None):
+            raise ValueError('--answer, --threshold and --k need --vote')
+        if vote:
+            if len(vote) != 1:
+                raise ValueError('run voting accepts one --vote run|task')
+            summary = results.majority_vote(paths, by=vote[0], answer=answer or results.ANSWER,
+                                            threshold=1.0 if threshold is None else threshold, k=k)
             typer.echo(summary.model_dump_json(indent=2))
-        elif len(run_dirs) == 1:
-            typer.echo(results.load(run_dirs[0]).model_dump_json(indent=2))
+        elif len(paths) == 1:
+            typer.echo(results.load(paths[0]).model_dump_json(indent=2))
         else:
-            loaded = [results.load(d).model_dump(mode="json") for d in run_dirs]
-            typer.echo(json.dumps(loaded, indent=2))
+            typer.echo(json.dumps([results.load(d).model_dump(mode='json') for d in paths], indent=2))
     except (OSError, ValueError) as e:
-        _fail([str(e)])
-
-
-@app.command(name="ladder")
-def ladder_(
-    team: Annotated[list[Path], typer.Option("--team", metavar="PATH", help="Team export indexes, jobs, or runs; repeat for each path.")],
-    solo: Annotated[list[Path], typer.Option("--solo", metavar="PATH", help="Solo export indexes, jobs, or runs; repeat for each path.")],
-    serial: Annotated[list[Path] | None, typer.Option("--serial", metavar="PATH", help="Sequential solo runs; repeat for each path.")] = None,
-    size: int = typer.Option(4, "--size", metavar="N", help="Vote@N sample size."),
-    seed: int = typer.Option(0, "--seed", help="Monte Carlo and bootstrap seed."),
-    threshold: float = typer.Option(1.0, "--threshold", help="Minimum reward for correctness."),
-    json_output: bool = typer.Option(False, "--json", help="Print structured JSON."),
-    selector: bool = typer.Option(False, "--selector", help="Select using solo runs' inference configuration."),
-    selector_spec: Annotated[Path | None, typer.Option("--selector-spec", metavar="PATH", help="Legion spec with selector model and inference.")] = None,
-    selector_artifact: Annotated[list[str] | None, typer.Option("--selector-artifact", metavar="PATH", help="Candidate artifact path; repeatable.")] = None,
-    selector_cache: Annotated[Path | None, typer.Option("--selector-cache", metavar="PATH", help="JSONL selector cache; offline when used alone.")] = None,
-    selector_draws: Annotated[int | None, typer.Option("--selector-draws", min=1, help="Draws per task and size (default 4).")] = None,
-) -> None:
-    """Compare teams with equal-budget solo voting and latency (docs/ladder.md). Offline: no controller."""
-    from legion import ladder  # Only this offline command needs the export and scoring stack.
-
-    selector_secrets = []
-    try:
-        active = selector or selector_spec is not None or selector_cache is not None
-        if not active and (selector_artifact is not None or selector_draws is not None):
-            raise ValueError("selector options require --selector, --selector-spec, or --selector-cache")
-        if selector and selector_spec is not None:
-            raise ValueError("choose --selector or --selector-spec")
-        if selector_cache is not None and (not str(selector_cache).strip() or selector_cache.is_dir()):
-            raise ValueError('--selector-cache must be a non-empty file path')
-        artifacts = (selector_artifact or []) if active else None
-        if any(not path.strip() for path in artifacts or []):
-            raise ValueError('--selector-artifact must be non-empty')
-        team_rows = ladder.load_paths(team, threshold=threshold, selector_artifacts=artifacts)
-        solo_rows = ladder.load_paths(solo, threshold=threshold, selector_artifacts=artifacts)
-        serial_rows = ladder.load_paths(serial, threshold=threshold, selector_artifacts=artifacts) if serial is not None else None
-        options = None
-        if active:
-            options = {'cache': selector_cache, 'draws': 4 if selector_draws is None else selector_draws}
-            if selector_spec is not None:
-                from legion.selector_config import (
-                    from_spec,  # Only selection reads inference metadata.
-                )
-                model, inference = from_spec(selector_spec)
-                options.update(model=model, inference=inference)
-            elif selector:
-                from legion.selector_config import infer  # Only selection needs inference metadata.
-                model, inference = infer(solo_rows)
-                options.update(model=model, inference=inference)
-            else:
-                options['offline'] = True
-            inference = options.get('inference')
-            if inference is not None and inference.key_env:
-                secret = os.environ.get(inference.key_env, '')
-                if secret.strip():
-                    selector_secrets.extend([secret, secret.strip()])
-        data = ladder.score(team_rows, solo_rows, serial_rows, size=size, seed=seed,
-                            threshold=threshold, selector=options)
-        encoded = json.dumps(data, indent=2, allow_nan=False)
-    except ValidationError as e:
-        details = [f"{'.'.join(map(str, item['loc']))}: {item['type']}"
-                   for item in e.errors(include_input=False, include_context=False, include_url=False)]
-        _fail(details)
-    except (OSError, ValueError, httpx.HTTPError, ops.SpecError) as e:
-        _fail([safe_error(e, selector_secrets)])
-    if json_output:
-        typer.echo(encoded)
-    else:
-        typer.echo(f"{data['tasks']} matched tasks; n_B={data['axes']['output']['n_B']:.3f}; level {data['level']}")
-        _table([[name, f"{data[key]:.4f}" if data[key] is not None else "insufficient pool"] for name, key in
-                (("Team", "team"), ("V(1)", "v1"), (f"Vote@{size}", "vote_N"),
-                 ("Vote@n_B", "vote_n_B"), ("Pass@n_B", "pass_n_B"))], ["measure", "accuracy"])
-        if 'selector' in data:
-            for label, key in ((f'Select@{size}', 'select_N'), ('Select@n_B', 'select_n_B')):
-                value = data['selector'][key]
-                status = ('insufficient pool' if value['insufficient_pool_tasks'] else 'unscored')
-                accuracy = f"{value['mean']:.4f}" if value['mean'] is not None else status
-                ci = value['ci95']
-                ci_text = f'[{ci[0]:.4f}, {ci[1]:.4f}]' if ci else '-'
-                typer.echo(f"{label}: {accuracy} CI95={ci_text} tasks={value['tasks']}")
-                latency_value = data['selector']['latency'][key]
-                if latency_value is not None:
-                    typer.echo(f"  latency: mean={latency_value['mean']:.3f}s median={latency_value['median']:.3f}s")
-        for name, value in data['latency'].items():
-            if value is not None:
-                typer.echo(f"{name}: mean={value['mean']:.3f}s median={value['median']:.3f}s")
-        def number(value: float | None) -> str:
-            return f"{value:.4f}" if value is not None else "-"
-
-        def seconds(value: float | None) -> str:
-            return f"{value:.3f}s" if value is not None else "-"
-
-        def interval(value: list[float] | None) -> str:
-            return f"[{number(value[0])}, {number(value[1])}]" if value is not None else "-"
-
-        for axis, values in data['axes'].items():
-            typer.echo(f"{axis}: c1={number(values['c1'])} n_B={number(values['n_B'])}")
-            if values['missing_team_tasks']:
-                typer.echo(f"  missing team telemetry: {', '.join(values['missing_team_tasks'])}")
-            if values['missing_solo_rollouts']:
-                typer.echo(f"  missing solo rollouts: {values['missing_solo_rollouts']}")
-        for name, test in data['tests'].items():
-            typer.echo(f"{name}: delta={number(test['delta'])} p={number(test['p_one_sided'])} "
-                       f"CI95={interval(test['ci95'])}")
-        if 'serial' in data:
-            serial_data = data['serial']
-            if serial_data['tasks']:
-                delta = serial_data['accuracy_delta_vs_team']
-                typer.echo(f"serial: tasks={serial_data['tasks']} accuracy={number(serial_data['accuracy'])} "
-                           f"output tokens={number(serial_data['output_tokens_mean'])} "
-                           f"latency mean={seconds(serial_data['latency_mean'])} "
-                           f"median={seconds(serial_data['latency_median'])} "
-                           f"speedup={number(serial_data['latency_speedup'])}")
-                typer.echo(f"  delta vs team={number(delta['delta'])} p={number(delta['p_one_sided'])} "
-                           f"CI95={interval(delta['ci95'])}")
-            else:
-                typer.echo(f"serial: {serial_data['status']}")
-        for arm in ('team', 'solo'):
-            missing = data[f'unmatched_{arm}_tasks']
-            if missing:
-                typer.echo(f"unmatched {arm} tasks: {', '.join(missing)}")
-        if not data['level_2_gradable']:
-            typer.echo("Levels 2 and 3 are not gradable: n_B exceeds at least one solo pool.")
+        secrets = [value for key, value in os.environ.items() if is_sensitive_env_key(key) and len(value) >= 4]
+        if selector_spec is not None:
+            try:
+                from legion.selector_config import from_spec
+                _, inference = from_spec(selector_spec)
+                if inference.api_key_env and (value := os.environ.get(inference.api_key_env)):
+                    secrets.extend([value, value.strip()])
+            except (OSError, ValueError):
+                pass
+        _fail([safe_error(e, secrets)])
 
 
 @app.command(name="export")
@@ -608,6 +539,8 @@ def export_(
                                           "its own, for its secret-named values). "
                                           "Repeatable.")] = None,
     workers: int = typer.Option(16, "--workers", min=1, help="Maximum concurrent runs."),
+    prefill_rate: float = typer.Option(15000.0, "--prefill-rate", help="Prefill tokens per second."),
+    decode_rate: float = typer.Option(50.0, "--decode-rate", help="Decode tokens per second."),
     profile: str = typer.Option(None, "--profile", help="Cluster profile supplying bucket_id."),
     push_to: str | None = typer.Option(
         None, "--push", metavar="ORG/NAME",
@@ -668,7 +601,7 @@ def export_(
                     for source, fetched in zip(local, fetched_runs, strict=True):
                         source.bucket, source.spec = fetched.bucket, fetched.spec
                 sources += local
-            rows = export.export(sources, out, keep, workers=workers)
+            rows = export.export(sources, out, keep, workers=workers, prefill_rate=prefill_rate, decode_rate=decode_rate)
         trials = sum(r['trial'] is not None for r in rows)
         typer.echo(f"{len(sources)} runs, {trials} trials -> {out}")
         if push_to:

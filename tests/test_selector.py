@@ -1,0 +1,331 @@
+import json
+import threading
+
+import httpx
+import pytest
+import respx
+import yaml
+
+from legion import evidence, export, results
+from legion.evidence import load_paths
+from legion.harbor.results import safe_error
+from legion.models import Inference
+from legion.selector import extract, select
+from legion.selector_config import from_run, from_spec
+from tests.conftest import make_spec
+from tests.evidence_helpers import row
+from tests.test_export import trial_result, write
+
+
+@respx.mock
+def test_sizes_use_replay_rates_and_end_to_end_tokens(tmp_path):
+    records = [row('a', 'task', 'right', 1, 10, 1), row('b', 'task', 'wrong', 0, 20, 2)]
+    for record in records:
+        record['_candidate'] = (record['answer'], None)
+    runs = evidence.runs(records, 1.0, selection=True)
+    route = respx.post('http://test/v1/chat/completions').mock(return_value=httpx.Response(200, json={
+        'choices': [{'message': {'content': '1'}}],
+        'usage': {'prompt_tokens': 100, 'completion_tokens': 20}}))
+    cache = tmp_path / 'selector.jsonl'
+    result = select(runs, sizes=[1, 2, 3], seed=4, model='model', url='http://test/v1',
+                    cache=cache, draws=2, prefill_rate=100, decode_rate=10)
+    assert result['sizes'][2]['latency_s']['mean'] == pytest.approx(5)
+    assert result['sizes'][2]['output_tokens'] == 50
+    assert result['sizes'][3]['insufficient_pool_tasks'] == 1
+    assert route.call_count == 2
+    again = select(runs, sizes=[1, 2, 3], seed=4, cache=cache, draws=2,
+                   prefill_rate=100, decode_rate=10, offline=True)
+    assert again == result
+
+
+def test_sizes_reject_invalid_values():
+    with pytest.raises(ValueError, match='positive integers'):
+        select([], sizes=[0])
+
+
+def test_extraction(tmp_path):
+    (tmp_path / 'artifacts/app').mkdir(parents=True)
+    (tmp_path / 'artifacts/app/proof.md').write_text('proof')
+    (tmp_path / 'agent').mkdir()
+    (tmp_path / 'agent/trajectory.json').write_text(json.dumps({'steps': [
+        {'source': 'user', 'message': 'problem'}, {'source': 'agent', 'message': 'first'},
+        {'source': 'agent', 'message': 'last'}]}))
+    assert extract(tmp_path, None, ['/app/proof.md']) == ('proof', 'problem')
+    assert extract(tmp_path, None, []) == ('first\n\nlast', 'problem')
+    assert extract(tmp_path, 'answer', []) == ('first\n\nlast\n\nFinal answer: answer', 'problem')
+    (tmp_path / 'agent/trajectory.json').unlink()
+    sessions = tmp_path / 'sessions'
+    sessions.mkdir()
+    (sessions / 's.jsonl').write_text('\n'.join(json.dumps({'message': {'role': role, 'content': [{'type': 'text', 'text': value}]}}) for role, value in [('user', 'question'), ('assistant', 'old'), ('assistant', 'new')]))
+    assert extract(tmp_path, None, [], sessions=sessions) == ('old\n\nnew', 'question')
+
+
+def test_local_and_exported_proof_without_answer(tmp_path):
+    root = tmp_path / 'run'
+    root.mkdir()
+    (root / 'run.json').write_text(json.dumps({
+        'swarm': 'run', 'started_at': '2026-11-27T10:00:00+00:00',
+        'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
+        'spec': {'inference': {'urls': ['http://test/v1']}, 'types': {'agent': {'model': 'm', 'replicas': 1, 'harbor': {'config': {'task': {}}}}}},
+        'agents': [{'name': 'a', 'type': 'agent', 'worker': 'w0'}], 'workers': [{'id': 'w0', 'crashes': 0}]}))
+    trial = root / 'agents/_harbor/a/trials/t1'
+    trial.mkdir(parents=True)
+    (trial / 'result.json').write_text(json.dumps({'task_name': 'task',
+        'verifier_result': {'rewards': {'reward': 1}},
+        'agent_result': {'n_input_tokens': 5, 'n_output_tokens': 10}}))
+    write(trial / 'artifacts/app/proof.md', 'local proof')
+    rows = load_paths([root], selector_artifacts=['/app/proof.md'])
+    assert rows[0]['_candidate'][0] == 'local proof'
+    assert rows[0]['_selector_config'][0] == 'm'
+    trial_result(trial, 't1', reward=1)
+    local_out = tmp_path / 'local-out'
+    export.export([export.Source('run', run_dir=root)], local_out, export.Secrets(shell=False))
+    exported = load_paths([local_out], selector_artifacts=['/app/proof.md'])
+    assert exported[0]['_candidate'][0] == 'local proof'
+    assert exported[0]['_selector_config'][0] == 'm'
+
+    bucket = tmp_path / 'bucket'
+    trial = bucket / 'agent/a/harness/results/t1'
+    trial_result(trial, 't1', reward=1)
+    write(trial / 'artifacts/app/proof.md', 'exported proof')
+    out = tmp_path / 'out'
+    export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False))
+    rows = load_paths([out], selector_artifacts=['/app/proof.md'])
+    assert rows[0]['_candidate'][0] == 'exported proof'
+
+
+def test_extraction_multistep_and_containment(tmp_path):
+    write(tmp_path / 'result.json', 'metadata')
+    write(tmp_path / 'artifacts/result.json', 'submission')
+    write(tmp_path / 'steps/1/artifacts/app/proof.md', 'old')
+    write(tmp_path / 'steps/2/artifacts/app/proof.md', 'new')
+    assert extract(tmp_path, None, ['/result.json'])[0] == 'submission'
+    assert extract(tmp_path, None, ['/app/proof.md'])[0] == 'new'
+    write(tmp_path / 'steps/1/agent/trajectory.json', json.dumps({'steps': [{'source': 'agent', 'message': 'old'}]}))
+    write(tmp_path / 'steps/2/agent/trajectory.json', json.dumps({'steps': [None, {'source': 'user', 'message': [{'type': 'text', 'text': 'question'}]}, {'source': 'agent', 'message': [{'type': 'text', 'text': None}, {'type': 'text', 'text': 'latest'}]}]}))
+    assert extract(tmp_path, '  ', []) == ('latest', 'question')
+    outside = tmp_path / 'outside'
+    write(outside / 'pi/sessions/s.jsonl', json.dumps({'message': {'role': 'assistant', 'content': 'secret'}}))
+    isolated = tmp_path / 'isolated'
+    isolated.mkdir()
+    (isolated / 'agent').symlink_to(outside, target_is_directory=True)
+    assert extract(isolated, None, []) == (None, None)
+
+
+def test_whitespace_api_key_error_is_readable(monkeypatch):
+    monkeypatch.setenv('OTHER_API_KEY', '        ')
+    assert '[redacted]' not in safe_error(ValueError('selector key is invalid'))
+
+
+def test_full_trajectory_precedes_answer(tmp_path):
+    write(tmp_path / 'artifacts/app/answer.txt', '42')
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'user', 'message': 'What is x?'},
+        {'source': 'agent', 'message': 'I solve the equation and obtain x = 42.'}]}))
+    candidate, prompt = extract(tmp_path, None, [])
+    assert 'solve the equation' in candidate
+    assert candidate.endswith('Final answer: 42')
+    assert prompt == 'What is x?'
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'agent', 'message': 'reason ' * 20000}]}))
+    candidate, _ = extract(tmp_path, None, [])
+    assert len(candidate) <= 64000 and candidate.endswith('Final answer: 42')
+
+
+def test_slurm_selector_metadata_and_invalid_yaml(tmp_path):
+    run = results.RunResult(run_id='run', attempt_id='run', swarm='run', root=tmp_path, compute='slurm', outcome=results.Outcome.UNKNOWN)
+    (tmp_path / 'selector-inference.json').write_text(json.dumps({'model': 'm', 'inference': {'urls': ['http://a/v1']}}))
+    assert from_run(run, 'agent')[0] == 'm'
+    (tmp_path / 'selector-inference.json').write_text('{broken')
+    assert from_run(run, 'agent') is None
+    spec = tmp_path / 'bad.yaml'
+    spec.write_text('a: [unterminated')
+    with pytest.raises(ValueError, match='invalid YAML'):
+        from_spec(spec)
+
+
+def test_selector_spec_accepts_swarm_and_rejects_disagreeing_roles(tmp_path):
+    spec = tmp_path / 'swarm.yaml'
+    spec.write_text(yaml.safe_dump(make_spec(one={'model': 'm'}).model_dump(mode='json', exclude_none=True)))
+    assert from_spec(spec)[0] == 'm'
+    spec.write_text(yaml.safe_dump(make_spec(one={'model': 'm'}, two={'model': 'other'})
+                                   .model_dump(mode='json', exclude_none=True)))
+    with pytest.raises(ValueError, match='one model and inference'):
+        from_spec(spec)
+
+
+def test_slurm_selector_reads_substituted_staged_spec(tmp_path):
+    run = results.RunResult(run_id='run', attempt_id='run', swarm='run', root=tmp_path, compute='slurm', outcome=results.Outcome.UNKNOWN)
+    (tmp_path / 'experiment').mkdir()
+    (tmp_path / 'experiment/spec.yaml').write_text('''name: run
+compute: slurm
+bucket_id: example/sweep
+task:
+  repo: https://huggingface.co/datasets/example/tasks
+  selector: sample
+  revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+model: ${SELECTOR_MODEL}
+inference:
+  urls: ["${SELECTOR_URL}"]
+''')
+    (tmp_path / 'cluster.env').write_text('SELECTOR_MODEL=test-model\n')
+    (tmp_path / 'run.env').write_text('SELECTOR_URL=http://test/v1\n')
+    model, inference = from_run(run, 'agent')
+    assert model == 'test-model' and inference.urls == ['http://test/v1']
+
+
+
+def _solo_pool():
+    rows = [row('a', 'task', 'right', 1, 10, 1), row('b', 'task', 'wrong', 0, 20, 2)]
+    for item in rows:
+        item['_candidate'] = (item['answer'], 'problem')
+    return evidence.runs(rows, 1.0, selection=True)
+
+
+@respx.mock
+def test_selector_retries_and_counts_both_calls(monkeypatch):
+    monkeypatch.setattr('legion.selector.time.sleep', lambda _: None)
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=[
+        httpx.Response(429, headers={'Retry-After': '0'}),
+        httpx.Response(200, json={'choices': [{'message': {'content': 'invalid'}}],
+                                  'usage': {'prompt_tokens': 100, 'completion_tokens': 10}}),
+        httpx.Response(200, json={'choices': [{'message': {'content': '1'}}],
+                                  'usage': {'prompt_tokens': 100, 'completion_tokens': 10}})])
+    result = select(_solo_pool(), sizes=[2], model='m', url='http://test/v1', draws=1,
+                    prefill_rate=100, decode_rate=10)
+    assert route.call_count == 3
+    assert result['sizes'][2]['latency_s']['mean'] == pytest.approx(6)
+    assert result['sizes'][2]['output_tokens'] == 50
+
+
+@pytest.mark.parametrize('reply', ['0', '3', '١', '9' * 5000, '', None])
+@respx.mock
+def test_selector_invalid_choices_are_unscored(reply):
+    route = respx.post('http://test/v1/chat/completions').mock(return_value=httpx.Response(200, json={
+        'choices': [{'message': {'content': reply}}], 'usage': {}}))
+    result = select(_solo_pool(), sizes=[2], model='m', url='http://test/v1', draws=1)
+    assert result['sizes'][2]['accuracy']['mean'] is None
+    assert route.call_count == 2
+
+
+@pytest.mark.parametrize('payload', [[], {'error': 'bad'}, {'usage': {'prompt_tokens': -1}},
+                                     {'usage': {'prompt_tokens': True}}, {'usage': []}])
+@respx.mock
+def test_selector_rejects_invalid_response_payload(payload):
+    respx.post('http://test/v1/chat/completions').respond(200, json=payload)
+    with pytest.raises(ValueError):
+        select(_solo_pool(), sizes=[2], model='m', url='http://test/v1', draws=1)
+
+
+@respx.mock
+def test_selector_rejects_redirect_and_redacts_key(monkeypatch):
+    monkeypatch.setenv('TEST_SELECTOR_KEY', 'secret-key-123456')
+    respx.post('http://test/v1/chat/completions').respond(302)
+    with pytest.raises(ValueError, match='HTTP 302') as error:
+        select(_solo_pool(), sizes=[2], model='m', url='http://test/v1', draws=1,
+               api_key_env='TEST_SELECTOR_KEY')
+    assert 'secret-key-123456' not in str(error.value)
+
+
+@respx.mock
+def test_multiple_endpoints_and_tagged_reasoning():
+    bodies = []
+    def answer(request):
+        bodies.append((str(request.url), json.loads(request.content)))
+        return httpx.Response(200, json={'choices': [{'message': {'content': '<think>hidden</think><choice>1</choice>'}}]})
+    respx.post('http://a/v1/chat/completions').mock(side_effect=answer)
+    respx.post('http://b/v1/chat/completions').mock(side_effect=answer)
+    inference = Inference(urls=['http://a/v1', 'http://b/v1'], api_format='vllm_chat_completions',
+                          reasoning_effort='off', max_working=2)
+    result = select(_solo_pool(), sizes=[2], model='Qwen/Qwen3.5-9B', inference=inference, draws=4)
+    assert result['sizes'][2]['accuracy']['mean'] is not None
+    assert {url for url, _ in bodies} == {'http://a/v1/chat/completions', 'http://b/v1/chat/completions'}
+    assert all(body['chat_template_kwargs'] == {'enable_thinking': False} for _, body in bodies)
+
+
+@respx.mock
+def test_selector_concurrency_is_bounded():
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2)
+    active = peak = started = 0
+    def answer(request):
+        nonlocal active, peak, started
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            started += 1
+            first_pair = started <= 2
+        if first_pair:
+            barrier.wait()
+        with lock:
+            active -= 1
+        return httpx.Response(200, json={'choices': [{'message': {'content': '1'}}]})
+    respx.post('http://test/v1/chat/completions').mock(side_effect=answer)
+    select(_solo_pool(), sizes=[2], model='m', inference=Inference(urls=['http://test/v1'], max_working=2), draws=4)
+    assert peak == 2
+
+
+@respx.mock
+def test_cache_equivalence_ignores_transport_settings(tmp_path):
+    route = respx.post('http://a/v1/chat/completions').mock(return_value=httpx.Response(200, json={
+        'choices': [{'message': {'content': '1'}}]}))
+    path = tmp_path / 'cache.jsonl'
+    options = {'model': 'm', 'draws': 1, 'cache': path,
+               'inference': Inference(urls=['http://a/v1'], max_working=1)}
+    first = select(_solo_pool(), sizes=[2], **options)
+    options['inference'] = Inference(urls=['http://b/v1'], max_working=9)
+    assert select(_solo_pool(), sizes=[2], **options) == first
+    assert route.call_count == 1
+    options['inference'] = Inference(urls=['http://b/v1'], reasoning_effort='off')
+    with pytest.raises(ValueError, match='mismatched selector metadata'):
+        select(_solo_pool(), sizes=[2], **options)
+
+
+@respx.mock
+def test_selector_cancels_queued_draws_after_fatal_error():
+    def fail(request):
+        threading.Event().wait(.01)
+        return httpx.Response(400, text='invalid request')
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=fail)
+    with pytest.raises(ValueError, match='HTTP 400'):
+        select(_solo_pool(), sizes=[2], model='m', draws=100,
+               inference=Inference(urls=['http://test/v1'], max_working=1))
+    assert route.call_count < 10
+
+
+def test_results_redacts_selector_key_on_client_setup_failure(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from legion.cli import app
+
+    sources = []
+    for name in ('a', 'b'):
+        bucket = tmp_path / name
+        trial = bucket / 'agent/agent-001/harness/results' / f'{name}-agent-001-t1'
+        trial_result(trial, trial.name)
+        write(trial / 'artifacts/app/answer.txt', name)
+        sources.append(export.Source(name, bucket=bucket))
+    out = tmp_path / 'out'
+    export.export(sources, out, export.Secrets(shell=False), workers=1)
+    spec = tmp_path / 'selector.yaml'
+    spec.write_text('''name: run
+compute: slurm
+bucket_id: example/sweep
+task:
+  repo: https://huggingface.co/datasets/example/tasks
+  selector: sample
+  revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+model: test-model
+inference:
+  urls: [http://test/v1]
+  api_key_env: UNUSUAL_SELECTOR_CREDENTIAL
+''')
+    secret = 'some-secret-credential-123'
+    monkeypatch.setenv('UNUSUAL_SELECTOR_CREDENTIAL', secret)
+    def fail(*args, **kwargs):
+        raise ValueError(f'client setup failed: {secret}')
+    monkeypatch.setattr('legion.selector.httpx.Client', fail)
+    result = CliRunner().invoke(app, ['results', str(out), '--select', '2', '--selector-spec', str(spec)])
+    assert result.exit_code != 0
+    assert secret not in result.output
+    assert '[redacted]' in result.output

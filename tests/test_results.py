@@ -658,3 +658,38 @@ def test_local_event_directory_symlink_is_not_read(tmp_path):
         'total_tokens': {'m': usage}}}))
     (bundle / 'events').symlink_to(outside, target_is_directory=True)
     assert results.load(bundle).agent('a').tokens is None
+
+
+def test_load_includes_recorded_derived_latency(tmp_path):
+    from legion import results
+
+    root = local_bundle(tmp_path, [(1, ['a'], 'drained')], workers={'w0': 0})
+    (root / 'latency.json').write_text('{"latency_s": 2.5}')
+    assert results.load(root).latency_s == 2.5
+
+
+def test_compare_export_summaries_and_cli(tmp_path):
+    from typer.testing import CliRunner
+
+    from legion import comparison, evidence
+    from legion.cli import app
+
+    paths = []
+    for arm, answer, seconds in [('solo', 0, 4), ('team', 1, 2)]:
+        rows = [{'job': arm, 'task': 'task', 'trial': 't1', 'agent': 'a', 'reward': answer,
+                 'tokens': {'output': 10, 'total_input': 5}, 'latency_complete': True,
+                 'latency_s': seconds, 'axes': {}}]
+        path = tmp_path / arm
+        path.mkdir()
+        (path / 'summary.json').write_text(json.dumps(evidence.summarize(rows)))
+        paths.append(path)
+    data = comparison.compare(paths, baseline='solo')
+    assert data['arms']['team']['accuracy']['mean'] == 1
+    assert data['pairwise'][0]['accuracy']['delta'] == 1
+    assert data['pairwise'][0]['speedup']['mean'] == 2
+    result = CliRunner().invoke(app, ['results', *map(str, paths), '--baseline', 'solo', '--json'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['pairwise'][0]['speedup']['mean'] == 2
+    result = CliRunner().invoke(app, ['results', '--arm', f'base={paths[0]}', '--arm', f'candidate={paths[1]}'])
+    assert result.exit_code == 0, result.output
+    assert 'Accuracy (95% CI)' in result.output

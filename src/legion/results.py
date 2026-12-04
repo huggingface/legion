@@ -185,6 +185,7 @@ class RunResult(BaseModel):
     started_at: datetime | None = None
     ended_at: datetime | None = None
     duration_s: float | None = None
+    latency_s: float | None = None  # derived critical-path latency when recorded
     stop_reason: str | None = None  # a local run's (idle, until, budget, success, interrupted, error)
     limits: dict[str, Any] = Field(default_factory=dict)  # the spec's `limits`
     task: dict[str, Any] = Field(default_factory=dict)  # the spec's `task` (repo, revision, selector)
@@ -203,14 +204,23 @@ def load(path: str | Path) -> RunResult:
     `.legion/`), or a Slurm run directory. ValueError if it is none of those."""
     root = Path(path).resolve()
     if (run := _bundle(root)) is not None:
-        return _local(root, run)
+        return _with_latency(_local(root, run))
     bundles = [p.parent for p in sorted(root.glob(".legion/*/run.json")) if _bundle(p.parent)]
     if len(bundles) == 1:  # before the Slurm layout: a local run dir may hold experiment/ too
-        return _local(bundles[0], _bundle(bundles[0]))
+        return _with_latency(_local(bundles[0], _bundle(bundles[0])))
     if (root / "experiment").is_dir() or (root / "results").is_dir() or (root / RECEIPT).is_file():
-        return _slurm(root)  # a sweep attempt may hold only its receipt (setup failed early)
+        return _with_latency(_slurm(root))  # a sweep attempt may hold only its receipt (setup failed early)
     found = f"{len(bundles)} run bundles under .legion/" if bundles else "no run"
     raise ValueError(f"{root}: not a local run bundle or a Slurm run directory ({found})")
+
+
+def _with_latency(run: RunResult) -> RunResult:
+    """Attach an available derived latency without replaying the run."""
+    doc = _read(run.root / "latency.json")
+    value = doc.get("latency_s") if isinstance(doc, dict) else None
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        run.latency_s = value
+    return run
 
 
 # --------------------------------------------------------------------------- evidence

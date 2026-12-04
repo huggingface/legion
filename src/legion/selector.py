@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from legion import export, latency
+from legion import export, latency, stats
 from legion.harbor.results import safe_error
 from legion.models import Inference
 
@@ -358,13 +358,26 @@ def _visible(reply: str) -> str:
     return re.sub(r'<think>.*\Z', '', reply, flags=re.DOTALL | re.IGNORECASE)
 
 
-def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
-           model: str | None = None, inference: Inference | None = None, url: str | None = None, api_key_env: str | None = None,
-           cache: Path | None = None, draws: int = DRAWS, offline: bool = False, env=None) -> dict:
-    if type(draws) is not int or draws < 1 or type(size) is not int or size < 1:
-        raise ValueError('selector draws and size must be positive integers')
-    if type(nb) not in (int, float) or not math.isfinite(nb) or nb <= 0:
-        raise ValueError('selector budget must be finite and positive')
+def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
+           prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE,
+           model: str | None = None, inference: Inference | None = None, url: str | None = None,
+           api_key_env: str | None = None, cache: Path | None = None, draws: int = DRAWS,
+           offline: bool = False, env=None) -> dict:
+    """Select from evidence-loaded solo runs, reporting task-balanced results at each size."""
+    if type(draws) is not int or draws < 1 or not sizes or any(type(n) is not int or n < 1 for n in sizes):
+        raise ValueError('selector draws and sizes must be positive integers')
+    if len(set(sizes)) != len(sizes):
+        raise ValueError('selector sizes must be unique')
+    latency.selector_call_latency([], prefill_rate, decode_rate)
+    grouped = {}
+    for run in solos:
+        if len(run['votes']) != 1:
+            raise ValueError('selector requires one-agent solo runs')
+        grouped.setdefault(run['task'], []).append(run)
+    if not grouped:
+        raise ValueError('selector requires solo runs')
+    details = [{'task': task} for task in sorted(grouped)]
+    solos = grouped
     if offline:
         if cache is None:
             raise ValueError('offline selection requires --selector-cache')
@@ -403,17 +416,17 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
                 task = detail['task']
                 pool = sorted(solos[task], key=lambda r: r['identity'])
                 m = len(pool)
-                budget = max(1.0, min(float(m), nb))
-                sizes = {math.floor(budget), math.ceil(budget)}
-                if size <= m:
-                    sizes.add(size)
                 values, pending_sizes = {}, {}
                 pool_has_latency = all(r['latency'] is not None for r in pool)
+                c1 = statistics.fmean(r['output'] for r in pool) if all(r['output'] is not None for r in pool) else None
                 for n in sorted(sizes):
+                    if n > m:
+                        continue
                     if n == 1:
                         values[n] = {'accuracy': statistics.fmean(float(r['votes'][0][1]) for r in pool),
                                      'scored': m, 'unscored': 0,
-                                     'latency': statistics.fmean(r['latency'] for r in pool) if pool_has_latency else None}
+                                     'latency': statistics.fmean(r['latency'] for r in pool) if pool_has_latency else None,
+                                     'output_tokens': statistics.fmean(r['output'] for r in pool) if all(r['output'] is not None for r in pool) else None}
                         continue
                     rng = random.Random(int.from_bytes(hashlib.sha256(f'{seed}:{task}:{n}'.encode()).digest()[:8], 'big'))
                     scheduled = []
@@ -470,49 +483,42 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
                             return result
                         scheduled.append((candidates, executor.submit(choose)))
                     pending_sizes[n] = scheduled
-                pending_tasks.append((task, m, budget, values, pending_sizes, pool_has_latency))
+                pending_tasks.append((task, values, pending_sizes, pool_has_latency, c1))
             # Every draw is submitted before waiting; consume futures in deterministic draw order.
-            for task, m, budget, values, pending_sizes, pool_has_latency in pending_tasks:
+            for task, values, pending_sizes, pool_has_latency, c1 in pending_tasks:
                 for n, scheduled in pending_sizes.items():
                     outcomes = []
                     for candidates, future in scheduled:
                         result = future.result()
                         calls_by_size.setdefault(n, []).append(result)
                         index, usage = result['index'], result['usage']
-                        selector_latency = latency.selector_call_latency(usage)
+                        selector_latency = latency.selector_call_latency(usage, prefill_rate, decode_rate)
                         critical = max(r['latency'] for r in candidates) + selector_latency if pool_has_latency and selector_latency is not None else None
+                        output = (n * c1 + sum(u['completion_tokens'] for u in usage)
+                                  if c1 is not None and all(u.get('completion_tokens') is not None for u in usage) else None)
                         outcomes.append({'correct': float(candidates[index - 1]['votes'][0][1]) if index is not None else None,
-                                         'latency': critical})
+                                         'latency': critical, 'output_tokens': output})
                     scored = [x['correct'] for x in outcomes if x['correct'] is not None]
-                    latencies = [x['latency'] for x in outcomes if x['correct'] is not None and x['latency'] is not None]
+                    latencies = [x['latency'] for x in outcomes if x['latency'] is not None]
                     values[n] = {'accuracy': statistics.fmean(scored) if scored else None,
                                  'scored': len(scored), 'unscored': draws - len(scored),
-                                 'latency': statistics.fmean(latencies) if len(latencies) == len(scored) and latencies else None}
-                lo, hi = math.floor(budget), math.ceil(budget)
-                def blend(field, values=values, lo=lo, hi=hi, budget=budget):
-                    a, b = values[lo][field], values[hi][field]
-                    return a * (hi - budget) + b * (budget - lo) if lo != hi and a is not None and b is not None else (a if lo == hi else None)
-                task_results.append({'task': task, 'select_N': values.get(size),
-                                     'select_n_B': {'accuracy': blend('accuracy'), 'latency': blend('latency'),
-                                                    'capped': nb > m}, 'draws_by_size': values})
+                                 'latency': statistics.fmean(latencies) if len(latencies) == len(outcomes) and latencies else None,
+                                 'output_tokens': statistics.fmean(x['output_tokens'] for x in outcomes)
+                                 if outcomes and all(x['output_tokens'] is not None for x in outcomes) else None}
+                task_results.append({'task': task, 'sizes': {n: values.get(n) for n in sizes}})
         except BaseException:
             executor.shutdown(wait=True, cancel_futures=True)
             raise
-    def summary(name):
-        vals = [x[name]['accuracy'] for x in task_results if x[name] and x[name]['accuracy'] is not None]
-        insufficient = sum(x[name] is None for x in task_results)
-        unscored = len(task_results) - len(vals) - insufficient
-        rng = random.Random(seed)
-        samples = sorted(statistics.fmean(rng.choices(vals, k=len(vals))) for _ in range(10000)) if len(vals) > 1 and not insufficient else []
-        return {'mean': statistics.fmean(vals) if vals and not insufficient else None,
-                'ci95': [samples[249], samples[9749]] if samples else None, 'tasks': len(vals),
-                'insufficient_pool_tasks': insufficient, 'unscored_tasks': unscored}
-    def latency_summary(name):
-        if any(x[name] is None for x in task_results):
-            return None
-        vals = [x[name]['latency'] for x in task_results if x[name] and x[name]['latency'] is not None]
-        return {'mean': statistics.fmean(vals), 'median': statistics.median(vals), 'tasks': len(vals)} if vals else None
-    return {'model': model, 'draws': draws, 'select_N': summary('select_N'), 'select_n_B': summary('select_n_B'),
-            'latency': {'select_N': latency_summary('select_N'), 'select_n_B': latency_summary('select_n_B')},
+    by_size = {}
+    for n in sizes:
+        task_values = [task['sizes'][n] for task in task_results]
+        def field(name, task_values=task_values):
+            return [value[name] for value in task_values if value is not None and value[name] is not None]
+        outputs = field('output_tokens')
+        by_size[n] = {'accuracy': stats.summary(field('accuracy'), seed),
+                      'latency_s': stats.summary(field('latency'), seed),
+                      'output_tokens': statistics.fmean(outputs) if outputs and len(outputs) == len(task_values) else None,
+                      'insufficient_pool_tasks': sum(value is None for value in task_values)}
+    return {'model': model, 'draws': draws, 'sizes': by_size,
             'tokens_by_size': {n: _telemetry(records) for n, records in sorted(calls_by_size.items())},
             'per_task': task_results}

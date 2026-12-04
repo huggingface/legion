@@ -242,7 +242,7 @@ def test_aops_ladder_and_forced_sweeps(monkeypatch):
     assert loop.while_.quiet is None and loop.while_.until == "90m"
     assert loop.while_.agent_output_tokens == 65536 and loop.final.agent_output_tokens == 2048
     assert swarm.types["agent"].resolved_model.inference.thinking_template_kwargs() == {"enable_thinking": False}
-    ladder = make_plan(path / "sweep-ladder.yaml")
+    ladder = make_plan(path / "sweep-comparison.yaml")
     forced_plan = make_plan(path / "sweep-solo-forced.yaml")
     arms = {"team4", *(f"solo-s{i}" for i in range(1, 17))}
     problems = {c.labels["problem"] for c in ladder.cells}

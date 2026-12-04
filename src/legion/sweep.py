@@ -14,7 +14,6 @@ import secrets
 import shutil
 import tempfile
 import time
-from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -1360,7 +1359,7 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
 
 def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str], None], *, profile: Path | None = None, secrets_file: Path | None = None) -> None:
     """Select verified solo candidates once all requested cells have settled."""
-    from legion import export, ladder
+    from legion import evidence, export
     from legion.selector import select
 
     cfg = plan.config.selector
@@ -1381,7 +1380,7 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
                 raise ValueError(f'selector: unsafe or missing selected attempt {relative!r}')
             selected.append(directory)
         return selected
-    solo_rows = ladder.load_paths(paths(solo_cells), selector_artifacts=cfg.artifact)
+    solo_rows = evidence.load_paths(paths(solo_cells), selector_artifacts=cfg.artifact)
     first = solo_cells[0].spec
     roles = list(first.roles().values())
     if len(roles) != 1:
@@ -1417,16 +1416,9 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
         env.update(read_env_file(profile))
     if secrets_file:
         env.update(read_file(secrets_file))
-    team_rows = ladder.load_paths(paths(team_cells), selector_artifacts=cfg.artifact) if team_cells else None
-    grouped = defaultdict(list)
-    if team_rows is None:
-        for run in ladder._runs(solo_rows, 1.0, selection=True):
-            grouped[run['task']].append(run)
+    solo_runs = evidence.runs(solo_rows, 1.0, selection=True)
     def calculate(options):
-        if team_rows is not None:
-            return ladder.score(team_rows, solo_rows, size=cfg.size, seed=cfg.seed, selector=options)
-        return select(grouped, [{'task': task} for task in sorted(grouped)], 1,
-                      size=cfg.size, seed=cfg.seed, **options)
+        return select(solo_runs, sizes=[cfg.size], seed=cfg.seed, **options)
     options = {'model': model, 'inference': inference, 'cache': cache, 'draws': cfg.draws, 'env': env}
     from legion.selector import cache_config, cache_inference
 

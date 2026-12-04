@@ -1,117 +1,16 @@
-"""Equal-budget, paired task-level comparisons over Legion export evidence."""
+"""Load run and export evidence for task-level comparisons."""
 from __future__ import annotations
 
-import hashlib
-import itertools
 import json
 import math
-import random
 import re
 import statistics
 import tempfile
-from collections import Counter, defaultdict
-from fractions import Fraction
+from collections import defaultdict
 from pathlib import Path
 
-from legion import export, results
+from legion import export, results, stats
 from legion import latency as latency_module
-from legion.latency import straggler
-from legion.stats import paired
-
-
-def pass_at(m: int, k: int, n: int) -> float:
-    if not 0 <= k <= m or not 1 <= n <= m:
-        raise ValueError('pass_at requires 0 <= k <= m and 1 <= n <= m')
-    return 1 - math.comb(m - k, n) / math.comb(m, n) if n <= m - k else 1.0
-
-
-def interpolate(n: float, m: int, fn) -> float:
-    n = max(1.0, min(float(m), n))
-    lo, hi = math.floor(n), math.ceil(n)
-    return fn(lo) * (hi - n) + fn(hi) * (n - lo) if lo != hi else fn(lo)
-
-
-def canonical(answer: str | None) -> str:
-    text = (answer or '').strip()
-    # Unwrap only a balanced wrapper around the entire expression, repeatedly.
-    while True:
-        old = text
-        text = text.rstrip('.').strip()
-        if text.startswith('$') and text.endswith('$') and len(text) > 1:
-            # An escaped dollar is content, not a math delimiter.
-            inner = text[1:-1]
-            if not re.search(r'(?<!\\)\$', inner):
-                text = inner.strip()
-        wrapper = re.match(r'^\\(?:boxed|text)\s*\{', text)
-        if wrapper:
-            depth = 0
-            for i in range(wrapper.end() - 1, len(text)):
-                if text[i] == '{' and (i == 0 or text[i - 1] != '\\'):
-                    depth += 1
-                elif text[i] == '}' and (i == 0 or text[i - 1] != '\\'):
-                    depth -= 1
-                    if depth == 0:
-                        if i == len(text) - 1:
-                            text = text[wrapper.end():i].strip()
-                        break
-        if text == old:
-            break
-    text = text.replace('\\left', '').replace('\\right', '')
-    text = re.sub(r'\\(?:dfrac|tfrac)', r'\\frac', text)
-    text = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', text)
-    frac = re.fullmatch(r'([+-]?)\s*\\frac\s*\{\s*([+-]?\d+)\s*\}\s*\{\s*([+-]?\d+)\s*\}', text)
-    if frac:
-        numerator = int(frac.group(2)) * (-1 if frac.group(1) == '-' else 1)
-        text = f'{numerator}/{frac.group(3)}'
-    text = re.sub(r'(?<=\d)\s*/\s*(?=[+-]?\d)', '/', text)
-    try:
-        if re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+|\d+/[+-]?\d+)', text):
-            return str(Fraction(text))
-    except (ValueError, ZeroDivisionError):
-        pass
-    return re.sub(r'\s+', ' ', text)
-
-
-def _validate_votes(votes: list[tuple[str | None, bool]]) -> None:
-    correct = {}
-    for answer, value in votes:
-        key = canonical(answer)
-        if key and key in correct and correct[key] != value:
-            raise ValueError(f'inconsistent rewards for identical answer {key!r}')
-        if key:
-            correct[key] = value
-
-
-def vote_score(votes: list[tuple[str | None, bool]]) -> float:
-    counts = Counter(canonical(a) for a, _ in votes if canonical(a))
-    if not counts:
-        return 0.0
-    # Correctness is a property of an answer, not a vote bucket. Conflicts indicate bad evidence.
-    correct: dict[str, bool] = {}
-    for answer, is_correct in votes:
-        key = canonical(answer)
-        if key:
-            if key in correct and correct[key] != is_correct:
-                raise ValueError(f'inconsistent rewards for identical answer {key!r}')
-            correct[key] = is_correct
-    top = max(counts.values())
-    winners = [key for key, count in counts.items() if count == top]
-    return sum(correct[key] for key in winners) / len(winners)
-
-
-def vote_at(votes: list[tuple[str | None, bool]], n: int, seed: int = 0,
-            draws: int = 2000) -> float:
-    m = len(votes)
-    _validate_votes(votes)
-    if not 1 <= n <= m or draws < 2000:
-        raise ValueError('vote_at requires 1 <= n <= m and at least 2000 draws')
-    if math.comb(m, n) <= 2000:
-        samples = itertools.combinations(votes, n)
-    else:
-        rng = random.Random(seed)
-        samples = (rng.sample(votes, n) for _ in range(draws))
-    values = [vote_score(list(sample)) for sample in samples]
-    return statistics.fmean(values)
 
 
 def _rows(path: Path) -> list[dict]:
@@ -154,7 +53,8 @@ def _sweep_sources(root: Path) -> list[export.Source]:
         if not isinstance(name, str) or not name:
             raise ValueError(f'{index}:{number}: missing attempt ID')
         sources.append(export.Source(export.check_name(name), run_dir=directory,
-                                     selected=True, status=attempt.get('status')))
+                                     selected=True, status=attempt.get('status'),
+                                     axes={str(k): str(v) for k, v in (row.get('axes') or {}).items()}))
     if not sources:
         raise ValueError(f'{index}: no selected sweep cells')
     return sources
@@ -166,7 +66,7 @@ def load_paths(paths: list[Path], *, threshold: float = 1.0, selector_artifacts:
     seen = set()
     for path in paths:
         path = path.resolve()
-        index = path if path.name == 'index.jsonl' else path / 'index.jsonl'
+        index = path.parent / 'index.jsonl' if path.name == 'summary.json' else path if path.name == 'index.jsonl' else path / 'index.jsonl'
         if index.is_file():
             batch = _read_index(index, selector_artifacts=selector_artifacts)
         elif path.is_dir() and (path.parent / 'index.jsonl').is_file():
@@ -183,7 +83,10 @@ def load_paths(paths: list[Path], *, threshold: float = 1.0, selector_artifacts:
                 if source.status in export.UNSETTLED:
                     raise ValueError(f'{source.name}: unsettled attempt')
                 if source.run_dir is not None:
-                    batch.extend(_local_rows(source.run_dir, threshold=threshold, selector_artifacts=selector_artifacts))
+                    part = _local_rows(source.run_dir, threshold=threshold, selector_artifacts=selector_artifacts)
+                    for row in part:
+                        row['axes'] = source.axes
+                    batch.extend(part)
                 else:
                     with tempfile.TemporaryDirectory() as tmp:
                         out = Path(tmp) / 'export'
@@ -215,9 +118,9 @@ def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[
         # Selection can use a proof or trajectory even when voting has no extracted answer.
         from legion.selector import extract
         from legion.selector_config import from_run
-    if any(group.reason for group in summary.votes) and not (selector_artifacts is not None and all(
+    if any(group.reason for group in summary.votes) and not all(
             not group.reason or re.fullmatch(r'\d+ of \d+ voters are correct but have no answer: check the answer sources \(--answer\)', group.reason)
-            for group in summary.votes)):
+            for group in summary.votes):
         raise ValueError(f'{path}: unscored run: ' + '; '.join(g.reason for g in summary.votes if g.reason))
     derived, new = None, None
     has_removed = False
@@ -281,7 +184,8 @@ def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[
                          'run_outcome': run.outcome.value, 'agent_outcome': vote.outcome.value,
                          'exception_type': None, 'tokens': run.tokens.model_dump() if run.tokens else None,
                          'agent_tokens': agent.tokens.model_dump() if agent.tokens else None,
-                         'latency_s': derived, '_new_prefill': new, **({'_candidate': candidate, '_selector_config': config} if selector_artifacts is not None else {})})
+                         'latency_s': derived, 'latency_complete': derived is not None,
+                         'new_prefill': new, '_new_prefill': new, **({'_candidate': candidate, '_selector_config': config} if selector_artifacts is not None else {})})
     return rows
 
 
@@ -312,6 +216,7 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
                 agents = {r.get('agent') for r in rows if r.get('job') == name and r.get('agent')}
                 complete, new = latency_module.validate_summary(meta, lines, agents)
                 cache[name] = (new, complete)
+        row['new_prefill'], row['latency_complete'] = cache[name]
         row['_new_prefill'] = cache[name][0]
         if not cache[name][1]:
             row['latency_s'] = None
@@ -323,7 +228,7 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
     return rows
 
 
-def _runs(rows: list[dict], threshold: float, *, selection: bool = False) -> list[dict]:
+def runs(rows: list[dict], threshold: float, *, selection: bool = False) -> list[dict]:
     jobs = defaultdict(list)
     for row in rows:
         if row.get('selected') is False:
@@ -353,8 +258,6 @@ def _runs(rows: list[dict], threshold: float, *, selection: bool = False) -> lis
             answer, reward = row.get('answer'), row.get('reward')
             if type(reward) not in (int, float) or not math.isfinite(reward):
                 raise ValueError(f'{key}: trial has no finite reward')
-            if not selection and reward >= threshold and not canonical(answer):
-                raise ValueError(f'{key}: correct trial has no answer')
             votes.append((answer, reward >= threshold))
         token = selected[0].get('tokens') or {}
         output, inp = (_number(token.get(k), k) for k in ('output', 'total_input'))
@@ -363,123 +266,121 @@ def _runs(rows: list[dict], threshold: float, *, selection: bool = False) -> lis
         runs.append({'task': next(iter(tasks)), 'votes': votes,
                      'output': output, 'total': inp + output if inp is not None and output is not None else None,
                      'unique': new + output if new is not None and output is not None else None,
-                     'latency': latency, **({'candidate': selected[0].get('_candidate'),
+                     'latency': latency, 'axes': selected[0].get('axes') or {}, **({'candidate': selected[0].get('_candidate'),
                      'identity': (str(selected[0].get('run') or key[1]), str(selected[0]['trial']), str(selected[0]['agent']), str(key[0]))}
                     if selection else {})})
     return runs
 
 
-def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] | None = None,
-          *, size: int = 4, seed: int = 0, threshold: float = 1.0, selector: dict | None = None) -> dict:
-    if type(size) is not int or size < 1:
-        raise ValueError('team size must be positive')
-    if type(threshold) not in (int, float) or not math.isfinite(threshold):
-        raise ValueError('threshold must be finite')
-    team, solo, serial = (_runs(rows or [], threshold, selection=selector is not None) for rows in (team_rows, solo_rows, serial_rows))
-    if any(len(r['votes']) != 1 for r in solo + serial):
-        raise ValueError('solo and serial runs must each contain one agent')
-    groups = []
-    for runs in (team, solo, serial):
-        grouped = defaultdict(list)
-        for run in runs:
-            grouped[run['task']].append(run)
-        groups.append(grouped)
-    teams, solos, serials = groups
-    if selector is not None:
-        for task in teams.keys() | solos.keys() | serials.keys():
-            runs = teams.get(task, []) + solos.get(task, []) + serials.get(task, [])
-            answerless = not any(canonical(answer) for run in runs for answer, _ in run['votes'])
-            for run in runs:
-                votes = []
-                for i, (answer, correct) in enumerate(run['votes']):
-                    if not canonical(answer):
-                        if answerless:
-                            answer = f"__missing_{run['identity']}_{i}"
-                        elif correct:
-                            raise ValueError(f"{run['identity']}: correct trial has no answer")
-                    votes.append((answer, correct))
-                run['votes'] = votes
-    tasks = sorted(teams.keys() & solos.keys())
-    if not tasks:
-        raise ValueError('no matched team and solo tasks')
-    # A missing cost in any solo rollout invalidates c1 for that axis.
-    axes = {}
-    for axis in ('output', 'total', 'unique'):
-        eligible = [task for task in tasks if all(r[axis] is not None for r in teams[task])]
-        pool = [r for task in eligible for r in solos[task]]
-        complete = bool(pool) and all(r[axis] is not None for r in pool)
-        c1 = statistics.fmean(statistics.fmean(r[axis] for r in solos[t]) for t in eligible) if complete else None
-        nb = (statistics.fmean(statistics.fmean(r[axis] for r in teams[t]) / c1 for t in eligible)
-              if c1 and eligible else None)
-        axes[axis] = {'c1': c1, 'n_B': nb, 'tasks': len(eligible) if c1 else 0,
-                      'missing_team_tasks': sorted(set(tasks) - set(eligible)),
-                      'missing_solo_rollouts': sum(r[axis] is None for r in pool)}
-    nb = axes['output']['n_B']
-    if nb is None or nb <= 0:
-        raise ValueError('cannot compute output budget: zero cost or missing token telemetry')
-    tasks = [t for t in tasks if all(r['output'] is not None for r in teams[t])]
-    details = []
-    for task in tasks:
-        all_votes = [r['votes'][0] for r in solos[task]]
-        _validate_votes(all_votes + [v for r in teams[task] for v in r['votes']]
-                        + [v for r in serials.get(task, ()) for v in r['votes']])
-        pool = all_votes
-        m = len(pool)
-        y = statistics.fmean(vote_score(r['votes']) for r in teams[task])
-        v1 = statistics.fmean(float(v[1]) for v in all_votes)
-        task_seed = int.from_bytes(hashlib.sha256(f'{seed}:{task}'.encode()).digest()[:8], 'big')
-        vote = lambda n, pool=pool, task_seed=task_seed: vote_at(pool, n, seed=task_seed)
-        latencies = [r['latency'] for r in solos[task]]
-        team_latencies = [r['latency'] for r in teams[task]]
-        parallel = (interpolate(nb, m, lambda n, latencies=latencies: straggler(latencies, n))
-                    if m and all(x is not None for x in latencies) else None)
-        details.append({'task': task, 'm': m, 'rollouts': len(all_votes),
-                        'task_n_B': statistics.fmean(r['output'] for r in teams[task]) / axes['output']['c1'],
-                        'team': y, 'v1': v1,
-                        'vote_N': vote_at(all_votes, size, seed=task_seed) if size <= len(all_votes) else None,
-                        'vote_n_B': interpolate(nb, m, vote) if m else 0.0,
-                        'pass_n_B': interpolate(nb, m, lambda n, m=m, pool=pool: pass_at(m, sum(v[1] for v in pool), n)) if m else 0.0,
-                        'capped': nb > m, 'team_latency': statistics.fmean(team_latencies) if all(x is not None for x in team_latencies) else None,
-                        'solo_latency': statistics.fmean(latencies) if all(x is not None for x in latencies) else None,
-                        'straggler_latency': parallel, 'straggler_capped': parallel is not None and nb > m})
-    tests = {name: paired([d['team'] - d[name] for d in details], seed) for name in ('v1', 'vote_n_B', 'pass_n_B')}
-    capped = any(d['capped'] for d in details)
-    level = 0
-    for i, name in enumerate(('v1', 'vote_n_B', 'pass_n_B'), 1):
-        if i >= 2 and capped:
-            break
-        if tests[name]['delta'] > 0 and tests[name]['p_one_sided'] < .025:
-            level = i
-        else:
-            break
-    def mean(key):
-        return statistics.fmean(d[key] for d in details)
-    def latency_summary(key):
-        values = [d[key] for d in details if d[key] is not None]
-        return {'mean': statistics.fmean(values), 'median': statistics.median(values), 'tasks': len(values)} if values else None
-    result = {'tasks': len(details), 'axes': axes, 'team': mean('team'), 'v1': mean('v1'),
-              'vote_N': mean('vote_N') if all(d['vote_N'] is not None for d in details) else None,
-              'vote_n_B': mean('vote_n_B'), 'pass_n_B': mean('pass_n_B'),
-              'level': level, 'level_2_gradable': not capped, 'level_3_gradable': not capped,
-              'tests': tests, 'latency': {k: latency_summary(k) for k in ('team_latency', 'solo_latency', 'straggler_latency')},
-              'per_task': details, 'unmatched_team_tasks': sorted(teams.keys() - solos.keys()),
-              'unmatched_solo_tasks': sorted(solos.keys() - teams.keys())}
-    if result['latency']['straggler_latency'] is not None:
-        result['latency']['straggler_latency']['capped'] = any(d['straggler_capped'] for d in details)
-    paired_serial = [d for d in details if d['task'] in serials]
-    if paired_serial:
-        s = [statistics.fmean(vote_score(r['votes']) for r in serials[d['task']]) for d in paired_serial]
-        sl = [statistics.fmean(r['latency'] for r in serials[d['task']]) for d in paired_serial if all(r['latency'] is not None for r in serials[d['task']]) and d['team_latency'] is not None]
-        tl = [d['team_latency'] for d in paired_serial if all(r['latency'] is not None for r in serials[d['task']]) and d['team_latency'] is not None]
-        costs = [statistics.fmean(r['output'] for r in serials[d['task']]) for d in paired_serial if all(r['output'] is not None for r in serials[d['task']])]
-        costs_complete = len(costs) == len(paired_serial)
-        result['serial'] = {'tasks': len(s), 'accuracy': statistics.fmean(s), 'output_tokens_mean': statistics.fmean(costs) if costs_complete else None,
-                            'accuracy_delta_vs_team': paired([x - d['team'] for x, d in zip(s, paired_serial, strict=True)], seed),
-                            'latency_mean': statistics.fmean(sl) if sl else None, 'latency_median': statistics.median(sl) if sl else None,
-                            'latency_speedup': statistics.fmean(sl) / statistics.fmean(tl) if sl and statistics.fmean(tl) else None}
-    elif serial_rows is not None:
-        result['serial'] = {'tasks': 0, 'status': 'no matched serial tasks'}
-    if selector is not None:
-        from legion.selector import select  # Selection is opt-in and may call a model server.
-        result['selector'] = select(solos, details, nb, size=size, seed=seed, **selector)
-    return result
+
+
+def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_RATE,
+              decode_rate: float = latency_module.DECODE_RATE, seed: int = 0,
+              draws: int = 10000) -> dict:
+    """Aggregate task-weighted accuracy, latency and token evidence by sweep arm."""
+    if not all(math.isfinite(v) and v > 0 for v in (prefill_rate, decode_rate)):
+        raise ValueError('the prefill and decode rates must be finite and positive')
+    jobs = defaultdict(list)
+    for row in rows:
+        if row.get('selected') is not False:
+            jobs[(row.get('_source', ''), row.get('job'))].append(row)
+    tasks = defaultdict(list)
+    for entries in jobs.values():
+        latest = {}
+        for row in entries:
+            if row.get('agent') and row.get('trial'):
+                agent = row['agent']
+                if agent not in latest or export.trial_order(row['trial']) > export.trial_order(latest[agent]['trial']):
+                    latest[agent] = row
+        task_names = {r.get('task') for r in latest.values()} - {None, ''}
+        for task in task_names:
+            group = [r for r in latest.values() if r.get('task') == task]
+            first = group[0]
+            arm = str((first.get('axes') or {}).get('arm') or 'default')
+            complete = all(r.get('run_outcome') in (None, 'completed')
+                           and r.get('agent_outcome') in (None, 'completed')
+                           and not r.get('exception_type')
+                           and type(r.get('reward')) in (int, float)
+                           and math.isfinite(r['reward']) for r in group)
+            accuracy = statistics.fmean(float(r['reward'] >= 1) for r in group) if complete else None
+            tokens = first.get('tokens') or {}
+            output, inp = ((tokens.get('output'), tokens.get('total_input'))
+                           if len(task_names) == 1 else (None, None))
+            total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
+            tasks[arm, task].append({'accuracy': accuracy,
+                                     'latency_s': first.get('latency_s') if first.get('latency_complete') and len(task_names) == 1 else None,
+                                     'output': output, 'total': total})
+    aligned, arms = [], {}
+    for (arm, task), records in sorted(tasks.items()):
+        def mean(field, records=records):
+            values = [r[field] for r in records]
+            return statistics.fmean(values) if values and all(type(x) in (int, float) and math.isfinite(x) for x in values) else None
+        aligned.append({'arm': arm, 'task': task, 'accuracy': mean('accuracy'),
+                        'latency_s': mean('latency_s'), 'output_tokens': mean('output'),
+                        'total_tokens': mean('total')})
+    for arm in sorted({r['arm'] for r in aligned}):
+        group = [r for r in aligned if r['arm'] == arm]
+        def values(field, group=group):
+            return [r[field] for r in group if r[field] is not None]
+        accuracy = stats.summary(values('accuracy'), seed, draws)
+        latency = stats.summary(values('latency_s'), seed, draws)
+        outputs, totals = values('output_tokens'), values('total_tokens')
+        arms[arm] = {'kind': arm, 'tasks': len(group),
+                     'accuracy': {'mean': accuracy['mean'], 'ci95': accuracy['ci95']},
+                     'latency_s': latency,
+                     'tokens': {'output_mean': statistics.fmean(outputs) if outputs else None,
+                                'total_mean': statistics.fmean(totals) if totals else None}}
+    task_names = sorted({r['task'] for r in aligned})
+    per_task = [{'task': task, 'arms': {r['arm']: {k: v for k, v in r.items() if k not in ('arm', 'task')}
+                                       for r in aligned if r['task'] == task}} for task in task_names]
+    return {'format': 'legion-summary/1', 'rates': {'prefill_rate': prefill_rate, 'decode_rate': decode_rate},
+            'tasks': task_names, 'arms': arms, 'per_task': per_task}
+
+
+def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list[dict]:
+    """Replay exported critical paths at new token rates; reject unavailable evidence."""
+    latency_module.selector_call_latency([], prefill_rate, decode_rate)
+    jobs = defaultdict(list)
+    for row in rows:
+        jobs[(row.get('_source'), row.get('job'))].append(row)
+    output = []
+    for (source, name), group in jobs.items():
+        if all(not row.get('latency_complete') for row in group):
+            output.extend({**row, 'latency_s': None, 'agent_latency_s': None} for row in group)
+            continue
+        if not source or Path(source).name != 'index.jsonl':
+            raise ValueError(f'{name}: rate replay requires an exported index and latency records')
+        base = Path(source).parent / name
+        record = base / 'latency.jsonl'
+        meta_path = base / 'latency.json'
+        if not record.is_file() or not meta_path.is_file():
+            raise ValueError(f'{name}: latency replay evidence is missing')
+        meta, lines = json.loads(meta_path.read_text()), _rows(record)
+        agents = {r['agent'] for r in group if r.get('agent')}
+        complete, _ = latency_module.validate_summary(meta, lines, agents)
+        if not complete:
+            raise ValueError(f'{name}: latency replay evidence is incomplete')
+        summaries = []
+        for line in lines:
+            if line.get('format') == latency_module.FORMAT:
+                summaries.append([line])
+            elif summaries:
+                summaries[-1].append(line)
+            else:
+                raise ValueError(f'{name}: malformed latency record')
+        board_path = None
+        if meta.get('board'):
+            for row in group:
+                if row.get('trial'):
+                    trial = export.safe_dir(base, row['trial'])
+                    if trial is not None:
+                        candidate = trial / 'artifacts' / 'legion' / 'board.jsonl'
+                        if candidate.is_file() and candidate.resolve().is_relative_to(trial.resolve()):
+                            board_path = candidate
+                            break
+            if board_path is None:
+                raise ValueError(f'{name}: board evidence is missing')
+        result = latency_module.derive(summaries, latency_module.Board(board_path), prefill_rate, decode_rate)
+        output.extend({**row, 'latency_complete': True, 'latency_s': result['latency_s'],
+                       'agent_latency_s': result['agents'].get(row.get('agent'))} for row in group)
+    return output

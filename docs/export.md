@@ -58,9 +58,11 @@ files and the board export are then only in the Slurm run directory: export the 
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
                                               exception_type, steps, tokens, agent_tokens, trial_tokens,
-                                              latency_s, agent_latency_s
+                                              latency_s, agent_latency_s, latency_complete,
+                                              new_prefill
                                               (null without sessions; seconds at the rates);
                                               an empty job's row has trial: null
+<out>/summary.json                            task-aligned arm summaries (legion-summary/1)
 ```
 
 The compiled spec comes from the controller's checkpoint in the bucket
@@ -101,6 +103,9 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
 
 The rates are the report's 15,000 (prefill) and 50 (decode) tokens per second. Each agent's
 summary in `<job>/latency.jsonl` counts tokens, so `legion.latency.derive` re-rates a run.
+Set `--prefill-rate` and `--decode-rate` on export to choose different speeds. The summary
+contains task-weighted accuracy, complete derived latency, output and total tokens, and bootstrap
+intervals. Sweep rows are grouped by `axes.arm`; ungrouped runs use a default arm.
 
 What each harness records, and what is approximated:
 

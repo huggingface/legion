@@ -1475,15 +1475,14 @@ selector:
     rows = [json.loads(line) for line in (root / 'rows.jsonl').read_text().splitlines()]
     plan = make_plan(matrix)
     by_cell = {cell.key: cell for cell in plan.cells}
-    team = [root / row['selected_attempt'] for row in rows if by_cell[row['cell']].agents == 2]
+    from legion import evidence
+    from legion.selector import select
+
     solo = [root / row['selected_attempt'] for row in rows if by_cell[row['cell']].agents == 1]
-    ladder_args = ['ladder', '--team', str(team[0]), '--size', '2', '--selector-cache',
-                   str(root / 'selector-cache.jsonl'), '--selector-draws', '1', '--json']
-    for path in solo:
-        ladder_args += ['--solo', str(path)]
-    result = CliRunner().invoke(app, ladder_args)
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)['selector']['select_n_B']['mean'] == 0
+    records = evidence.load_paths(solo, selector_artifacts=[])
+    result = select(evidence.runs(records, 1.0, selection=True), sizes=[2], draws=1,
+                    cache=root / 'selector-cache.jsonl', offline=True)
+    assert result['sizes'][2]['accuracy']['mean'] == 0
     assert route.call_count == 1
 
 

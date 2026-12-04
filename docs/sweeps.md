@@ -104,11 +104,10 @@ selector:
   cache: selector-cache.jsonl
 ```
 
-By default, single-agent cells supply the solo pool and multi-agent cells supply the team
-budget. `solo` and `team` can select cell keys or matrix choice labels; without completed team
-cells the pass computes Select@N only. `model` and `inference` may override the solo configuration.
-`--plan` reports the selector without contacting a model. The cache is relative to the sweep
-root and can be scored offline with `legion ladder --selector-cache` ([ladder](ladder.md)).
+Single-agent cells supply the solo pool. `solo` and `team` can select cell keys or matrix
+choice labels. `model` and `inference` may override the solo configuration. `--plan` reports the
+selector without contacting a model. The cache is relative to the sweep root; replay it with
+`legion results <solo-export> --select 4 --selector-cache <cache>`.
 Managed inference servers are kept until selection finishes, then cancelled before their
 controllers are shut down. A complete cache resumes offline; an incomplete managed-server cache
 starts a selector-only server and cancels it after selection. If cancellation cannot be confirmed,

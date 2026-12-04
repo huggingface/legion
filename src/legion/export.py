@@ -35,6 +35,7 @@ import contextlib
 import fnmatch
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -665,21 +666,23 @@ def _check_job_name(source: Source, secrets: Secrets) -> None:
 
 
 def export_run(source: Source, out: Path, secrets: Secrets, *,
-               parallel_latency: bool = True) -> list[dict]:
+               parallel_latency: bool = True, prefill_rate: float = latency.PREFILL_RATE,
+               decode_rate: float = latency.DECODE_RATE) -> list[dict]:
     """Export a run, redacting errors with its own secrets as well as the shared ones."""
     try:
         # Never read env files through a symlinked run root.
         if source.run_dir is not None and source.run_dir.is_symlink():
             check_run_dir(source.run_dir)
         secrets = run_secrets(source, secrets)
-        return _export_run(source, out, secrets, parallel_latency=parallel_latency)
+        return _export_run(source, out, secrets, parallel_latency=parallel_latency,
+                           prefill_rate=prefill_rate, decode_rate=decode_rate)
     except (OSError, ValueError) as exc:
         message = secrets.clean(str(exc).encode()).decode(errors="replace")
         raise (OSError(message) if isinstance(exc, OSError) else ValueError(message)) from None
 
 
 def _export_run(source: Source, out: Path, secrets: Secrets, *,
-                parallel_latency: bool) -> list[dict]:
+                parallel_latency: bool, prefill_rate: float, decode_rate: float) -> list[dict]:
     """One run as one Harbor job, built in a staging folder under `out`, checked, then moved to
     `out/<job>`; its index rows. ValueError when the check finds something to replace."""
     run = None
@@ -699,7 +702,8 @@ def _export_run(source: Source, out: Path, secrets: Secrets, *,
     stage = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=out))
     try:
         rows = [json.loads(secrets.clean(json.dumps(r, default=str).encode()))
-                for r in build_job(source, run, stage, name, secrets, parallel_latency=parallel_latency)]
+                for r in build_job(source, run, stage, name, secrets, parallel_latency=parallel_latency,
+                                   prefill_rate=prefill_rate, decode_rate=decode_rate)]
         dirty = [str(p.relative_to(stage)) for p in stage.rglob("*")
                  if p.is_file() and secrets.scrubber.found(p)]
         if secrets.scrubber.pattern.search(json.dumps(rows).encode()):
@@ -713,7 +717,8 @@ def _export_run(source: Source, out: Path, secrets: Secrets, *,
 
 
 def build_job(source: Source, run: results.RunResult | None, job: Path, name: str,
-              secrets: Secrets, *, parallel_latency: bool = True) -> list[dict]:
+              secrets: Secrets, *, parallel_latency: bool = True,
+              prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE) -> list[dict]:
     # Imported here to avoid loading selector metadata when no export is requested.
     from legion.selector_config import from_run, from_types
 
@@ -840,7 +845,8 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         rows.append({**base, "trial": None})
     try:
         derived = run_latency(found, harnesses, board.get("board.jsonl"), job, secrets,
-                              parallel_latency=parallel_latency)
+                              parallel_latency=parallel_latency, prefill_rate=prefill_rate,
+                              decode_rate=decode_rate)
     except Exception as exc:  # noqa: BLE001 - a side result: never the export's failure
         log.warning("%s: no derived latency: %s", name, exc)
         derived = {"latency_s": None, "error": f"{type(exc).__name__}: {exc}"}
@@ -849,6 +855,9 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     record = job / "latency.jsonl"
     lines = [json.loads(line) for line in record.read_text().splitlines() if line.strip()] if record.is_file() else []
     complete, new_prefill = latency.validate_summary(derived or {}, lines, set(found))
+    if (run and (results._missing_agents(run) or {a.name for a in run.agents} != set(found))) or (
+            local_doc and local_doc.get('removed_agents')):
+        complete, new_prefill = False, None
     for row in rows:
         row |= {"latency_complete": complete, "new_prefill": new_prefill,
                 "tokens": run_usage.model_dump() if run_usage else None,
@@ -875,7 +884,8 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
 
 
 def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path | None,
-                job: Path, secrets: Secrets, *, parallel_latency: bool = True) -> dict | None:
+                job: Path, secrets: Secrets, *, parallel_latency: bool = True,
+                prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE) -> dict | None:
     """The run's derived latency (legion.latency), with what it is missing; each agent's
     summary goes to `<job>/latency.jsonl`, one after another. None when no agent kept sessions."""
     jobs, missing, parents = [], [], {}
@@ -903,7 +913,7 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
         job.mkdir(parents=True, exist_ok=True)
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW  # as put(): never a link
         with os.fdopen(os.open(part, flags, 0o644), "wb") as f:
-            derived = latency.derive(summaries(f), index)
+            derived = latency.derive(summaries(f), index, prefill_rate, decode_rate)
         part.replace(job / "latency.jsonl")
     finally:
         part.unlink(missing_ok=True)
@@ -915,9 +925,12 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
                       "skipped": skipped}
 
 
-def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int = 16) -> list[dict]:
+def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int = 16,
+           prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE) -> list[dict]:
     """Every source as a job under `out` (an empty or new folder), then `index.jsonl`."""
     validate_workers(workers)
+    if not all(math.isfinite(v) and v > 0 for v in (prefill_rate, decode_rate)):
+        raise ValueError("the prefill and decode rates must be finite and positive")
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
         raise ValueError(f"{out}: not an empty folder")
     for source in sources:
@@ -935,13 +948,18 @@ def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int =
     out.mkdir(parents=True, exist_ok=True)
     parallel_latency = workers == 1 or len(sources) <= 1
     groups = parallel_map(lambda source: export_run(
-        source, out, secrets, parallel_latency=parallel_latency), sources, workers)
+        source, out, secrets, parallel_latency=parallel_latency,
+        prefill_rate=prefill_rate, decode_rate=decode_rate), sources, workers)
     rows = [row for group in groups for row in group]
     index = out / "index.jsonl"
     put(index, "".join(json.dumps(r, default=str) + "\n" for r in rows), secrets)
     if secrets.scrubber.found(index):  # every row was cleaned with its run's secrets already
         index.unlink()
         raise ValueError(f"{index}: secrets remain, removed")
+    from legion import evidence  # Deferred to avoid the export/evidence import cycle.
+
+    summary = evidence.summarize(rows, prefill_rate=prefill_rate, decode_rate=decode_rate)
+    put(out / "summary.json", json.dumps(summary, indent=2), secrets)
     return rows
 
 

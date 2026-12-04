@@ -106,7 +106,7 @@ uv run legion results --vote run --k 4 $(attempts team4)
 
 ## Token-matched comparison
 
-`sweep-ladder.yaml` runs `team4` and 16 independent one-shot solo arms on the same 200 numeric
+`sweep-comparison.yaml` runs `team4` and 16 independent one-shot solo arms on the same 200 numeric
 problems (3,400 runs). Set separate model names and endpoints for the team and solo. Each solo has
 one agent, no board or tools, a 32,768-token loop cap and a 2,048-token final allowance. Seeds are
 independent runs, not fixed RNG seeds. `sweep-solo-forced.yaml` runs `solo-forced`, one agent
@@ -152,7 +152,7 @@ from pathlib import Path
 import yaml
 from legion.models import load_spec_yaml
 p = Path('experiments/aops-math')
-s = load_spec_yaml((p / 'sweep-ladder.yaml').read_text())
+s = load_spec_yaml((p / 'sweep-comparison.yaml').read_text())
 s['spec'] = str((p / 'spec.yaml').resolve())
 s['matrix']['arm'] = {k: v for k, v in s['matrix']['arm'].items()
                       if k in {'team4', 'solo-s1', 'solo-s2', 'solo-s3', 'solo-s4'}}
@@ -172,9 +172,9 @@ resume; don't change the inputs of an existing sweep root.
 
 ```sh
 TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
-  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile hfc-slurm --plan
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep experiments/aops-math/sweep-comparison.yaml --profile hfc-slurm --plan
 TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
-  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile hfc-slurm --secrets secrets.env --root runs/aops-ladder
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep experiments/aops-math/sweep-comparison.yaml --profile hfc-slurm --secrets secrets.env --root runs/aops-comparison
 ```
 
 ### Phase 3: budget-forced solo
@@ -187,7 +187,7 @@ per-problem match, copy `sweep-solo-forced.yaml` and add each problem's own `loo
 override from its selected team run total (again accounting for the separate final allowance).
 
 ```sh
-uv run legion export runs/aops-ladder --bucket "hf://buckets/$BUCKET_ID" --out runs/aops-export &&
+uv run legion export runs/aops-comparison --bucket "hf://buckets/$BUCKET_ID" --out runs/aops-export &&
 SOLO_FORCED_OUTPUT_BUDGET=$(uv run python - <<'PY'
 import json
 from pathlib import Path
