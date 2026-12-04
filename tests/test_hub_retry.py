@@ -93,13 +93,21 @@ def test_wrapped_hub_error_retains_retry_after():
 
 
 @pytest.mark.parametrize("naive", [False, True])
-def test_retry_after_http_date_and_invalid_header(naive):
+def test_retry_after_http_date_and_invalid_header(naive, monkeypatch):
     request = httpx2.Request("GET", "https://example.invalid")
-    date = datetime.now(UTC) + timedelta(seconds=90)
+    fixed = datetime(2030, 1, 1, tzinfo=UTC)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed
+
+    monkeypatch.setattr(hub_retry, "datetime", FixedDatetime)
+    date = fixed + timedelta(seconds=90)
     header = date.strftime("%a %b %d %H:%M:%S %Y") if naive else format_datetime(date, usegmt=True)
     response = httpx2.Response(429, headers={"Retry-After": header}, request=request)
     error = httpx2.HTTPStatusError("limited", request=request, response=response)
-    assert 88 <= hub_retry.retry_delay(error, 0) <= 90
+    assert hub_retry.retry_delay(error, 0) == 90
     response.headers["Retry-After"] = "invalid"
     assert hub_retry.retry_delay(error, 0) == 0.25
 
