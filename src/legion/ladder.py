@@ -15,6 +15,8 @@ from pathlib import Path
 
 from legion import export, results
 from legion import latency as latency_module
+from legion.latency import straggler
+from legion.stats import paired
 
 
 def pass_at(m: int, k: int, n: int) -> float:
@@ -110,76 +112,6 @@ def vote_at(votes: list[tuple[str | None, bool]], n: int, seed: int = 0,
         samples = (rng.sample(votes, n) for _ in range(draws))
     values = [vote_score(list(sample)) for sample in samples]
     return statistics.fmean(values)
-
-
-def straggler(latencies: list[float], n: int) -> float:
-    m = len(latencies)
-    if not 1 <= n <= m:
-        raise ValueError('straggler requires 1 <= n <= m')
-    return sum(value * math.comb(i - 1, n - 1) / math.comb(m, n)
-               for i, value in enumerate(sorted(latencies), 1) if i >= n)
-
-
-def _beta_fraction(a: float, b: float, x: float) -> float:
-    """Regularized incomplete beta, via the continued fraction."""
-    def cf(a, b, x):
-        qab, qap, qam = a + b, a + 1, a - 1
-        c, d = 1.0, 1.0 - qab * x / qap
-        d = 1 / (d if abs(d) > 1e-300 else 1e-300)
-        h = d
-        for m in range(1, 501):
-            m2 = 2 * m
-            aa = m * (b - m) * x / ((qam + m2) * (a + m2))
-            d = 1 + aa * d
-            c = 1 + aa / c
-            d = 1 / (d if abs(d) > 1e-300 else 1e-300)
-            c = c if abs(c) > 1e-300 else 1e-300
-            h *= d * c
-            aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
-            d = 1 + aa * d
-            c = 1 + aa / c
-            d = 1 / (d if abs(d) > 1e-300 else 1e-300)
-            c = c if abs(c) > 1e-300 else 1e-300
-            delta = d * c
-            h *= delta
-            if abs(delta - 1) < 1e-14:
-                break
-        return h
-    if x <= 0:
-        return 0.0
-    if x >= 1:
-        return 1.0
-    factor = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
-                      + a * math.log(x) + b * math.log1p(-x))
-    return (factor * cf(a, b, x) / a if x < (a + 1) / (a + b + 2)
-            else 1 - factor * cf(b, a, 1 - x) / b)
-
-
-def paired(differences: list[float], seed: int = 0, draws: int = 10000) -> dict:
-    n = len(differences)
-    if not n:
-        raise ValueError('paired test needs at least one task')
-    if any(type(d) not in (int, float) or not math.isfinite(d) for d in differences):
-        raise ValueError('paired differences must be finite numbers')
-    if type(draws) is not int or draws < 1:
-        raise ValueError('paired draws must be a positive integer')
-    mean = statistics.fmean(differences)
-    se = statistics.stdev(differences) / math.sqrt(n) if n > 1 else None
-    scale = max(abs(d) for d in differences)
-    if se is not None and se > 1e-12 * scale:
-        t = mean / se
-        x = (n - 1) / (n - 1 + t * t)
-        tail = .5 * _beta_fraction((n - 1) / 2, .5, x) if x < 1 else .5
-        p = tail if t >= 0 else 1 - tail
-    else:
-        se = 0.0 if n > 1 else None
-        p = .5 ** n if n > 1 and mean > 0 else 1.0
-    ci = None
-    if n > 1:
-        rng = random.Random(seed)
-        samples = sorted(statistics.fmean(rng.choices(differences, k=n)) for _ in range(draws))
-        ci = [samples[int(.025 * (draws - 1))], samples[int(.975 * (draws - 1))]]
-    return {'delta': mean, 'se': se, 'p_one_sided': p, 'ci95': ci}
 
 
 def _rows(path: Path) -> list[dict]:
@@ -325,15 +257,9 @@ def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[
         meta, lines = json.loads(meta_path.read_text()), _rows(record)
         if not isinstance(meta, dict):
             raise ValueError(f'{meta_path}: latency metadata must be an object')
-        headers = [line for line in lines if line.get('format') == latency_module.FORMAT]
-        complete = (headers and {a.name for a in run.agents} == {h.get('agent') for h in headers}
-                    and all(h.get('sources') and not h.get('skipped') for h in headers)
-                    and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error'))
-                    and (len(run.agents) == 1 or meta.get('board') is True))
+        complete, prefill = latency_module.validate_summary(meta, lines, {a.name for a in run.agents})
         if complete:
-            calls = [r for r in lines if r.get('type') == 'call']
-            if calls and all(_number(r.get('new'), 'prefill') is not None for r in calls):
-                new = sum(r['new'] for r in calls)
+            new = prefill
             derived = _number(meta.get('latency_s'), 'latency')
     rows = []
     for group in summary.votes:
@@ -374,24 +300,18 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
         if row.get('status') in export.UNSETTLED:
             raise ValueError(f'{name}: unsettled attempt')
         if name not in cache:
-            folder = index.parent / name
-            meta_path, summary_path = folder / 'latency.json', folder / 'latency.jsonl'
-            meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
-            if not isinstance(meta, dict):
-                raise ValueError(f'{meta_path}: latency metadata must be an object')
-            lines = _rows(summary_path) if summary_path.is_file() else []
-            headers = [line for line in lines if line.get('format') == latency_module.FORMAT]
-            agents = {r.get('agent') for r in rows if r.get('job') == name and r.get('agent')}
-            header_agents = {h.get('agent') for h in headers}
-            complete = bool(meta and headers and (len(header_agents) == 1 or meta.get('board') is True)
-                            and agents == header_agents
-                            and all(h.get('sources') and not h.get('skipped') for h in headers)
-                            and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error')))
-            calls = [line for line in lines if line.get('type') == 'call']
-            new = sum(_number(line.get('new'), 'prefill') for line in calls) if complete and calls and all(
-                _number(line.get('new'), 'prefill') is not None for line in calls) else None
-            valid_latency = complete and bool(meta) and (len(agents) == 1 or meta.get('board') is True)
-            cache[name] = (new, valid_latency)
+            if 'latency_complete' in row and 'new_prefill' in row:
+                cache[name] = (row['new_prefill'], row['latency_complete'])
+            else:
+                folder = index.parent / name
+                meta_path, summary_path = folder / 'latency.json', folder / 'latency.jsonl'
+                meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+                if not isinstance(meta, dict):
+                    raise ValueError(f'{meta_path}: latency metadata must be an object')
+                lines = _rows(summary_path) if summary_path.is_file() else []
+                agents = {r.get('agent') for r in rows if r.get('job') == name and r.get('agent')}
+                complete, new = latency_module.validate_summary(meta, lines, agents)
+                cache[name] = (new, complete)
         row['_new_prefill'] = cache[name][0]
         if not cache[name][1]:
             row['latency_s'] = None

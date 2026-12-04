@@ -479,8 +479,7 @@ def select(solos: dict, details: list[dict], nb: float, *, size: int, seed: int,
                         result = future.result()
                         calls_by_size.setdefault(n, []).append(result)
                         index, usage = result['index'], result['usage']
-                        selector_latency = (sum(u['prompt_tokens'] / latency.PREFILL_RATE + u['completion_tokens'] / latency.DECODE_RATE for u in usage)
-                                            if all(u.get('prompt_tokens') is not None and u.get('completion_tokens') is not None for u in usage) else None)
+                        selector_latency = latency.selector_call_latency(usage)
                         critical = max(r['latency'] for r in candidates) + selector_latency if pool_has_latency and selector_latency is not None else None
                         outcomes.append({'correct': float(candidates[index - 1]['votes'][0][1]) if index is not None else None,
                                          'latency': critical})

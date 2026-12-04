@@ -846,8 +846,12 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         derived = {"latency_s": None, "error": f"{type(exc).__name__}: {exc}"}
     if derived is not None:
         put(job / "latency.json", json.dumps(derived, indent=2), secrets)
+    record = job / "latency.jsonl"
+    lines = [json.loads(line) for line in record.read_text().splitlines() if line.strip()] if record.is_file() else []
+    complete, new_prefill = latency.validate_summary(derived or {}, lines, set(found))
     for row in rows:
-        row |= {"tokens": run_usage.model_dump() if run_usage else None,
+        row |= {"latency_complete": complete, "new_prefill": new_prefill,
+                "tokens": run_usage.model_dump() if run_usage else None,
                 "agent_tokens": (u.model_dump() if (u := usage_by_agent.get(row.get("agent"))) else None),
                 "trial_tokens": (t.model_dump() if (t := trial_usage.get((row.get("agent"), row.get("trial")))) else None),
                 "latency_s": (derived or {}).get("latency_s"),

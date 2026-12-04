@@ -521,3 +521,42 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
             "critical_agent": critical,
             "agents": {n: round(c, 3) for n, c in sorted(clock.items())},
             "prefill_rate": prefill_rate, "decode_rate": decode_rate}
+
+
+def straggler(latencies: list[float], n: int) -> float:
+    """Expected maximum of n uniformly sampled latencies, without replacement."""
+    m = len(latencies)
+    if not 1 <= n <= m:
+        raise ValueError('straggler requires 1 <= n <= m')
+    return sum(value * math.comb(i - 1, n - 1) / math.comb(m, n)
+               for i, value in enumerate(sorted(latencies), 1) if i >= n)
+
+
+def selector_call_latency(usage: list[dict], prefill_rate: float = PREFILL_RATE,
+                          decode_rate: float = DECODE_RATE) -> float | None:
+    """Replay selector calls from their prompt and completion token counts."""
+    if not (math.isfinite(prefill_rate) and math.isfinite(decode_rate)
+            and prefill_rate > 0 and decode_rate > 0):
+        raise ValueError('the prefill and decode rates must be finite and positive')
+    total = 0.0
+    for call in usage:
+        prompt, completion = call.get('prompt_tokens'), call.get('completion_tokens')
+        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
+               for v in (prompt, completion)):
+            return None
+        total += prompt / prefill_rate + completion / decode_rate
+    return total
+
+
+def validate_summary(meta: dict, lines: list[dict], agents: set[str]) -> tuple[bool, int | None]:
+    """Return completeness and new-prefill tokens for a replay summary."""
+    headers = [line for line in lines if line.get('format') == FORMAT]
+    names = [h.get('agent') for h in headers]
+    complete = bool(meta and headers and agents and len(names) == len(set(names))
+                    and agents == set(names) and (len(agents) == 1 or meta.get('board') is True)
+                    and all(h.get('sources') and not h.get('skipped') for h in headers)
+                    and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error')))
+    calls = [line for line in lines if line.get('type') == 'call']
+    counts = [line.get('new') for line in calls]
+    new = sum(counts) if complete and counts and all(type(v) is int and v >= 0 for v in counts) else None
+    return complete, new
