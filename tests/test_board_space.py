@@ -138,6 +138,17 @@ def test_swarms_sharing_a_bucket_get_their_own_replica(tmp_path, space):
     assert replicas == ["hf://buckets/acme/runs/board/demo", "hf://buckets/acme/runs/board/demo-2"]
 
 
+def test_board_space_transient_health_failure_is_retryable(tmp_path, space, monkeypatch):
+    import httpx
+
+    request = httpx.Request("GET", "https://example.invalid/v1/health")
+    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: httpx.Response(503, request=request))
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(),
+                               raise_transient=True, cache=rundir.InitCache())
+    assert error.value.response.status_code == 503
+
+
 def test_board_space_needs_a_template(tmp_path, space):
     from legion.models import CommsSpec
 

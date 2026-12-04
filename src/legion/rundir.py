@@ -861,7 +861,7 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
             # restores or waits for the replica lease (other calls get 503): only "ok" is ready
             try:
                 r = httpx.get(f"{url}/v1/health", headers=h, timeout=10)
-                if r.status_code == 429:
+                if r.status_code == 429 or (raise_transient and r.status_code >= 500):
                     r.raise_for_status()
                 body = r.json() if r.status_code == 200 else None
             except (httpx.HTTPError, ValueError) as e:  # building or restarting; not JSON yet
