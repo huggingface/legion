@@ -559,6 +559,7 @@ def test_reconcile_retries_transient_prelaunch_hub_failure(matrix, tmp_path, mon
     monkeypatch.setattr(sweep, "_launch", launch)
     monkeypatch.setattr(sweep, "_running_status", lambda *args: {})
     monkeypatch.setattr(sweep, "retry_delay", lambda exc, attempt: 0)
+    monkeypatch.setattr(hub_retry, "retry_delay", lambda exc, attempt: 0)
     assert sweep._reconcile(plan, plan.cells[0], run, Event(), rundir.InitCache()) is None
     receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
     assert receipt.phase == "running" and len(calls) == 2
@@ -1717,30 +1718,6 @@ def test_preparation_budget_resets_on_resume_after_long_retry(matrix, tmp_path, 
     assert attempt.retry_at is None and attempt.preparation_deadline is None and attempt.preparation_failures == 0
 
 
-def test_bucket_creation_pauses_before_launch_and_resumes(matrix, tmp_path, monkeypatch):
-    root = tmp_path / "runs"
-    plan, run = _record(root, matrix, "preparing")
-    now = time.time()
-    calls = []
-
-    def prepare(*args):
-        calls.append(1)
-        if len(calls) == 1:
-            request = hf_httpx.Request("POST", "https://example.invalid")
-            response = hf_httpx.Response(429, headers={"Retry-After": "3600"}, request=request)
-            response.raise_for_status()
-        raise ValueError("done retrying")
-
-    monkeypatch.setattr(sweep, "_prepare", prepare)
-    assert not sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
-    attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
-    assert attempt.phase == "preparing" and attempt.retry_at > now + 300
-    attempt.retry_at = now - 1
-    write_json(run / "attempt.json", attempt.model_dump())
-    assert sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
-    assert len(calls) == 2
-
-
 def test_bucket_creation_long_rate_limit_resumes_preparing_attempt(matrix, tmp_path, monkeypatch):
     root = tmp_path / "runs"
     plan, run = _record(root, matrix, "preparing")
@@ -1782,3 +1759,11 @@ def test_reconcile_resets_expired_launch_budget(matrix, tmp_path, monkeypatch):
     attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
     assert calls == [1] and attempt.phase == "running"
     assert attempt.retry_at is None and attempt.preparation_deadline is None and attempt.preparation_failures == 0
+
+
+def test_attempt_retry_at_never_undershoots_shared_cooldown(monkeypatch):
+    monkeypatch.setattr(hub_retry.time, "time", lambda: 100.0)
+    cooldown = hub_retry.HubCooldown(101.0, "offline", cached=True)
+    assert sweep._attempt_retry_at(cooldown, 3) == 101.0
+    fresh = hub_retry.HubCooldown(100.25, "offline")
+    assert sweep._attempt_retry_at(fresh, 3) == 102.0

@@ -30,13 +30,15 @@ def _chain(exc: BaseException):
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
         yield exc
-        exc = exc.__cause__ or exc.__context__
+        exc = exc.__cause__ if exc.__cause__ is not None else (
+            None if exc.__suppress_context__ else exc.__context__)
 
 
 def transient(exc: BaseException) -> bool:
-    if isinstance(exc, HubStopped):
+    causes = list(_chain(exc))
+    if any(isinstance(cause, HubStopped) for cause in causes):
         return False
-    for cause in _chain(exc):
+    for cause in causes:
         if isinstance(cause, HubCooldown):
             return True
         response = getattr(cause, "response", None)
@@ -66,9 +68,16 @@ def retry_delay(exc: BaseException, attempt: int) -> float:
     """The capped exponential delay, never shorter than the server's Retry-After."""
     cooldown = next((cause for cause in _chain(exc) if isinstance(cause, HubCooldown)), None)
     if cooldown is not None:
-        return max(0.0, cooldown.retry_at - time.time())
+        remaining = max(0.0, cooldown.retry_at - time.time())
+        return remaining if cooldown.cached else max(remaining, _base_delay(exc, attempt))
     delay = _base_delay(exc, attempt)
     return delay + random.uniform(0, min(1.0, delay * 0.1))
+
+
+def retry_at(exc: BaseException, attempt: int) -> float:
+    """Return the shared deadline exactly, or a new deadline for an uncached failure."""
+    cooldown = next((cause for cause in _chain(exc) if isinstance(cause, HubCooldown)), None)
+    return cooldown.retry_at if cooldown is not None else time.time() + retry_delay(exc, attempt)
 
 
 def _base_delay(exc: BaseException, attempt: int) -> float:
@@ -98,7 +107,7 @@ def retry(call, *, stop=None):
                 raise HubStopped("sweep stopped")
             return call()
         except Exception as exc:
-            if isinstance(exc, HubCooldown) or not transient(exc) or attempt == 3:
+            if any(isinstance(cause, HubCooldown) for cause in _chain(exc)) or not transient(exc) or attempt == 3:
                 raise
             delay = retry_delay(exc, attempt)
             # Do not violate a long Retry-After; leave it to the caller to reschedule.

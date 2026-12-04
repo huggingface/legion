@@ -425,10 +425,18 @@ def test_sweep_board_long_retry_after_and_stop(tmp_path, space, monkeypatch):
     from threading import Event
 
     stop = Event()
-    stop.set()
+    calls = []
+
+    def unavailable(url, **kwargs):
+        calls.append(url)
+        stop.set()
+        return httpx.Response(503, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", unavailable)
     with pytest.raises(hub_retry.HubStopped):
         rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(),
                                raise_transient=True, cache=rundir.InitCache(stop=stop))
+    assert len(calls) == 1
 
 
 def test_sweep_board_health_auth_failure_fails_fast(tmp_path, space, monkeypatch):
@@ -444,3 +452,37 @@ def test_sweep_board_health_auth_failure_fails_fast(tmp_path, space, monkeypatch
     check, _ = rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(),
                                       raise_transient=True, cache=rundir.InitCache())
     assert check.ok is False and "403" in check.detail and calls == [1]
+
+
+@pytest.mark.parametrize("status", [404, 408])
+def test_sweep_board_polls_through_edge_provisioning_errors(tmp_path, space, monkeypatch, status):
+    import httpx
+
+    original = httpx.get
+    calls = []
+    monkeypatch.setattr(rundir, "_sleep", lambda delay: None)
+
+    def get(url, **kwargs):
+        if url.endswith("/v1/health"):
+            calls.append(1)
+            if len(calls) == 1:
+                return httpx.Response(status, request=httpx.Request("GET", url))
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(httpx, "get", get)
+    check, _ = rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(),
+                                      raise_transient=True, cache=rundir.InitCache())
+    assert check.ok and len(calls) == 2
+
+
+def test_board_health_timeout_reports_http_status(tmp_path, space, monkeypatch):
+    import httpx
+
+    clock = [0.0]
+    monkeypatch.setattr(rundir.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(rundir, "BOARD_WAIT_S", 10)
+    monkeypatch.setattr(rundir, "_sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    monkeypatch.setattr(httpx, "get", lambda url, **kwargs: httpx.Response(
+        503, request=httpx.Request("GET", url)))
+    check, _ = rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport())
+    assert not check.ok and "-> 503 after" in check.detail

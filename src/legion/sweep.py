@@ -33,7 +33,7 @@ from legion import ops, results, rundir
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
-from legion.hub_retry import HubCooldown, HubStopped, retry_delay, transient
+from legion.hub_retry import HubCooldown, HubStopped, _chain, retry_at, retry_delay, transient
 from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specmerge import _overlay
@@ -613,13 +613,15 @@ def _clear_preparation(attempt: Attempt) -> None:
 
 
 def _cached_cooldown(exc: BaseException) -> bool:
-    seen = set()
-    while exc is not None and id(exc) not in seen:
-        seen.add(id(exc))
-        if isinstance(exc, HubCooldown):
-            return exc.cached
-        exc = exc.__cause__ or exc.__context__
-    return False
+    return any(isinstance(cause, HubCooldown) and cause.cached for cause in _chain(exc))
+
+
+def _attempt_retry_at(exc: BaseException, failures: int) -> float:
+    deadline = retry_at(exc, failures)
+    # A fresh failure also advances exponential backoff; cached callers share the original deadline.
+    if any(isinstance(cause, HubCooldown) and not cause.cached for cause in _chain(exc)):
+        deadline = max(deadline, time.time() + retry_delay(exc, failures))
+    return deadline
 
 
 def _retry_launch(plan, cell, run, api, fresh, stop, attempt, cache):
@@ -639,7 +641,7 @@ def _retry_launch(plan, cell, run, api, fresh, stop, attempt, cache):
             _clear_preparation(attempt)
             return
         except _HubSetupTransient as exc:
-            attempt.retry_at = time.time() + retry_delay(exc, attempt.preparation_failures)
+            attempt.retry_at = _attempt_retry_at(exc, attempt.preparation_failures)
             if not _cached_cooldown(exc):
                 attempt.preparation_failures += 1
             attempt.note = _sweep_error(exc, plan.credentials)
@@ -944,7 +946,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     if isinstance(exc, HubStopped):
                         raise _Paused("sweep stopped") from None
                     if transient(exc):
-                        attempt.retry_at = time.time() + retry_delay(exc, attempt.preparation_failures)
+                        attempt.retry_at = _attempt_retry_at(exc, attempt.preparation_failures)
                         if not _cached_cooldown(exc):
                             attempt.preparation_failures += 1
                         attempt.note = _sweep_error(exc, plan.credentials)

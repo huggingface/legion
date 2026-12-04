@@ -883,11 +883,11 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
                 r = httpx.get(f"{url}/v1/health", headers=h, timeout=10)
                 if r.status_code == 429 or r.status_code >= 500:
                     r.raise_for_status()
-                if 400 <= r.status_code < 500:
+                if 400 <= r.status_code < 500 and r.status_code not in (404, 408):
                     return Check("board space", False, f"{url}/v1/health -> {r.status_code}"), {}
                 body = r.json() if r.status_code == 200 else None
             except (httpx.HTTPError, ValueError) as e:
-                state: int | str = type(e).__name__
+                state: int | str = getattr(getattr(e, "response", None), "status_code", None) or type(e).__name__
                 if transient(e):
                     last_transient = e
                     if getattr(getattr(e, "response", None), "status_code", None) == 429:

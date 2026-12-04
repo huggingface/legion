@@ -160,3 +160,36 @@ def test_stop_never_inherits_transient_cause():
         stopped = hub_retry.HubStopped("sweep stopped")
         stopped.__cause__ = exc
     assert not hub_retry.transient(stopped)
+
+
+def test_wrapped_cooldown_uses_exact_deadline_and_backoff(monkeypatch):
+    monkeypatch.setattr(hub_retry.time, "time", lambda: 100.0)
+    fresh = hub_retry.HubCooldown(100.25, "offline")
+    wrapped = RuntimeError("wrapper")
+    wrapped.__cause__ = fresh
+    assert hub_retry.retry_at(wrapped, 3) == 100.25
+    assert hub_retry.retry_delay(wrapped, 3) == 2.0
+    cached = hub_retry.HubCooldown(101.0, "offline", cached=True)
+    assert hub_retry.retry_delay(cached, 3) == 1.0
+    calls = []
+
+    def fail():
+        calls.append(1)
+        raise wrapped
+
+    with pytest.raises(RuntimeError):
+        hub_retry.retry(fail)
+    assert calls == [1]
+
+
+def test_suppressed_context_and_nested_stop_are_not_transient():
+    try:
+        raise TimeoutError("offline")
+    except TimeoutError:
+        try:
+            raise ValueError("bad spec") from None
+        except ValueError as error:
+            assert not hub_retry.transient(error)
+    wrapper = RuntimeError("wrapped stop")
+    wrapper.__cause__ = hub_retry.HubStopped("stopped")
+    assert not hub_retry.transient(wrapper)
