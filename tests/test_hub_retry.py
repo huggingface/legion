@@ -123,6 +123,13 @@ def test_git_task_fetch_failures(stderr, retryable):
     assert hub_retry.transient(error) is retryable
 
 
+def test_git_timeout_and_merged_output_are_transient():
+    assert hub_retry.transient(subprocess.TimeoutExpired(["git", "fetch"], 1))
+    error = subprocess.CalledProcessError(128, ["git", "fetch"],
+                                         output=b"fatal: The requested URL returned error: 429")
+    assert hub_retry.transient(error)
+
+
 @pytest.mark.parametrize(("status", "retryable"), [(404, False), (429, True), (503, True)])
 def test_xet_http_error_without_response(status, retryable):
     error = ConnectionError(f"Network error: HTTP status client error ({status} error)")
