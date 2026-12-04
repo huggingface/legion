@@ -33,7 +33,7 @@ from legion import ops, results, rundir
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
-from legion.hub_retry import retry_delay, transient
+from legion.hub_retry import HubCooldown, HubStopped, retry_delay, transient
 from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specmerge import _overlay
@@ -412,6 +412,9 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
     if report.failed:
         raise ValueError("legion init failed: " + ", ".join(c.name for c in report.checks if c.ok is False))
     _keep_exported(plan, cell, run, secrets_file)
+    api = _client(run)
+    spec = ops.read_spec(str(target / "spec.yaml"), api.env_files, task_cache=cache)
+    ops.prepare_bucket(spec, ops.environment(api, api.env_files), cache=cache)
     return input_hash
 
 
@@ -603,9 +606,25 @@ def _launch(cell: Cell, run: Path, api: Client, fresh: bool, stop: Event,
         raise
 
 
+def _clear_preparation(attempt: Attempt) -> None:
+    attempt.retry_at = None
+    attempt.preparation_deadline = None
+    attempt.preparation_failures = 0
+
+
+def _cached_cooldown(exc: BaseException) -> bool:
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, HubCooldown):
+            return exc.cached
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _retry_launch(plan, cell, run, api, fresh, stop, attempt, cache):
-    if attempt.preparation_deadline is None:
-        attempt.preparation_deadline = time.time() + _PREP_TIMEOUT
+    attempt.preparation_deadline = time.time() + _PREP_TIMEOUT
+    attempt.preparation_failures = 0
     while True:
         _check_stop(stop)
         if (attempt.preparation_failures >= _PREP_FAILURES
@@ -617,11 +636,12 @@ def _retry_launch(plan, cell, run, api, fresh, stop, attempt, cache):
             _check_stop(stop, min(remaining, 60))
         try:
             _launch(cell, run, api, fresh, stop, attempt.input_hash, cache)
-            attempt.retry_at = None
+            _clear_preparation(attempt)
             return
         except _HubSetupTransient as exc:
             attempt.retry_at = time.time() + retry_delay(exc, attempt.preparation_failures)
-            attempt.preparation_failures += 1
+            if not _cached_cooldown(exc):
+                attempt.preparation_failures += 1
             attempt.note = _sweep_error(exc, plan.credentials)
             _save(run, attempt)
 
@@ -900,14 +920,14 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         fresh = attempt.phase == "preparing"
         if fresh:
             _check_stop(stop)
-            if attempt.preparation_deadline is None:
-                attempt.preparation_deadline = time.time() + _PREP_TIMEOUT
-                _save(run, attempt)
+            attempt.preparation_deadline = time.time() + _PREP_TIMEOUT
+            attempt.preparation_failures = 0
+            _save(run, attempt)
             while True:
                 _check_stop(stop)
                 if (attempt.preparation_failures >= _PREP_FAILURES
                         or time.time() >= attempt.preparation_deadline):
-                    attempt.note = "Hub preparation retry budget exhausted; abandon this attempt to retry"
+                    attempt.note = "Hub preparation retry budget exhausted; resume the sweep to retry"
                     _save(run, attempt)
                     return False
                 while attempt.retry_at and (remaining := attempt.retry_at - time.time()) > 0:
@@ -921,9 +941,12 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     attempt.retry_at, attempt.note = None, None
                     break
                 except Exception as exc:
+                    if isinstance(exc, HubStopped):
+                        raise _Paused("sweep stopped") from None
                     if transient(exc):
                         attempt.retry_at = time.time() + retry_delay(exc, attempt.preparation_failures)
-                        attempt.preparation_failures += 1
+                        if not _cached_cooldown(exc):
+                            attempt.preparation_failures += 1
                         attempt.note = _sweep_error(exc, plan.credentials)
                         _save(run, attempt)
                         _check_stop(stop)
@@ -932,13 +955,12 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     if not isinstance(exc, (OSError, TypeError, ValueError, ops.SpecError)):
                         raise
                     attempt.phase = "setup_failed"
-                    attempt.retry_at = None
+                    _clear_preparation(attempt)
                     attempt.note = _sweep_error(exc, plan.credentials)
                     _save(run, attempt)
                     return True
             attempt.phase = "launching"
-            attempt.preparation_deadline = None
-            attempt.preparation_failures = 0
+            _clear_preparation(attempt)
             attempt.started = time.time()
             _save(run, attempt)
         if attempt.phase == "launching":
@@ -956,6 +978,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     _teardown_attempt_jobs(run, attempt, stop)
                     attempt.failure = "controller_lost"
                     attempt.phase = "infrastructure_failure"
+                    _clear_preparation(attempt)
                     attempt.note = None
                     _save(run, attempt)
                     return True
@@ -1029,6 +1052,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
             attempt.phase = "setup_failed"
         else:
             attempt.phase = "infrastructure_failure" if attempt.failure else "completed"
+        _clear_preparation(attempt)
         attempt.note = (
             "ended stuck agent(s) after loop stopped"
             if (not attempt.failure and attempt.stuck_ended)
@@ -1037,6 +1061,8 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         _save(run, attempt)
         return True
     except Exception as exc:
+        if isinstance(exc, HubStopped):
+            exc = _Paused("sweep stopped")
         if not transient(exc) and not isinstance(exc, (_Paused, ClientError, ops.SpecError,
                                                         OSError, TypeError, ValueError)):
             raise
@@ -1046,6 +1072,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     _teardown_attempt_jobs(run, attempt, stop)
                     attempt.failure = 'controller_lost'
                     attempt.phase = 'infrastructure_failure'
+                    _clear_preparation(attempt)
                     attempt.note = None
                     _save(run, attempt)
                     return True
@@ -1142,10 +1169,13 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event,
             _save(run, attempt)
             return attempt.note
         attempt.phase = "infrastructure_failure"
+        _clear_preparation(attempt)
         attempt.note = None
         _save(run, attempt)
         return None
     except Exception as exc:
+        if isinstance(exc, HubStopped):
+            exc = _Paused("sweep stopped")
         if not transient(exc) and not isinstance(exc, (_Paused, ClientError, ops.SpecError,
                                                         OSError, TypeError, ValueError)):
             raise
@@ -1192,7 +1222,7 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
                     raise ValueError(f"{aid}: {attempt.note}") from None
                 attempt.phase = "infrastructure_failure"
                 attempt.failure = "abandoned"
-                attempt.retry_at = None
+                _clear_preparation(attempt)
                 attempt.note = reason
                 _save(run, attempt)
                 say(f"{aid}: abandoned")

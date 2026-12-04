@@ -204,3 +204,28 @@ async def test_repository_discovery_preserves_identity_and_pinned_task(monkeypat
     assert result.task_id.git_commit_id == task.revision
     assert result.task_id.path == Path("tasks") / task.selector
     assert result.manifest()["dataset"] == f"{identity}@{task.revision[:12]}"
+
+
+async def test_sweep_dataset_retries_before_creating_shared_cooldown(monkeypatch):
+    from legion import hub_retry, rundir
+    from legion.harbor import sources
+
+    task = Config.load(EXAMPLES / "pi-hf.yaml").task
+    calls = []
+
+    async def fetch(settings):
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError("temporary")
+        return ("commit", "dataset", ["task"])
+
+    monkeypatch.setattr(sources, "_fetch_dataset", fetch)
+    monkeypatch.setattr(hub_retry.time, "sleep", lambda delay: None)
+    cache = rundir.InitCache()
+    token = sources.dataset_cache.set(cache)
+    try:
+        assert await sources._dataset(task) == ("commit", "dataset", ["task"])
+        assert await sources._dataset(task) == ("commit", "dataset", ["task"])
+    finally:
+        sources.dataset_cache.reset(token)
+    assert calls == [1, 1] and not cache.cooldowns

@@ -614,6 +614,16 @@ class HubBucketStore:
     def list(self, prefix: str) -> list[str]:
         return [r for r, _ in self.list_info(prefix)]
 
+    def top_folders(self, prefix: str) -> set[str]:
+        """List only direct child folders matching a prefix, not their contents."""
+        from huggingface_hub import BucketFolder
+
+        self.stats.add("ops", "list_bucket_tree")
+        full = self.base + prefix
+        return {item.path[len(self.base):].rstrip("/")
+                for item in self.api.list_bucket_tree(self.bucket_id, prefix=full, recursive=False)
+                if isinstance(item, BucketFolder) and item.path.startswith(full)}
+
     def first(self, prefix: str) -> str | None:
         """One file under `prefix` (None: empty), without listing the rest."""
         from huggingface_hub import BucketFile

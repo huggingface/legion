@@ -8,10 +8,10 @@ import stat
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 
-import httpx2
 import pytest
 import yaml
 from huggingface_hub.utils import HfHubHTTPError
+from huggingface_hub.utils import httpx as hf_httpx
 from typer.testing import CliRunner
 
 from legion import cli, rundir
@@ -219,6 +219,9 @@ class FakeBucket:
     def list(self, prefix):
         return [prefix + self.found] if self.found else []
 
+    def top_folders(self, prefix):
+        return set()
+
 
 def test_bucket_writable_reused_and_read_only(tmp_path, monkeypatch):
     spec = _spec(tmp_path)
@@ -280,8 +283,8 @@ def test_missing_probe_on_delete_is_not_a_missing_bucket(tmp_path, monkeypatch):
     bucket = FakeBucket()
 
     def missing(paths):
-        request = httpx2.Request("POST", "https://example.invalid")
-        response = httpx2.Response(404, request=request)
+        request = hf_httpx.Request("POST", "https://example.invalid")
+        response = hf_httpx.Response(404, request=request)
         raise HfHubHTTPError("probe missing", response=response)
 
     monkeypatch.setattr(bucket, "delete", missing)
@@ -307,9 +310,21 @@ def test_cache_deduplicates_concurrent_resolution():
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(cache.get, "task", "key", resolve)
         assert entered.wait(5)
+        contended = Event()
+        original = cache.lock_for
+
+        def lock_for(kind, key):
+            lock = original(kind, key)
+            if lock.locked():
+                contended.set()
+            return lock
+
+        cache.lock_for = lock_for
         second = pool.submit(cache.get, "task", "key", resolve)
+        assert contended.wait(5)
         release.set()
-        assert first.result() == second.result() == {"value": 1}
+        a, b = first.result(), second.result()
+        assert a == b == {"value": 1} and a is not b
     assert len(calls) == 1
 
 
@@ -318,19 +333,20 @@ def test_cache_shares_transient_cooldown_without_caching_failure(monkeypatch):
     now = [100.0]
     monkeypatch.setattr(rundir.time, "time", lambda: now[0])
     monkeypatch.setattr(rundir, "retry_delay", lambda exc, attempt: 90)
-    request = httpx2.Request("GET", "https://example.invalid")
-    response = httpx2.Response(429, headers={"Retry-After": "90"}, request=request)
+    request = hf_httpx.Request("GET", "https://example.invalid")
+    response = hf_httpx.Response(429, headers={"Retry-After": "90"}, request=request)
     calls = []
 
     def resolve():
         calls.append(1)
         if len(calls) == 1:
-            raise httpx2.HTTPStatusError("limited", request=request, response=response)
+            raise hf_httpx.HTTPStatusError("limited", request=request, response=response)
         return "ok"
 
     for _ in range(2):
-        with pytest.raises(httpx2.HTTPStatusError):
+        with pytest.raises(rundir.HubCooldown) as error:
             cache.get("task", "key", resolve)
+        assert error.value.retry_at == 190
     assert len(calls) == 1
     now[0] += 90
     assert cache.get("task", "key", resolve) == "ok"
@@ -343,9 +359,9 @@ def test_sweep_lists_one_prefix_and_checks_each_swarm(tmp_path, monkeypatch):
 
     def list_prefix(prefix):
         calls.append(prefix)
-        return ["sweep-deadbeef-first-r0/agent/file"]
+        return {"sweep-deadbeef-first-r0"}
 
-    monkeypatch.setattr(bucket, "list", list_prefix)
+    monkeypatch.setattr(bucket, "top_folders", list_prefix)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
     cache = rundir.InitCache(sweep_id="deadbeef")
     first = _spec(tmp_path).model_copy(update={"swarm": "sweep-deadbeef-first-r0"})
@@ -361,8 +377,8 @@ def test_missing_bucket_is_cached_and_delete_retry_is_idempotent(tmp_path, monke
     spec = _spec(tmp_path)
     bucket = FakeBucket()
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
-    request = httpx2.Request("POST", "https://example.invalid")
-    response = httpx2.Response(404, request=request)
+    request = hf_httpx.Request("POST", "https://example.invalid")
+    response = hf_httpx.Response(404, request=request)
     calls = []
 
     def missing(files):
@@ -381,7 +397,7 @@ def test_missing_bucket_is_cached_and_delete_retry_is_idempotent(tmp_path, monke
     def deleted(paths):
         calls.append(1)
         if len(calls) == 1:
-            raise httpx2.ReadTimeout("lost reply", request=request)
+            raise hf_httpx.ReadTimeout("lost reply", request=request)
         raise HfHubHTTPError("already deleted", response=response)
 
     monkeypatch.setattr(bucket, "delete", deleted)
@@ -740,3 +756,80 @@ def test_check_task_wants_commits(tmp_path):
     assert ok.ok is True and "pinned" in ok.detail
     bad = rundir.check_task(spec(sha, "main"))
     assert bad.ok is False and "task.git_commit_id" in bad.detail
+
+
+def test_nested_cooldowns_share_absolute_deadline_and_fresh_errors(monkeypatch):
+    from legion import hub_retry
+
+    clock = [100.0]
+    monkeypatch.setattr(hub_retry.time, "time", lambda: clock[0])
+    monkeypatch.setattr(hub_retry.random, "uniform", lambda a, b: b)
+    cache = rundir.InitCache()
+    calls = []
+    request = hf_httpx.Request("GET", "https://example.invalid")
+    response = hf_httpx.Response(429, headers={"Retry-After": "200"}, request=request)
+
+    def fail():
+        calls.append(1)
+        response.raise_for_status()
+
+    def nested():
+        return cache.get("dataset", "x", fail)
+
+    with pytest.raises(hub_retry.HubCooldown) as first:
+        cache.get("task", "x", nested)
+    assert first.value.retry_at == 301
+    clock[0] = 150
+    with pytest.raises(hub_retry.HubCooldown) as second:
+        cache.get("task", "x", nested)
+    assert second.value is not first.value and second.value.cached
+    assert hub_retry.retry_delay(second.value, 3) == 151
+    assert calls == [1]
+    clock[0] = 301
+    assert cache.get("task", "x", lambda: cache.get("dataset", "x", lambda: "ok")) == "ok"
+
+
+def test_cache_lock_wait_stops_without_caching_stop():
+    from legion import hub_retry
+
+    stop = Event()
+    cache = rundir.InitCache(stop=stop)
+    lock = cache.lock_for("board", "same")
+    lock.acquire()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(cache.get, "board", "same", lambda: "never")
+        stop.set()
+        with pytest.raises(hub_retry.HubStopped):
+            future.result(timeout=2)
+    lock.release()
+    assert cache.cooldowns == {}
+
+
+def test_created_missing_bucket_is_reprobed_with_logged_in_token(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    from legion import ops
+
+    spec = _spec(tmp_path)
+    bucket = FakeBucket()
+    cache = rundir.InitCache()
+    calls = []
+    request = hf_httpx.Request("POST", "https://example.invalid")
+    response = hf_httpx.Response(404, request=request)
+    original = bucket.upload
+
+    def upload(files):
+        calls.append(1)
+        if len(calls) == 1:
+            raise HfHubHTTPError("missing", response=response)
+        original(files)
+
+    monkeypatch.setattr(bucket, "upload", upload)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    monkeypatch.setattr(huggingface_hub, "get_token", lambda: "logged-in-token")
+    monkeypatch.setattr(huggingface_hub.HfApi, "create_bucket", lambda *args, **kwargs: None)
+    env = {"HF_TOKEN": "logged-in-token"}
+    assert "missing" in rundir.check_bucket(spec, env, rundir.InitReport(), cache).detail
+    ops.prepare_bucket(spec, {}, cache)
+    assert "writable" in rundir.check_bucket(spec, env, rundir.InitReport(), cache).detail
+    assert len(calls) == 2

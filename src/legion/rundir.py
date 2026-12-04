@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -45,7 +45,8 @@ from huggingface_hub.utils import HfHubHTTPError
 from pydantic import ValidationError
 
 from legion.buckets import bucket_url, resolve_bucket_id
-from legion.hub_retry import retry, retry_delay, transient
+from legion.hub_retry import HubCooldown, HubStopped, retry, retry_delay, transient
+from legion.hub_retry import _chain as _causes
 from legion.models import CommsSpec, SwarmSpec, board_url_default, load_spec_yaml, max_workers
 from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import Spec, resolve, validation_lines
@@ -103,34 +104,53 @@ class InitCache:
         with self.lock:
             return self.locks.setdefault((kind, key), Lock())
 
-    def get(self, kind, key, resolve):
-        cache_key = (kind, key)
+    @contextmanager
+    def acquire(self, kind, key):
         lock = self.lock_for(kind, key)
         while not lock.acquire(timeout=0.1):
             if self.stop is not None and self.stop.is_set():
-                raise InterruptedError("sweep stopped")
+                raise HubStopped("sweep stopped")
         try:
             if self.stop is not None and self.stop.is_set():
-                raise InterruptedError("sweep stopped")
+                raise HubStopped("sweep stopped")
+            yield
+        finally:
+            lock.release()
+
+    def get(self, kind, key, resolve):
+        cache_key = (kind, key)
+        with self.acquire(kind, key):
             with self.lock:
-                if cache_key in self.values:
-                    return deepcopy(self.values[cache_key])
+                present = cache_key in self.values
+                value = self.values.get(cache_key)
                 cooldown = self.cooldowns.get(cache_key)
-                if cooldown and time.time() < cooldown[0]:
-                    raise cooldown[1]
-                self.cooldowns.pop(cache_key, None)
+                if cooldown and time.time() >= cooldown[0]:
+                    self.cooldowns.pop(cache_key, None)
+                    cooldown = None
+            if present:
+                return deepcopy(value)
+            if cooldown:
+                raise HubCooldown(*cooldown, cached=True)
             try:
                 value = resolve()
             except Exception as exc:
                 if transient(exc):
+                    prior = next((e for e in _causes(exc) if isinstance(e, HubCooldown)), None)
+                    deadline = prior.retry_at if prior else time.time() + retry_delay(exc, 0)
+                    detail = str(prior or exc)
                     with self.lock:
-                        self.cooldowns[cache_key] = (time.time() + retry_delay(exc, 0), exc)
+                        self.cooldowns[cache_key] = (deadline, detail)
+                    raise HubCooldown(deadline, detail, cached=prior.cached if prior else False) from exc
                 raise
             with self.lock:
                 self.values[cache_key] = value
             return deepcopy(value)
-        finally:
-            lock.release()
+
+    def invalidate_missing_bucket(self, key):
+        with self.acquire("bucket", key), self.lock:
+            value = self.values.get(("bucket", key))
+            if value is not None and not value[1]:
+                self.values.pop(("bucket", key), None)
 
     def get_task(self, key, resolve):
         return self.get("task", key, resolve)
@@ -540,18 +560,18 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
         phase = "list"
         if cache and cache.sweep_prefix and spec.swarm.startswith(cache.sweep_prefix):
             paths = cache.get("prefix", (bucket_id, token, cache.sweep_prefix),
-                              lambda: retry(lambda: b.list(cache.sweep_prefix), stop=cache.stop))
-            found = next((p for p in paths if p.startswith(f"{spec.swarm}/")), None)
+                              lambda: retry(lambda: b.top_folders(cache.sweep_prefix), stop=cache.stop))
+            found = spec.swarm if spec.swarm in paths else None
         else:
             found = retry(lambda: b.first(f"{spec.swarm}/"), stop=cache.stop if cache else None)
     except HfHubHTTPError as e:
-        if cache is not None and transient(e):
+        if isinstance(e, HubStopped) or cache is not None and transient(e):
             raise
         if getattr(e.response, "status_code", None) == 404 and "/" in bucket_id and phase in {"upload", "list"}:
             return Check("bucket", True, f"{bucket_id}: missing; will be created private by legion launch")
         return Check("bucket", False, f"{spec.bucket_id}: not writable: {type(e).__name__}: {e}")
     except Exception as e:
-        if cache is not None and transient(e):
+        if isinstance(e, HubStopped) or cache is not None and transient(e):
             raise
         return Check("bucket", False, f"{spec.bucket_id}: not writable: {type(e).__name__}: {e}")
     if found:
@@ -619,7 +639,7 @@ def check_board(spec: SwarmSpec, env: Mapping[str, str], *, cache: InitCache | N
 
         code = retry(health, stop=cache.stop if cache else None)
     except httpx.HTTPError as e:
-        if cache is not None and transient(e):
+        if isinstance(e, HubStopped) or cache is not None and transient(e):
             raise
         return Check("board", False, f"{url}: {type(e).__name__}: {e}")
     return Check("board", code == 200, f"{c.invite_env} set; {url} -> {code}; join not tested")
@@ -856,29 +876,45 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
             rep.created.append(f"Space {space} (private, from {c.template})")
         h = {"Authorization": f"Bearer {hf}"}  # the private Space's gate
         end = time.monotonic() + BOARD_WAIT_S
+        last_transient = None
         while True:
-            # msgboard's Space app answers 200 {"status": "starting", "error": ...} while it
-            # restores or waits for the replica lease (other calls get 503): only "ok" is ready
+            delay = 10.0
             try:
                 r = httpx.get(f"{url}/v1/health", headers=h, timeout=10)
-                if r.status_code == 429 or (raise_transient and r.status_code >= 500):
+                if r.status_code == 429 or r.status_code >= 500:
                     r.raise_for_status()
+                if 400 <= r.status_code < 500:
+                    return Check("board space", False, f"{url}/v1/health -> {r.status_code}"), {}
                 body = r.json() if r.status_code == 200 else None
-            except (httpx.HTTPError, ValueError) as e:  # building or restarting; not JSON yet
-                if raise_transient and transient(e):
-                    raise
+            except (httpx.HTTPError, ValueError) as e:
                 state: int | str = type(e).__name__
+                if transient(e):
+                    last_transient = e
+                    if getattr(getattr(e, "response", None), "status_code", None) == 429:
+                        delay = max(delay, retry_delay(e, 0))
+                        if raise_transient and delay > max(0.0, end - time.monotonic()):
+                            raise
+                else:
+                    last_transient = None
             else:
+                last_transient = None
                 if not isinstance(body, dict):
                     state = r.status_code
                 elif body.get("status") == "ok":
                     break
                 else:
                     state = f"{body.get('status')}" + (f": {body['error']}" if body.get("error") else "")
-            if time.monotonic() > end:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                if raise_transient and last_transient is not None:
+                    raise last_transient
                 return Check("board space", False, f"{url}/v1/health -> {state} after "
                                                    f"{BOARD_WAIT_S:.0f} s"), {}
-            _sleep(10)
+            if cache and cache.stop is not None:
+                if cache.stop.wait(min(delay, remaining)):
+                    raise HubStopped("sweep stopped")
+            else:
+                _sleep(min(delay, remaining))
         h["X-Msgboard-Token"] = master  # the operator token is the board's admin token
         def post(path, **kwargs):
             def request():
@@ -920,7 +956,7 @@ def provision_board(data: Any, run_dir: Path, env: Mapping[str, str],
                              f"BOARD_ADMIN_INVITE={url}/?invite={r.json()['code']}\n")
             rep.created.append(f"{BOARD_ENV} BOARD_ADMIN_INVITE (open it to join the board as admin)")
     except Exception as e:
-        if raise_transient and transient(e):
+        if isinstance(e, HubStopped) or raise_transient and transient(e):
             raise
         return Check("board space", False, f"{space}: {type(e).__name__}: {e}"), {}
     return Check("board space", True, f"{space}: board answers, #{c.channel}, "
@@ -975,7 +1011,7 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
             "bucket_id": (cache.resolve_bucket(spec.bucket_id, spec.namespace, token) if cache else
                           retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token))))})
     except Exception as e:
-        if raise_transient and transient(e):
+        if isinstance(e, HubStopped) or raise_transient and transient(e):
             raise
         return Check("dashboard", False, f"bucket_id: {type(e).__name__}: {e}")
     row = dashboard_row(resolved)
@@ -1011,7 +1047,7 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
             f.write_text(json.dumps(row, indent=1) + "\n", encoding="utf-8")
             retry(lambda: store.upload([(f, rel)]), stop=cache.stop if cache else None)
     except Exception as e:
-        if raise_transient and transient(e):
+        if isinstance(e, HubStopped) or raise_transient and transient(e):
             raise
         return Check("dashboard", False, f"{d.registry}/{rel}: {type(e).__name__}: {e}")
     return Check("dashboard", True, f"{d.registry}/{rel} written")
@@ -1191,7 +1227,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                 board_key = board_space(comms, substitute(data["swarm"], {**env, **values})).lower()
             except (ValueError, TypeError, KeyError):
                 pass  # provision_board reports an invalid comms block
-        with cache.lock_for("board", board_key) if cache else nullcontext():
+        with cache.acquire("board", board_key) if cache else nullcontext():
             board, made = provision_board(data, d, {**env, **values}, rep, raise_transient=cache is not None,
                                           cache=cache)
         rep.checks.append(board)
@@ -1241,7 +1277,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                    check_providers(spec, secret_env), check_board(spec, secret_env, cache=cache),
                    check_venv(secret_env), check_world(spec, secret_env, d)]
     # The duplicate-board check and dashboard write must remain atomic within this sweep.
-    with cache.lock_for("dashboard", spec.dashboard.registry) if cache and spec.dashboard else nullcontext():
+    with cache.acquire("dashboard", spec.dashboard.registry) if cache and spec.dashboard else nullcontext():
         rep.checks.append(register_dashboard(spec, secret_env, raise_transient=cache is not None, cache=cache))
     if spec.compute.kind == "slurm":  # the job scripts `legion launch` submits; an edited copy is kept
         copy_experiment(SLURM_SCRIPTS, d / "slurm", rep, need=None)

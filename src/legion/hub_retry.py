@@ -12,6 +12,19 @@ import httpx
 from huggingface_hub.utils import httpx as hf_httpx
 
 
+class HubStopped(Exception):
+    """Sweep cancellation while waiting for Hub work."""
+
+
+class HubCooldown(Exception):
+    """A shared absolute retry deadline, without a shared exception object."""
+
+    def __init__(self, retry_at: float, detail: str, *, cached: bool = False):
+        super().__init__(detail)
+        self.retry_at = retry_at
+        self.cached = cached
+
+
 def _chain(exc: BaseException):
     seen = set()
     while exc is not None and id(exc) not in seen:
@@ -21,7 +34,11 @@ def _chain(exc: BaseException):
 
 
 def transient(exc: BaseException) -> bool:
+    if isinstance(exc, HubStopped):
+        return False
     for cause in _chain(exc):
+        if isinstance(cause, HubCooldown):
+            return True
         response = getattr(cause, "response", None)
         status = getattr(response, "status_code", None)
         if isinstance(status, int):
@@ -47,6 +64,14 @@ def transient(exc: BaseException) -> bool:
 
 def retry_delay(exc: BaseException, attempt: int) -> float:
     """The capped exponential delay, never shorter than the server's Retry-After."""
+    cooldown = next((cause for cause in _chain(exc) if isinstance(cause, HubCooldown)), None)
+    if cooldown is not None:
+        return max(0.0, cooldown.retry_at - time.time())
+    delay = _base_delay(exc, attempt)
+    return delay + random.uniform(0, min(1.0, delay * 0.1))
+
+
+def _base_delay(exc: BaseException, attempt: int) -> float:
     delay = min(30.0, 0.25 * 2 ** min(attempt, 7))
     response = next((r for cause in _chain(exc) if (r := getattr(cause, "response", None)) is not None), None)
     header = (getattr(response, "headers", None) or {}).get("Retry-After")
@@ -63,24 +88,24 @@ def retry_delay(exc: BaseException, attempt: int) -> float:
                 value = 0
         if math.isfinite(value):
             delay = max(delay, value)
-    return delay + random.uniform(0, min(1.0, delay * 0.1))
+    return delay
 
 
 def retry(call, *, stop=None):
     for attempt in range(4):
         try:
             if stop is not None and stop.is_set():
-                raise InterruptedError("sweep stopped")
+                raise HubStopped("sweep stopped")
             return call()
         except Exception as exc:
-            if not transient(exc) or attempt == 3:
+            if isinstance(exc, HubCooldown) or not transient(exc) or attempt == 3:
                 raise
             delay = retry_delay(exc, attempt)
             # Do not violate a long Retry-After; leave it to the caller to reschedule.
-            if delay > 30:
+            if _base_delay(exc, attempt) > 30:
                 raise
             if stop is not None:
                 if stop.wait(delay):
-                    raise InterruptedError("sweep stopped") from exc
+                    raise HubStopped("sweep stopped") from None
             else:
                 time.sleep(delay)

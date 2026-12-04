@@ -10,9 +10,9 @@ from threading import Event
 from types import SimpleNamespace
 
 import httpx
-import httpx2
 import huggingface_hub
 import pytest
+from huggingface_hub.utils import httpx as hf_httpx
 from typer.testing import CliRunner
 
 import legion
@@ -476,9 +476,9 @@ def test_rate_limited_preparation_retries_in_place(matrix, tmp_path, monkeypatch
     def upload(files):
         calls.append(1)
         if len(calls) <= 4:
-            request = httpx2.Request("POST", "https://example.invalid")
-            response = httpx2.Response(429, headers={"Retry-After": "1"}, request=request)
-            raise httpx2.HTTPStatusError("rate limited", request=request, response=response)
+            request = hf_httpx.Request("POST", "https://example.invalid")
+            response = hf_httpx.Response(429, headers={"Retry-After": "1"}, request=request)
+            raise hf_httpx.HTTPStatusError("rate limited", request=request, response=response)
         original_upload(files)
 
     monkeypatch.setattr(bucket, "upload", upload)
@@ -529,9 +529,9 @@ def test_transient_bucket_creation_is_retried_before_launch(matrix, tmp_path, mo
     def create(*args, **kwargs):
         calls.append(1)
         if len(calls) <= 4:
-            request = httpx2.Request("POST", "https://example.invalid")
-            response = httpx2.Response(429, headers={"Retry-After": "0"}, request=request)
-            raise httpx2.HTTPStatusError("limited", request=request, response=response)
+            request = hf_httpx.Request("POST", "https://example.invalid")
+            response = hf_httpx.Response(429, headers={"Retry-After": "0"}, request=request)
+            raise hf_httpx.HTTPStatusError("limited", request=request, response=response)
 
     monkeypatch.setattr(huggingface_hub.HfApi, "create_bucket", create)
     result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
@@ -544,16 +544,16 @@ def test_transient_bucket_creation_is_retried_before_launch(matrix, tmp_path, mo
 def test_reconcile_retries_transient_prelaunch_hub_failure(matrix, tmp_path, monkeypatch):
     root = tmp_path / "runs"
     plan, run = _record(root, matrix, "launching")
-    request = httpx2.Request("POST", "https://example.invalid")
-    response = httpx2.Response(429, headers={"Retry-After": "0"}, request=request)
+    request = hf_httpx.Request("POST", "https://example.invalid")
+    response = hf_httpx.Response(429, headers={"Retry-After": "0"}, request=request)
     calls = []
 
     def launch(*args):
         calls.append(1)
         if len(calls) == 1:
             try:
-                raise httpx2.HTTPStatusError("limited", request=request, response=response)
-            except httpx2.HTTPStatusError as exc:
+                raise hf_httpx.HTTPStatusError("limited", request=request, response=response)
+            except hf_httpx.HTTPStatusError as exc:
                 raise sweep._HubSetupTransient("limited") from exc
 
     monkeypatch.setattr(sweep, "_launch", launch)
@@ -574,9 +574,9 @@ def test_preparation_retry_after_beyond_budget_pauses(matrix, tmp_path, monkeypa
 
     def limited(files):
         calls.append(1)
-        request = httpx2.Request("POST", "https://example.invalid")
-        response = httpx2.Response(429, headers={"Retry-After": "3600"}, request=request)
-        raise httpx2.HTTPStatusError("limited", request=request, response=response)
+        request = hf_httpx.Request("POST", "https://example.invalid")
+        response = hf_httpx.Response(429, headers={"Retry-After": "3600"}, request=request)
+        raise hf_httpx.HTTPStatusError("limited", request=request, response=response)
 
     monkeypatch.setattr(bucket, "upload", limited)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
@@ -600,9 +600,9 @@ def test_persistent_preparation_failure_exhausts_budget(matrix, tmp_path, monkey
 
     def limited(files):
         calls.append(1)
-        request = httpx2.Request("POST", "https://example.invalid")
-        response = httpx2.Response(503, request=request)
-        raise httpx2.HTTPStatusError("unavailable", request=request, response=response)
+        request = hf_httpx.Request("POST", "https://example.invalid")
+        response = hf_httpx.Response(503, request=request)
+        raise hf_httpx.HTTPStatusError("unavailable", request=request, response=response)
 
     monkeypatch.setattr(bucket, "upload", limited)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
@@ -625,12 +625,12 @@ def test_long_retry_after_is_saved_before_driver_stops(matrix, tmp_path, monkeyp
     run.mkdir()
     write_json(run / "attempt.json", Attempt().model_dump())
     stop = Event()
-    request = httpx2.Request("POST", "https://example.invalid")
-    response = httpx2.Response(429, headers={"Retry-After": "90"}, request=request)
+    request = hf_httpx.Request("POST", "https://example.invalid")
+    response = hf_httpx.Response(429, headers={"Retry-After": "90"}, request=request)
 
     def unavailable(files):
         stop.set()
-        raise httpx2.HTTPStatusError("rate limited", request=request, response=response)
+        raise hf_httpx.HTTPStatusError("rate limited", request=request, response=response)
 
     bucket = FakeBucket()
     monkeypatch.setattr(bucket, "upload", unavailable)
@@ -667,9 +667,9 @@ def test_permanent_task_fetch_error_fails_preparation(matrix, tmp_path, monkeypa
 
     async def pin_tasks(settings, names):
         calls.append(1)
-        request = httpx2.Request("GET", "https://example.invalid")
-        response = httpx2.Response(status, request=request)
-        raise httpx2.HTTPStatusError("permanent failure", request=request, response=response)
+        request = hf_httpx.Request("GET", "https://example.invalid")
+        response = hf_httpx.Response(status, request=request)
+        raise hf_httpx.HTTPStatusError("permanent failure", request=request, response=response)
 
     monkeypatch.setattr(sources, "pin_tasks", pin_tasks)
     assert sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
@@ -1695,3 +1695,90 @@ def test_post_drain_worker_failure_releases_managed_server(matrix, tmp_path, mon
     assert receipt['failure'] == 'worker_accounting_failed'
     assert not receipt['selector_server_held'] and not live
     assert not respx_mock.calls
+
+
+def test_preparation_budget_resets_on_resume_after_long_retry(matrix, tmp_path, monkeypatch):
+    plan = make_plan(matrix)
+    run = tmp_path / "run"
+    run.mkdir()
+    now = time.time()
+    write_json(run / "attempt.json", Attempt(retry_at=now - 1, preparation_deadline=now - 300,
+                                               preparation_failures=4).model_dump())
+    calls = []
+
+    def prepare(*args):
+        calls.append(1)
+        raise ValueError("bad spec")
+
+    monkeypatch.setattr(sweep, "_prepare", prepare)
+    assert sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
+    attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert calls == [1] and attempt.phase == "setup_failed"
+    assert attempt.retry_at is None and attempt.preparation_deadline is None and attempt.preparation_failures == 0
+
+
+def test_bucket_creation_pauses_before_launch_and_resumes(matrix, tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    plan, run = _record(root, matrix, "preparing")
+    now = time.time()
+    calls = []
+
+    def prepare(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            request = hf_httpx.Request("POST", "https://example.invalid")
+            response = hf_httpx.Response(429, headers={"Retry-After": "3600"}, request=request)
+            response.raise_for_status()
+        raise ValueError("done retrying")
+
+    monkeypatch.setattr(sweep, "_prepare", prepare)
+    assert not sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
+    attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert attempt.phase == "preparing" and attempt.retry_at > now + 300
+    attempt.retry_at = now - 1
+    write_json(run / "attempt.json", attempt.model_dump())
+    assert sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
+    assert len(calls) == 2
+
+
+def test_bucket_creation_long_rate_limit_resumes_preparing_attempt(matrix, tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    plan, run = _record(root, matrix, "preparing")
+    _fake_cluster(monkeypatch, root, crash=False)
+    calls = []
+
+    def create(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            request = hf_httpx.Request("POST", "https://example.invalid")
+            response = hf_httpx.Response(429, headers={"Retry-After": "3600"}, request=request)
+            response.raise_for_status()
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "create_bucket", create)
+    assert not sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
+    attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert attempt.phase == "preparing" and attempt.retry_at > time.time() + 300
+    attempt.retry_at = time.time() - 1
+    attempt.preparation_deadline = time.time() - 300
+    attempt.preparation_failures = 4
+    write_json(run / "attempt.json", attempt.model_dump())
+    assert sweep._run_attempt(plan, plan.cells[0], run, None, None, Event(), rundir.InitCache())
+    attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert attempt.phase == "completed" and attempt.retry_at is None and attempt.preparation_deadline is None
+    assert attempt.preparation_failures == 0 and len(calls) == 2
+
+
+def test_reconcile_resets_expired_launch_budget(matrix, tmp_path, monkeypatch):
+    plan, run = _record(tmp_path / "runs", matrix, "launching")
+    attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    attempt.retry_at = time.time() - 1
+    attempt.preparation_deadline = time.time() - 300
+    attempt.preparation_failures = 4
+    write_json(run / "attempt.json", attempt.model_dump())
+    calls = []
+    monkeypatch.setattr(sweep, "_launch", lambda *args: calls.append(1))
+    monkeypatch.setattr(sweep, "_running_status", lambda *args: {})
+    assert sweep._reconcile(plan, plan.cells[0], run, Event(), rundir.InitCache()) is None
+    attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert calls == [1] and attempt.phase == "running"
+    assert attempt.retry_at is None and attempt.preparation_deadline is None and attempt.preparation_failures == 0

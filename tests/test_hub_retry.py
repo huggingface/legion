@@ -3,8 +3,8 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from threading import Event
 
-import httpx2
 import pytest
+from huggingface_hub.utils import httpx as hf_httpx
 
 from legion import hub_retry
 
@@ -17,20 +17,20 @@ def no_jitter(monkeypatch):
 def test_retry_after_and_permanent_errors(monkeypatch):
     delays = []
     monkeypatch.setattr(hub_retry.time, "sleep", delays.append)
-    request = httpx2.Request("GET", "https://example.invalid")
+    request = hf_httpx.Request("GET", "https://example.invalid")
     calls = []
 
     def limited():
         calls.append(1)
         if len(calls) < 3:
-            response = httpx2.Response(429, headers={"Retry-After": "2"}, request=request)
-            raise httpx2.HTTPStatusError("rate limited", request=request, response=response)
+            response = hf_httpx.Response(429, headers={"Retry-After": "2"}, request=request)
+            raise hf_httpx.HTTPStatusError("rate limited", request=request, response=response)
         return "ok"
 
     assert hub_retry.retry(limited) == "ok"
     assert delays == [2, 2]
-    response = httpx2.Response(403, request=request)
-    with pytest.raises(httpx2.HTTPStatusError):
+    response = hf_httpx.Response(403, request=request)
+    with pytest.raises(hf_httpx.HTTPStatusError):
         hub_retry.retry(lambda: response.raise_for_status())
     assert delays == [2, 2]
 
@@ -38,18 +38,18 @@ def test_retry_after_and_permanent_errors(monkeypatch):
 def test_retry_is_bounded(monkeypatch):
     delays = []
     monkeypatch.setattr(hub_retry.time, "sleep", delays.append)
-    request = httpx2.Request("GET", "https://example.invalid")
-    with pytest.raises(httpx2.ConnectError):
-        hub_retry.retry(lambda: (_ for _ in ()).throw(httpx2.ConnectError("offline", request=request)))
+    request = hf_httpx.Request("GET", "https://example.invalid")
+    with pytest.raises(hf_httpx.ConnectError):
+        hub_retry.retry(lambda: (_ for _ in ()).throw(hf_httpx.ConnectError("offline", request=request)))
     assert delays == [0.25, 0.5, 1.0]
 
 
 def test_retry_after_above_bound_does_not_retry_early(monkeypatch):
     delays = []
     monkeypatch.setattr(hub_retry.time, "sleep", delays.append)
-    request = httpx2.Request("GET", "https://example.invalid")
-    response = httpx2.Response(429, headers={"Retry-After": "90"}, request=request)
-    with pytest.raises(httpx2.HTTPStatusError):
+    request = hf_httpx.Request("GET", "https://example.invalid")
+    response = hf_httpx.Response(429, headers={"Retry-After": "90"}, request=request)
+    with pytest.raises(hf_httpx.HTTPStatusError):
         hub_retry.retry(lambda: response.raise_for_status())
     assert delays == []
 
@@ -58,18 +58,18 @@ def test_retry_stops_before_call_or_during_backoff():
     stop = Event()
     stop.set()
     calls = []
-    with pytest.raises(InterruptedError):
+    with pytest.raises(hub_retry.HubStopped):
         hub_retry.retry(lambda: calls.append(1), stop=stop)
     assert not calls
 
     stop.clear()
-    request = httpx2.Request("GET", "https://example.invalid")
+    request = hf_httpx.Request("GET", "https://example.invalid")
 
     def interrupted():
         stop.set()
-        raise httpx2.ConnectError("offline", request=request)
+        raise hf_httpx.ConnectError("offline", request=request)
 
-    with pytest.raises(InterruptedError):
+    with pytest.raises(hub_retry.HubStopped):
         hub_retry.retry(interrupted, stop=stop)
 
 
@@ -77,24 +77,24 @@ def test_retry_stops_before_call_or_during_backoff():
     (401, False), (403, False), (404, False), (429, True), (500, True), (503, True),
 ])
 def test_http_error_classification(status, retryable):
-    request = httpx2.Request("GET", "https://example.invalid")
-    response = httpx2.Response(status, request=request)
-    error = httpx2.HTTPStatusError("request failed", request=request, response=response)
+    request = hf_httpx.Request("GET", "https://example.invalid")
+    response = hf_httpx.Response(status, request=request)
+    error = hf_httpx.HTTPStatusError("request failed", request=request, response=response)
     assert hub_retry.transient(error) is retryable
 
 
 def test_wrapped_hub_error_retains_retry_after():
-    request = httpx2.Request("GET", "https://example.invalid")
-    response = httpx2.Response(429, headers={"Retry-After": "90"}, request=request)
+    request = hf_httpx.Request("GET", "https://example.invalid")
+    response = hf_httpx.Response(429, headers={"Retry-After": "90"}, request=request)
     error = RuntimeError("download failed")
-    error.__cause__ = httpx2.HTTPStatusError("rate limited", request=request, response=response)
+    error.__cause__ = hf_httpx.HTTPStatusError("rate limited", request=request, response=response)
     assert hub_retry.transient(error)
     assert hub_retry.retry_delay(error, 0) == 90
 
 
 @pytest.mark.parametrize("naive", [False, True])
 def test_retry_after_http_date_and_invalid_header(naive, monkeypatch):
-    request = httpx2.Request("GET", "https://example.invalid")
+    request = hf_httpx.Request("GET", "https://example.invalid")
     fixed = datetime(2030, 1, 1, tzinfo=UTC)
 
     class FixedDatetime(datetime):
@@ -105,8 +105,8 @@ def test_retry_after_http_date_and_invalid_header(naive, monkeypatch):
     monkeypatch.setattr(hub_retry, "datetime", FixedDatetime)
     date = fixed + timedelta(seconds=90)
     header = date.strftime("%a %b %d %H:%M:%S %Y") if naive else format_datetime(date, usegmt=True)
-    response = httpx2.Response(429, headers={"Retry-After": header}, request=request)
-    error = httpx2.HTTPStatusError("limited", request=request, response=response)
+    response = hf_httpx.Response(429, headers={"Retry-After": header}, request=request)
+    error = hf_httpx.HTTPStatusError("limited", request=request, response=response)
     assert hub_retry.retry_delay(error, 0) == 90
     response.headers["Retry-After"] = "invalid"
     assert hub_retry.retry_delay(error, 0) == 0.25
@@ -134,3 +134,29 @@ def test_git_timeout_and_merged_output_are_transient():
 def test_xet_http_error_without_response(status, retryable):
     error = ConnectionError(f"Network error: HTTP status client error ({status} error)")
     assert hub_retry.transient(error) is retryable
+
+
+def test_retry_after_thirty_is_not_rejected_by_jitter(monkeypatch):
+    monkeypatch.setattr(hub_retry.random, "uniform", lambda a, b: b)
+    sleeps, calls = [], []
+    monkeypatch.setattr(hub_retry.time, "sleep", sleeps.append)
+    request = hf_httpx.Request("GET", "https://example.invalid")
+    response = hf_httpx.Response(429, headers={"Retry-After": "30"}, request=request)
+
+    def once():
+        calls.append(1)
+        if len(calls) == 1:
+            response.raise_for_status()
+        return "ok"
+
+    assert hub_retry.retry(once) == "ok"
+    assert sleeps == [31.0]
+
+
+def test_stop_never_inherits_transient_cause():
+    try:
+        raise TimeoutError("offline")
+    except TimeoutError as exc:
+        stopped = hub_retry.HubStopped("sweep stopped")
+        stopped.__cause__ = exc
+    assert not hub_retry.transient(stopped)

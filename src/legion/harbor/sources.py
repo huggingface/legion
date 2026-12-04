@@ -27,6 +27,7 @@ from huggingface_hub import constants, snapshot_download
 from huggingface_hub.errors import HFValidationError
 from huggingface_hub.utils import validate_repo_id
 
+from legion.hub_retry import retry
 from legion.secrets_file import secret_env
 
 from .config import TaskSettings
@@ -56,7 +57,7 @@ async def _dataset(settings: TaskSettings):
     if cache is not None:
         key = (settings.repo, settings.revision, settings.dataset)
         return await asyncio.to_thread(cache.get, "dataset", key,
-                                       lambda: asyncio.run(_fetch_dataset(settings)))
+                                       lambda: retry(lambda: asyncio.run(_fetch_dataset(settings)), stop=cache.stop))
     return await _fetch_dataset(settings)
 
 

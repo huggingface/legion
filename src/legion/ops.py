@@ -29,7 +29,7 @@ from pydantic import ValidationError
 
 from legion.buckets import resolve_bucket_id
 from legion.client import Client, ClientError, local_run
-from legion.hub_retry import retry, transient
+from legion.hub_retry import HubStopped, retry, transient
 from legion.models import (
     STOP_SLACK_S,
     VERIFY_WAIT,
@@ -79,11 +79,11 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
         model = Spec if isinstance(data, dict) and "task" in data else SwarmSpec
         raise SpecError(validation_lines(e, model, spec_file)) from None
     except ValueError as e:  # an unset ${VAR}, a bad --env line
-        if task_cache is not None and transient(e):
+        if isinstance(e, HubStopped) or task_cache is not None and transient(e):
             raise
         raise SpecError([f"{spec_file}: {e}"]) from None
     except (OSError, yaml.YAMLError) as e:  # unreadable file, broken YAML (a save in progress)
-        if task_cache is not None and transient(e):
+        if isinstance(e, HubStopped) or task_cache is not None and transient(e):
             raise
         raise SpecError([f"{spec_file}: {' '.join(str(e).split())}"]) from None
     base = path.parent
@@ -144,7 +144,7 @@ def harbor_spec(path: Path, env_files=(), *, data=None, task_cache=None) -> Swar
         try:
             task = retry(lambda: asyncio.run(pin()), stop=task_cache.stop if task_cache else None)
         except Exception as e:
-            if task_cache is not None and transient(e):
+            if isinstance(e, HubStopped) or task_cache is not None and transient(e):
                 raise
             raise SpecError([(f"{path}: task: cannot pin {spec.task.repo} "
                               f"({spec.task.selector}@{spec.task.revision}): {e}")]) from e
@@ -152,7 +152,7 @@ def harbor_spec(path: Path, env_files=(), *, data=None, task_cache=None) -> Swar
             task.update(retry(lambda: asyncio.run(sources.verify_waits(task)),
                               stop=task_cache.stop if task_cache else None))
         except Exception as e:
-            if task_cache is not None and transient(e):
+            if isinstance(e, HubStopped) or task_cache is not None and transient(e):
                 raise
             raise SpecError([(f"{path}: task: cannot read the pinned task's task.toml "
                               f"({spec.task.selector}@{spec.task.revision}): {e}")]) from e
@@ -427,17 +427,24 @@ def prepare_bucket(spec: SwarmSpec, env: Mapping[str, str], cache=None) -> None:
     The spec keeps only its qualified ID; the explicit billing namespace is unchanged."""
     if not spec.bucket_id:
         return
+    from huggingface_hub import get_token
+
+    token = env.get("HF_TOKEN") or get_token()
     try:
         def prepare():
             hf = _hf_api(env)
-            bucket_id = (cache.resolve_bucket(spec.bucket_id, spec.namespace, env.get("HF_TOKEN"), hf) if cache else
+            bucket_id = (cache.resolve_bucket(spec.bucket_id, spec.namespace, token, hf) if cache else
                          retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hf)))
             retry(lambda: hf.create_bucket(bucket_id, private=True, exist_ok=True),
                   stop=cache.stop if cache else None)
+            if cache:
+                cache.invalidate_missing_bucket((spec.bucket_id, spec.namespace, token))
             return bucket_id
 
-        key = (spec.bucket_id, spec.namespace, env.get("HF_TOKEN"))
+        key = (spec.bucket_id, spec.namespace, token)
         spec.bucket_id = cache.get("create", key, prepare) if cache else prepare()
+    except HubStopped:
+        raise
     except Exception as e:
         raise BucketPreparationError([f"bucket {spec.bucket_id}: {type(e).__name__}: {e}"]) from e
 
