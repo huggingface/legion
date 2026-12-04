@@ -37,6 +37,18 @@ def from_types(spec: dict, agent_type: str | None = None) -> tuple[str, Inferenc
     return model, block
 
 
+def for_parallel_run(spec: SwarmSpec) -> tuple[str, Inference]:
+    """Use the worker's pinned endpoint and context window unless the selector overrides them."""
+    cfg = spec.selector
+    if cfg is None:
+        raise ValueError('run has no selector')
+    worker = next(iter(spec.types.values())).resolved_model
+    inference = cfg.inference or worker.inference
+    if cfg.inference is None and worker.context_window is not None:
+        inference = inference.model_copy(update={'context_window': worker.context_window})
+    return cfg.model or worker.model_id, inference
+
+
 def from_run(run, agent: str) -> tuple[str, Inference] | None:
     # Deferred to avoid the export/selector metadata import cycle.
     from legion.export import parse_env, safe_file

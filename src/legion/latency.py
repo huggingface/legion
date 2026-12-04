@@ -32,6 +32,7 @@ from legion.controller.loop import NOTICE_HEAD
 from legion.redact import safe_file
 
 FORMAT = "legion-latency/1"
+SELECTOR = "_selector"
 RECORD = "latency.jsonl"  # the summary the worker records in the agent's harness home
 PREFILL_RATE = 15_000.0  # tokens/s, the paper's constants
 DECODE_RATE = 50.0
@@ -455,10 +456,16 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
     names: dict[str, int] = {}  # every sender a step refers to -> its index
     spawns, sends = [], []  # resolved once every agent's header and prompts are known
     order = 0
+    selection = None
     for summary in summaries:
         if summary[0].get("format") != FORMAT:
             raise ValueError(f"unknown summary format {summary[0].get('format')!s}, not {FORMAT}")
         me = summary[0]["agent"]
+        if me == SELECTOR:
+            if selection is not None:
+                raise ValueError("duplicate selector replay stream")
+            selection = summary
+            continue
         heads[me], own = summary[0], items.setdefault(me, _Items())
         prompts[me] = array("d", (r["ts"] for r in summary[1:] if r["type"] == "prompt"))
         if len(summary) > 1:
@@ -515,6 +522,13 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
             clock[name] += steps.value[k]
         walls[name].append(ts)
         clocks[name].append(clock[name])
+    if selection is not None:
+        after = selection[0]["after"]
+        if not after or set(after) - clock.keys():
+            raise ValueError("selector replay is missing worker dependencies")
+        clock[SELECTOR] = max(clock[name] for name in after) + sum(
+            row["new"] / prefill_rate + row["out"] / decode_rate for row in selection[1:]
+        )
     critical = max(clock, key=clock.get, default=None)
     return {"latency_s": round(clock[critical], 3) if critical else None,
             "critical_agent": critical,
@@ -552,6 +566,24 @@ def selector_call_latency(usage: list[dict], prefill_rate: float = PREFILL_RATE,
     return total
 
 
+def read_summaries(path: Path) -> list[list[dict]]:
+    """Read the concatenated replay streams from a latency.jsonl file."""
+    summaries = []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if isinstance(row, dict):
+            if row.get("format") == FORMAT:
+                summaries.append([row])
+                continue
+            if summaries and "format" not in row:
+                summaries[-1].append(row)
+                continue
+        raise ValueError(f"{path}: malformed latency record")
+    return summaries
+
+
 def validate_summary(meta: dict, lines: list[dict], agents: set[str]) -> tuple[bool, int | None]:
     """Return completeness and new-prefill tokens for a replay summary."""
     if (not isinstance(meta, dict) or not isinstance(lines, list) or not lines
@@ -563,7 +595,11 @@ def validate_summary(meta: dict, lines: list[dict], agents: set[str]) -> tuple[b
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         return False, None
     headers = [line for line in lines if line.get('format') == FORMAT]
-    names = [h.get('agent') for h in headers]
+    selectors = [h for h in headers if h.get('agent') == SELECTOR]
+    if selectors and (len(selectors) != 1 or meta.get('independent') is not True
+                      or selectors[0].get('after') != sorted(agents)):
+        return False, None
+    names = [h.get('agent') for h in headers if h.get('agent') != SELECTOR]
     if not agents or any(not isinstance(name, str) or not name for name in names) or len(names) != len(set(names)):
         return False, None
     parents = {h['agent']: h.get('parent') for h in headers}
@@ -575,7 +611,8 @@ def validate_summary(meta: dict, lines: list[dict], agents: set[str]) -> tuple[b
         if extended == reachable:
             break
         reachable = extended
-    complete = bool(agents <= known and known == reachable and (len(known) == 1 or meta.get('board') is True)
+    complete = bool(agents <= known and known == reachable
+                    and (len(known) == 1 or meta.get('board') is True or meta.get('independent') is True)
                     and all(h.get('sources') and not h.get('skipped') for h in headers)
                     and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error')))
     calls = [line for line in lines if line.get('type') == 'call']

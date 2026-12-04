@@ -712,8 +712,14 @@ def stop(api: Client, swarm: str, *, types: list[str] | None = None,
                              reason=reason, release=release)}
     if release:
         done["unsynced"] = release_wait(api, swarm, progress=progress)
-        done["success"] = api.swarm(swarm)["status"].get("success")
+        released = api.swarm(swarm)
+        done["success"] = released["status"].get("success")
         try:
+            if (released["spec"].get("selector") and released["spec"]["compute"]["kind"] != "local"
+                    and not done["unsynced"] and released["status"]["types"]
+                    and all((t.get("loop") or {}).get("state") == "done"
+                            for t in released["status"]["types"].values())):
+                done["selection"] = api.finalize_selection(swarm)
             done["down"] = down(api, swarm)
         except SpecError as e:
             raise SpecError(e.lines, done) from None
@@ -830,6 +836,7 @@ def environment(api: Client, env_files=()) -> dict[str, str]:
 def _secret_names(spec: SwarmSpec) -> list[str]:
     """The secrets the spec names: provider keys, the board invite, the world token, types'."""
     names = [*(p.key_env for p in spec.inference_blocks().values()),
+             spec.selector.inference.key_env if spec.selector and spec.selector.inference else None,
              spec.comms.invite_env if spec.comms else None,
              spec.world.token_env if spec.world else None,
              *(s for ts in spec.types.values() for s in ts.secrets)]

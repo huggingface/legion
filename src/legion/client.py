@@ -268,6 +268,10 @@ class Client:
         return self._call("POST", f"/swarms/{spec.swarm}/preflight",
                           json=spec.model_dump(mode="json"), timeout=300)
 
+    def finalize_selection(self, swarm: str) -> dict:
+        """Record the choice for a fully drained remote parallel run."""
+        return self._call("POST", f"/swarms/{swarm}/selection", timeout=480)
+
     def start_servers(self, spec: SwarmSpec) -> list[dict]:
         """Start the spec's `hf_jobs` servers (or reattach to the running ones); the controller
         then waits for them. Returns their status rows at once."""

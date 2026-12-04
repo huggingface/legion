@@ -43,7 +43,7 @@ import tempfile
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -389,6 +389,8 @@ def local_sources(path: Path) -> list[Source]:
                                   selected=attempt["run"] == row.get("selected_attempt"),
                                   status=attempt.get("status")))
         return out
+    if results._bundle(path):
+        return [Source(check_name(results.load(path).swarm), run_dir=path)]
     if (path / "results").is_dir() or (path / "attempt.json").is_file() or (
             path / "results").is_symlink() or (path / "attempt.json").is_symlink():
         check_run_dir(path)
@@ -407,6 +409,11 @@ class Agent:
     name: str
     type: str | None  # its type in the bucket (`<swarm>/<type>/<agent>/`)
     home: Path | None = None  # its bucket folder, checked: no symlink from the bucket root
+    local_home: Path | None = None
+
+    def sessions(self) -> Path | None:
+        return (safe_dir(self.local_home, "sessions") if self.local_home else None) or (
+            safe_dir(self.home, "harness/sessions") if self.home else None)
     trials: dict[str, list[Path]] = field(default_factory=dict)  # trial -> its folders, in order
 
 
@@ -424,8 +431,12 @@ def agents(source: Source, run: results.RunResult | None) -> dict[str, Agent]:
                 for trial in subdirs(safe_dir(home, "harness/results")):
                     agent.trials.setdefault(trial.name, []).append(trial)
     if run is not None:
+        doc = results._bundle(run.root) if run.compute == "local" else None
+        types = {a["name"]: a.get("type") for a in (doc or {}).get("agents", [])}
         for a in run.agents:
-            agent = out.setdefault(a.name, Agent(a.name, None))
+            agent = out.setdefault(a.name, Agent(a.name, types.get(a.name)))
+            if doc:
+                agent.local_home = safe_dir(run.root, Path("agents/_harbor") / a.name / "pi")
             for t in a.trials:
                 if (folder := safe_dir(run.root, Path(t.result_path).parent)) is not None:
                     agent.trials.setdefault(t.name, []).append(folder)
@@ -721,6 +732,15 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     # Imported here to avoid loading selector metadata when no export is requested.
     from legion.selector_config import from_run, from_types
 
+    local_doc = results._bundle(run.root) if run and run.compute == "local" else None
+    if local_doc:
+        source = replace(source, spec=local_doc["spec"])
+    spec = source.spec or {}
+    mode = spec.get("mode") or (run.mode if run else None)
+    race = bool(spec.get("stop_on_success") or (run and run.stop_on_success))
+    planned = run.planned_agents if run else None
+    if planned is None and spec.get("types") and not spec.get("spawn"):
+        planned = sum(t.get("replicas") or 0 for t in spec["types"].values()) or None
     kind = kinds(source)
     board = board_files(source, run)
     board_bytes = None
@@ -738,13 +758,13 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             "run_id": run.run_id if run else source.name,
             "run_outcome": run.outcome.value if run else None,
             "reasons": run.reasons if run else [], "axes": source.axes,
-            "selected": source.selected}
+            "selected": source.selected, "mode": mode, "planned_agents": planned,
+            "stop_on_success": race}
     rows, trial_results, pairs = [], [], set()
     found = agents(source, run)
     harnesses = {}
     # Only local controller evidence outranks the bucket's worker events; run.agents may
     # otherwise contain Harbor fallback from a Slurm run directory.
-    local_doc = results._bundle(run.root) if run and run.compute == "local" else None
     recorded = {a.get("name"): a for a in (local_doc or {}).get("agents", [])
                 + (local_doc or {}).get("removed_agents", []) if isinstance(a, dict)}
     usage_by_agent = {a.name: results.local_agent_tokens(run.root, a.name, recorded.get(a.name, {}))
@@ -782,13 +802,15 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
                 shutil.rmtree(dest, ignore_errors=True)
                 continue
             legion = dest / "artifacts" / "legion"
-            if trial == latest and agent.home is not None:
-                if (sessions := safe_dir(agent.home, "harness/sessions")) is not None:
+            if trial == latest:
+                if (sessions := agent.sessions()) is not None:
                     copy_tree(sessions, dest / "agent" / "pi" / "sessions", secrets)
                     if harness == "pi" and not steps_of(dest):
                         trajectory_from_sessions(
                             dest, model or result.config.agent.model_name or "", secrets)
-                if (events := safe_file(agent.home, f"sessions/{agent.name}.jsonl")) is not None:
+                events = (safe_file(run.root, f"events/{agent.name}.jsonl") if local_doc else None) or (
+                    safe_file(agent.home, f"sessions/{agent.name}.jsonl") if agent.home else None)
+                if events is not None:
                     put_or_drop(legion / "events.jsonl", events, secrets)
             result.trial_uri = f"legion:{name}/{trial}"  # not the machine's own path
             data = json.loads(result.model_dump_json())
@@ -842,8 +864,19 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             evals.exception_stats.clear()
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
+    selector_record = []
+    if mode == "parallel":
+        # A controller emits its own stream. The worker streams still come from their sessions.
+        root = run.root if local_doc else source.bucket
+        if root and (path := safe_file(root, latency.RECORD)):
+            [selector_record] = latency.read_summaries(path)
+            if selector_record[0].get("agent") != latency.SELECTOR:
+                raise ValueError(f"{path}: expected a controller selector stream")
+    selector_head = selector_record[0] if selector_record else {}
     try:
         derived = run_latency(found, harnesses, board.get("board.jsonl"), job, secrets,
+                              independent=mode == "parallel", selector_record=selector_record,
+                              local_events=run.root / "events" if local_doc else None,
                               parallel_latency=parallel_latency, prefill_rate=prefill_rate,
                               decode_rate=decode_rate)
     except Exception as exc:  # noqa: BLE001 - a side result: never the export's failure
@@ -855,11 +888,20 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     lines = [json.loads(line) for line in record.read_text().splitlines() if line.strip()] if record.is_file() else []
     trial_agents = {r['agent'] for r in rows if r.get('agent') and r.get('trial')}
     complete, new_prefill = latency.validate_summary(derived or {}, lines, trial_agents)
+    worker_lines = lines[:-len(selector_record)] if selector_record else lines
+    worker_complete, _ = latency.validate_summary(derived or {}, worker_lines, trial_agents)
     if not trial_results or (run and (results._missing_agents(run) or {a.name for a in run.agents} != set(found))) or (
             local_doc and local_doc.get('removed_agents')):
-        complete, new_prefill = False, None
+        complete, worker_complete, new_prefill = False, False, None
     for row in rows:
         row |= {"latency_complete": complete, "new_prefill": new_prefill,
+                "worker_latency_complete": worker_complete,
+                "selection": selector_head.get("selected"),
+                "selector_called": bool(selector_head.get("sources")),
+                "selector_output_tokens": (sum(call["out"] for call in selector_record[1:])
+                                           if selector_head.get("sources") and not selector_head.get("skipped") else None),
+                "selector_input_tokens": (sum(call["prompt_tokens"] for call in selector_record[1:])
+                                          if selector_head.get("sources") and not selector_head.get("skipped") else None),
                 "tokens": run_usage.model_dump() if run_usage else None,
                 "agent_tokens": (u.model_dump() if (u := usage_by_agent.get(row.get("agent"))) else None),
                 "trial_tokens": (t.model_dump() if (t := trial_usage.get((row.get("agent"), row.get("trial")))) else None),
@@ -885,20 +927,23 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
 
 def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path | None,
                 job: Path, secrets: Secrets, *, parallel_latency: bool = True,
+                independent: bool = False, selector_record: Sequence[dict] = (),
+                local_events: Path | None = None,
                 prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE) -> dict | None:
     """The run's derived latency (legion.latency), with what it is missing; each agent's
     summary goes to `<job>/latency.jsonl`, one after another. None when no agent kept sessions."""
     jobs, missing, parents = [], [], {}
     for agent in found.values():
-        sessions = safe_dir(agent.home, "harness/sessions") if agent.home else None
+        sessions = agent.sessions()
         harness = harnesses[agent.name]
         if sessions is None or harness not in latency.REPLAYED:
             missing.append(agent.name)
             continue
         jobs.append((agent.name, harness, sessions, load(HARNESSES[harness].agent).SESSION_GLOB))
-        events = safe_file(agent.home, f"sessions/{agent.name}.jsonl")
+        events = (safe_file(local_events, f"{agent.name}.jsonl") if local_events else None) or (
+            safe_file(agent.home, f"sessions/{agent.name}.jsonl") if agent.home else None)
         parents[agent.name] = latency.parent_of(events) if events else None
-    if not jobs:
+    if not jobs and not selector_record:
         return None
     index, heads = latency.Board(board), []
     part = job / "latency.jsonl.part"  # each summary scrubbed as it streams by
@@ -909,6 +954,10 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
             f.write(secrets.clean(latency.dumps(summary).encode()))  # whole lines: no secret spans two
             heads.append(summary[0])
             yield summary
+        if selector_record:
+            f.write(secrets.clean(latency.dumps(selector_record).encode()))
+            if set(selector_record[0]["after"]) <= {h["agent"] for h in heads}:
+                yield selector_record
     try:
         job.mkdir(parents=True, exist_ok=True)
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW  # as put(): never a link
@@ -922,6 +971,7 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
         skipped["board.jsonl"] = index.skipped
     # a lower bound when agents or the board are missing
     return derived | {"missing_sessions": sorted(missing), "board": board is not None,
+                      "independent": independent,
                       "skipped": skipped}
 
 

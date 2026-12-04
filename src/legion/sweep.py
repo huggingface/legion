@@ -280,6 +280,11 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
     config_data = _yaml(path)
     if config_data.get('selector') is not None:
         config_data['selector'] = substitute(config_data['selector'], env)
+    matrix = config_data.get('matrix')
+    if isinstance(matrix, dict):
+        # A shared axis file lets single-mode sweeps use the same pinned task list.
+        config_data['matrix'] = {axis: _yaml(path.parent / choices) if isinstance(choices, str)
+                                 else choices for axis, choices in matrix.items()}
     config = SweepConfig.model_validate(config_data)
     if config.selector:
         cache = Path(config.selector.cache)
@@ -746,7 +751,7 @@ def drain_wait(spec: SwarmSpec | None) -> float:
     return max(_DRAIN_TIMEOUT, spec.stop_grace + DRAIN_HEADROOM_S)
 
 
-def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = False) -> None:
+def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = False, select: bool = False) -> None:
     if attempt.failure == "controller_lost":
         _teardown_attempt_jobs(run, attempt, stop)
         return
@@ -761,7 +766,8 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
         _save(run, attempt)
         _teardown_attempt_jobs(run, attempt, stop)
         return
-    deadline = time.monotonic() + drain_wait(ops.live_spec(api, run.name))
+    live_spec = ops.live_spec(api, run.name)
+    deadline = time.monotonic() + drain_wait(live_spec)
 
     def progress(_):
         _check_stop(stop)
@@ -779,6 +785,8 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
         if ops.release_wait(api, run.name, progress=progress):
             attempt.failure = "unsynced_workers"
             _save(run, attempt)
+        if select and not attempt.failure:
+            api.finalize_selection(run.name)
         if keep_servers and not attempt.failure:
             attempt.selector_server_held = True
         elif attempt.selector_server_held:
@@ -1049,7 +1057,8 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         managed = any(block and block.hf_jobs for block in
                       [cell.spec.inference, *(r.inference for r in cell.spec.roles().values())])
         solo_cells = _selector_cells(plan.config.selector, plan.cells)[0] if plan.config.selector else []
-        _drain(run, attempt, stop, keep_servers=bool(managed and cell in solo_cells and not attempt.failure))
+        _drain(run, attempt, stop, keep_servers=bool(managed and cell in solo_cells and not attempt.failure),
+               select=cell.spec.selector is not None)
         if attempt.failure == "controller_lost":
             _teardown_attempt_jobs(run, attempt, stop)
         else:

@@ -9,7 +9,7 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
-from legion import export, results, stats
+from legion import export, results, stats, voting
 from legion import latency as latency_module
 
 
@@ -219,6 +219,7 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
         row['_new_prefill'] = cache[name][0]
         if not cache[name][1]:
             row['latency_s'] = None
+        if not row.get('worker_latency_complete', cache[name][1]):
             row['agent_latency_s'] = None
         row['_source'] = str(index.resolve())
         if selector_artifacts is not None:
@@ -274,6 +275,52 @@ def runs(rows: list[dict], threshold: float, *, selection: bool = False) -> list
 
 
 
+def _metric(accuracy, seconds, output, total) -> dict:
+    return {'accuracy': accuracy, 'latency_s': seconds, 'output': output, 'total': total}
+
+
+def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]) -> dict[str, dict]:
+    """Each fixed cohort contributes one observation per metric, with its own token cost."""
+    k = first.get('planned_agents') or len(group)
+    race = first.get('stop_on_success')
+    correct = [r for r in scored if r['reward'] >= 1]
+    complete = complete and len(scored) == k
+    clocks = [r.get('agent_latency_s') for r in group]
+    known_latency = first.get('worker_latency_complete') and all(c is not None for c in clocks)
+    straggler = max(clocks) if known_latency and len(group) == k else None
+    tokens = first.get('tokens') or {}
+    output, inp = tokens.get('output'), tokens.get('total_input')
+    total = inp + output if inp is not None and output is not None else None
+    passed = float(bool(correct)) if complete or (race and correct) else None
+    metrics = {f'Pass@{k}': _metric(passed, straggler if passed is not None else None,
+                                   output if passed is not None else None, total if passed is not None else None)}
+    votes = [(r.get('answer'), r['reward'] >= 1) for r in scored]
+    # First-success runs censor the other searches when a winner is found.
+    if race:
+        return metrics
+    metrics['S1'] = _metric(len(correct) / k if complete else None,
+                            statistics.fmean(clocks) if complete and known_latency else None,
+                            output / k if complete and output is not None else None,
+                            total / k if complete and total is not None else None)
+    if any(voting.canonical(answer) for answer, _ in votes):
+        vote = (voting.vote_score(votes) if complete and all(not ok or voting.canonical(answer)
+                                                            for answer, ok in votes) else None)
+        metrics[f'Vote@{k}'] = _metric(vote, straggler if vote is not None else None,
+                                      output if vote is not None else None, total if vote is not None else None)
+    if first.get('selector_called'):
+        selection = first.get('selection') or {}
+        winner = next((r for r in scored if r['agent'] == selection.get('agent')
+                       and r['trial'] == selection.get('trial')), None)
+        extra_out, extra_in = first.get('selector_output_tokens'), first.get('selector_input_tokens')
+        metrics[f'Select@{k}'] = _metric(
+            float(winner['reward'] >= 1) if complete and winner is not None else None,
+            first.get('latency_s') if complete and first.get('latency_complete') else None,
+            output + extra_out if complete and output is not None and extra_out is not None else None,
+            total + extra_out + extra_in if complete and None not in (total, extra_out, extra_in) else None,
+        )
+    return metrics
+
+
 def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_RATE,
               decode_rate: float = latency_module.DECODE_RATE, seed: int = 0,
               draws: int = 10000) -> dict:
@@ -284,6 +331,7 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
         if row.get('selected') is not False:
             jobs[(row.get('_source', ''), row.get('job'))].append(row)
     tasks = defaultdict(list)
+    modes = {}
     for entries in jobs.values():
         latest = {}
         for row in entries:
@@ -293,25 +341,37 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
                         export.trial_order(row['trial']) > export.trial_order(latest[agent]['trial']))):
                     latest[agent] = row
         task_names = {r.get('task') for r in latest.values()} - {None, ''}
+        settled = all(r.get('status') not in export.UNSETTLED for r in entries)
         for task in task_names:
             group = [r for r in latest.values() if r.get('task') == task]
             first = group[0]
-            arm = str((first.get('axes') or {}).get('arm') or 'default')
-            complete = (all(r.get('task') and r.get('trial') for r in latest.values())
-                        and all(r.get('status') not in export.UNSETTLED for r in entries)
-                        and all(r.get('run_outcome') in (None, 'completed')
-                           and r.get('agent_outcome') in (None, 'completed')
-                           and not r.get('exception_type')
-                           and type(r.get('reward')) in (int, float)
-                           and math.isfinite(r['reward']) for r in latest.values()))
+            label = (first.get('axes') or {}).get('arm')
+            mode = first.get('mode')
+            scored = [r for r in group if settled and r.get('trial') and not r.get('exception_type')
+                      and r.get('agent_outcome') in (None, 'completed')
+                      and type(r.get('reward')) in (int, float) and math.isfinite(r['reward'])]
+            complete = (len(scored) == len(latest) and
+                        all(r.get('run_outcome') in (None, 'completed') for r in group))
+            if mode == 'parallel':
+                for metric, values in _parallel(group, first, complete, scored).items():
+                    arm = f'{label} {metric}' if label and label != mode else metric
+                    tasks[arm, task].append(values)
+                    kind = 'solo' if metric == 'S1' else metric.split('@')[0].lower()
+                    modes[arm] = (kind, label or mode)
+                continue
+            arm = str(label or (f'Team@{first.get("planned_agents") or len(group)}' if mode == 'team'
+                                else mode or 'default'))
+            if mode:
+                modes[arm] = (mode, label or mode)
             accuracy = statistics.fmean(float(r['reward'] >= 1) for r in group) if complete else None
+            if mode == 'team' and first.get('stop_on_success'):
+                accuracy = 1.0 if any(r['reward'] >= 1 for r in scored) else 0.0 if complete else None
             tokens = first.get('tokens') or {}
             output, inp = ((tokens.get('output'), tokens.get('total_input'))
-                           if complete and len(task_names) == 1 else (None, None))
+                           if accuracy is not None and len(task_names) == 1 else (None, None))
             total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
-            tasks[arm, task].append({'accuracy': accuracy,
-                                     'latency_s': first.get('latency_s') if complete and first.get('latency_complete') and len(task_names) == 1 else None,
-                                     'output': output, 'total': total})
+            seconds = first.get('latency_s') if accuracy is not None and first.get('latency_complete') and len(task_names) == 1 else None
+            tasks[arm, task].append(_metric(accuracy, seconds, output, total))
     aligned, arms = [], {}
     for (arm, task), records in sorted(tasks.items()):
         def mean(field, records=records):
@@ -327,7 +387,9 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
         accuracy = stats.summary(values('accuracy'), seed, draws)
         latency = stats.summary(values('latency_s'), seed, draws)
         outputs, totals = values('output_tokens'), values('total_tokens')
-        arms[arm] = {'kind': arm, 'tasks': len(group),
+        kind, label = modes.get(arm, (arm, None))
+        arms[arm] = {'kind': kind, 'tasks': len(group),
+                     **({'group': label} if label is not None else {}),
                      'accuracy': {'mean': accuracy['mean'], 'ci95': accuracy['ci95'], 'tasks': accuracy['tasks']},
                      'latency_s': latency,
                      'tokens': {'output_mean': statistics.fmean(outputs) if outputs else None,
@@ -347,7 +409,7 @@ def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list
         jobs[(row.get('_source'), row.get('job'))].append(row)
     output = []
     for (source, name), group in jobs.items():
-        if all(not row.get('latency_complete') for row in group):
+        if all(not row.get('worker_latency_complete', row.get('latency_complete')) for row in group):
             output.extend({**row, 'latency_s': None, 'agent_latency_s': None} for row in group)
             continue
         if not source or Path(source).name != 'index.jsonl':
@@ -357,21 +419,17 @@ def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list
         meta_path = export.safe_file(base, 'latency.json') if base else None
         if record is None or meta_path is None:
             raise ValueError(f'{name}: latency replay evidence is missing')
-        meta, lines = json.loads(meta_path.read_text()), _rows(record)
+        meta = json.loads(meta_path.read_text())
         if not isinstance(meta, dict):
             raise ValueError(f'{meta_path}: latency metadata must be an object')  # noqa: TRY004
+        summaries = latency_module.read_summaries(record)
+        if not group[0].get('latency_complete'):
+            summaries = [s for s in summaries if s[0]['agent'] != latency_module.SELECTOR]
+        lines = [row for summary in summaries for row in summary]
         agents = {r['agent'] for r in group if r.get('agent') and r.get('trial')}
         complete, _ = latency_module.validate_summary(meta, lines, agents)
         if not complete:
             raise ValueError(f'{name}: latency replay evidence is incomplete')
-        summaries = []
-        for line in lines:
-            if line.get('format') == latency_module.FORMAT:
-                summaries.append([line])
-            elif summaries:
-                summaries[-1].append(line)
-            else:
-                raise ValueError(f'{name}: malformed latency record')
         board_path = None
         if meta.get('board'):
             for row in group:
@@ -388,6 +446,6 @@ def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list
         if board.skipped:
             raise ValueError(f'{name}: board evidence is malformed')
         result = latency_module.derive(summaries, board, prefill_rate, decode_rate)
-        output.extend({**row, 'latency_complete': True, 'latency_s': result['latency_s'],
+        output.extend({**row, 'latency_s': result['latency_s'] if row.get('latency_complete') else None,
                        'agent_latency_s': result['agents'].get(row.get('agent'))} for row in group)
     return output

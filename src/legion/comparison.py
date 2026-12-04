@@ -61,19 +61,25 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
             raise ValueError('exports have different rates; provide --prefill-rate and --decode-rate')
         rates = data['rates']
         original_arms = list(data['arms'])
-        if label is not None and len(original_arms) != 1:
+        groups = {value.get('group', arm) for arm, value in data['arms'].items()}
+        if label is not None and len(groups) != 1:
             raise ValueError(f'{path}: a named arm must contain exactly one arm')
         if vote or select:
             records = evidence.load_paths([path], selector_artifacts=(selector_artifacts or []) if select else None)
+            records = [r for r in records if r.get('mode') != 'parallel']
             if prefill_rate is not None or decode_rate is not None:
                 records = evidence.rerate(records, prefill_rate=data['rates']['prefill_rate'], decode_rate=data['rates']['decode_rate'])
             if group_by != 'arm':
                 records = [{**r, 'axes': {**(r.get('axes') or {}), 'arm': (r.get('axes') or {}).get(group_by, 'default')}} for r in records]
             derived_kinds |= _derived(data, evidence.runs(records, 1.0, selection=bool(select)), vote or [], select or [],
                                       selector_cache, selector_spec, selector_draws or 4, seed or 0)
-        def arm_name(arm, original_arms=original_arms, label=label, path=path):
+        def arm_name(arm, original_arms=original_arms, label=label, path=path, arms=data['arms']):
             original = next((a for a in sorted(original_arms, key=len, reverse=True) if arm == a or arm.startswith(a + ' ')), arm)
             prefix = label or (((path.parent.name if path.is_file() else path.name) or 'default') if original == 'default' else original)
+            if label is not None and original in arms and arms[original].get('group'):
+                group = arms[original]['group']
+                suffix = original.removeprefix(group + ' ') if original != group else ''
+                return ' '.join(filter(None, (label, suffix + arm[len(original):])))
             return prefix + arm[len(original):]
         names = {arm: arm_name(arm) for arm in data['arms']}
         for old, new in names.items():
@@ -88,7 +94,9 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         raise ValueError('no eligible solo runs for the requested vote or selection sizes')
     if not all_arms:
         raise ValueError('no scored task evidence in exports')
-    baseline = next(iter(all_arms)) if baseline is None else baseline
+    if baseline is None:
+        baseline = next((arm for arm, value in all_arms.items() if value.get('kind') == 'solo'),
+                        next(iter(all_arms)))
     if baseline not in all_arms:
         raise ValueError(f'unknown baseline {baseline!r}')
     pairs = []

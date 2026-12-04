@@ -34,9 +34,11 @@ from legion.models import (
     DRAIN_HEADROOM_S,
     ComputeSpec,
     DashboardSpec,
+    EvalMode,
     Inference,
     LoopSpec,
     Namespace,
+    RunSelector,
     SpawnRule,
     SwarmSpec,
     TypeSpec,
@@ -174,6 +176,8 @@ class SpecLimits(Limits):
 
 
 class Spec(Config):
+    mode: EvalMode | None = None
+    selector: RunSelector | None = None
     stop_on_success: bool = False
     agents: Agents = Field(default_factory=Agents)
     environment: EnvironmentSettings = Field(default_factory=EnvironmentSettings)
@@ -268,6 +272,22 @@ class Spec(Config):
             # worker checks it per Trial; here the sandboxes are known not to have it
             raise ValueError("success_check requires a docker or podman sidecar: role "
                              f"{next(iter(sandboxed))} runs on {next(iter(sandboxed.values()))}")
+        roles = self.roles()
+        if self.mode == "parallel" and (
+                len(roles) != 1 or self.resources or self.spawn or
+                any(r.count < 2 or r.ramp for r in roles.values()) or not self.type_loops()):
+            raise ValueError("parallel mode requires one fixed role with at least two agents, "
+                             "a loop, and no shared resources or spawn")
+        if self.mode == "serial" and (self.spawn or sum(r.count for r in roles.values()) != 1
+                                      or any(r.ramp for r in roles.values())):
+            raise ValueError("serial mode requires one fixed agent")
+        if self.selector is not None:
+            if self.mode != "parallel" or self.stop_on_success:
+                raise ValueError("selector requires parallel mode with stop_on_success disabled")
+            role = next(iter(roles.values()))
+            self.selector.check_inference(role.inference or self.inference)
+            if self.compute.kind != "local" and not self.bucket_id:
+                raise ValueError("a remote parallel selector requires bucket_id")
         loops = self.type_loops().values()
         for loop in loops:
             try:
@@ -598,6 +618,8 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
         "types": types,
         "dashboard": spec.dashboard,
         "stop_on_success": spec.stop_on_success,
+        "mode": spec.mode,
+        "selector": spec.selector,
         "spawn": spec.spawn,
         "limits": spec.limits.model_dump(include={"alive", "spawned_total", "budget_usd"}),
         "compute": spec.compute,

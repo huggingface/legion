@@ -45,6 +45,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from legion import token_accounting as accounting
 from legion.harbor.results import safe_error
+from legion.models import EvalMode
 from legion.specrender import read_env_file
 
 WORKERS = "_workers"  # the incarnation records' folder, beside the agents' folders
@@ -189,6 +190,8 @@ class RunResult(BaseModel):
     stop_reason: str | None = None  # a local run's (idle, until, budget, success, interrupted, error)
     limits: dict[str, Any] = Field(default_factory=dict)  # the spec's `limits`
     task: dict[str, Any] = Field(default_factory=dict)  # the spec's `task` (repo, revision, selector)
+    mode: EvalMode | None = None
+    stop_on_success: bool = False
     planned_agents: int | None = None  # None: not known (spawned agents)
     agents: list[AgentResult] = Field(default_factory=list)
     tokens: accounting.TokenSummary | None = None
@@ -501,6 +504,7 @@ def _local(root: Path, run: dict) -> RunResult:
         limits={k: v for k, v in (spec.get("limits") or {}).items() if v is not None}
         | (config.get("limits") or {}),
         task={k: v for k, v in (config.get("task") or {}).items() if v is not None},
+        mode=spec.get("mode"), stop_on_success=bool(spec.get("stop_on_success")),
         planned_agents=planned,
         agents=[_agent(n, trials.get(n, []), list(workers.values())) for n in names],
         workers=sorted(workers.values(), key=lambda w: w.id),
@@ -579,6 +583,7 @@ def _slurm(root: Path) -> RunResult:
         duration_s=round((ended - started).total_seconds(), 1) if times else None,
         limits=spec.limits.model_dump(mode="json") if spec else {},
         task=spec.task.model_dump(mode="json", exclude_none=True) if spec else {},
+        mode=spec.mode if spec else None, stop_on_success=bool(spec and spec.stop_on_success),
         planned_agents=planned,
         agents=[_agent(n, trials.get(n, []), list(workers.values())) for n in names],
         workers=list(workers.values()),

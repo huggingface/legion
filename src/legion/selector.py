@@ -118,6 +118,10 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
                 session_candidate = '\n\n'.join(assistant_messages)
     if not answer:
         for prefix in prefixes:
+            grade = export.load_json(export.safe_file(trial, prefix / 'verifier/grade.json'))
+            if isinstance(grade, dict) and grade.get('submission') is not None:
+                answer = str(grade['submission'])
+                break
             path = export.safe_file(trial, prefix / 'artifacts/app/answer.txt')
             if path and (answer := _text(path.read_text(errors='replace'))):
                 break
@@ -333,7 +337,11 @@ def _reply(response: httpx.Response, key: str) -> tuple[str, dict]:
         usage = {}
     if not isinstance(usage, dict):
         raise ValueError('selector usage must be an object')  # noqa: TRY004
-    usage = {field: _usage(usage.get(field)) for field in ('prompt_tokens', 'completion_tokens')}
+    details = usage.get('prompt_tokens_details')
+    counts = {field: _usage(usage.get(field)) for field in ('prompt_tokens', 'completion_tokens')}
+    if isinstance(details, dict) and 'cached_tokens' in details:
+        counts['cached_prompt_tokens'] = _usage(details['cached_tokens'])
+    usage = counts
     choices = body.get('choices')
     message = choices[0].get('message') if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
     content = message.get('content') if isinstance(message, dict) else None
@@ -356,6 +364,62 @@ def _visible(reply: str) -> str:
         reply = reply[closing.end():]
     reply = re.sub(r'<think>.*?</think>', '', reply, flags=re.DOTALL | re.IGNORECASE)
     return re.sub(r'<think>.*\Z', '', reply, flags=re.DOTALL | re.IGNORECASE)
+
+
+def _prompt_budget(inference: Inference) -> int:
+    # Reserve room for the protocol, system prompt and corrective retry.
+    context = inference.context_window
+    return min(MAX_TEXT, max(1, context - _max_output(inference) - 1024) * 3) if context else MAX_TEXT
+
+
+def _messages(candidates: list[tuple[str, str | None]], budget: int) -> list[dict]:
+    problem = next((problem for _, problem in candidates if problem), None)
+    problem = problem[:min(16000, budget // 4)] if problem else None
+    each = max(1, (budget - len(problem or '')) // len(candidates))
+    prompt = (f'Problem:\n{problem}\n\n' if problem else '') + '\n\n'.join(
+        f'Candidate {i}:\n{_cap(text, each)}' for i, (text, _) in enumerate(candidates, 1))
+    return [{'role': 'system', 'content': 'Compare the candidates for correctness and quality. You may briefly verify them. Finish with <choice>k</choice>, where k is the best candidate number.'},
+            {'role': 'user', 'content': prompt}]
+
+
+def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, model: str,
+            inference: Inference, messages: list[dict], size: int, usage: list[dict]) -> int | None:
+    for attempt in range(2):
+        payload = {'model': inference.request_model(model), 'messages': messages,
+                   'temperature': TEMPERATURE, 'max_tokens': _max_output(inference)}
+        if (kwargs := inference.thinking_template_kwargs()) is not None:
+            payload['chat_template_kwargs'] = kwargs
+        elif inference.reasoning_effort not in (None, 'off', 'on'):
+            payload['reasoning_effort'] = inference.reasoning_effort
+        response = _post(client, endpoints, offset, payload, key)
+        reply, counts = _reply(response, key)
+        usage.append(counts)
+        clean = _visible(reply)
+        tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL | re.IGNORECASE)
+        match = re.fullmatch(r'\s*([0-9]+)\s*', tags[-1] if tags else clean)
+        number = match[1] if match else ''
+        if number and len(number) <= len(str(size)) and 1 <= int(number) <= size:
+            return int(number)
+        if attempt == 0:
+            if visible := clean.strip()[-1000:]:
+                messages = [*messages, {'role': 'assistant', 'content': visible}]
+            messages = [*messages, {'role': 'user', 'content': f'Finish with <choice>k</choice> for an integer k from 1 to {size}.'}]
+    return None
+
+
+def choose(candidates: list[tuple[str, str | None]], *, model: str, inference: Inference,
+           usage: list[dict], env=None, namespace: str = '') -> int | None:
+    """Make one choice among finished candidates, returning a zero-based index."""
+    if len(candidates) < 2 or any(not _text(text) for text, _ in candidates):
+        raise ValueError('selection requires at least two candidates with text')
+    endpoints, key = _endpoint(model, inference, env=env)
+    headers = {'Authorization': f'Bearer {key}'} if key else {}
+    if inference.hf_router is not None and namespace:
+        headers['X-HF-Bill-To'] = namespace
+    messages = _messages(candidates, _prompt_budget(inference))
+    with httpx.Client(timeout=120, headers=headers) as client:
+        index = _choose(client, endpoints, 0, key, model, inference, messages, len(candidates), usage)
+    return index - 1 if index is not None else None
 
 
 def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
@@ -389,10 +453,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
         raise ValueError('selector model must be non-empty')
     model = model.strip()
     endpoints, key = _endpoint(model, inference, offline=offline, env=env)
-    max_output = _max_output(inference)
-    # Reserve room for protocol, system prompt and the corrective retry turn.
-    budget_chars = (min(MAX_TEXT, max(1, inference.context_window - max_output - 1024) * 3)
-                    if inference.context_window else MAX_TEXT)
+    budget_chars = _prompt_budget(inference)
     cache_identity = {'model': model, 'inference': cache_inference(inference, model)}
     for detail in details:
         pool = solos.get(detail['task']) or []
@@ -433,13 +494,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                     for draw in range(draws):
                         candidates = rng.sample(pool, n)
                         rng.shuffle(candidates)
-                        problem = next((r['candidate'][1] for r in candidates if r['candidate'][1]), None)
-                        problem = problem[:min(16000, budget_chars // 4)] if problem else None
-                        candidate_budget = max(1, (budget_chars - len(problem or '')) // n)
-                        prompt = (f'Problem:\n{problem}\n\n' if problem else '') + '\n\n'.join(
-                            f'Candidate {i}:\n{_cap(r["candidate"][0], candidate_budget)}' for i, r in enumerate(candidates, 1))
-                        messages = [{'role': 'system', 'content': 'Compare the candidates for correctness and quality. You may briefly verify them. Finish with <choice>k</choice>, where k is the best candidate number.'},
-                                    {'role': 'user', 'content': prompt}]
+                        messages = _messages([r['candidate'] for r in candidates], budget_chars)
                         identity = {'version': 4, **cache_identity, 'messages': messages, 'task': task,
                                     'size': n, 'draw': draw, 'seed': seed, 'temperature': TEMPERATURE}
                         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -453,29 +508,10 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                             if result is None:
                                 if offline:
                                     raise ValueError(f'{cache}: missing selector draw for {task}, size {n}; run selection live to fill the cache')
-                                result = {'index': None, 'size': n, 'usage': []}
-                                for attempt in range(2):
-                                    payload = {'model': inference.request_model(model), 'messages': messages,
-                                               'temperature': TEMPERATURE, 'max_tokens': max_output}
-                                    if (kwargs := inference.thinking_template_kwargs()) is not None:
-                                        payload['chat_template_kwargs'] = kwargs
-                                    elif inference.reasoning_effort not in (None, 'off', 'on'):
-                                        payload['reasoning_effort'] = inference.reasoning_effort
-                                    response = _post(client, endpoints, offset, payload, key)
-                                    reply, usage = _reply(response, key)
-                                    result['usage'].append(usage)
-                                    clean = _visible(reply)
-                                    tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL | re.IGNORECASE)
-                                    match = re.fullmatch(r'\s*([0-9]+)\s*', tags[-1] if tags else clean)
-                                    number = match[1] if match else ''
-                                    if number and len(number) <= len(str(n)) and 1 <= int(number) <= n:
-                                        result['index'] = int(number)
-                                        break
-                                    if attempt == 0:
-                                        visible = clean.strip()[-1000:]
-                                        if visible:
-                                            messages = [*messages, {'role': 'assistant', 'content': visible}]
-                                        messages = [*messages, {'role': 'user', 'content': f'Finish with <choice>k</choice> for an integer k from 1 to {n}.'}]
+                                usage = []
+                                index = _choose(client, endpoints, offset, key, model, inference,
+                                                messages, n, usage)
+                                result = {'index': index, 'size': n, 'usage': usage}
                                 with cache_lock:
                                     saved[digest] = result
                                     if cache:

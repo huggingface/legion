@@ -254,6 +254,14 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
             try:
                 await asyncio.to_thread(localrun.release_when_over, store, app.state.loops, jobs,
                                         trackers, streak, time.time())
+                for sw in store.list_swarms():
+                    spec = sw["spec"]
+                    release = store.swarm_flags(spec.swarm).get("released") or {}
+                    if (spec.selector and release.get("reason") == "idle"
+                            and not store.get_control(spec.swarm, "selection")
+                            and not store.get_control(spec.swarm, "unsynced")
+                            and not any(w["job_id"] for w in store.list_workers(spec.swarm))):
+                        await asyncio.to_thread(app.state.finalize_selection, spec)
             except Exception:
                 log.exception("end check failed")
 

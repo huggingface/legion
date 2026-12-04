@@ -61,6 +61,7 @@ from legion.controller.reconcile import (
     run_reconciler,
     worker_state,
 )
+from legion.controller.selection import local_selection
 from legion.controller.state import DEFAULT_INTERVAL, state_sync_from_env
 from legion.controller.store import Store, agent_tokens
 from legion.current import CURRENT_FILE, clear_current, write_current
@@ -678,6 +679,10 @@ async def run_local(opts: RunOptions) -> RunResult:
             if opts.until_idle and store.get_control(spec.swarm, "success"):
                 reason = "success"
                 break
+            if (opts.until_idle and spec.selector and snap["loops_settled"]
+                    and store.swarm_flags(spec.swarm).get("released")):
+                reason = "idle"
+                break
             idle_streak = idle_streak + 1 if opts.until_idle and tracker.idle(snap) else 0
             if idle_streak >= 2:  # two frames in a row: a just-delivered prompt shows up
                 reason = "idle"
@@ -694,6 +699,11 @@ async def run_local(opts: RunOptions) -> RunResult:
             say(f"stopping ({reason}): draining workers, up to {grace:g} s for in-flight "
                 "turns and verifiers (a second signal forces)")
         await _stop_workers(store, jobs, spec, reconcile_task, grace, force)
+        if spec.selector is not None and reason == "idle" and not force.is_set():
+            agents = [a["name"] for a in store.list_agents(spec.swarm)]
+            if len(agents) == next(iter(spec.types.values())).replicas:
+                await asyncio.to_thread(local_selection, spec, jobs.work_root, run_dir, agents,
+                                        opts.env if opts.env is not None else os.environ)
     except Exception as exc:  # always stop the workers and write the bundle
         log.exception("local run failed")
         say(f"local run failed: {type(exc).__name__}: {exc}")
