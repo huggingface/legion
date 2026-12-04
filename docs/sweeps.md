@@ -16,14 +16,17 @@ uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile hfc-slurm \
 ```
 
 Create the named YAML profile as described in [cluster profiles](../README.md#cluster-profiles);
-use the cluster's machine setup for its Slurm jobs. If jobs need settings such as `VENV` from
-`cluster.env`, pass that env profile instead; `.env` profiles and `${VAR}` placeholders remain
-supported. Resume an existing sweep with its original profile and the same overrides.
+Slurm jobs require `VENV` in the driver's environment. With a YAML profile, export `VENV`
+and `SLURM_PARTITION` (or set `CTL_PARTITION` and `WORLD_PARTITION`) for controller and
+world jobs. The profile's `compute.partition` selects worker jobs. Alternatively,
+`--profile cluster.env` supplies these environment settings and `${VAR}` placeholders.
+Resume an existing sweep with its original profile and the same overrides.
 
 The YAML names a base `spec` relative to the matrix file, defaulting to `spec.yaml`.
 Layers apply in this order: base spec → sweep `overrides:` → YAML `--profile` →
 `matrix` axes in name order → CLI `--dotted.arg` overrides → placeholder substitution.
 Each matrix axis names one or more choices, each of which can override multiple spec fields.
+Profile fields override sweep `overrides:`, so keep per-experiment sizing out of reusable profiles.
 Mappings merge, lists and scalars replace, and `null` removes a
 field from the base. The matrix expands into one cell per combination. Sweep attempt names are
 generated; `--name` is not supported. `--plan` prints JSON, and `--plan --json` is equivalent.

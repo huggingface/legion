@@ -125,6 +125,33 @@ async def test_a_list_selector_gives_each_agent_its_own_task_by_position(monkeyp
         await resolve_task(task)
 
 
+async def test_sweep_dataset_discovery_is_shared_across_selectors(monkeypatch):
+    from legion import rundir
+    from legion.harbor import sources
+
+    task = Config.load(EXAMPLES / "pi-hf.yaml").task
+    task.revision = "a" * 40
+    calls = []
+
+    async def metadata(self, name):
+        calls.append(name)
+        return DatasetMetadata(name="sample", version="1", task_ids=[
+            GitTaskId(git_url=task.repo, git_commit_id="a" * 40, path=Path(f"tasks/task{i}"))
+            for i in (1, 2)])
+
+    monkeypatch.setattr(sources.GitRepoRegistryClient, "get_dataset_metadata", metadata)
+    token = sources.dataset_cache.set(rundir.InitCache())
+    try:
+        task.selector = "task1"
+        first = await sources.pin_tasks(task, [])
+        task.selector = "task2"
+        second = await sources.pin_tasks(task, [])
+    finally:
+        sources.dataset_cache.reset(token)
+    assert len(calls) == 1
+    assert first["task"]["path"] != second["task"]["path"]
+
+
 async def test_preserves_registry_and_separate_task_commit(monkeypatch):
     from legion.harbor import sources
 
@@ -177,3 +204,28 @@ async def test_repository_discovery_preserves_identity_and_pinned_task(monkeypat
     assert result.task_id.git_commit_id == task.revision
     assert result.task_id.path == Path("tasks") / task.selector
     assert result.manifest()["dataset"] == f"{identity}@{task.revision[:12]}"
+
+
+async def test_sweep_dataset_retries_before_creating_shared_cooldown(monkeypatch):
+    from legion import hub_retry, rundir
+    from legion.harbor import sources
+
+    task = Config.load(EXAMPLES / "pi-hf.yaml").task
+    calls = []
+
+    async def fetch(settings):
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError("temporary")
+        return ("commit", "dataset", ["task"])
+
+    monkeypatch.setattr(sources, "_fetch_dataset", fetch)
+    monkeypatch.setattr(hub_retry.time, "sleep", lambda delay: None)
+    cache = rundir.InitCache()
+    token = sources.dataset_cache.set(cache)
+    try:
+        assert await sources._dataset(task) == ("commit", "dataset", ["task"])
+        assert await sources._dataset(task) == ("commit", "dataset", ["task"])
+    finally:
+        sources.dataset_cache.reset(token)
+    assert calls == [1, 1] and not cache.cooldowns

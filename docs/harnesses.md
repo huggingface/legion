@@ -167,9 +167,12 @@ cannot run behind `resources.gateway` (launch refuses it).
 
 ## Known gaps
 
-- Antigravity is untested against the real `agy` and Gemini API: whether `--continue` works in
-  print mode, and whether its `stream-json` counts cache reads inside `input_tokens` (legion
-  follows Harbor: they are separate).
+- Antigravity was run against the real `agy` and Gemini API (`gemini-4-hydrogen`, three agents,
+  three turns each): `--continue` resumes the conversation, and `cache_read_tokens` is separate
+  from `input_tokens` (agy's `total_tokens` is input plus output). Its `thinking_tokens` is
+  recorded as `reasoning` but not priced: Gemini bills thinking as output, and it is not yet
+  confirmed whether agy's `output_tokens` already includes it. A relaunched worker restoring
+  agy's SQLite session is not yet run live.
 - Antigravity roles cannot run behind `resources.gateway`.
 - Derived latency ([export](export.md#derived-latency)) does not replay Antigravity's sessions
   (SQLite, not JSON lines): its agents count as `missing_sessions`.

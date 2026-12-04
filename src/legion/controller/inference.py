@@ -113,8 +113,11 @@ ANTHROPIC_VERSION = "2023-06-01"
 
 
 def api_root(inference: Inference, url: str) -> str:
-    """Where the API's paths start on endpoint `url`: Anthropic's are under `/v1`, which its
-    URLs leave out (as Pi takes them); the OpenAI APIs' URLs end in it."""
+    """Where the API's paths start on endpoint `url`: Anthropic's are under `/v1` and Gemini's
+    under `/v1beta`, which their URLs leave out (as the harnesses take them); the OpenAI APIs'
+    URLs end in it."""
+    if inference.api_format == "google_generate_content":
+        return f"{url}/v1beta"
     return f"{url}/v1" if inference.api_format == "anthropic_messages" else url
 
 
@@ -123,12 +126,18 @@ def auth_headers(inference: Inference, key: str | None) -> dict[str, str]:
     Anthropic Messages, else `Authorization: Bearer`."""
     if inference.api_format == "anthropic_messages":
         return {"anthropic-version": ANTHROPIC_VERSION, **({"x-api-key": key} if key else {})}
+    if inference.api_format == "google_generate_content":
+        return {"x-goog-api-key": key} if key else {}
     return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+# Formats whose model list is looked up per model (`{root}/models/{model}`), not listed.
+PER_MODEL_LOOKUP = ("anthropic_messages", "google_generate_content")
 
 
 def _models_endpoint(inference: Inference, url: str, model: str) -> str:
     base = f"{api_root(inference, url)}/models"
-    return f"{base}/{quote(model, safe='')}" if inference.api_format == "anthropic_messages" else base
+    return f"{base}/{quote(model, safe='')}" if inference.api_format in PER_MODEL_LOOKUP else base
 
 
 def _get(client: httpx.Client, inference: Inference, url: str,
@@ -155,6 +164,11 @@ async def aget(client: httpx.AsyncClient, inference: Inference, url: str,
 def _model_reply(inference: Inference, endpoint: str, requested: str,
                  response: httpx.Response) -> Any:
     reply = _reply(endpoint, response)
+    if inference.api_format == "google_generate_content":
+        # Gemini answers {"name": "models/<id>", "inputTokenLimit": ...} for one model.
+        if not isinstance(reply, dict) or not str(reply.get("name") or "").startswith("models/"):
+            raise InferenceError(f"GET {endpoint}: missing model name")
+        return {"data": [{"id": requested, "max_model_len": reply.get("inputTokenLimit")}]}
     if inference.api_format != "anthropic_messages":
         return reply
     if not isinstance(reply, dict) or not isinstance(reply.get("id"), str) or not reply["id"]:
@@ -205,7 +219,7 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
             try:
                 got = {}
                 for url in r.inference.endpoints:
-                    model = r.model_id if r.inference.api_format == "anthropic_messages" else None
+                    model = r.model_id if r.inference.api_format in PER_MODEL_LOOKUP else None
                     at = (url, r.inference.api_format, key, model)
                     if at not in listings:
                         listings[at] = _get(client, r.inference, url, key, r.model_id)

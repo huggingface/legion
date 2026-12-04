@@ -155,7 +155,7 @@ def render(spec_file: str | Path, env_files=(), sources: dict[str, str] | None =
                 if isinstance(value, dict) and value:
                     mark_overrides(value, path)
                 else:
-                    sources[path] = "CLI override"
+                    sources[path] = "spec override (profile or CLI)"
         for p, names in used.items():
             sources[p] = ", ".join(f"{origin[v]} {v}" if from_env else
                                    f"{sources.get(p, name)} default of {v}"

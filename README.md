@@ -222,8 +222,6 @@ Store reusable spec settings in `~/.config/legion/profiles/hfc-slurm.yaml`:
 compute:
   kind: slurm
   partition: hopper-cpu
-  cpus: 4
-  mem: 7G
 bucket_id: my-namespace/my-bucket
 ```
 
@@ -253,3 +251,9 @@ to relocate the profile directory. Existing `--profile cluster.env` files remain
 and provide environment variables for placeholders and Slurm scripts. Do not put credentials
 in YAML: use a mode-600 `secrets.env` with `init --secrets` or `sweep --secrets`. For export,
 `--profile` supplies the bucket when `--bucket` is omitted. Profile loading is explicit.
+
+Slurm jobs require `VENV` in the environment. With a YAML profile, export `VENV` and
+`SLURM_PARTITION` in the driver's shell, or set `CTL_PARTITION` and `WORLD_PARTITION`
+for the controller and world jobs. The spec's `compute.partition` controls worker jobs;
+it does not select the controller or world partition. An env profile can supply these
+machine settings instead; see [Slurm setup](docs/slurm.md).

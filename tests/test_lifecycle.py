@@ -299,3 +299,22 @@ def test_local_runs_checkpoint_to_the_bucket_by_default():
     assert state_env({"LEGION_STATE_URL": "hf://x/y"}, spec_, none)[0]["LEGION_STATE_URL"] == "hf://x/y"
     nob = make_spec().model_copy(update={"bucket_id": ""})
     assert state_env({}, nob, saved) == ({}, None)
+
+
+def test_bucket_top_folders_uses_nonrecursive_tree(monkeypatch):
+    from huggingface_hub import BucketFile, BucketFolder
+
+    from legion.worker.sync import HubBucketStore
+
+    hub = HubBucketStore("hf://buckets/ns/name/base")
+    calls = []
+
+    def tree(bucket_id, prefix, recursive):
+        calls.append((bucket_id, prefix, recursive))
+        file = BucketFile.__new__(BucketFile)
+        file.path = "base/sweep-123-file"
+        return [BucketFolder(type="directory", path="base/sweep-123-a-r0"), file]
+
+    monkeypatch.setattr(hub.api, "list_bucket_tree", tree)
+    assert hub.top_folders("sweep-123-") == {"sweep-123-a-r0"}
+    assert calls == [("ns/name", "base/sweep-123-", False)]

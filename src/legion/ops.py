@@ -29,6 +29,7 @@ from pydantic import ValidationError
 
 from legion.buckets import resolve_bucket_id
 from legion.client import Client, ClientError, local_run
+from legion.hub_retry import HubStopped, retry, transient
 from legion.models import (
     STOP_SLACK_S,
     VERIFY_WAIT,
@@ -49,6 +50,10 @@ class SpecError(Exception):
         self.lines, self.done = lines, done or {}
 
 
+class BucketPreparationError(SpecError):
+    """A bucket failure before the controller or workers are started."""
+
+
 def _read_rel(base: Path, rel: str, where: str) -> str:
     """The text of `rel` (relative to the spec's folder `base`); SpecError when missing."""
     src = base / rel  # an absolute `rel` replaces `base`
@@ -58,7 +63,7 @@ def _read_rel(base: Path, rel: str, where: str) -> str:
 
 
 def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = None,
-              overrides: dict | None = None) -> SwarmSpec:
+              overrides: dict | None = None, task_cache=None) -> SwarmSpec:
     """Read a spec (${VAR} from --env files and the environment substituted:
     legion.specrender, `sources` filled) and inline each type's
     system_prompt_file (plus system_prompt_append_file) and loop prompt files, and the comms
@@ -68,14 +73,18 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
     try:
         data = render(path, env_files, sources, overrides)
         if isinstance(data, dict) and "task" in data:
-            return harbor_spec(path, env_files, data=data)
+            return harbor_spec(path, env_files, data=data, task_cache=task_cache)
         spec = SwarmSpec.model_validate(data)
     except ValidationError as e:
         model = Spec if isinstance(data, dict) and "task" in data else SwarmSpec
         raise SpecError(validation_lines(e, model, spec_file)) from None
     except ValueError as e:  # an unset ${VAR}, a bad --env line
+        if isinstance(e, HubStopped) or task_cache is not None and transient(e):
+            raise
         raise SpecError([f"{spec_file}: {e}"]) from None
     except (OSError, yaml.YAMLError) as e:  # unreadable file, broken YAML (a save in progress)
+        if isinstance(e, HubStopped) or task_cache is not None and transient(e):
+            raise
         raise SpecError([f"{spec_file}: {' '.join(str(e).split())}"]) from None
     base = path.parent
     for name, ts in spec.types.items():
@@ -103,7 +112,7 @@ def read_spec(spec_file: str, env_files=(), sources: dict[str, str] | None = Non
     return spec
 
 
-def harbor_spec(path: Path, env_files=(), *, data=None) -> SwarmSpec:
+def harbor_spec(path: Path, env_files=(), *, data=None, task_cache=None) -> SwarmSpec:
     """A Harbor spec as legion runs it, done here on the operator's machine as the upstream
     launcher does: load it (${VAR} from the environment, then the --env files), pin the task to
     one revision and build the tool bundle, whose sha every worker checks against the bundle it
@@ -124,16 +133,34 @@ def harbor_spec(path: Path, env_files=(), *, data=None) -> SwarmSpec:
     # a list selector gives one task per agent: consecutive names, one type (sources.pin_tasks)
     one_type = spec.naming == "consecutive-id" and not spec.agents.roles
     names = list(spec.agents.roster()) if one_type else []
-    try:
-        task = asyncio.run(sources.pin_tasks(spec.task, names))
-    except Exception as e:  # noqa: BLE001 - the Hub, git or the selector: the operator's to fix
-        raise SpecError([(f"{path}: task: cannot pin {spec.task.repo} "
-                          f"({spec.task.selector}@{spec.task.revision}): {e}")]) from None
-    try:  # how long its verifier may take: the drain, unassign and stop timers follow it
-        task.update(asyncio.run(sources.verify_waits(task)))
-    except Exception as e:  # noqa: BLE001 - the Hub, git or a task.toml Harbor refuses
-        raise SpecError([(f"{path}: task: cannot read the pinned task's task.toml "
-                          f"({spec.task.selector}@{spec.task.revision}): {e}")]) from None
+    def resolve_task():
+        async def pin():
+            token = sources.dataset_cache.set(task_cache)
+            try:
+                return await sources.pin_tasks(spec.task, names)
+            finally:
+                sources.dataset_cache.reset(token)
+
+        try:
+            task = retry(lambda: asyncio.run(pin()), stop=task_cache.stop if task_cache else None)
+        except Exception as e:
+            if isinstance(e, HubStopped) or task_cache is not None and transient(e):
+                raise
+            raise SpecError([(f"{path}: task: cannot pin {spec.task.repo} "
+                              f"({spec.task.selector}@{spec.task.revision}): {e}")]) from e
+        try:
+            task.update(retry(lambda: asyncio.run(sources.verify_waits(task)),
+                              stop=task_cache.stop if task_cache else None))
+        except Exception as e:
+            if isinstance(e, HubStopped) or task_cache is not None and transient(e):
+                raise
+            raise SpecError([(f"{path}: task: cannot read the pinned task's task.toml "
+                              f"({spec.task.selector}@{spec.task.revision}): {e}")]) from e
+        return task
+
+    task_key = spec.task.model_dump(mode="json", exclude={"secrets"})
+    cache_key = json.dumps([task_key, names if not isinstance(spec.task.selector, str) else []], sort_keys=True)
+    task = task_cache.get_task(cache_key, resolve_task) if task_cache is not None else resolve_task()
     bundle = None
     if spec.tools:
         try:
@@ -395,17 +422,31 @@ def is_swarm_name(target: str) -> bool:
         and not target.endswith((".yaml", ".yml"))
 
 
-def prepare_bucket(spec: SwarmSpec, env: Mapping[str, str]) -> None:
+def prepare_bucket(spec: SwarmSpec, env: Mapping[str, str], cache=None) -> None:
     """Resolve and create a configured bucket before launch, on every compute backend.
     The spec keeps only its qualified ID; the explicit billing namespace is unchanged."""
     if not spec.bucket_id:
         return
+    from huggingface_hub import get_token
+
+    token = env.get("HF_TOKEN") or get_token()
     try:
-        hf = _hf_api(env)
-        spec.bucket_id = resolve_bucket_id(spec.bucket_id, spec.namespace, hf)
-        hf.create_bucket(spec.bucket_id, private=True, exist_ok=True)
-    except Exception as e:  # noqa: BLE001 - refuse before starting any jobs or local processes
-        raise SpecError([f"bucket {spec.bucket_id}: {type(e).__name__}: {e}"]) from None
+        def prepare():
+            hf = _hf_api(env)
+            bucket_id = (cache.resolve_bucket(spec.bucket_id, spec.namespace, token, hf) if cache else
+                         retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hf)))
+            retry(lambda: hf.create_bucket(bucket_id, private=True, exist_ok=True),
+                  stop=cache.stop if cache else None)
+            if cache:
+                cache.invalidate_missing_bucket((spec.bucket_id, spec.namespace, token))
+            return bucket_id
+
+        key = (spec.bucket_id, spec.namespace, token)
+        spec.bucket_id = cache.get("create", key, prepare) if cache else prepare()
+    except HubStopped:
+        raise
+    except Exception as e:
+        raise BucketPreparationError([f"bucket {spec.bucket_id}: {type(e).__name__}: {e}"]) from e
 
 
 def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
@@ -413,7 +454,7 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
            preflight: bool | None = None, strict: bool = False,
            checked: tuple[Any, list[str]] | None = None,
            say: Callable[[str], None] = lambda _: None, hold: bool = False,
-           start_controller: bool = True, overrides: dict | None = None) -> dict[str, Any]:
+           start_controller: bool = True, overrides: dict | None = None, init_cache=None) -> dict[str, Any]:
     """`legion launch` (docs/live.md "Lifecycle") on a spec read with `read_spec`. First, when
     no controller answers (always with `compute: local`): `up` starts the run's controller
     (and world), which restores its checkpoint. Missing on the controller: created; refused
@@ -444,9 +485,9 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
                 raise SpecError([(f"--hold: a controller already serves this run: `legion stop "
                                  f"{spec.swarm} --release` first")], done)
             try:
-                prepare_bucket(spec, environment(api, env_files))
-            except SpecError as e:
-                raise SpecError(e.lines, done) from None
+                prepare_bucket(spec, environment(api, env_files), cache=init_cache)
+            except BucketPreparationError as e:
+                raise BucketPreparationError(e.lines, done) from e
             if spec.compute.kind == "local" or not api.answers():
                 if not start_controller:
                     raise SpecError(["the original controller is no longer reachable"], done)

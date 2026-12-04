@@ -23,6 +23,7 @@ from typer.core import TyperCommand, TyperGroup
 
 from legion import ops, results, rundir
 from legion import status as legion_status
+from legion.buckets import resolve_bucket_id
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error
 from legion.harbor.spec import Spec
@@ -639,8 +640,7 @@ def export_(
                 bucket_id = substitute(config.get("bucket_id"), dict(os.environ))
                 if isinstance(bucket_id, str) and bucket_id and "/" not in bucket_id:
                     namespace = substitute(config.get("namespace"), dict(os.environ))
-                    if namespace:
-                        bucket_id = f"{namespace}/{bucket_id}"
+                    bucket_id = resolve_bucket_id(bucket_id, namespace or "", rundir.hub_api(None))
             else:
                 bucket_id = read_env_file(selected).get("BUCKET_ID")
             if bucket_id:
@@ -673,7 +673,7 @@ def export_(
         typer.echo(f"{len(sources)} runs, {trials} trials -> {out}")
         if push_to:
             typer.echo(export.push(out, push_to))
-    except (OSError, ValueError, yaml.YAMLError) as e:
+    except (OSError, ValueError, yaml.YAMLError, httpx.HTTPError) as e:
         message = (keep or export.Secrets(values)).clean(safe_error(e, values, limit=None).encode())
         _fail([message.decode(errors="replace")[:2000]])
 

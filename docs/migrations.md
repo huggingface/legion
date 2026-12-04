@@ -2,6 +2,25 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-04 · Experiment overrides and cluster profiles
+
+[huggingface/legion#245](https://github.com/huggingface/legion/pull/245)
+
+The repository's example specs no longer read these per-run placeholders where they
+previously appeared: `RUN_NAME`, `MODEL`, `REASONING_EFFORT`, `TURN_TIMEOUT`,
+`MAX_TOKENS`, `AGENT_OUTPUT_TOKENS`, `ENV_BACKEND`, `FLAVOR`, `MAX_MODEL_LEN`,
+`CASE`, `TREE`, `N` (s3-aggregation), `PI_BACKEND`, `CODEX_BACKEND`,
+`CLAUDE_BACKEND`, `OPENAI_MODEL`, and `ANTHROPIC_MODEL`. Replace shell exports with
+the corresponding dotted spec flags, such as `--name`, `--model`,
+`--inference.reasoning_effort`, `--workers.turn_timeout`, `--task.selector`, or
+`--agents.count`. `N` remains supported by s3-maze to keep its team and worker size coupled.
+Other specs that still contain placeholders and existing `.env` profiles continue to work.
+
+The imo-answerbench, imo-proofbench and smallmath solo and team specs now default to
+`reasoning_effort: 'off'`; use `--inference.reasoning_effort on` or `xhigh` to enable
+thinking. Sweep roots hash their experiment folders; finish in-flight sweeps on their
+original checkout because a changed experiment folder cannot resume the same root.
+
 ## 2026-12-01 · Thinking on vLLM Chat Completions
 
 [huggingface/legion#215](https://github.com/huggingface/legion/pull/215)

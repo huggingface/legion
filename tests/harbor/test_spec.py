@@ -778,6 +778,34 @@ async def test_the_controller_refuses_a_naming_change_in_a_running_swarm(tmp_pat
     assert r.status_code == 400 and "names never change in a run" in r.text, r.text
 
 
+def test_antigravity_role_compiles_to_a_spec_the_controller_takes(tmp_path):
+    """An Antigravity role resolves to Gemini's generateContent API, and the compiled swarm
+    validates as the controller's SwarmSpec (it refused the format with a 422 before)."""
+    data = load_spec_yaml(COMPILE)
+    for role in data["agents"]["roles"].values():
+        role["harness"] = "pi"
+    data["agents"]["roles"]["review"] = {
+        "harness": "antigravity", "model": "gemini-x", "pricing": [1.5, 7.5, 0.075],
+        "inference": {"urls": ["https://generativelanguage.googleapis.com"],
+                      "api_key_env": "GEM", "context_window": 1000000}}
+    for name in ("team.md", "answers.md", "round.md"):
+        (tmp_path / name).write_text("x")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    review = swarm.types["review"]
+    assert review.resolved_model.inference.api_format == "google_generate_content"
+    assert review.harbor.config.get("harness") == "antigravity"
+    assert SwarmSpec.model_validate_json(swarm.model_dump_json()) == swarm
+    # Pi does not speak Gemini's API: refused at compile, not at the first model call
+    data["agents"]["roles"]["review"].update(
+        harness="pi", inference={"urls": ["https://generativelanguage.googleapis.com"],
+                                 "api_key_env": "GEM", "api_format": "google_generate_content",
+                                 "context_window": 1000000})
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="harness pi does not speak google_generate_content"):
+        compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+
+
 def test_each_role_runs_its_own_harness(tmp_path):
     """Pi, Codex and Claude Code in one run: each role's type gets its harness, and Pi's (the
     default) compiles as it did before."""

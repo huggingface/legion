@@ -144,7 +144,7 @@ def test_placeholder_types_and_sources(tmp_path):
     result = render(file, sources=sources, overrides={'compute': {'worker_unknown_after': '30s'},
                                                       'comms': {'board': 'local'}})
     assert result['compute']['kind'] == 'local'
-    assert sources['comms.board'] == 'CLI override'
+    assert sources['comms.board'] == 'spec override (profile or CLI)'
     assert '${BOARD_URL}' not in str(result)
 
 
@@ -262,7 +262,7 @@ def test_boolean_null_separator_suggestions_and_empty_sources(tmp_path):
         pytest.fail('expected validation error')
     sources = {}
     render(target, sources=sources, overrides={'types': {'researcher': {'env': {}}}})
-    assert sources['types.researcher.env'] == 'CLI override'
+    assert sources['types.researcher.env'] == 'spec override (profile or CLI)'
 
 
 def test_launch_ref_uses_checked_out_schema(tmp_path):

@@ -138,6 +138,20 @@ def test_swarms_sharing_a_bucket_get_their_own_replica(tmp_path, space):
     assert replicas == ["hf://buckets/acme/runs/board/demo", "hf://buckets/acme/runs/board/demo-2"]
 
 
+def test_board_space_transient_health_failure_is_retryable(tmp_path, space, monkeypatch):
+    import httpx
+
+    request = httpx.Request("GET", "https://example.invalid/v1/health")
+    clock = [0.0]
+    monkeypatch.setattr(rundir.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(rundir, "BOARD_WAIT_S", 20)
+    monkeypatch.setattr(rundir, "_sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: httpx.Response(503, request=request))
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(), raise_transient=True)
+    assert error.value.response.status_code == 503 and clock[0] == 20
+
+
 def test_board_space_needs_a_template(tmp_path, space):
     from legion.models import CommsSpec
 
@@ -304,6 +318,27 @@ def test_dashboard_refuses_a_board_id_another_run_uses(monkeypatch):
     assert rundir.register_dashboard(_spec(comms=shared), {"HF_TOKEN": "t"}).ok
 
 
+def test_sweep_dashboard_detects_external_board_registration(monkeypatch):
+    bucket = FakeBucket()
+    original_list = bucket.list
+    listings = []
+
+    def list_rows(prefix):
+        listings.append(prefix)
+        return original_list(prefix)
+
+    monkeypatch.setattr(bucket, "list", list_rows)
+    monkeypatch.setattr(rundir, "bucket_store", lambda url, token: bucket)
+    cache = rundir.InitCache()
+    shared = {"invite_env": "BOARD_INVITE", "channel": "general", "url": SHARED}
+    assert rundir.register_dashboard(_spec(), {"HF_TOKEN": "t"}, cache=cache).ok
+    bucket.files["runs/external.json"] = {"id": "external", "board_id": "demo"}
+    other = _spec(comms=shared, dashboard={**DASH, "id": "demo-2"})
+    check = rundir.register_dashboard(other, {"HF_TOKEN": "t"}, cache=cache)
+    assert check.ok is False and "board_id demo is already used" in check.detail
+    assert listings == ["runs/", "runs/"]
+
+
 def test_dashboard_write_failure_fails_the_check(monkeypatch):
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket(fail=True))
     c = rundir.register_dashboard(_spec(), {"HF_TOKEN": "t"})
@@ -317,3 +352,137 @@ def test_dashboard_refused_with_compute_local_and_needs_a_viewer():
         _spec(dashboard={k: v for k, v in DASH.items() if k != "viewer"})
 
 
+
+
+def test_sweep_board_waits_for_build_and_retries_creation_and_post(tmp_path, space, monkeypatch):
+    import httpx
+
+    from legion import hub_retry
+
+    _, api, _ = space
+    old_duplicate, old_get, old_post = api.duplicate_repo, httpx.get, httpx.post
+    duplicate_calls, health_calls, post_calls = [], [], []
+    monkeypatch.setattr(hub_retry.time, "sleep", lambda delay: None)
+    monkeypatch.setattr(rundir, "_sleep", lambda delay: None)
+
+    def duplicate(*args, **kwargs):
+        duplicate_calls.append(1)
+        if len(duplicate_calls) == 1:
+            raise ConnectionError("offline")
+        return old_duplicate(*args, **kwargs)
+
+    def get(url, **kwargs):
+        if url.endswith("/v1/health"):
+            health_calls.append(1)
+            if len(health_calls) <= 2:
+                return httpx.Response(503, request=httpx.Request("GET", url))
+        return old_get(url, **kwargs)
+
+    def post(url, **kwargs):
+        post_calls.append(1)
+        if len(post_calls) == 1:
+            return httpx.Response(503, request=httpx.Request("POST", url))
+        return old_post(url, **kwargs)
+
+    monkeypatch.setattr(api, "duplicate_repo", duplicate)
+    monkeypatch.setattr(httpx, "get", get)
+    monkeypatch.setattr(httpx, "post", post)
+    check, _ = rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(),
+                                      raise_transient=True, cache=rundir.InitCache())
+    assert check.ok and len(duplicate_calls) == 2 and len(health_calls) == 3 and len(post_calls) >= 2
+
+
+def test_sweep_check_board_retries_transient_health(tmp_path, space, monkeypatch):
+    import httpx
+
+    from legion import hub_retry
+
+    monkeypatch.setattr(hub_retry.time, "sleep", lambda delay: None)
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(1)
+        return httpx.Response(503 if len(calls) == 1 else 200, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", get)
+    data = {**SPEC, "comms": {**SPEC["comms"], "url": "https://board.example"}}
+    spec = SwarmSpec.model_validate(data)
+    check = rundir.check_board(spec, {"BOARD_INVITE": "invite"}, cache=rundir.InitCache())
+    assert check.ok and len(calls) == 2
+
+
+def test_sweep_board_long_retry_after_and_stop(tmp_path, space, monkeypatch):
+    import httpx
+
+    from legion import hub_retry
+
+    request = httpx.Request("GET", "https://example.invalid/v1/health")
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: httpx.Response(
+        429, headers={"Retry-After": "3600"}, request=request))
+    with pytest.raises(httpx.HTTPStatusError):
+        rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(),
+                               raise_transient=True, cache=rundir.InitCache())
+    from threading import Event
+
+    stop = Event()
+    calls = []
+
+    def unavailable(url, **kwargs):
+        calls.append(url)
+        stop.set()
+        return httpx.Response(503, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", unavailable)
+    with pytest.raises(hub_retry.HubStopped):
+        rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(),
+                               raise_transient=True, cache=rundir.InitCache(stop=stop))
+    assert len(calls) == 1
+
+
+def test_sweep_board_health_auth_failure_fails_fast(tmp_path, space, monkeypatch):
+    import httpx
+
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(1)
+        return httpx.Response(403, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", get)
+    check, _ = rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(),
+                                      raise_transient=True, cache=rundir.InitCache())
+    assert check.ok is False and "403" in check.detail and calls == [1]
+
+
+@pytest.mark.parametrize("status", [404, 408])
+def test_sweep_board_polls_through_edge_provisioning_errors(tmp_path, space, monkeypatch, status):
+    import httpx
+
+    original = httpx.get
+    calls = []
+    monkeypatch.setattr(rundir, "_sleep", lambda delay: None)
+
+    def get(url, **kwargs):
+        if url.endswith("/v1/health"):
+            calls.append(1)
+            if len(calls) == 1:
+                return httpx.Response(status, request=httpx.Request("GET", url))
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(httpx, "get", get)
+    check, _ = rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport(),
+                                      raise_transient=True, cache=rundir.InitCache())
+    assert check.ok and len(calls) == 2
+
+
+def test_board_health_timeout_reports_http_status(tmp_path, space, monkeypatch):
+    import httpx
+
+    clock = [0.0]
+    monkeypatch.setattr(rundir.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(rundir, "BOARD_WAIT_S", 10)
+    monkeypatch.setattr(rundir, "_sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    monkeypatch.setattr(httpx, "get", lambda url, **kwargs: httpx.Response(
+        503, request=httpx.Request("GET", url)))
+    check, _ = rundir.provision_board(SPEC, tmp_path, ENV, rundir.InitReport())
+    assert not check.ok and "-> 503 after" in check.detail

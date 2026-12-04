@@ -61,6 +61,9 @@ def api_format(harness, inference, where="inference"):
     """Resolve the endpoint format. Pi keeps the declared format; an unset format for Codex
     or Claude Code takes its Harbor class's one wire API."""
     if harness == "pi":
+        if inference.api_format == "google_generate_content":
+            raise ValueError(f"{where}.api_format: harness pi does not speak "
+                             "google_generate_content (Gemini's API is harness antigravity's)")
         return inference.api_format
     speaks = [f.value for f in load(HARNESSES[harness].agent).MODEL_CONNECTION.supported_api_formats]
     if "api_format" not in inference.model_fields_set and len(speaks) == 1:

@@ -19,6 +19,7 @@ import re
 import time
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -233,16 +234,67 @@ async def _probe_messages_at(client, base: str, r: ResolvedModel, key: str | Non
     return sum(_tokens(d.get("usage"), "input_tokens", "output_tokens") for d in (data, data2))
 
 
+def generate_content_request(r: ResolvedModel) -> dict[str, Any]:
+    """Turn one on Gemini's generateContent API: non-streamed (the model is in the URL)."""
+    return {
+        "contents": [{"role": "user", "parts": [{"text": PROMPT}]}],
+        "tools": [{"functionDeclarations": [{"name": "get_time", "description": TOOL_DESCRIPTION,
+                                             "parameters": TOOL_SCHEMA}]}],
+        "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+        "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
+    }
+
+
+def _candidate_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates = data.get("candidates")
+    content = candidates[0].get("content") if isinstance(candidates, list) and candidates and \
+        isinstance(candidates[0], dict) else None
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        raise ProbeError(f"no content in the reply: {json.dumps(data)[:300]}")
+    return [p for p in parts if isinstance(p, dict)]
+
+
+async def _probe_generate_content_at(client, base: str, r: ResolvedModel, key: str | None,
+                                     result: PreflightResult, timeout: float) -> int:
+    url = f"{api_root(r.inference, base)}/models/{quote(r.request_model, safe='')}:generateContent"
+    headers = {**r.headers, **auth_headers(r.inference, key)}
+    body = generate_content_request(r)
+    data = await _post(client, url, body, headers, timeout)
+    parts = _candidate_parts(data)
+    calls = [p for p in parts if isinstance(p.get("functionCall"), dict)]
+    result.tool_call_seen = bool(calls)
+    if not calls:
+        raise NoToolCall("the reply has no functionCall part; agents on this model cannot use "
+                         "tools")
+    # The model's parts go back as they came (thought signatures included), then the results.
+    body2 = {**body, "contents": [*body["contents"], {"role": "model", "parts": parts},
+                                  {"role": "user", "parts": [
+                                      {"functionResponse": {"name": c["functionCall"].get("name"),
+                                                            "response": {"result": TOOL_RESULT}}}
+                                      for c in calls]}]}
+    data2 = await _post(client, url, body2, headers, timeout)
+    # The answer to a tool result may be empty: a candidate that finished is enough.
+    candidates = data2.get("candidates")
+    first = candidates[0] if isinstance(candidates, list) and candidates else None
+    if not isinstance(first, dict) or first.get("finishReason") not in ("STOP", "MAX_TOKENS"):
+        raise ProbeError(f"the reply did not finish: {json.dumps(data2)[:300]}")
+    return sum(_tokens(d.get("usageMetadata"), "promptTokenCount", "candidatesTokenCount",
+                       "thoughtsTokenCount") for d in (data, data2))
+
+
 # `inference.api_format` -> (the API's name in the report, one server's two turns)
 APIS: dict[ApiFormat, str] = {
     "openai_chat_completions": "chat_completions",
     "openai_responses": "responses",
     "anthropic_messages": "messages",
+    "google_generate_content": "generate_content",
 }
 PROBES = {
     "openai_chat_completions": _probe_chat_at,
     "openai_responses": _probe_responses_at,
     "anthropic_messages": _probe_messages_at,
+    "google_generate_content": _probe_generate_content_at,
 }
 
 

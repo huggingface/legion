@@ -68,8 +68,10 @@ One agent alone (spec.yaml with 1 agent, no board, no `team.md` and no tools) ru
 `subsets/numeric_tasks.jsonl` (1000 runs): `solo-s1` to `solo-s4` (one agent, 4 seeds) and `team4` (spec.yaml as
 is). Every cell is spec.yaml plus the Slurm overrides and `until_from: first_turn`, so a run queued on Slurm keeps its
 30 minutes. Serve the model as above, then run the sweep driver on a CPU node with a [YAML cluster profile](../../README.md#cluster-profiles) and the secrets of a [single Slurm run](../../docs/slurm.md). `HF_TOKEN` must be able to read the
-dataset. The YAML profile provides the Slurm partition and bucket; if your jobs need machine variables such as `VENV`,
-use `--profile cluster.env` instead. To resume an existing sweep, keep its original profile and inputs.
+dataset. The YAML profile provides the worker partition and bucket. Slurm also requires `VENV`
+in the driver's environment; export it and `SLURM_PARTITION` for controller and world jobs
+(or set `CTL_PARTITION` and `WORLD_PARTITION`). Alternatively, `--profile cluster.env`
+supplies the machine settings and placeholders. To resume a sweep, keep its original profile and inputs.
 Running the same command again resumes the sweep:
 
 ```sh

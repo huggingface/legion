@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 import yaml
+from harbor.utils.env import is_sensitive_env_key as is_sensitive_profile_key
 
 from legion.models import load_spec_yaml
 from legion.speccli import fields, resolve
@@ -69,11 +70,14 @@ def yaml_profile(path: Path, model) -> dict:
                 hint = f' Did you mean {close[0]}?' if close else ''
                 raise ValueError(f'--profile {path}: unknown field {name}.{hint}')
             if ((prefix == 'workers.env' or re.fullmatch(r'agents\.roles\.[^.]+\.workers\.env', prefix)
-                 or re.fullmatch(r'types\.[^.]+\.env', prefix)) and is_sensitive_env_key(key)
+                 or re.fullmatch(r'types\.[^.]+\.env', prefix))
+                    and (is_sensitive_env_key(key) or is_sensitive_profile_key(key))
                     and value is not None and (not isinstance(value, str) or
                                                not re.fullmatch(r'\$\{[A-Z_][A-Z0-9_]*\}', value))):
                 raise ValueError(f'--profile {path}: credentials belong in --secrets, not {name}')
             if isinstance(value, dict):
                 check(value, name)
     check(data)
+    if isinstance(data.get('compute'), str):
+        data['compute'] = {'kind': data['compute']}
     return data

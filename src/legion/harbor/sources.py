@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import threading
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -26,6 +27,7 @@ from huggingface_hub import constants, snapshot_download
 from huggingface_hub.errors import HFValidationError
 from huggingface_hub.utils import validate_repo_id
 
+from legion.hub_retry import retry
 from legion.secrets_file import secret_env
 
 from .config import TaskSettings
@@ -47,7 +49,19 @@ class ResolvedTask:
         }
 
 
+dataset_cache = ContextVar("legion_dataset_cache", default=None)
+
+
 async def _dataset(settings: TaskSettings):
+    cache = dataset_cache.get()
+    if cache is not None:
+        key = (settings.repo, settings.revision, settings.dataset)
+        return await asyncio.to_thread(cache.get, "dataset", key,
+                                       lambda: retry(lambda: asyncio.run(_fetch_dataset(settings)), stop=cache.stop))
+    return await _fetch_dataset(settings)
+
+
+async def _fetch_dataset(settings: TaskSettings):
     """(the pinned registry commit, the dataset, its tasks)."""
     repo = resolve_repo_source(settings.repo)
     repo.ref = settings.revision

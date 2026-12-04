@@ -178,6 +178,9 @@ def test_profile_env_name_pointer_and_secret_value(tmp_path):
     profile.write_text('workers:\n  env:\n    OPENAI_KEY: private-value\n')
     with pytest.raises(ValueError, match='credentials belong in --secrets'):
         yaml_profile(profile, Spec)
+    profile.write_text('workers:\n  env:\n    APIKEY: private-value\n')
+    with pytest.raises(ValueError, match='credentials belong in --secrets'):
+        yaml_profile(profile, Spec)
 
 
 def test_hyphenated_profile_key_has_hint(tmp_path):
@@ -204,6 +207,20 @@ def test_export_qualifies_profile_bucket(tmp_path, monkeypatch):
     monkeypatch.setattr(export, 'Bucket', bucket)
     result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
     assert result.exit_code != 0 and 'hf://buckets/my-org/my-bucket' in result.output
+
+
+def test_export_qualifies_profile_bucket_with_current_account(tmp_path, monkeypatch):
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text('bucket_id: my-bucket\n')
+    class OfflineHub:
+        def whoami(self):
+            return {'name': 'my-account'}
+    monkeypatch.setattr('legion.rundir.hub_api', lambda token: OfflineHub())
+    def bucket(url):
+        raise ValueError('selected bucket: ' + url)
+    monkeypatch.setattr(export, 'Bucket', bucket)
+    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
+    assert result.exit_code != 0 and 'hf://buckets/my-account/my-bucket' in result.output
 
 
 @pytest.mark.parametrize('bucket', [None, '', 'example/results'])

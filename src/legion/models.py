@@ -273,7 +273,8 @@ def max_tokens_error(max_tokens: int | None, window: int | None) -> str | None:
 
 
 # Pi's wire APIs (Harbor's ModelApiFormat) and the endpoint formats Legion accepts.
-ApiFormat = Literal["openai_chat_completions", "openai_responses", "anthropic_messages"]
+ApiFormat = Literal["openai_chat_completions", "openai_responses", "anthropic_messages",
+                    "google_generate_content"]
 EndpointFormat = Literal[ApiFormat, "vllm_chat_completions"]
 
 
