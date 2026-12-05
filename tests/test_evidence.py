@@ -382,8 +382,44 @@ def test_latest_trial_selected_for_each_agent():
     assert result[0]['votes'] == [(None, True)]
 
 
+def test_reward_summary_weights_runs_and_tasks_equally():
+    first = row('one', 'x', None, 0.0, 10, 1)
+    rows = [first, {**first, 'agent': 'b', 'reward': .35},
+            {**first, 'trial': 't2', 'reward': .85},
+            row('two', 'x', None, 1.0, 10, 1),
+            row('three', 'y', None, 1.25, 10, 1),
+            row('four', 'z', None, -.5, 10, 1)]
+    data = evidence.summarize(rows, metric='reward')
+    # Task x is the mean of two run scores (0.6 and 1.0), regardless of team size.
+    assert data['metric'] == 'reward'
+    assert [task['arms']['default']['reward'] for task in data['per_task']] == pytest.approx([.8, 1.25, -.5])
+    assert data['arms']['default']['reward']['mean'] == pytest.approx((.8 + 1.25 - .5) / 3)
+    assert data['arms']['default']['reward']['ci95'] == pytest.approx([-.5, 1.25])
+    assert data['arms']['default']['reward']['tasks'] == 3
+
+
+@pytest.mark.parametrize('reward', [None, float('nan'), float('inf'), float('-inf'), True, False])
+def test_reward_summary_requires_finite_numeric_rewards(reward):
+    first = row('team', 'x', None, .35, 10, 1)
+    other = {**first, 'agent': 'b'}
+    data = evidence.summarize([first, other, {**other, 'trial': 't2', 'reward': reward}], metric='reward')
+    assert data['per_task'][0]['arms']['default']['reward'] is None
+    assert data['arms']['default']['reward'] == {'mean': None, 'ci95': None, 'tasks': 0}
+
+
+def test_comparison_validates_metric_and_binary_options(tmp_path):
+    with pytest.raises(ValueError, match='unknown metric'):
+        evidence.summarize([], metric='REWARD')
+    with pytest.raises(ValueError, match='unknown metric'):
+        comparison.compare([tmp_path], metric='score')
+    for option in ('vote', 'select'):
+        with pytest.raises(ValueError, match=fr'--metric reward is incompatible.*--{option}'):
+            comparison.compare([tmp_path], metric='reward', **{option: [2]})
+
+
 @pytest.mark.parametrize('bad', ['running', 'missing_task', 'failed'])
-def test_incomplete_jobs_do_not_contribute_metrics(bad):
+@pytest.mark.parametrize('metric', ['accuracy', 'reward'])
+def test_incomplete_jobs_do_not_contribute_metrics(bad, metric):
     first = {'job': 'one', 'task': 'x', 'agent': 'a', 'trial': 't1', 'reward': 1,
              'tokens': {'output': 20, 'total_input': 10}, 'latency_s': 4, 'latency_complete': True}
     second = {**first, 'agent': 'b'}
@@ -393,12 +429,27 @@ def test_incomplete_jobs_do_not_contribute_metrics(bad):
         second['task'] = None
     else:
         second['agent_outcome'] = 'harness_error'
-    data = evidence.summarize([first, second])
+    data = evidence.summarize([first, second], metric=metric)
     arm = data['arms']['default']
-    assert arm['accuracy']['mean'] is None
-    assert arm['accuracy']['tasks'] == 0
+    assert arm[metric]['mean'] is None
+    assert arm[metric]['tasks'] == 0
     assert arm['latency_s']['tasks'] == 0
     assert arm['tokens']['output_mean'] is None
+
+
+@pytest.mark.parametrize('mode,arm', [('parallel', 'Parallel@2'), ('team', 'Team@2')])
+def test_reward_race_needs_full_grades_and_uses_verified_winner_clock(mode, arm):
+    winner = {'job': 'race', 'agent': 'a', 'trial': 't1', 'task': 'maze', 'reward': 1,
+              'mode': mode, 'stop_on_success': True, 'planned_agents': 2, 'agent_latency_s': 2,
+              'agent_latency_complete': True, 'latency_s': 10, 'latency_complete': True,
+              'tokens': {'output': 20, 'total_input': 10}}
+    peer = {**winner, 'agent': 'b', 'reward': .5, 'agent_latency_s': 10}
+    summary = evidence.summarize([winner, peer], metric='reward')
+    assert summary['per_task'][0]['arms'][arm] == {
+        'reward': .75, 'latency_s': 2, 'output_tokens': 20, 'total_tokens': 30}
+    partial = evidence.summarize([winner, {**peer, 'reward': None, 'exception_type': 'CancelledError'}],
+                                 metric='reward')
+    assert all(value is None for value in partial['per_task'][0]['arms'][arm].values())
 
 
 @pytest.mark.parametrize('mode,arm', [('parallel', 'Pass@2'), ('team', 'Team@2')])

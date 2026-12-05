@@ -5,6 +5,7 @@ run end to end."""
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -702,6 +703,158 @@ def test_compare_export_summaries_and_cli(tmp_path):
     result = CliRunner().invoke(app, ['results', '--arm', f'base={paths[0]}', '--arm', f'candidate={paths[1]}'])
     assert result.exit_code == 0, result.output
     assert 'Accuracy (95% CI)' in result.output
+
+
+def test_compare_fractional_reward_exports_and_cli(tmp_path):
+    rows = []
+    for arm, task, rewards in [('solo', 'x', [0.0]), ('solo', 'y', [.35]),
+                               ('team', 'x', [.35, .85]), ('team', 'y', [1.0, 1.0]),
+                               ('team', 'z', [.35])]:
+        rows.extend({'job': f'{arm}-{task}', 'task': task, 'trial': 't1', 'agent': f'a{i}',
+                     'reward': reward, 'axes': {'arm': arm}, 'new_prefill': 10,
+                     'latency_complete': True, 'latency_s': 4 if arm == 'solo' else 2}
+                    for i, reward in enumerate(rewards))
+    index = tmp_path / 'index.jsonl'
+    index.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    data = comparison.compare([index], baseline='solo', metric='reward')
+    summary = tmp_path / 'summary.json'
+    write(summary, evidence.summarize(rows, prefill_rate=1500, decode_rate=200))
+    with_summary = comparison.compare([summary], baseline='solo', metric='reward')
+    assert with_summary['rates'] == {'prefill_rate': 1500, 'decode_rate': 200}
+    assert {**data, 'rates': with_summary['rates']} == with_summary
+    assert comparison.compare([tmp_path], baseline='solo', metric='reward') == with_summary
+    assert data['metric'] == 'reward'
+    team = data['arms']['team']['reward']
+    assert team['mean'] == pytest.approx(.65)
+    assert team['ci95'] == pytest.approx([.35, 1.0])
+    assert team['tasks'] == 3
+    assert data['per_task'][0]['arms']['team']['reward'] == pytest.approx(.6)
+    pair, = data['pairwise']
+    assert pair['paired_tasks'] == 2 and pair['arm_only_tasks'] == 1
+    assert pair['reward']['tasks'] == 2
+    assert pair['reward']['delta'] == pytest.approx(.625)
+    assert pair['reward']['se'] == pytest.approx(.025)
+    assert pair['reward']['ci95'] == pytest.approx([.6, .65])
+    assert pair['reward']['p_one_sided'] == pytest.approx(.5 - math.atan(25) / math.pi)
+    assert pair['speedup']['mean'] == 2
+
+    runner = CliRunner()
+    args = ['results', str(summary), '--baseline', 'solo']
+    result = runner.invoke(app, [*args, '--metric', 'reward', '--json'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == with_summary
+    result = runner.invoke(app, [*args, '--metric', 'reward'])
+    assert result.exit_code == 0, result.output
+    assert 'Reward (95% CI)' in result.output and 'Accuracy' not in result.output
+    assert 'paired reward delta +0.625, p=0.0127' in result.output
+
+    index.unlink()
+    result = runner.invoke(app, [*args, '--metric', 'reward'])
+    assert result.exit_code == 1 and 'requires the accompanying index.jsonl' in result.output
+    default = runner.invoke(app, [*args, '--json'])
+    explicit = runner.invoke(app, [*args, '--metric', 'accuracy', '--json'])
+    assert default.exit_code == explicit.exit_code == 0
+    assert default.output == explicit.output
+    accuracy = json.loads(default.output)
+    assert 'metric' not in accuracy and 'reward' not in accuracy['arms']['team']
+    assert accuracy['arms']['team']['accuracy']['mean'] == pytest.approx(1 / 3)
+
+
+def test_compare_standalone_reward_summary(tmp_path):
+    rows = [{'job': 'one', 'task': 'x', 'agent': 'a', 'trial': 't1', 'reward': .35,
+             'axes': {'arm': 'solo'}}]
+    summary = tmp_path / 'summary.json'
+    write(summary, evidence.summarize(rows, metric='reward'))
+
+    runner = CliRunner()
+    args = ['results', str(summary), '--json', '--metric']
+    reward = runner.invoke(app, [*args, 'reward'])
+    assert reward.exit_code == 0, reward.output
+    data = json.loads(reward.output)
+    assert data['metric'] == 'reward'
+    assert data['arms']['solo']['reward'] == {'mean': .35, 'ci95': None, 'tasks': 1}
+    accuracy = runner.invoke(app, [*args, 'accuracy'])
+    assert accuracy.exit_code == 1
+    assert '--metric accuracy requires the accompanying index.jsonl' in accuracy.output
+
+
+def test_native_parallel_reward_compares_worker_latency_and_paired_counts(tmp_path):
+    rows = []
+    for task, seconds, straggler in [('x', 1, 12), ('y', 9, 1), ('z', 3, None)]:
+        common = {'task': task, 'trial': 't1', 'new_prefill': 0, 'latency_complete': True}
+        rows.append({**common, 'job': f'serial-{task}', 'mode': 'serial', 'agent': 'a',
+                     'reward': .25, 'latency_s': seconds})
+        rows.extend({**common, 'job': f'parallel-{task}', 'mode': 'parallel', 'planned_agents': 2,
+                     'agent': agent, 'reward': reward, 'answer': answer,
+                     'worker_latency_complete': straggler is not None,
+                     'agent_latency_s': None if straggler is None else straggler / divisor,
+                     'latency_s': 40, 'selector_configured': True, 'selector_called': True,
+                     'selection': {'agent': 'a', 'trial': 't1'},
+                     'selector_output_tokens': 3, 'selector_input_tokens': 5,
+                     'tokens': {'output': 20, 'total_input': 10}}
+                    for agent, reward, answer, divisor in [('a', 1, '4', 1), ('b', .25, 'x', 2)])
+    index = tmp_path / 'index.jsonl'
+    index.write_text(''.join(json.dumps(item) + '\n' for item in rows))
+    summary = tmp_path / 'summary.json'
+    write(summary, evidence.summarize(rows))
+    accuracy = comparison.compare([tmp_path], baseline='serial')
+    assert set(accuracy['arms']) == {'serial', 'S1', 'Vote@2', 'Pass@2', 'Select@2'}
+    assert accuracy['arms']['Select@2']['latency_s']['mean'] == 40
+
+    runner = CliRunner()
+    args = ['results', str(summary), '--baseline', 'serial', '--metric', 'reward']
+    result = runner.invoke(app, [*args, '--json'])
+    assert result.exit_code == 0, result.output
+    reward = json.loads(result.output)
+    assert reward['metric'] == 'reward'
+    assert set(reward['arms']) == {'serial', 'Parallel@2'}
+    parallel = reward['arms']['Parallel@2']
+    assert parallel['reward']['mean'] == pytest.approx(.625)
+    assert parallel['latency_s']['mean'] == 6.5
+    assert parallel['tokens'] == {'output_mean': 20, 'total_mean': 30}
+    pair, = reward['pairwise']
+    assert pair['reward']['tasks'] == pair['paired_tasks'] == 3
+    assert pair['latency']['tasks'] == pair['speedup']['tasks'] == 2
+    assert pair['speedup']['mean'] == pytest.approx(10 / 13)
+
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert 'Reward (95% CI)' in result.output
+    assert 'paired tasks 3 (reward 3, latency 2, speedup 2)' in result.output
+    assert 'speedup 0.77×' in result.output
+
+    write(summary, evidence.summarize(evidence.load_paths([index]), metric='reward'))
+    index.unlink()
+    standalone = runner.invoke(app, [*args, '--json'])
+    assert standalone.exit_code == 0, standalone.output
+    assert json.loads(standalone.output) == reward
+
+
+def test_raw_run_reward_cli_and_option_errors(tmp_path):
+    run = slurm_run(tmp_path, {agent: {**DONE, 'task_name': 'x', 'verifier_result': {'rewards': {'reward': reward}}}
+                              for agent, reward in [('agent-001', .35), ('agent-002', .85)]})
+    args = ['results', str(run)]
+    runner = CliRunner()
+    result = runner.invoke(app, [*args, '--metric', 'reward', '--json'])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data['arms'][run.name]['reward']['mean'] == pytest.approx(.6)
+    for option, size in [('--vote', 'run'), ('--select', '2')]:
+        result = runner.invoke(app, [*args, '--metric', 'reward', option, size])
+        assert result.exit_code == 1
+        assert '--metric reward is incompatible' in result.output and option in result.output
+    result = runner.invoke(app, [*args, '--metric', 'score'])
+    assert result.exit_code == 2 and '--metric' in result.output
+
+
+@pytest.mark.parametrize(('option', 'value'), [
+    ('--selector-cache', 'cache.jsonl'), ('--selector-spec', 'spec.yaml'),
+    ('--selector-draws', '2'), ('--selector-artifact', '/proof'), ('--selector-seed', '0'),
+])
+def test_reward_cli_rejects_selector_options_without_select(tmp_path, option, value):
+    result = CliRunner().invoke(app, ['results', str(tmp_path), '--metric', 'reward', option, value])
+    assert result.exit_code == 1
+    assert '--metric reward is incompatible with --vote, --select and selector options' in result.output
 
 
 def test_baseline_orientation_and_unmatched_tasks(tmp_path):

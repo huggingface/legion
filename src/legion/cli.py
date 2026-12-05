@@ -12,6 +12,7 @@ import tempfile
 import time
 from collections import Counter
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -428,6 +429,11 @@ def init(
         raise typer.Exit(1)
 
 
+class _ResultMetric(str, Enum):
+    ACCURACY = 'accuracy'
+    REWARD = 'reward'
+
+
 @app.command(name="results")
 def results_(
     run_dirs: Annotated[list[str] | None, typer.Argument(metavar="RUN_DIR...", help="Run or export directories.")] = None,
@@ -438,6 +444,7 @@ def results_(
     arm: Annotated[list[str] | None, typer.Option("--arm", metavar="NAME=PATH", help="Name a single-arm export; repeatable.")] = None,
     baseline: str | None = typer.Option(None, "--baseline", help="Comparison baseline arm."),
     group_by: str = typer.Option("arm", "--group-by", help="Sweep axis used to group arms."),
+    metric: Annotated[_ResultMetric, typer.Option("--metric", help="Compare by accuracy or raw verifier reward.")] = _ResultMetric.ACCURACY,
     select: Annotated[list[int] | None, typer.Option("--select", help="Select K solo candidates; repeatable.")] = None,
     selector_cache: Annotated[Path | None, typer.Option("--selector-cache", help="Selector cache; offline without a spec.")] = None,
     selector_spec: Annotated[Path | None, typer.Option("--selector-spec", help="Spec for live selector calls.")] = None,
@@ -448,7 +455,7 @@ def results_(
     decode_rate: float | None = typer.Option(None, "--decode-rate", help="Replay decode tokens per second."),
     json_output: bool = typer.Option(False, "--json", help="Emit aligned comparison JSON."),
 ) -> None:
-    """Inspect runs or compare exported arms by accuracy and derived latency."""
+    """Inspect runs or compare arms by score and derived latency."""
     paths = [Path(p) for p in (run_dirs or [])]
     named = {}
     try:
@@ -459,14 +466,17 @@ def results_(
                 raise ValueError('--arm requires a unique NAME=PATH')
             named[name] = Path(path)
         exported = bool(named) or any(p.name in ('index.jsonl', 'summary.json') or (p / 'index.jsonl').is_file() or (p / 'summary.json').is_file() for p in paths)
-        if exported:
-            # Offline export comparisons load the evidence stack on demand.
+        if exported or metric == _ResultMetric.REWARD:
+            # Comparisons load the evidence stack on demand.
             from legion import comparison
 
+            if metric == _ResultMetric.REWARD and vote:
+                raise ValueError('--metric reward is incompatible with --vote')
             if answer or threshold is not None or k is not None:
                 raise ValueError('--answer, --threshold and --k are for run-directory voting')
+            score_key = metric.value
             vote_sizes = [int(value) for value in vote or []]
-            data = comparison.compare(paths, named=named, baseline=baseline, group_by=group_by,
+            data = comparison.compare(paths, named=named, baseline=baseline, group_by=group_by, metric=score_key,
                                       prefill_rate=prefill_rate, decode_rate=decode_rate, vote=vote_sizes,
                                       select=select, selector_cache=selector_cache, selector_spec=selector_spec,
                                       selector_draws=selector_draws, selector_artifacts=selector_artifact,
@@ -480,18 +490,18 @@ def results_(
                 baseline_pairs = {p['arm']: p for p in data['pairwise'] if p['baseline'] == data['baseline']}
                 rows = []
                 for name, value in data['arms'].items():
-                    acc, lat = value['accuracy'], value['latency_s']
+                    score, lat = value[score_key], value['latency_s']
                     pair = baseline_pairs.get(name)
-                    delta = (pair['accuracy'] or {}).get('delta') if pair else (0.0 if acc['tasks'] else None)
+                    delta = (pair[score_key] or {}).get('delta') if pair else (0.0 if score['tasks'] else None)
                     ratio = pair['speedup']['mean'] if pair else (1.0 if (lat['mean'] or 0) > 0 else None)
                     output = value['tokens']['output_mean']
-                    rows.append([name, interval(acc), _num(delta, '{:+.3f}'), interval(lat, 's'), _num(ratio, '{:.2f}'), _num(output, '{:.0f}')])
-                _table(rows, ['Arm', 'Accuracy (95% CI)', 'Δ vs baseline', 'Latency (95% CI)', 'vs baseline (×)', 'Output Tok'])
+                    rows.append([name, interval(score), _num(delta, '{:+.3f}'), interval(lat, 's'), _num(ratio, '{:.2f}'), _num(output, '{:.0f}')])
+                _table(rows, ['Arm', f'{score_key.title()} (95% CI)', 'Δ vs baseline', 'Latency (95% CI)', 'vs baseline (×)', 'Output Tok'])
                 for pair in data['pairwise']:
                     speedup = pair['speedup']['mean']
-                    accuracy = pair['accuracy']
-                    typer.echo(f"{pair['arm']} vs {pair['baseline']}: speedup {_num(speedup, '{:.2f}')}×; paired accuracy delta {_num(accuracy['delta'] if accuracy else None, '{:+.3f}')}, p={_num(accuracy['p_one_sided'] if accuracy else None, '{:.3g}')}")
-                    typer.echo(f"  paired tasks {pair['paired_tasks']} (accuracy {(accuracy or {}).get('tasks', 0)}, "
+                    score = pair[score_key]
+                    typer.echo(f"{pair['arm']} vs {pair['baseline']}: speedup {_num(speedup, '{:.2f}')}×; paired {score_key} delta {_num(score['delta'] if score else None, '{:+.3f}')}, p={_num(score['p_one_sided'] if score else None, '{:.3g}')}")
+                    typer.echo(f"  paired tasks {pair['paired_tasks']} ({score_key} {(score or {}).get('tasks', 0)}, "
                                f"latency {(pair['latency'] or {}).get('tasks', 0)}, speedup {pair['speedup']['tasks']}); "
                                f"unmatched {pair['arm']} {pair['arm_only_tasks']}, "
                                f"{pair['baseline']} {pair['baseline_only_tasks']}")
