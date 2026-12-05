@@ -26,7 +26,7 @@ class ToolBundle:
 
 def build_tool_bundle(directory: Path, names: list[str], destination: Path):
     _, definitions, modules = load_selected(directory, names)
-    files, versions, visited, required = {}, {}, set(), set()
+    files, versions, visited, required, system = {}, {}, set(), set(), set()
     target = {
         **default_environment(),
         "python_version": "3.10",
@@ -80,7 +80,15 @@ def build_tool_bundle(directory: Path, names: list[str], destination: Path):
             if source.is_file():
                 add(name, source.read_bytes())
 
+    setup = []
     for module_name, module in modules.items():
+        system.update(getattr(module, "SYSTEM_DEPENDENCIES", ()))
+        for name in getattr(module, "SETUP", ()):
+            if name not in getattr(module, "TOOLS", {}):
+                raise ValueError(f"SETUP names an unknown tool in {module_name}: {name}")
+            if f"{module_name}.{name}" not in definitions:  # the runner only serves selected tools
+                raise ValueError(f"{module_name} tools need {module_name}.{name}: select {module_name}.*")
+            setup.append(f"{module_name}.{name}")
         for name in getattr(module, "REQUIRES", []):
             if not isinstance(name, str) or not re.fullmatch(
                 r"[A-Za-z][A-Za-z0-9_]*", name
@@ -104,7 +112,10 @@ def build_tool_bundle(directory: Path, names: list[str], destination: Path):
         "tools": definitions,
         "dependencies": versions,
         "requires": sorted(required),
+        "system_dependencies": sorted(system),
     }
+    if setup:  # absent otherwise, so bundles without setup tools keep their exact bytes
+        manifest["setup"] = sorted(setup)
     add("manifest.json", json.dumps(manifest, sort_keys=True, indent=2).encode())
     add(
         "bin/legion-tool",

@@ -41,6 +41,7 @@ BUNDLE_FILES = {
     for name in ("huggingface_hub", "PyYAML", "tomli")
 }
 REQUIRES = ["hf_repo"]
+SYSTEM_DEPENDENCIES = ["git"]
 LIMIT = 24000
 
 
