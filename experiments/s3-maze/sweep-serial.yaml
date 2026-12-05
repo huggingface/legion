@@ -8,5 +8,7 @@ overrides:
     kind: slurm
     partition: ${SLURM_PARTITION:-}
   bucket_id: ${BUCKET_ID:-}
+  inference:
+    context_window: 262144
 matrix:
   problem: maze-tasks.yaml

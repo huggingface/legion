@@ -418,8 +418,7 @@ def test_single_mode_sweeps_share_the_same_tasks(monkeypatch, experiment, count)
         assert len(selected) == len(plan.cells) == count
         assert {cell.spec.model for cell in plan.cells} == {'Qwen/Qwen3.5-9B'}
         assert all((cell.spec.selector is not None) == (mode == 'parallel') for cell in plan.cells)
-        if mode == 'parallel':
-            assert all(cell.spec.inference.context_window == 262144 for cell in plan.cells)
+        assert all(cell.spec.inference.context_window == 262144 for cell in plan.cells)
         if experiment == 's3-maze':
             assert selected == {f'maze-t{i:02d}' for i in range(1, 33)}
             assert all(cell.spec.stop_on_success == (mode != 'parallel') for cell in plan.cells)

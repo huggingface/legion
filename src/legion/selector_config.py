@@ -6,14 +6,16 @@ import os
 
 import yaml
 
-from legion.models import DEFAULT_PI_MAX_TOKENS, Inference, SwarmSpec, parse_duration
+from legion.models import DEFAULT_PI_MAX_TOKENS, Inference, SwarmSpec, TypeSpec, parse_duration
 
 DEFAULT_SELECTOR_TIMEOUT = 120.0
 
 
 def selector_timeout(turn_timeout: str | None) -> float:
     """Selector request timeout in seconds, with a floor for short worker turns."""
-    return max(DEFAULT_SELECTOR_TIMEOUT, parse_duration(turn_timeout or '0s').total_seconds())
+    if turn_timeout is None:
+        turn_timeout = TypeSpec.model_fields["turn_timeout"].default
+    return max(DEFAULT_SELECTOR_TIMEOUT, parse_duration(turn_timeout).total_seconds())
 
 
 def from_types(spec: dict, agent_type: str | None = None) -> tuple[str, Inference] | None:

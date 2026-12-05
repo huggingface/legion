@@ -13,7 +13,7 @@ from legion.evidence import load_paths
 from legion.harbor.results import safe_error
 from legion.models import Inference
 from legion.selector import extract, select
-from legion.selector_config import from_run, from_spec
+from legion.selector_config import from_run, from_spec, selector_timeout
 from tests.conftest import make_spec
 from tests.evidence_helpers import row
 from tests.test_export import trial_result, write
@@ -158,6 +158,11 @@ def test_selector_spec_accepts_swarm_and_rejects_disagreeing_roles(tmp_path):
                                    .model_dump(mode='json', exclude_none=True)))
     with pytest.raises(ValueError, match='one model and inference'):
         from_spec(spec)
+
+
+@pytest.mark.parametrize('worker_timeout,expected', [(None, 1800), ('30s', 120), ('20m', 1200)])
+def test_selector_timeout_uses_worker_default_and_floor(worker_timeout, expected):
+    assert selector_timeout(worker_timeout) == expected
 
 
 def test_slurm_selector_reads_substituted_staged_spec(tmp_path):

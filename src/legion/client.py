@@ -129,16 +129,21 @@ def _retry_after(r: httpx.Response) -> float | None:
     return max(0.0, when.timestamp() - time.time()) if when.tzinfo else None
 
 
-def _retryable(method: str, r: httpx.Response | None) -> bool:
-    """429 (the Space edge throttling 1,000 agents) and 502/503/504 never reached the app or
-    were not processed: retry any method. A 500 or a dropped connection may have been
-    processed, so only reads retry on those."""
+def _retryable(method: str, r: httpx.Response | None, *, retry_handled_502: bool = True) -> bool:
+    """Retry edge throttles and gateway failures. Only reads retry a 500 or a dropped connection."""
     if r is None:
         return method == "GET"
+    if r.status_code == 502 and not retry_handled_502:
+        try:
+            body = r.json()
+        except ValueError:
+            return True
+        if isinstance(body, dict) and isinstance(body.get("detail"), str):
+            return False  # The controller already tried the upstream selector.
     return r.status_code in (429, 502, 503, 504) or (r.status_code == 500 and method == "GET")
 
 
-def _request(c: httpx.Client, method: str, path: str, **kw) -> httpx.Response:
+def _request(c: httpx.Client, method: str, path: str, *, retry_handled_502: bool = True, **kw) -> httpx.Response:
     """One controller request, retried up to RETRY_ATTEMPTS times with exponential backoff and
     full jitter, never sooner than Retry-After."""
     for attempt in range(RETRY_ATTEMPTS):
@@ -149,7 +154,7 @@ def _request(c: httpx.Client, method: str, path: str, **kw) -> httpx.Response:
             if last or not _retryable(method, None):
                 raise
             r = None
-        if r is not None and (last or not _retryable(method, r)):
+        if r is not None and (last or not _retryable(method, r, retry_handled_502=retry_handled_502)):
             return r
         backoff = random.uniform(0, min(RETRY_CAP, RETRY_BASE * 2 ** attempt))
         wait = max(backoff, (_retry_after(r) or 0.0) if r is not None else 0.0)
@@ -273,7 +278,7 @@ class Client:
         """Record the choice for a fully drained remote parallel run."""
         # Two choice calls may each take three request attempts, with time for backoff and sync.
         timeout = 6 * selector_timeout(turn_timeout) + 300
-        return self._call("POST", f"/swarms/{swarm}/selection", timeout=timeout)
+        return self._call("POST", f"/swarms/{swarm}/selection", timeout=timeout, retry_handled_502=False)
 
     def start_servers(self, spec: SwarmSpec) -> list[dict]:
         """Start the spec's `hf_jobs` servers (or reattach to the running ones); the controller
