@@ -32,9 +32,10 @@ profile, endpoint and output root when resuming a sweep.
 
 ```sh
 for mode in parallel serial team; do
-  uv run legion sweep "experiments/aops-math/sweep-$mode.yaml" --profile hfc-slurm --plan
+  uv run legion sweep "experiments/aops-math/sweep-$mode.yaml" --profile hfc-slurm --plan \
+    --inference.urls "$SERVER_URL"
   uv run legion sweep "experiments/aops-math/sweep-$mode.yaml" --profile hfc-slurm \
-    --secrets secrets.env --root "runs/aops-$mode"
+    --inference.urls "$SERVER_URL" --secrets secrets.env --root "runs/aops-$mode"
   uv run legion export "runs/aops-$mode" --bucket "hf://buckets/$BUCKET_ID" --out "exports/$mode"
 done
 uv run legion results exports/parallel exports/serial exports/team --baseline S1

@@ -19,6 +19,7 @@ from threading import Lock
 from urllib.parse import urlsplit
 
 import httpx
+from huggingface_hub import get_token
 
 from legion import export, latency, stats
 from legion.harbor.results import safe_error
@@ -48,6 +49,18 @@ def _cap(text: str, limit: int) -> str:
     head = remaining * 2 // 3
     return text[:head] + marker + text[-(remaining - head):]
 
+def artifact_paths(artifacts: list[str]) -> tuple[Path, ...]:
+    """Paths relative to a Trial or one of its steps, in candidate preference order."""
+    paths = []
+    for name in artifacts:
+        rel = name.lstrip('/')
+        if name.startswith('/') or rel.startswith('artifacts/'):
+            paths.append(Path(f'artifacts/{rel}' if name.startswith('/') else rel))
+        else:
+            paths.extend((Path(rel), Path(f'artifacts/{rel}')))
+    return tuple(paths)
+
+
 def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: Path | None = None) -> tuple[str | None, str | None]:
     """Read candidate evidence only from safe paths inside the trial or its safe sessions."""
     if trial.is_symlink() or (sessions is not None and sessions.is_symlink()):
@@ -57,16 +70,10 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
     steps_root = export.safe_dir(trial, 'steps')
     steps = sorted((p for p in steps_root.iterdir() if export.safe_dir(steps_root, p.name)), reverse=True) if steps_root else []
     prefixes = [Path('.'), *(Path('steps') / p.name for p in steps)]
-    for name in artifacts:
-        rel = name.lstrip('/')
-        options = [f'artifacts/{rel}'] if name.startswith('/') else (
-            [rel] if rel.startswith('artifacts/') else [rel, f'artifacts/{rel}'])
+    for option in artifact_paths(artifacts):
         for prefix in prefixes:
-            for option in options:
-                file = export.safe_file(trial, prefix / option)
-                if file and (candidate := _text(file.read_text(errors='replace'))):
-                    break
-            if candidate:
+            file = export.safe_file(trial, prefix / option)
+            if file and (candidate := _text(file.read_text(errors='replace'))):
                 break
         if candidate:
             break
@@ -96,8 +103,8 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
     for root in (sessions, export.safe_dir(trial, 'agent/pi/sessions')):
         if root is None:
             continue
-        for path in sorted(root.glob('*.jsonl')):
-            safe = export.safe_file(root, path.name)
+        for path in sorted(root.rglob('*.jsonl')):
+            safe = export.safe_file(root, path.relative_to(root))
             if not safe:
                 continue
             assistant_messages = []
@@ -119,8 +126,8 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
     if not answer:
         for prefix in prefixes:
             grade = export.load_json(export.safe_file(trial, prefix / 'verifier/grade.json'))
-            if isinstance(grade, dict) and grade.get('submission') is not None:
-                answer = str(grade['submission'])
+            if (isinstance(grade, dict) and grade.get('submission') is not None
+                    and (answer := _text(str(grade['submission'])))):
                 break
             path = export.safe_file(trial, prefix / 'artifacts/app/answer.txt')
             if path and (answer := _text(path.read_text(errors='replace'))):
@@ -203,6 +210,7 @@ def _read_cache(cache: Path | None) -> dict:
                     for u in usage:
                         _usage(u.get('prompt_tokens'))
                         _usage(u.get('completion_tokens'))
+                        _usage(u.get('cached_prompt_tokens'))
                     saved[record['key']] = value
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f'{cache}:{number}: invalid selector cache record: {exc}') from exc
@@ -284,6 +292,8 @@ def _endpoint(model: str, inference: Inference, *, offline: bool = False, env=No
     if offline or key_env is None:
         return endpoints, ''
     raw = (os.environ if env is None else env).get(key_env)
+    if key_env == 'HF_TOKEN' and (not raw or not raw.strip()):
+        raw = get_token()
     if raw is None or not raw.strip() or '\r' in raw or '\n' in raw:
         raise ValueError(f'selector API key environment variable {key_env} is missing or invalid')
     if not raw.strip().isascii():
@@ -295,7 +305,7 @@ def _post(client: httpx.Client, endpoints: list[str], offset: int, payload: dict
     for attempt in range(3):
         try:
             response = client.post(endpoints[(offset + attempt) % len(endpoints)] + '/chat/completions', json=payload)
-        except httpx.TransportError as exc:
+        except httpx.RequestError as exc:
             if attempt == 2:
                 raise ValueError(safe_error(exc, [key])) from None
             time.sleep(.25 * 2 ** attempt)
@@ -417,8 +427,13 @@ def choose(candidates: list[tuple[str, str | None]], *, model: str, inference: I
     if inference.hf_router is not None and namespace:
         headers['X-HF-Bill-To'] = namespace
     messages = _messages(candidates, _prompt_budget(inference))
-    with httpx.Client(timeout=120, headers=headers) as client:
-        index = _choose(client, endpoints, 0, key, model, inference, messages, len(candidates), usage)
+    calls = []
+    try:
+        with httpx.Client(timeout=120, headers=headers) as client:
+            index = _choose(client, endpoints, 0, key, model, inference, messages, len(candidates), calls)
+    except (httpx.HTTPError, httpx.StreamError) as exc:
+        raise ValueError(safe_error(exc, [key])) from None
+    usage.extend(calls)
     return index - 1 if index is not None else None
 
 

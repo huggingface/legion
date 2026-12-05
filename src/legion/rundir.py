@@ -232,7 +232,9 @@ def secret_names(data: Any) -> list[tuple[Any, str]]:
     named.append(((data.get("comms") or {}).get("invite_env"), "comms.invite_env"))
     # the inference keys (a swarm's or a Harbor run's block, a type's or a role's own), and a
     # Harbor spec's resources' tokens
-    blocks = [("inference", data.get("inference"))] + [
+    selector = data.get("selector")
+    blocks = [("inference", data.get("inference")),
+              ("selector.inference", selector.get("inference") if isinstance(selector, dict) else None)] + [
         (f"{where}.{n}.inference", x.get("inference"))
         for where, xs in (("types", data.get("types")),
                           ("agents.roles", (data.get("agents") or {}).get("roles")))

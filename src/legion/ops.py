@@ -708,18 +708,29 @@ def stop(api: Client, swarm: str, *, types: list[str] | None = None,
                           or [n for n, ts in spec["types"].items() if ts.get("loop")]]}
     if release and (types or agents):
         raise SpecError(["--release frees the whole swarm: no --type or --agent"])
+    local = local_run(api.env) if release else None
     done = {"held": api.stop(swarm, types=types, agents=agents, interrupt=interrupt,
                              reason=reason, release=release)}
     if release:
-        done["unsynced"] = release_wait(api, swarm, progress=progress)
-        released = api.swarm(swarm)
+        try:
+            done["unsynced"] = release_wait(api, swarm, progress=progress)
+            released = api.swarm(swarm)
+        except ClientError as exc:
+            # A detached local controller may finish selection and exit between release polls.
+            if (exc.status is None and local and local["swarm"] == swarm
+                    and (Path(local["run_dir"]) / "run.json").is_file()):
+                return {**done, "ended": local}
+            raise
         done["success"] = released["status"].get("success")
         try:
-            if (released["spec"].get("selector") and released["spec"]["compute"]["kind"] != "local"
+            if (released["spec"].get("selector") is not None and released["spec"]["compute"]["kind"] != "local"
                     and not done["unsynced"] and released["status"]["types"]
                     and all((t.get("loop") or {}).get("state") == "done"
                             for t in released["status"]["types"].values())):
-                done["selection"] = api.finalize_selection(swarm)
+                try:
+                    done["selection"] = api.finalize_selection(swarm)
+                except ClientError as exc:
+                    done["selection"] = {"error": exc.detail or str(exc)}
             done["down"] = down(api, swarm)
         except SpecError as e:
             raise SpecError(e.lines, done) from None

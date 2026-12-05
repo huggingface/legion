@@ -36,7 +36,7 @@ from legion.controller.loop import LoopEngine, loop_status, swarm_stream
 from legion.controller.preflight import run_preflight
 from legion.controller.prices import cost_usd, type_price_table
 from legion.controller.reconcile import agent_state, harbor_roster, record_heartbeat, worker_state
-from legion.controller.selection import BucketSelection
+from legion.controller.selection import BucketSelection, SelectionError, drained_agents
 from legion.controller.servers import Servers, drain_grace
 from legion.controller.spawn import (
     Refused,
@@ -785,20 +785,11 @@ def create_app(
 
     def finalize_selection(spec: SwarmSpec) -> dict:
         if spec.selector is None or selection is None:
-            raise HTTPException(409, "no remote selector configured")
+            raise SelectionError("no remote selector configured", 409)
         swarm = spec.swarm
-        if saved := store.get_control(swarm, "selection"):
+        if (saved := store.get_control(swarm, "selection")) and saved.get("recorded"):
             return saved
-        loops = store.get_loops(swarm)
-        if (not store.swarm_flags(swarm).get("released")
-                or any(w["job_id"] for w in store.list_workers(swarm))
-                or not loops or any(state["state"] != "done" for state in loops.values())
-                or store.get_control(swarm, "unsynced")):
-            raise HTTPException(409, "selection requires finished loops and synced, drained workers")
-        agents = {a["name"]: a["type"] for a in store.list_agents(swarm)}
-        if len(agents) != next(iter(spec.types.values())).replicas:
-            raise HTTPException(409, "selection requires every parallel agent")
-        header = selection.run(spec, agents)
+        header = selection.run(spec, drained_agents(store, spec))
         result = {"selected": header["selected"], "recorded": bool(header["sources"])}
         store.put_control(swarm, "selection", result)
         return result
@@ -1256,7 +1247,10 @@ def create_app(
 
     @api.post("/swarms/{swarm}/selection")
     def select_candidates(swarm: str) -> dict:
-        return finalize_selection(spec_or_404(swarm)["spec"])
+        try:
+            return finalize_selection(spec_or_404(swarm)["spec"])
+        except SelectionError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
 
     @api.get("/agents/{name}")
     def get_agent(name: str) -> AgentStatus:

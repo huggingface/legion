@@ -13,7 +13,7 @@ needs, what it costs and how to launch it.
 - [programbench](programbench/README.md): two agents implement csview and exchange source through a private HF dataset.
 - [pybot](pybot/README.md): a swarm in ten lanes builds a Python chatbot through pull requests, on HF Jobs.
 - [s3-aggregation](s3-aggregation/team.yaml): agents each hold a private number and list the team's numbers in order ([docs](../docs/tasks.md#s3-aggregation)).
-- [s3-maze](s3-maze/team.yaml): agents search their own copies of one tree of rooms for its exit ([docs](../docs/tasks.md#s3-maze)).
+- [s3-maze](s3-maze/README.md): serial, independent parallel and team search over 32 trees of rooms ([docs](../docs/tasks.md#s3-maze)).
 - [smallmath](smallmath/README.md): teams solve exact-integer math tasks across difficulty levels 1–6, graded offline by each task's Harbor verifier.
 
 ## What goes in a folder

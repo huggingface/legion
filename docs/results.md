@@ -77,7 +77,9 @@ legion results exports/parallel exports/serial exports/team --baseline S1
 | serial | One extended-budget Trial's verifier accuracy | Its worker clock |
 | Team@k | Mean Trial accuracy for the collaborating team | Team critical path with message dependencies |
 
-Parallel exports include these metrics automatically. Vote@k requires answer evidence. A
+Parallel exports include these metrics automatically. Vote@k is included when an arm has
+canonical answers. A fully graded task with no answers and no correct Trials scores zero.
+Conflicting grades for the same answer leave the vote unscored. A
 first-success parallel search reports Pass@k because a check can end the other searches
 early. First-success team runs also use any verified success for accuracy.
 Incomplete evidence leaves the affected task metrics unscored. Each task has equal weight
@@ -151,6 +153,8 @@ with a note in `attempt.json` and loads as `completed` (scoreable).
     when derived latency metadata is available.
   - `limits`: the spec's limits, `task` (repo, dataset, revision, selector) and
     `planned_agents`.
+  - `mode`, `stop_on_success`, and `selector_configured` describe the evaluation
+    protocol and whether the controller is expected to select a Trial.
   - `agents`, `workers`, `exports` and `tokens` (including removed agents).
 - `AgentResult`: `name`, `workers` (every worker it was placed on), `outcome`, `reward` and
   `trials`, oldest first, and `tokens`.

@@ -44,7 +44,8 @@ def for_parallel_run(spec: SwarmSpec) -> tuple[str, Inference]:
         raise ValueError('run has no selector')
     worker = next(iter(spec.types.values())).resolved_model
     inference = cfg.inference or worker.inference
-    if cfg.inference is None and worker.context_window is not None:
+    if (cfg.inference is None and cfg.model in (None, worker.model_id)
+            and worker.context_window is not None):
         inference = inference.model_copy(update={'context_window': worker.context_window})
     return cfg.model or worker.model_id, inference
 

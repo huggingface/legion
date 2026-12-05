@@ -2,13 +2,16 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
-## 2026-12-04 · Single-mode AoPS specs
+## 2026-12-05 · Single-mode experiment specs
 
-The AoPS team spec is `experiments/aops-math/team.yaml`. Use `parallel.yaml` for
-independent candidates and `serial.yaml` for the extended-budget single agent. The
-three `sweep-<mode>.yaml` files select the same numeric tasks. The s3-maze specs
-default to local compute and Qwen/Qwen3.5-9B. To run on Slurm, supply a Slurm profile
-and `--compute.kind slurm`.
+The AoPS team spec moves from `experiments/aops-math/spec.yaml` to
+`experiments/aops-math/team.yaml`. AoPS and s3-maze each provide
+`parallel.yaml`, `serial.yaml`, `team.yaml`, and one sweep per mode. The s3-maze
+specs default to local compute and Qwen/Qwen3.5-9B. The s3-maze team uses vLLM
+`urls` from `SERVER_URL` in place of `hf_router` with `HF_INFERENCE_TOKEN`.
+For an authenticated endpoint, set `INFERENCE_API_KEY_ENV` to the variable name
+that holds the key. On Slurm, use the sweep files or initialize a run with a Slurm
+profile and `--compute.kind slurm`.
 
 ## 2026-12-04 · Derived-latency comparisons
 

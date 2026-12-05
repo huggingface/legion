@@ -1,6 +1,11 @@
 # Four agents search the same maze in separate Trials and share a message board.
 name: s3-maze-team
 mode: team
+compute:
+  kind: local
+  cpus: 6
+  mem: 11400M
+  time: '2:00:00'
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 team_file: team.md
@@ -11,11 +16,11 @@ inference:
   reasoning_effort: 'off'
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/s3-maze
-  selector: ${MAZE_TASK:-maze-t01}  # maze-t01 through maze-t32
+  selector: maze-t01  # maze-t01 through maze-t32
   revision: 0dfa43b3a7e996f3abdf6fa9286d900dfd128998
 agents:
   count: ${N:-4}
-stop_on_success: ${STOP_ON_SUCCESS:-true}
+stop_on_success: true
 success_check:
   service: maze
   command: python3 -I -S /app/success.py

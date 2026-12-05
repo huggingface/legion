@@ -15,10 +15,15 @@ BASE = ['launch', str(SPEC), '--dry-run', '--json', '--model', '0123',
         '--inference.urls', 'http://one/v1', '--task.selector', '1.0']
 
 
-def test_dry_run_overrides_placeholders_and_types(monkeypatch):
+def test_dry_run_overrides_placeholders_and_types(tmp_path, monkeypatch):
     for key in ('MODEL', 'SERVER_URL', 'TASK_ID'):
         monkeypatch.delenv(key, raising=False)
-    result = RUNNER.invoke(app, [*BASE, '--inference.urls=http://two/v1',
+    source = tmp_path / 'required.yaml'
+    source.write_text(SPEC.read_text().replace('${SERVER_URL:-http://localhost:8000/v1}', '${SERVER_URL}')
+                      .replace('${TASK_ID:-1e0f5b785c687e40}', '${TASK_ID}')
+                      .replace('team_file: team.md', f'team_file: {SPEC.parent / "team.md"}'))
+    args = ['launch', str(source), *BASE[2:]]
+    result = RUNNER.invoke(app, [*args, '--inference.urls=http://two/v1',
                                  '--loop.final.agent-output-tokens=1234', '--no-loop.notices'])
     assert result.exit_code == 0, result.output
     spec = json.loads(result.stdout)

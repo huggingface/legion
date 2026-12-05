@@ -127,7 +127,7 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
     made = set()
     groups = defaultdict(list)
     for run in runs:
-        groups[str(run.get('axes', {}).get('arm') or 'default')].append(run)
+        groups[str(run.get('axes', {}).get('arm') or run.get('mode') or 'default')].append(run)
     aligned = {item['task']: item['arms'] for item in data['per_task']}
     for arm, pool in groups.items():
         if any(len(run['votes']) != 1 for run in pool):

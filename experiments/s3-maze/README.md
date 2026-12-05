@@ -1,28 +1,36 @@
 # s3-maze
 
-Agents each search their own copy of a tree of rooms. Harbor verifies whether each agent
-reached the exit. All three specs pin the same task revision and default to
-`Qwen/Qwen3.5-9B` and `maze-t01`. Set `MAZE_TASK` or pass `--task.selector` to choose
-another tree through `maze-t32`.
+Each Harbor Trial searches its own copy of a maze and verifies whether the agent reached the
+exit. All three specs use Qwen/Qwen3.5-9B and the same pinned task revision. Choose a tree
+with `--task.selector maze-t01` through `maze-t32`.
 
-- [team.yaml](team.yaml) runs four searchers with a message board.
-- [parallel.yaml](parallel.yaml) runs four independent searchers and reports Pass@4.
-- [solo.yaml](solo.yaml) runs one searcher on the same task.
+| Spec | Search |
+| --- | --- |
+| [parallel.yaml](parallel.yaml) | Four independent agents |
+| [serial.yaml](serial.yaml) | One agent with up to 90 minutes and 24 rounds |
+| [team.yaml](team.yaml) | Four agents sharing a message board |
 
-All three specs end the run when the maze sidecar reports the first exit. The Harbor
-verifier grades the result. Set `STOP_ON_SUCCESS=false` to let every search finish
-independently and measure S1 and Pass@4 from the parallel spec.
+The task enforces 210 moves per Trial in every mode. Standalone runs stop at the first exit
+reported by the maze sidecar. The sweeps let every Trial finish and use the same 32 trees.
 
-Use a vLLM server that supports the model's tool calls. Set `SERVER_URL` to an endpoint
-reachable from the controller and Trial containers. Set `INFERENCE_API_KEY_ENV` to the
-name of the API key variable if the endpoint requires authentication. For ordinary
-OpenAI Chat Completions, pass `--inference.api_format openai_chat_completions`.
+Use a vLLM server with tool calling at an address reachable from the controller and Trial
+containers. Set `SERVER_URL` to its API base URL. If the server requires authentication,
+set `INFERENCE_API_KEY_ENV` to the variable name holding the key. For ordinary OpenAI Chat
+Completions, pass `--inference.api_format openai_chat_completions`.
+
+For Slurm, use a [profile](../../docs/slurm.md) with a worker partition and a bucket. Export
+`VENV` and the profile's qualified `BUCKET_ID`. Use the same profile, model endpoint and
+output roots when resuming a sweep.
 
 ```sh
-SERVER_URL=http://model-host:8000/v1 uv run legion launch experiments/s3-maze/parallel.yaml
-uv run legion export .legion/s3-maze-parallel-YYYYMMDD-HHMMSS --out exports/maze-parallel
-uv run legion results exports/maze-parallel
+for mode in parallel serial team; do
+  uv run legion sweep "experiments/s3-maze/sweep-$mode.yaml" --profile hfc-slurm --plan \
+    --inference.urls "$SERVER_URL"
+  uv run legion sweep "experiments/s3-maze/sweep-$mode.yaml" --profile hfc-slurm \
+    --inference.urls "$SERVER_URL" --secrets secrets.env --root "runs/maze-$mode"
+  uv run legion export "runs/maze-$mode" --bucket "hf://buckets/$BUCKET_ID" --out "exports/maze-$mode"
+done
+uv run legion results exports/maze-parallel exports/maze-serial exports/maze-team --baseline S1
 ```
 
-The [task guide](../../docs/tasks.md#s3-maze) shows how to prepare a Slurm run directory,
-launch the team, and export it from the bucket.
+The [task guide](../../docs/tasks.md#s3-maze) also shows how to launch and export a single Slurm run.

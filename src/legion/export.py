@@ -389,8 +389,11 @@ def local_sources(path: Path) -> list[Source]:
                                   selected=attempt["run"] == row.get("selected_attempt"),
                                   status=attempt.get("status")))
         return out
-    if results._bundle(path):
-        return [Source(check_name(results.load(path).swarm), run_dir=path)]
+    local_doc = path / "run.json"
+    if local_doc.is_file() or local_doc.is_symlink():
+        check_run_dir(path)
+        if results._bundle(path):
+            return [Source(check_name(results.load(path).swarm), run_dir=path)]
     if (path / "results").is_dir() or (path / "attempt.json").is_file() or (
             path / "results").is_symlink() or (path / "attempt.json").is_symlink():
         check_run_dir(path)
@@ -786,8 +789,6 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             usage_by_agent[agent.name] = token_accounting.add(
                 [trial_usage[agent.name, trial] for trial in agent.trials])
     removed = results.local_removed_tokens(run.root, local_doc, set(found)) if local_doc else []
-    run_usage = (None if run and results._missing_agents(run) else
-                 token_accounting.add(list(usage_by_agent.values()) + removed))
     for agent in found.values():
         harness, model = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))
         harnesses[agent.name] = harness
@@ -864,15 +865,10 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             evals.exception_stats.clear()
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
-    selector_record = []
-    if mode == "parallel":
-        # A controller emits its own stream. The worker streams still come from their sessions.
-        root = run.root if local_doc else source.bucket
-        if root and (path := safe_file(root, latency.RECORD)):
-            [selector_record] = latency.read_summaries(path)
-            if selector_record[0].get("agent") != latency.SELECTOR:
-                raise ValueError(f"{path}: expected a controller selector stream")
-    selector_head = selector_record[0] if selector_record else {}
+    selector_root = run.root if local_doc or not source.bucket and run else source.bucket
+    selector_path = safe_file(selector_root, latency.RECORD) if mode == "parallel" and selector_root else None
+    selector_configured = bool(spec.get("selector") is not None or (run and run.selector_configured) or selector_path)
+    selector_record = controller_record(selector_path, secrets)
     try:
         derived = run_latency(found, harnesses, board.get("board.jsonl"), job, secrets,
                               independent=mode == "parallel", selector_record=selector_record,
@@ -885,28 +881,22 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     if derived is not None:
         put(job / "latency.json", json.dumps(derived, indent=2), secrets)
     record = job / "latency.jsonl"
-    lines = [json.loads(line) for line in record.read_text().splitlines() if line.strip()] if record.is_file() else []
+    summaries = latency.read_summaries(record) if record.is_file() else []
     trial_agents = {r['agent'] for r in rows if r.get('agent') and r.get('trial')}
-    complete, new_prefill = latency.validate_summary(derived or {}, lines, trial_agents)
-    worker_lines = lines[:-len(selector_record)] if selector_record else lines
-    worker_complete, _ = latency.validate_summary(derived or {}, worker_lines, trial_agents)
-    if not trial_results or (run and (results._missing_agents(run) or {a.name for a in run.agents} != set(found))) or (
-            local_doc and local_doc.get('removed_agents')):
-        complete, worker_complete, new_prefill = False, False, None
+    missing = planned is not None and (len(found) < planned or len(trial_agents) < planned)
+    missing = missing or bool(run and {a.name for a in run.agents} != set(found))
+    run_usage = None if missing else token_accounting.add(list(usage_by_agent.values()) + removed)
+    replay = latency.replay_evidence(derived or {}, summaries, trial_agents,
+                                     selector_configured=selector_configured,
+                                     missing_agents=missing or bool(local_doc and local_doc.get('removed_agents')))
+    clock = (derived or {}).get("agents", {})
     for row in rows:
-        row |= {"latency_complete": complete, "new_prefill": new_prefill,
-                "worker_latency_complete": worker_complete,
-                "selection": selector_head.get("selected"),
-                "selector_called": bool(selector_head.get("sources")),
-                "selector_output_tokens": (sum(call["out"] for call in selector_record[1:])
-                                           if selector_head.get("sources") and not selector_head.get("skipped") else None),
-                "selector_input_tokens": (sum(call["prompt_tokens"] for call in selector_record[1:])
-                                          if selector_head.get("sources") and not selector_head.get("skipped") else None),
+        row |= {**replay,
                 "tokens": run_usage.model_dump() if run_usage else None,
                 "agent_tokens": (u.model_dump() if (u := usage_by_agent.get(row.get("agent"))) else None),
                 "trial_tokens": (t.model_dump() if (t := trial_usage.get((row.get("agent"), row.get("trial")))) else None),
                 "latency_s": (derived or {}).get("latency_s"),
-                "agent_latency_s": (derived or {}).get("agents", {}).get(row.get("agent"))}
+                "agent_latency_s": clock.get(row.get("agent"))}
     started = min((r.started_at for r in trial_results if r.started_at), default=None) or (
         run.started_at if run else None)
     finished = max((r.finished_at for r in trial_results if r.finished_at), default=None) or (
@@ -923,6 +913,17 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         {"name": n, "model_name": m or None} for n, m in agents_]).model_dump_json(indent=2),
         secrets)
     return rows
+
+
+def controller_record(path: Path | None, secrets: Secrets) -> list[dict]:
+    """Bad selector evidence must never discard the independent worker replay."""
+    if path is None:
+        return []
+    try:
+        return latency.read_selector(path)
+    except (OSError, ValueError) as exc:
+        log.warning("ignoring selector replay: %s", secrets.clean(str(exc).encode()).decode(errors="replace"))
+        return []
 
 
 def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path | None,

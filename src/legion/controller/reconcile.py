@@ -638,6 +638,8 @@ def harbor_roster(store: Store, spec: SwarmSpec) -> dict[str, str | None]:
     """With `naming: words`, each replica of the swarm's Harbor types (spawned children are not
     teammates) -> its role, the type's `harbor.role`: what the upstream launcher passes as the
     roster. A replica's name is reserved with its slot; a ramp's are, up to its max."""
+    if spec.mode == "parallel":
+        return {}  # The adapter adds just the Trial's own name and role.
     roster: dict[str, str | None] = {}
     for type_name, ts in spec.types.items():
         if ts.harbor and spec.naming == "words":

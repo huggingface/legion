@@ -367,12 +367,13 @@ Each Trial uses a compose stack with an agent container and a trusted `maze` sid
 holds the tree. Run it with podman or local Docker.
 
 The [three specs](../experiments/s3-maze/README.md) use the same pinned trees and model.
-The team shares a board and claims doors before exploring. The parallel and solo agents
+The team shares a board and claims doors before exploring. The parallel and serial agents
 search independently. By default the sidecar signals the first exit and the controller
 drains the run.
 
-For a Slurm run, supply a profile with a worker partition and a bucket, export `VENV`,
-and set `SERVER_URL` to a model server the workers and controller can reach.
+For a Slurm run, supply a profile with a worker partition and a bucket. Export `VENV`
+and `BUCKET_ID` with the profile's virtual environment and qualified bucket, and set
+`SERVER_URL` to a model server the workers and controller can reach.
 
 ```sh
 mkdir -p runs/maze-team-source
@@ -380,7 +381,7 @@ cp experiments/s3-maze/team.yaml runs/maze-team-source/spec.yaml
 cp experiments/s3-maze/team.md runs/maze-team-source/
 uv run legion init "$PWD/runs/maze-t01-team" --from runs/maze-team-source \
   --profile hfc-slurm --secrets secrets.env --compute.kind slurm \
-  --task.selector maze-t01 --name maze-t01-team
+  --inference.urls "$SERVER_URL" --task.selector maze-t01 --name maze-t01-team
 export LEGION_RUN_DIR="$PWD/runs/maze-t01-team"
 uv run legion launch "$LEGION_RUN_DIR/experiment"
 uv run legion status maze-t01-team

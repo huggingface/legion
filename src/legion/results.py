@@ -192,6 +192,7 @@ class RunResult(BaseModel):
     task: dict[str, Any] = Field(default_factory=dict)  # the spec's `task` (repo, revision, selector)
     mode: EvalMode | None = None
     stop_on_success: bool = False
+    selector_configured: bool = False
     planned_agents: int | None = None  # None: not known (spawned agents)
     agents: list[AgentResult] = Field(default_factory=list)
     tokens: accounting.TokenSummary | None = None
@@ -265,18 +266,22 @@ def _trial(root: Path, path: Path) -> TrialResult:
                       verifier_dir=verifier.relative_to(root) if verifier.is_dir() else None)
     if not isinstance(doc, dict):
         return out
-    out.tokens = accounting.harbor(doc)
     out.result_sha256 = hashlib.sha256(result.read_bytes()).hexdigest()
     out.started_at, out.finished_at = _time(doc.get("started_at")), _time(doc.get("finished_at"))
     out.task = doc["task_name"] if isinstance(doc.get("task_name"), str) and doc["task_name"] else None
-    rewards = (doc.get("verifier_result") or {}).get("rewards")
+    steps = doc.get("step_results")
+    if steps is not None and (not isinstance(steps, list) or any(not isinstance(s, dict) for s in steps)):
+        return out
+    out.tokens = accounting.harbor(doc)
+    verifier_result = doc.get("verifier_result")
+    rewards = verifier_result.get("rewards") if isinstance(verifier_result, dict) else None
     if isinstance(rewards, dict) and rewards and all(
             type(v) in (int, float) and math.isfinite(v) for v in rewards.values()):
         out.rewards = {k: float(v) for k, v in rewards.items()}
         out.reward = out.rewards.get("reward", next(iter(out.rewards.values()))
                                      if len(out.rewards) == 1 else None)
     # a multi-step Trial may record a failed step only there, with the other steps' rewards
-    steps = [s.get("exception_info") for s in doc.get("step_results") or [] if isinstance(s, dict)]
+    steps = [s.get("exception_info") for s in steps or []]
     info = next((i for i in [doc.get("exception_info"), *steps] if i), None)
     if info:
         out.exception_type = str((info if isinstance(info, dict) else {}).get("exception_type")
@@ -505,6 +510,7 @@ def _local(root: Path, run: dict) -> RunResult:
         | (config.get("limits") or {}),
         task={k: v for k, v in (config.get("task") or {}).items() if v is not None},
         mode=spec.get("mode"), stop_on_success=bool(spec.get("stop_on_success")),
+        selector_configured=spec.get("selector") is not None,
         planned_agents=planned,
         agents=[_agent(n, trials.get(n, []), list(workers.values())) for n in names],
         workers=sorted(workers.values(), key=lambda w: w.id),
@@ -584,6 +590,7 @@ def _slurm(root: Path) -> RunResult:
         limits=spec.limits.model_dump(mode="json") if spec else {},
         task=spec.task.model_dump(mode="json", exclude_none=True) if spec else {},
         mode=spec.mode if spec else None, stop_on_success=bool(spec and spec.stop_on_success),
+        selector_configured=bool(spec and spec.selector is not None),
         planned_agents=planned,
         agents=[_agent(n, trials.get(n, []), list(workers.values())) for n in names],
         workers=list(workers.values()),

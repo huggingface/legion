@@ -1,0 +1,14 @@
+spec: parallel.yaml
+max_runs: 8
+max_agents: 32
+infrastructure_retries: 1
+run_timeout: 4h
+overrides:
+  compute:
+    kind: slurm
+    partition: ${SLURM_PARTITION:-}
+  bucket_id: ${BUCKET_ID:-}
+  stop_on_success: false  # every Trial must finish grading for a sweep
+  success_check: null
+matrix:
+  problem: maze-tasks.yaml

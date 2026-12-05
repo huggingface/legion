@@ -849,6 +849,13 @@ def stop(
         typer.echo(_loop_line(lp))
     if "held" in done:
         _show_held(done["held"])
+    if selection := done.get("selection"):
+        if failure := selection.get("error"):
+            typer.echo(f"selection failed: {failure}", err=True)
+        elif picked := selection.get("selected"):
+            typer.echo(f"selector chose {picked['agent']} ({picked['trial']})")
+        else:
+            typer.echo("selector returned no choice")
     down = done.get("down") or {}
     if "kept" in down:
         typer.echo(f"controller kept: {down['kept']}")

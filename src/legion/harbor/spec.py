@@ -278,6 +278,8 @@ class Spec(Config):
                 any(r.count < 2 or r.ramp for r in roles.values()) or not self.type_loops()):
             raise ValueError("parallel mode requires one fixed role with at least two agents, "
                              "a loop, and no shared resources or spawn")
+        if self.mode == "parallel" and (self.team_file is not None or isinstance(self.task.selector, list)):
+            raise ValueError("parallel mode requires one task.selector and no team_file")
         if self.mode == "serial" and (self.spawn or sum(r.count for r in roles.values()) != 1
                                       or any(r.ramp for r in roles.values())):
             raise ValueError("serial mode requires one fixed agent")
@@ -285,7 +287,10 @@ class Spec(Config):
             if self.mode != "parallel" or self.stop_on_success:
                 raise ValueError("selector requires parallel mode with stop_on_success disabled")
             role = next(iter(roles.values()))
-            self.selector.check_inference(role.inference or self.inference)
+            worker = role.inference or self.inference
+            if self.selector.inference is None:
+                worker = worker.model_copy(update={"api_format": api_format(self.harness_of(role), worker)})
+            self.selector.check_inference(worker)
             if self.compute.kind != "local" and not self.bucket_id:
                 raise ValueError("a remote parallel selector requires bucket_id")
         loops = self.type_loops().values()
@@ -606,7 +611,7 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
                 "tools_sha256": bundle.sha256 if bundle is not None else None,
                 "resources": spec.resources,
                 # consecutive names and roles; words: none here, each assign carries the run's
-                "roster": spec.agents.roster() if spec.naming == "consecutive-id" else {},
+                "roster": spec.agents.roster() if spec.naming == "consecutive-id" and spec.mode != "parallel" else {},
                 "folders": folders,
             },
         }

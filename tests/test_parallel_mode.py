@@ -1,18 +1,33 @@
 """A parallel run keeps its candidate Trials and replays the controller after their join."""
 
+import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from legion import cli, comparison, evidence, export, latency
+from legion import (
+    cli,
+    comparison,
+    evidence,
+    export,
+    latency,
+    ops,
+    rundir,
+    selector,
+    selector_config,
+    sweep,
+)
+from legion.client import Client
 from legion.controller.api import create_app
 from legion.controller.reconcile import reconcile
 from legion.harbor.spec import Spec, compile_spec
+from legion.models import Inference
 from legion.sweep import make_plan
 from tests.conftest import TOKEN
 from tests.test_export import trial_result, write
@@ -30,12 +45,18 @@ def test_parallel_schema(selector):
     assert compiled.mode == 'parallel'
     assert compiled.types['agent'].replicas == 2
     assert not compiled.types['agent'].harbor.resources
+    assert not compiled.types['agent'].harbor.roster
     assert compiled.selector == spec.selector
 
 
 @pytest.mark.parametrize('fields,error', [
     ({'agents': {'count': 1}}, 'parallel mode'),
     ({'loop': None}, 'parallel mode'),
+    ({'mode': 'serial'}, 'serial mode requires one'),
+    ({'team_file': 'team.md'}, 'no team_file'),
+    ({'task': {**TASK, 'selector': ['a', 'b']}}, 'one task.selector'),
+    ({'selector': {}, 'compute': 'slurm'}, 'requires bucket_id'),
+    ({'selector': {}, 'harness': 'codex'}, 'Chat Completions'),
     ({'resources': {'message_board': {'channels': ['general']}}}, 'no shared resources'),
     ({'mode': 'team', 'selector': {}}, 'selector requires parallel'),
     ({'selector': {'artifact': ['../file']}}, 'inside the Trial'),
@@ -51,7 +72,7 @@ def test_parallel_schema_rejects_incompatible_fields(fields, error):
 
 @pytest.fixture
 def selection_endpoint():
-    requests = []
+    requests, outcomes = [], []
 
     class Endpoint(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -59,10 +80,9 @@ def selection_endpoint():
             requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
             # Force one corrective call, and account for the cached prefix of the second call.
             choice = 'unclear' if len(requests) == 1 else '<choice>1</choice>'
-            body = json.dumps({'choices': [{'message': {'content': choice}}],
-                               'usage': {'prompt_tokens': 80, 'completion_tokens': 10,
-                                         'prompt_tokens_details': {'cached_tokens': 30}}})
-            self.send_response(200)
+            status, payload = outcomes.pop(0) if outcomes else (200, _reply(choice))
+            body = json.dumps(payload)
+            self.send_response(status)
             self.end_headers()
             self.wfile.write(body.encode())
 
@@ -73,24 +93,31 @@ def selection_endpoint():
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield f'http://127.0.0.1:{server.server_port}/v1', requests
+            yield f'http://127.0.0.1:{server.server_port}/v1', requests, outcomes
         finally:
             server.shutdown()
             thread.join()
 
 
-def test_controller_selects_after_local_trials_and_results_rerates(tiny, selection_endpoint):
-    url, requests = selection_endpoint
+def _reply(choice):
+    return {'choices': [{'message': {'content': choice}}],
+            'usage': {'prompt_tokens': 80, 'completion_tokens': 10,
+                      'prompt_tokens_details': {'cached_tokens': 30}}}
+
+
+def _run_local(tiny, url, *, selector_block=None):
+    selector_block = selector_block or f'''selector:
+  model: chooser
+  inference:
+    urls: [{url}]
+'''
     spec = tiny.spec(replicas=2)
     path = tiny.root / spec
     with path.open('a') as f:
         f.write(f'''
 mode: parallel
-selector:
-  model: chooser
-  inference:
-    urls: [{url}]
-loop:
+naming: consecutive-id
+{selector_block}loop:
   prompt: Finish the task.
   every: turn_end
   while:
@@ -100,6 +127,13 @@ loop:
     tiny.legion('launch', spec, '--skip-preflight')
     (bundle,) = list((tiny.root / '.legion').glob('tiny-*'))
     tiny.wait(lambda: (bundle / 'run.json').is_file())
+    return bundle
+
+
+def test_controller_selects_after_local_trials_and_results_rerates(tiny, selection_endpoint):
+    url, requests, _ = selection_endpoint
+    bundle = _run_local(tiny, url)
+    assert all('Other participants' not in tiny.said(agent)[0] for agent in ('agent-001', 'agent-002'))
     (record,) = latency.read_summaries(bundle / latency.RECORD)
     head, *calls = record
     assert head['agent'] == latency.SELECTOR
@@ -108,6 +142,13 @@ loop:
     assert [(call['new'], call['out']) for call in calls] == [(50, 10), (50, 10)]
     assert [r['model'] for r in requests] == ['chooser', 'chooser']
     assert requests[0]['messages'][1]['content'].count('Candidate ') == 2
+    rows = evidence.load_paths([bundle])
+    assert len(rows) == 2
+    assert all(r['mode'] == 'parallel' and r['planned_agents'] == 2 and r['latency_complete'] for r in rows)
+    assert {r['agent_latency_s'] for r in rows} != {None}
+    assert set(comparison.compare([], named={'local': bundle})['arms']) == {
+        'local S1', 'local Pass@2', 'local Select@2'}
+
 
     out = tiny.root / 'parallel'
     tiny.legion('export', str(bundle), '--out', str(out), '--prefill-rate', '100', '--decode-rate', '10')
@@ -127,12 +168,18 @@ loop:
         data['arms']['Pass@2']['tokens']['output_mean'] + 20)
 
 
-def _bucket_run(root, mode, outputs, *, race=False):
+def _bucket_run(root, mode, outputs, *, race=False, rewards=None, answers=True, task=None):
     for i, output in enumerate(outputs, 1):
         home = root / 'agent' / f'a{i}' / 'harness'
         trial = home / 'results' / f't{i}'
-        trial_result(trial, trial.name, reward=int(i == 1))
-        if not race:
+        trial_result(trial, trial.name, reward=rewards[i - 1] if rewards is not None else int(i == 1))
+        result = trial / 'result.json'
+        doc = json.loads(result.read_text())
+        if task is not None:
+            doc['task_name'] = task
+        doc['agent_result'] = {'n_input_tokens': 100, 'n_output_tokens': output}
+        result.write_text(json.dumps(doc))
+        if answers and not race:
             write(trial / 'artifacts/app/answer.txt', str(i))
         write(home / 'sessions/s.jsonl', json.dumps({
             'type': 'message', 'timestamp': '2026-12-01T00:00:00Z', 'message': {
@@ -143,46 +190,123 @@ def _bucket_run(root, mode, outputs, *, race=False):
                                                        'types': {'agent': {'replicas': len(outputs)}}})
 
 
-def test_remote_selection_waits_for_drain_and_publishes_once(
-        tmp_path, selection_endpoint, store, jobs, settings, clock):
-    url, requests = selection_endpoint
-    bucket = MemoryStore()
-    app = create_app(store, TOKEN, buckets=lambda _: bucket, loop_interval=0, servers_interval=0)
-    spec = compile_spec(Spec.model_validate({
-        **BASE, 'compute': {'kind': 'slurm', 'partition': 'cpu'}, 'bucket_id': 'ns/results',
-        'selector': {'inference': {'urls': [url]}},
-        'inference': {'urls': ['http://workers.example/v1']},
-    }), TASK)
-    store.put_swarm(spec, clock().timestamp())
-    reconcile(store, jobs, clock(), settings)
-    agents = store.list_agents(spec.swarm)
-    assert len(agents) == 2
-    root = tmp_path / spec.swarm
-    for i, agent in enumerate(agents, 1):
-        t = root / agent['type'] / agent['name'] / 'harness' / 'results' / 't1'
-        trial_result(t, t.name, reward=int(i == 1))
-        write(t / 'artifacts/app/answer.txt', str(i))
-    bucket.upload([(p, f'{spec.swarm}/{p.relative_to(root)}')
-                   for p in root.rglob('*') if p.is_file()])
+REMOTE_URL = 'http://selector.example/v1'
 
+
+@pytest.fixture
+def remote_run(tmp_path, store, jobs, settings, clock):
+    def setup(name='sweep-001-cell-r0', *, selector_key=None, missing=False):
+        bucket = MemoryStore()
+        app = create_app(store, TOKEN, buckets=lambda _: bucket, loop_interval=0, servers_interval=0)
+        spec = compile_spec(Spec.model_validate({
+            **BASE, 'name': name, 'compute': {'kind': 'slurm', 'partition': 'cpu'},
+            'bucket_id': 'ns/results',
+            'selector': {'inference': {'urls': [REMOTE_URL], 'api_key_env': selector_key}},
+            'inference': {'urls': ['http://workers.example/v1']},
+        }), TASK)
+        store.put_swarm(spec, clock().timestamp())
+        reconcile(store, jobs, clock(), settings)
+        agents = sorted(a['name'] for a in store.list_agents(name))
+        assert len(agents) == 2
+        root = tmp_path / name
+        for i, agent in enumerate(agents, 1):
+            if missing and i == 2:
+                break
+            home = root / 'agent' / agent / 'harness'
+            for trial in ('t1', 't2'):
+                t = home / 'results' / trial
+                trial_result(t, t.name, reward=int(i == 1))
+                write(t / 'artifacts/app/answer.txt', str(i))
+                write(t / 'agent/trajectory.json', json.dumps({'steps': [
+                    {'source': 'user', 'message': 'Problem'}, {'source': 'agent', 'message': f'Solution {i}'}]}))
+        bucket.upload([(p, f'{name}/{p.relative_to(root)}') for p in root.rglob('*') if p.is_file()])
+        return app, spec, agents, bucket, root
+    return setup
+
+
+def _release(app, store, name, *, finished=True):
+    store.put_loop(name, 'agent', {'state': 'done'} if finished else {'state': 'final'})
+    app.state.loops.pause(name, release=True, reason='sweep')
+    for worker in store.list_workers(name):
+        store.update_worker(worker['id'], job_id=None, drained=1)
+
+
+def test_remote_selection_waits_for_drain_rotates_and_reuses_bucket_record(remote_run, store, respx_mock):
+    name = next(n for i in range(50) if (n := f'sweep-123-cell{i}-r0') and
+                int.from_bytes(hashlib.sha256(n.encode()).digest()[:8], 'big') % 2)
+    app, spec, agents, bucket, root = remote_run(name)
+    route = respx_mock.post(REMOTE_URL + '/chat/completions').respond(200, json=_reply('<choice>1</choice>'))
     path = f'/swarms/{spec.swarm}/selection'
-    with TestClient(app, headers={'Authorization': f'Bearer {TOKEN}'}) as client:
+    headers = {'Authorization': f'Bearer {TOKEN}'}
+    with TestClient(app, headers=headers) as client:
         assert client.post(path).status_code == 409
-        store.put_loop(spec.swarm, 'agent', {'state': 'done'})
-        app.state.loops.pause(spec.swarm, release=True, reason='sweep')
+        _release(app, store, name, finished=False)
         assert client.post(path).status_code == 409
-        assert requests == []
-        for worker in store.list_workers(spec.swarm):
-            store.update_worker(worker['id'], job_id=None, drained=1)
+        store.put_loop(name, 'agent', {'state': 'done'})
+        store.put_control(name, 'unsynced', {agents[0]: 'upload failed'})
+        assert client.post(path).status_code == 409
+        store.put_control(name, 'unsynced', {})
+        assert not route.called
+
         response = client.post(path)
         assert response.status_code == 200, response.text
-        assert response.json()['recorded']
+        assert response.json() == {'recorded': True, 'selected': {'agent': agents[1], 'trial': 't2'}}
         assert client.post(path).json() == response.json()
 
-    assert len(requests) == 2
-    assert bucket.uploads.count([f'{spec.swarm}/{latency.RECORD}']) == 1
-    record = bucket.files[f'{spec.swarm}/{latency.RECORD}']
-    assert json.loads(record.splitlines()[0])['selected'] == response.json()['selected']
+    # Simulate a restart with a checkpoint taken before the selection was recorded in SQLite.
+    store.put_control(name, 'selection', None)
+    restarted = create_app(store, TOKEN, buckets=lambda _: bucket, loop_interval=0, servers_interval=0)
+    with TestClient(restarted, headers=headers) as client:
+        assert client.post(path).json() == response.json()
+    assert route.call_count == 1
+    prompt = json.loads(route.calls[0].request.content)['messages'][1]['content']
+    assert prompt.index('Solution 2') < prompt.index('Solution 1')
+    remote = f'{name}/{latency.RECORD}'
+    assert bucket.uploads.count([remote]) == 1
+    (root / latency.RECORD).write_bytes(bucket.files[remote])
+    out = root.parent / 'export'
+    export.export([export.Source(name, bucket=root, spec=spec.model_dump())], out, export.Secrets(shell=False))
+    arms = comparison.compare([out])['arms']
+    assert arms['Select@2']['accuracy']['mean'] == 0
+    assert arms['Pass@2']['accuracy']['mean'] == 1
+
+
+@pytest.mark.parametrize('failure,code', [
+    ('http', 502), ('auth', 502), ('missing', 409), ('missing-agent', 409),
+    ('bad-verifier', 409), ('failed-step', 409),
+])
+def test_remote_selection_failure_keeps_record_retryable(remote_run, store, respx_mock, failure, code):
+    app, spec, agents, bucket, _ = remote_run(
+        selector_key='CUSTOM_SELECTOR_KEY' if failure == 'auth' else None, missing=failure == 'missing')
+    _release(app, store, spec.swarm)
+    record = f'{spec.swarm}/{latency.RECORD}'
+    trial = f'{spec.swarm}/agent/{agents[1]}/harness/results/t2/result.json'
+    if failure == 'missing-agent':
+        store.delete_agent(agents[1])
+    if failure in ('bad-verifier', 'failed-step'):
+        doc = json.loads(bucket.files[trial])
+        if failure == 'bad-verifier':
+            doc['verifier_result'] = [None]
+        else:
+            doc['step_results'] = [{'exception_info': {'exception_type': 'AgentTimeoutError'}}]
+        bucket.files[trial] = json.dumps(doc).encode()
+    route = respx_mock.post(REMOTE_URL + '/chat/completions')
+    if failure == 'http':
+        route.side_effect = [httpx.Response(200, json=_reply('no choice')),
+                             *[httpx.Response(503, headers={'Retry-After': '0'}) for _ in range(3)],
+                             httpx.Response(200, json=_reply('1'))]
+    path = f'/swarms/{spec.swarm}/selection'
+    with TestClient(app, headers={'Authorization': f'Bearer {TOKEN}'}) as client:
+        failed = client.post(path)
+        assert failed.status_code == code, failed.text
+        assert store.get_control(spec.swarm, 'selection') is None and record not in bucket.files
+        if failure == 'http':
+            retry = client.post(path)
+            assert retry.status_code == 200, retry.text
+            assert len(bucket.files[record].splitlines()) == 2  # just the retry's successful call
+        else:
+            assert not route.called
+
 
 
 def test_exports_compare_single_mode_runs(tmp_path):
@@ -230,7 +354,7 @@ def test_selector_free_race_exports_pass_without_answers(tmp_path):
 
 @pytest.mark.parametrize('experiment,filenames', [
     ('aops-math', ['parallel.yaml', 'serial.yaml', 'team.yaml']),
-    ('s3-maze', ['parallel.yaml', 'solo.yaml', 'team.yaml']),
+    ('s3-maze', ['parallel.yaml', 'serial.yaml', 'team.yaml']),
 ])
 def test_single_mode_experiment_specs(experiment, filenames):
     root = Path(__file__).resolve().parents[1] / 'experiments' / experiment
@@ -248,15 +372,206 @@ def test_single_mode_experiment_specs(experiment, filenames):
     assert specs[0].stop_on_success == (experiment == 's3-maze')
 
 
-def test_aops_single_mode_sweeps_share_the_same_numeric_tasks(monkeypatch):
-    root = Path(__file__).resolve().parents[1] / 'experiments/aops-math'
+@pytest.mark.parametrize('experiment,count', [('aops-math', 200), ('s3-maze', 32)])
+def test_single_mode_sweeps_share_the_same_tasks(monkeypatch, experiment, count):
+    root = Path(__file__).resolve().parents[1] / 'experiments' / experiment
+    for env in ('SERVER_URL', 'INFERENCE_API_KEY_ENV', 'N'):
+        monkeypatch.delenv(env, raising=False)
     monkeypatch.setenv('SLURM_PARTITION', 'cpu')
     monkeypatch.setenv('BUCKET_ID', 'ns/results')
     tasks = set()
     for mode in ('parallel', 'serial', 'team'):
-        plan = make_plan(root / f'sweep-{mode}.yaml')
+        plan = make_plan(root / f'sweep-{mode}.yaml', overrides={'inference': {'urls': ['http://model.example/v1']}})
         selected = {cell.spec.task.selector for cell in plan.cells}
-        assert len(selected) == len(plan.cells) == 200
+        assert len(selected) == len(plan.cells) == count
+        assert {cell.spec.model for cell in plan.cells} == {'Qwen/Qwen3.5-9B'}
+        if experiment == 's3-maze':
+            assert selected == {f'maze-t{i:02d}' for i in range(1, 33)}
+            assert all(not cell.spec.stop_on_success for cell in plan.cells)
+            assert all(cell.spec.compute.cpus == (3 if mode == 'serial' else 6) for cell in plan.cells)
         assert not tasks or selected == tasks
         tasks = selected
         assert {cell.spec.mode for cell in plan.cells} == {mode}
+
+
+@pytest.mark.parametrize('case', ['no-choice', 'no-usage', 'http-error'])
+def test_local_selector_degradation_preserves_workers(tiny, selection_endpoint, case):
+    url, requests, outcomes = selection_endpoint
+    if case == 'no-choice':
+        outcomes[:] = [(200, _reply('unclear'))] * 2
+    elif case == 'no-usage':
+        outcomes.append((200, {'choices': [{'message': {'content': '1'}}]}))
+    else:
+        outcomes.append((401, {'error': 'invalid authorization'}))
+    bundle = _run_local(tiny, url)
+    raw = json.loads((bundle / 'run.json').read_text())
+    assert raw['stop_reason'] == 'idle'
+    assert bool((bundle / latency.RECORD).exists()) == (case != 'http-error')
+    assert len(requests) == (2 if case == 'no-choice' else 1)
+    out = tiny.root / 'export'
+    tiny.legion('export', str(bundle), '--out', str(out))
+    rows = evidence.load_paths([out])
+    assert all(r['selector_configured'] and r['worker_latency_complete'] and not r['latency_complete']
+               and r['new_prefill'] is None for r in rows)
+    rerated = comparison.compare([out], prefill_rate=100, decode_rate=10)
+    arms = rerated['arms']
+    assert arms['S1']['accuracy']['mean'] == arms['Pass@2']['accuracy']['mean'] == 1
+    assert arms['Pass@2']['latency_s']['mean'] is not None
+    assert arms['Select@2']['accuracy']['mean'] == (1 if case == 'no-usage' else None)
+    assert arms['Select@2']['latency_s']['mean'] is None
+    assert arms['Select@2']['tokens']['output_mean'] is None
+
+
+@pytest.mark.parametrize('record', ['missing', 'empty', 'invalid-json', 'multiple', 'no-calls'])
+def test_bad_or_missing_selector_stream_retains_worker_evidence(tmp_path, record):
+    source = _bucket_run(tmp_path / 'parallel', 'parallel', [10, 20])
+    source.spec['selector'] = {}
+    path = source.bucket / latency.RECORD
+    header = {'format': latency.FORMAT, 'agent': latency.SELECTOR, 'after': ['a1', 'a2'],
+              'sources': 0, 'skipped': 0, 'selected': None}
+    if record != 'missing':
+        path.write_text({'empty': '', 'invalid-json': '{\n',
+                         'multiple': latency.dumps([header, header]),
+                         'no-calls': latency.dumps([header])}[record])
+    out = tmp_path / 'out'
+    rows = export.export([source], out, export.Secrets(shell=False), prefill_rate=100, decode_rate=10)
+    assert all(r['selector_configured'] and not r['selector_called'] and not r['latency_complete']
+               and r['worker_latency_complete'] and r['new_prefill'] is None for r in rows)
+    compared = comparison.compare([out], prefill_rate=200, decode_rate=20)
+    assert compared['arms']['Pass@2']['latency_s']['mean'] == 1.5
+    select = compared['per_task'][0]['arms']['Select@2']
+    assert all(v is None for v in select.values())
+
+
+def test_votes_include_answer_free_losses_and_handle_conflicting_grades(tmp_path):
+    good = _bucket_run(tmp_path / 'good', 'parallel', [10, 20], task='good')
+    loss = _bucket_run(tmp_path / 'loss', 'parallel', [10, 20], task='loss', rewards=[0, 0], answers=False)
+    conflict = _bucket_run(tmp_path / 'conflict', 'parallel', [10, 20], task='conflict')
+    write(conflict.bucket / 'agent/a2/harness/results/t2/artifacts/app/answer.txt', '1.0')
+    out = tmp_path / 'all'
+    export.export([good, loss, conflict], out, export.Secrets(shell=False))
+    data = comparison.compare([out])
+    votes = {row['task']: row['arms']['Vote@2']['accuracy'] for row in data['per_task']}
+    assert votes == {'good': .5, 'loss': 0, 'conflict': None}
+    assert data['arms']['Vote@2']['accuracy']['mean'] == .25
+    alone = tmp_path / 'no-answer-arm'
+    export.export([loss], alone, export.Secrets(shell=False))
+    assert set(comparison.compare([alone])['arms']) == {'S1', 'Pass@2'}
+
+
+@pytest.mark.parametrize('mode,race,rewards,planned,expected', [
+    ('parallel', True, [0, 0], 2, 0),
+    ('parallel', True, [0], 2, None),
+    ('parallel', True, [1], 2, 1),
+    ('parallel', False, [1], 2, None),
+    ('team', True, [1], 2, 1),
+    ('team', True, [0, 1], 2, 1),
+    ('team', False, [1], 2, None),
+])
+def test_race_outcomes_and_bucket_only_partial_cohorts(tmp_path, mode, race, rewards, planned, expected):
+    source = _bucket_run(tmp_path / mode, mode, [10] * len(rewards), race=race, rewards=rewards)
+    source.spec['types']['agent']['replicas'] = planned
+    out = tmp_path / 'out'
+    rows = export.export([source], out, export.Secrets(shell=False))
+    arm = 'Pass@2' if mode == 'parallel' else 'Team@2'
+    metric = comparison.compare([out])['arms'][arm]
+    assert metric['accuracy']['mean'] == expected
+    if len(rewards) < planned:
+        assert all(r['tokens'] is None and not r['latency_complete'] and not r['worker_latency_complete']
+                   for r in rows)
+        assert metric['latency_s']['mean'] is None and metric['tokens']['output_mean'] is None
+
+
+def test_named_team_and_derived_serial_arms(tmp_path):
+    sources = []
+    for name, mode, outputs in [('team', 'team', [10, 20]), ('first', 'serial', [10]), ('second', 'serial', [10])]:
+        root = tmp_path / name
+        source = _bucket_run(root, mode, outputs)
+        out = tmp_path / f'{name}-export'
+        export.export([source], out, export.Secrets(shell=False))
+        sources.append(out)
+    team, first, second = sources
+    assert set(comparison.compare([], named={'mine': team}, baseline='mine')['arms']) == {'mine'}
+    assert set(comparison.compare([first], vote=[1])['arms']) == {'serial', 'serial Vote@1'}
+    assert set(comparison.compare([], named={'a': first, 'b': second}, vote=[1])['arms']) == {
+        'a', 'a Vote@1', 'b', 'b Vote@1'}
+
+
+def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, monkeypatch, respx_mock):
+    worker = {'urls': ['http://worker.example/v1'], 'context_window': 16000}
+    spec = compile_spec(Spec.model_validate({**BASE, 'selector': {}, 'inference': worker}), TASK)
+    spec.types['agent'].resolved_model.context_window = 32000
+    model, block = selector_config.for_parallel_run(spec)
+    assert model == BASE['model'] and block.urls == worker['urls'] and block.context_window == 32000
+    spec.selector.model = 'other'
+    _, block = selector_config.for_parallel_run(spec)
+    assert block.context_window == 16000
+    assert ('CUSTOM_SELECTOR_KEY', 'selector.inference.api_key_env') in rundir.secret_names({
+        'selector': {'inference': {'api_key_env': 'CUSTOM_SELECTOR_KEY'}}})
+    with pytest.raises(ValueError, match='selector.inference.urls'):
+        compile_spec(Spec.model_validate({**BASE, 'compute': 'slurm', 'bucket_id': 'ns/results',
+                                         'inference': worker,
+                                         'selector': {'inference': {'urls': ['http://127.0.0.1/v1']}}}), TASK)
+
+    inference = Inference()
+    monkeypatch.setattr(selector, 'get_token', lambda: 'saved-login-token')
+    route = respx_mock.post(inference.endpoints[0] + '/chat/completions').respond(200, json=_reply('1'))
+    write(tmp_path / 'trial/verifier/grade.json', json.dumps({'submission': '   '}))
+    write(tmp_path / 'trial/artifacts/app/answer.txt', '42')
+    candidate = selector.extract(tmp_path / 'trial', None, [])
+    assert candidate == ('42', None)
+    usage = []
+    assert selector.choose([candidate, ('43', None)], model='m', inference=inference, env={}, usage=usage) == 0
+    assert route.calls[0].request.headers['authorization'] == 'Bearer saved-login-token'
+    assert latency.selector_call_latency(usage, 100, 10) == 1.5
+
+
+@pytest.fixture
+def drain_api(tmp_path, monkeypatch, respx_mock):
+    run = tmp_path / 'parallel'
+    origin = 'http://controller.example'
+    write(run / 'hosts/controller.host', origin)
+    spec = compile_spec(Spec.model_validate({
+        **BASE, 'compute': 'slurm', 'bucket_id': 'ns/results', 'selector': {},
+        'inference': {'urls': ['http://workers.example/v1']},
+    }), TASK)
+    api = Client({'LEGION_URL': origin, 'LEGION_TOKEN': TOKEN, 'LEGION_RUN_DIR': str(run)})
+    swarm = origin + f'/swarms/{run.name}'
+    status = {'released': {'unsynced': {}}, 'types': {'agent': {'loop': {'state': 'done'}}}}
+    respx_mock.get(swarm).mock(side_effect=lambda _: httpx.Response(200, json={
+        'spec': spec.model_dump(mode='json'), 'status': status}))
+    respx_mock.post(swarm + '/pause').respond(200, json={})
+    respx_mock.get(origin + '/healthz').respond(200, json={'ok': True, 'process': 1})
+    respx_mock.get(origin + '/workers').respond(200, json=[])
+    respx_mock.get(origin + '/swarms').respond(200, json=[{'swarm': run.name, 'released': True}])
+    respx_mock.post(origin + '/checkpoint').respond(200, json={'files': 1})
+    route = respx_mock.post(swarm + '/selection').respond(409, json={'detail': 'no finished, graded Trial'})
+    ended = []
+    ctrl_job = f'legion-ctl-{run.name}'
+    monkeypatch.setattr(ops, '_state', lambda name: 'RUNNING' if name == ctrl_job else '')
+    monkeypatch.setattr(ops, '_scancel', lambda name: ended.append(name))
+    return run, api, status, route, ended
+
+
+def test_stop_reports_failed_selection_and_still_ends_controller(drain_api):
+    run, api, _, selector_call, ended = drain_api
+    result = ops.stop(api, run.name, release=True)
+    assert selector_call.call_count == 1
+    assert result['selection'] == {'error': 'no finished, graded Trial'}
+    assert result['down']['checkpoint'] == 1
+    assert ended == [f'legion-ctl-{run.name}']
+
+
+@pytest.mark.parametrize('stuck', [False, True])
+def test_sweep_drains_and_retries_failed_selection_without_pausing(drain_api, monkeypatch, stuck):
+    run, api, status, selector_call, ended = drain_api
+    if stuck:
+        status['types']['agent']['loop']['state'] = 'final'
+    monkeypatch.setattr(sweep, '_client', lambda _: api)
+    monkeypatch.setattr(sweep, '_jobs_active', lambda _: True)
+    attempt = sweep.Attempt(phase='draining', stuck_ended=stuck)
+    sweep._drain(run, attempt, Event(), select=True)
+    assert attempt.drained
+    assert ended == [f'legion-ctl-{run.name}']
+    assert selector_call.call_count == (0 if stuck else 1)
+    assert attempt.failure == (None if stuck else 'selector_failed')

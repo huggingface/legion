@@ -785,8 +785,17 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
         if ops.release_wait(api, run.name, progress=progress):
             attempt.failure = "unsynced_workers"
             _save(run, attempt)
-        if select and not attempt.failure:
-            api.finalize_selection(run.name)
+        if select and not attempt.failure and not attempt.stuck_ended:
+            try:
+                result = api.finalize_selection(run.name)
+                if not result.get("recorded"):
+                    raise ClientError("the controller did not record selector calls")
+            except ClientError as exc:
+                # The client retries transient gateway failures first. A failed selector then
+                # takes the sweep's infrastructure retry path, after cleanly ending this attempt.
+                attempt.failure = "selector_failed"
+                attempt.note = exc.detail or str(exc)
+                _save(run, attempt)
         if keep_servers and not attempt.failure:
             attempt.selector_server_held = True
         elif attempt.selector_server_held:
@@ -1074,11 +1083,9 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         else:
             attempt.phase = "infrastructure_failure" if attempt.failure else "completed"
         _clear_preparation(attempt)
-        attempt.note = (
-            "ended stuck agent(s) after loop stopped"
-            if (not attempt.failure and attempt.stuck_ended)
-            else None
-        )
+        if attempt.failure != "selector_failed":
+            attempt.note = ("ended stuck agent(s) after loop stopped"
+                            if not attempt.failure and attempt.stuck_ended else None)
         _save(run, attempt)
         return True
     except Exception as exc:

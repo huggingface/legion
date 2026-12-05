@@ -1,0 +1,97 @@
+# Fixed trees at the task revision pinned in each mode spec.
+maze-t01:
+  task:
+    selector: maze-t01
+maze-t02:
+  task:
+    selector: maze-t02
+maze-t03:
+  task:
+    selector: maze-t03
+maze-t04:
+  task:
+    selector: maze-t04
+maze-t05:
+  task:
+    selector: maze-t05
+maze-t06:
+  task:
+    selector: maze-t06
+maze-t07:
+  task:
+    selector: maze-t07
+maze-t08:
+  task:
+    selector: maze-t08
+maze-t09:
+  task:
+    selector: maze-t09
+maze-t10:
+  task:
+    selector: maze-t10
+maze-t11:
+  task:
+    selector: maze-t11
+maze-t12:
+  task:
+    selector: maze-t12
+maze-t13:
+  task:
+    selector: maze-t13
+maze-t14:
+  task:
+    selector: maze-t14
+maze-t15:
+  task:
+    selector: maze-t15
+maze-t16:
+  task:
+    selector: maze-t16
+maze-t17:
+  task:
+    selector: maze-t17
+maze-t18:
+  task:
+    selector: maze-t18
+maze-t19:
+  task:
+    selector: maze-t19
+maze-t20:
+  task:
+    selector: maze-t20
+maze-t21:
+  task:
+    selector: maze-t21
+maze-t22:
+  task:
+    selector: maze-t22
+maze-t23:
+  task:
+    selector: maze-t23
+maze-t24:
+  task:
+    selector: maze-t24
+maze-t25:
+  task:
+    selector: maze-t25
+maze-t26:
+  task:
+    selector: maze-t26
+maze-t27:
+  task:
+    selector: maze-t27
+maze-t28:
+  task:
+    selector: maze-t28
+maze-t29:
+  task:
+    selector: maze-t29
+maze-t30:
+  task:
+    selector: maze-t30
+maze-t31:
+  task:
+    selector: maze-t31
+maze-t32:
+  task:
+    selector: maze-t32

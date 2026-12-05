@@ -1,6 +1,11 @@
-# One agent searches one copy of the maze.
-name: s3-maze-solo
+# One agent searches one maze with more time and model rounds.
+name: s3-maze-serial
 mode: serial
+compute:
+  kind: local
+  cpus: 3
+  mem: 5600M
+  time: '3:00:00'
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:
@@ -10,11 +15,11 @@ inference:
   reasoning_effort: 'off'
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/s3-maze
-  selector: ${MAZE_TASK:-maze-t01}  # maze-t01 through maze-t32
+  selector: maze-t01  # maze-t01 through maze-t32
   revision: 0dfa43b3a7e996f3abdf6fa9286d900dfd128998
 agents:
   count: 1
-stop_on_success: ${STOP_ON_SUCCESS:-true}
+stop_on_success: true
 success_check:
   service: maze
   command: python3 -I -S /app/success.py
@@ -27,9 +32,9 @@ loop:
   prompt: Continue the task until it is complete, then stop.
   every: turn_end
   while:
-    until: 45m
+    until: 90m
     until_from: first_turn
-    max_rounds: 6
+    max_rounds: 24
 limits:
-  run_timeout_seconds: 3600
+  run_timeout_seconds: 6000
   agent_max_turns: 150

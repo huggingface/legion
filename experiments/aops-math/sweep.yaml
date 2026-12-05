@@ -1,6 +1,6 @@
 # One agent alone (4 seeds, solo-s1 to solo-s4) and a team of 4 (team4, team.yaml as is) on the 200 numeric problems,
 # on Slurm with a shared vLLM endpoint: 1000 runs.
-# How to run and score it: README.md, "Sweep".
+# The end-to-end single-mode workflow is in README.md.
 spec: team.yaml
 max_runs: 8
 max_agents: 32

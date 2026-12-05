@@ -523,12 +523,12 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
         walls[name].append(ts)
         clocks[name].append(clock[name])
     if selection is not None:
-        after = selection[0]["after"]
-        if not after or set(after) - clock.keys():
+        after = _selector_after(selection[0])
+        if set(after) - clock.keys():
             raise ValueError("selector replay is missing worker dependencies")
-        clock[SELECTOR] = max(clock[name] for name in after) + sum(
-            row["new"] / prefill_rate + row["out"] / decode_rate for row in selection[1:]
-        )
+        seconds = sum(row["new"] / prefill_rate + row["out"] / decode_rate
+                      for row in _selector_calls(selection))
+        clock[SELECTOR] = max(clock[name] for name in after) + seconds
     critical = max(clock, key=clock.get, default=None)
     return {"latency_s": round(clock[critical], 3) if critical else None,
             "critical_agent": critical,
@@ -559,10 +559,10 @@ def selector_call_latency(usage: list[dict], prefill_rate: float = PREFILL_RATE,
     total = 0.0
     for call in usage:
         prompt, completion = call.get('prompt_tokens'), call.get('completion_tokens')
-        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
-               for v in (prompt, completion)):
+        cached = call.get('cached_prompt_tokens') or 0
+        if not all(_valid_tokens(v) for v in (prompt, completion, cached)) or cached > prompt:
             return None
-        total += prompt / prefill_rate + completion / decode_rate
+        total += (prompt - cached) / prefill_rate + completion / decode_rate
     return total
 
 
@@ -582,6 +582,64 @@ def read_summaries(path: Path) -> list[list[dict]]:
                 continue
         raise ValueError(f"{path}: malformed latency record")
     return summaries
+
+
+def _valid_tokens(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _selector_after(header: dict) -> list[str]:
+    after = header.get("after")
+    if (not isinstance(after, list) or not after or any(not isinstance(n, str) or not n for n in after)
+            or len(after) != len(set(after))):
+        raise ValueError("selector replay requires a list of unique worker dependencies")
+    return after
+
+
+def _selector_calls(summary: list[dict]) -> list[dict]:
+    calls = [row for row in summary[1:] if row.get("type") == "call"]
+    if any(not _valid_tokens(row.get(field)) for row in calls for field in ("new", "out")):
+        raise ValueError("selector replay contains invalid call tokens")
+    return calls
+
+
+def read_selector(path: Path) -> list[dict]:
+    streams = read_summaries(path)
+    if len(streams) != 1 or streams[0][0].get("agent") != SELECTOR:
+        raise ValueError(f"{path}: expected one controller selector stream")
+    summary = streams[0]
+    after = _selector_after(summary[0])
+    _selector_calls(summary)
+    winner = summary[0].get("selected")
+    if winner is not None and (not isinstance(winner, dict) or winner.get("agent") not in after
+                               or not isinstance(winner.get("trial"), str) or not winner["trial"]):
+        raise ValueError(f"{path}: invalid selector choice")
+    return summary
+
+
+def replay_evidence(meta: dict, summaries: list[list[dict]], agents: set[str],
+                    *, selector_configured: bool = False, missing_agents: bool = False) -> dict:
+    """Index fields shared by local-run and exported evidence."""
+    selection = next((s for s in summaries if s[0].get("agent") == SELECTOR), [])
+    head = selection[0] if selection else {}
+    workers = [r for stream in summaries if stream[0].get("agent") != SELECTOR for r in stream]
+    worker_complete, new = validate_summary(meta, workers, agents)
+    worker_complete = worker_complete and not missing_agents
+    configured = selector_configured or bool(selection)
+    complete = worker_complete and not configured
+    calls = [r for r in selection[1:] if r.get("type") == "call"]
+    if worker_complete and calls and head.get("selected"):
+        complete, new = validate_summary(meta, [*workers, *selection], agents)
+
+    def usage(field: str) -> int | None:
+        values = [call.get(field) for call in calls]
+        return sum(values) if values and all(type(v) is int and v >= 0 for v in values) else None
+
+    return {"latency_complete": complete, "worker_latency_complete": worker_complete,
+            "new_prefill": new if complete else None, "selector_configured": configured,
+            "selection": head.get("selected"), "selector_called": bool(head.get("sources")),
+            "selector_input_tokens": usage("prompt_tokens"),
+            "selector_output_tokens": usage("out") if not head.get("skipped") else None}
 
 
 def validate_summary(meta: dict, lines: list[dict], agents: set[str]) -> tuple[bool, int | None]:

@@ -59,11 +59,21 @@ files and the board export are then only in the Slurm run directory: export the 
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
                                               exception_type, steps, tokens, agent_tokens, trial_tokens,
-                                              latency_s, agent_latency_s (seconds at the rates;
-                                              null without sessions), latency_complete, new_prefill;
-                                              an empty job's row has trial: null
+                                              mode, planned_agents, stop_on_success,
+                                              latency_s, agent_latency_s (seconds at the replay rates),
+                                              latency_complete, worker_latency_complete, new_prefill,
+                                              selector_configured, selector_called, selection,
+                                              selector_input_tokens, selector_output_tokens
+                                              An empty job's row has trial: null
 <out>/summary.json                            task-aligned arm summaries (legion-summary/1)
 ```
+
+The index distinguishes complete worker replay from complete run replay. With a configured
+selector, `latency_complete` also requires a valid choice and complete call usage.
+`selection` contains the chosen agent and Trial ID when available. Missing or corrupt selector
+evidence leaves worker metrics available. In conventional and controller-side selection,
+reported cached prompt tokens are subtracted from prefill. Token totals use reported input and
+output counts.
 
 The compiled spec comes from the controller's checkpoint in the bucket
 (`controller/<swarm>/state.db`). Only its `swarms` table is read, from a private temporary folder,
@@ -79,8 +89,9 @@ it can exceed the run's real duration (a fast endpoint) or fall short of it (a s
 
 `latency.json` holds `latency_s` (the run's), each agent's clock under `agents`, the
 `critical_agent`, the rates, and what the value lacks: `missing_sessions` (agents that kept no
-sessions, and Antigravity agents: their sessions are SQLite files, not replayed yet), `board` (false: the no board messages were replayed) and `skipped`
-(per agent, and `board.jsonl`, the lines or fields that could not be read). With missing
+sessions, and Antigravity agents, whose SQLite files cannot be replayed yet), `board` (whether
+board evidence was supplied), `independent` (true for parallel mode), and `skipped`
+(the unreadable lines or fields by agent and board). With missing
 sessions, or with a missing board in a communicating run, `latency_s` is a lower bound.
 An explicit `mode: parallel` needs only the independent worker streams. If the computation fails, `latency.json`
 holds `latency_s: null` and the `error`, and the export goes on. Each index row has the run's
@@ -163,7 +174,7 @@ format:
 |---|---|
 | header (first) | `format`, `agent`, `harness`, `parent` (null in the worker's record; the export sets it from legion's event log), `skipped`, `sources` (bytes read of each session file) |
 | selector header | `format`, `agent: _selector`, `after` (workers to join), `model`, `selected` (agent and Trial ID), `sources`, `skipped` |
-| `call` | `ts` (the call ended), `new` (new prompt tokens), `out` (output tokens) |
+| `call` | `ts` (call or selector batch completion), `new` (new prompt tokens), `out` (output tokens). Selector calls also record `prompt_tokens` and `cached_prompt_tokens`. |
 | `tool` | `start`, `ts`: tools ran then (disjoint; waits left out) |
 | `prompt` | `ts`, `notice` (the notice line, if any) |
 | `seen` | `ts`, `ids` (board messages in msgboard's serialization), `refs` (`[id, sender]` from compact lines) |

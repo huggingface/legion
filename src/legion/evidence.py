@@ -111,6 +111,8 @@ def _number(value, name):
 
 def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[str] | None = None) -> list[dict]:
     run = results.load(path)
+    if run.mode is not None:
+        return _mode_rows(run, selector_artifacts)
     if not run.outcome.completed or run.run_reasons or not run.agents:
         raise ValueError(f'{path}: incomplete or failed run: {run.reasons}')
     summary = results.majority_vote([run], by='run', threshold=threshold)
@@ -186,6 +188,69 @@ def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[
                          'latency_s': derived, 'latency_complete': derived is not None,
                          'new_prefill': new, '_new_prefill': new, **({'_candidate': candidate, '_selector_config': config} if selector_artifacts is not None else {})})
     return rows
+
+
+def _mode_rows(run: results.RunResult, selector_artifacts: list[str] | None) -> list[dict]:
+    """Read explicit-mode evidence without copying Trials or fetching a bucket."""
+    if selector_artifacts is not None:
+        from legion.selector import extract
+        from legion.selector_config import from_run
+
+    doc = results._bundle(run.root) if run.compute == "local" else None
+    path = export.safe_file(run.root, latency_module.RECORD)
+    stored_meta = export.load_json(export.safe_file(run.root, "latency.json"))
+    secrets = export.run_secrets(export.Source(run.swarm, run_dir=run.root), export.Secrets())
+    configured = run.selector_configured
+    if isinstance(stored_meta, dict) and path:
+        # Some retained bundles already include the same replay files as an export job.
+        meta, streams = stored_meta, latency_module.read_summaries(path)
+    else:
+        configured = configured or (run.mode == "parallel" and path is not None)
+        selection = export.controller_record(path, secrets) if run.mode == "parallel" else []
+        streams, meta = [selection] if selection else [], {}
+        if doc:
+            source = export.Source(run.swarm, run_dir=run.root, spec=doc.get("spec"))
+            found = export.agents(source, run)
+            kinds = export.kinds(source)
+            harnesses = {name: kinds.get(agent.type, ("pi", ""))[0] for name, agent in found.items()}
+            board = export.board_files(source, run).get("board.jsonl")
+            with tempfile.TemporaryDirectory() as tmp:
+                job = Path(tmp)
+                meta = export.run_latency(found, harnesses, board, job, secrets,
+                                          independent=run.mode == "parallel", selector_record=selection,
+                                          local_events=run.root / "events") or {}
+                if (record := export.safe_file(job, latency_module.RECORD)) is not None:
+                    streams = latency_module.read_summaries(record)
+    trial_agents = {agent.name for agent in run.agents if agent.trials}
+    missing = run.planned_agents is not None and len(trial_agents) < run.planned_agents
+    replay = latency_module.replay_evidence(
+        meta, streams, trial_agents, selector_configured=configured,
+        missing_agents=missing or bool(doc and doc.get("removed_agents")),
+    )
+    rows = []
+    for agent in run.agents:
+        if not agent.trials:
+            continue
+        trial = agent.trials[-1]
+        answer = results._answer(run.root, run.root / trial.result_path.parent, list(results.ANSWER))
+        row = {"_source": str(run.root), "job": run.attempt_id, "task": trial.task,
+               "agent": agent.name, "trial": trial.name, "reward": trial.reward, "answer": answer,
+               "run_outcome": run.outcome.value, "agent_outcome": agent.outcome.value,
+               "exception_type": trial.exception_type, "mode": run.mode, "stop_on_success": run.stop_on_success,
+               "planned_agents": run.planned_agents, "tokens": run.tokens.model_dump() if run.tokens and not missing else None,
+               "agent_tokens": agent.tokens.model_dump() if agent.tokens else None, **replay,
+               "latency_s": meta.get("latency_s") if replay["latency_complete"] else None,
+               "agent_latency_s": (meta.get("agents") or {}).get(agent.name) if replay["worker_latency_complete"] else None,
+               "_new_prefill": replay["new_prefill"]}
+        if selector_artifacts is not None:
+            folder = export.safe_dir(run.root, trial.result_path.parent)
+            sessions = (export.safe_dir(run.root, Path("agents/_harbor") / agent.name / "pi/sessions")
+                        if doc else None)
+            row["_candidate"] = extract(folder, answer, selector_artifacts, sessions=sessions) if folder else (answer, None)
+            row["_selector_config"] = from_run(run, agent.name)
+        rows.append(row)
+    return rows
+
 
 
 def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list[str] | None = None) -> list[dict]:
@@ -267,7 +332,7 @@ def runs(rows: list[dict], threshold: float, *, selection: bool = False) -> list
         runs.append({'task': next(iter(tasks)), 'votes': votes,
                      'output': output, 'total': inp + output if inp is not None and output is not None else None,
                      'unique': new + output if new is not None and output is not None else None,
-                     'latency': latency, 'axes': selected[0].get('axes') or {},
+                     'latency': latency, 'axes': selected[0].get('axes') or {}, 'mode': selected[0].get('mode'),
                      'identity': (str(selected[0].get('run') or key[1]), str(selected[0]['trial']), str(selected[0]['agent']), str(key[0])),
                      **({'candidate': selected[0].get('_candidate')} if selection else {})})
     return runs
@@ -279,7 +344,7 @@ def _metric(accuracy, seconds, output, total) -> dict:
     return {'accuracy': accuracy, 'latency_s': seconds, 'output': output, 'total': total}
 
 
-def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]) -> dict[str, dict]:
+def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict], *, vote_enabled: bool) -> dict[str, dict]:
     """Each fixed cohort contributes one observation per metric, with its own token cost."""
     k = first.get('planned_agents') or len(group)
     race = first.get('stop_on_success')
@@ -288,7 +353,7 @@ def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]
     clocks = [r.get('agent_latency_s') for r in group]
     known_latency = first.get('worker_latency_complete') and all(c is not None for c in clocks)
     straggler = max(clocks) if known_latency and len(group) == k else None
-    tokens = first.get('tokens') or {}
+    tokens = (first.get('tokens') or {}) if len(group) == k else {}
     output, inp = tokens.get('output'), tokens.get('total_input')
     total = inp + output if inp is not None and output is not None else None
     passed = float(bool(correct)) if complete or (race and correct) else None
@@ -302,21 +367,26 @@ def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]
                             statistics.fmean(clocks) if complete and known_latency else None,
                             output / k if complete and output is not None else None,
                             total / k if complete and total is not None else None)
-    if any(voting.canonical(answer) for answer, _ in votes):
-        vote = (voting.vote_score(votes) if complete and all(not ok or voting.canonical(answer)
-                                                            for answer, ok in votes) else None)
+    if vote_enabled:
+        vote = None
+        if complete and all(not ok or voting.canonical(answer) for answer, ok in votes):
+            try:
+                vote = voting.vote_score(votes)
+            except ValueError:
+                pass  # Contradictory verifier rewards make the vote unscorable.
         metrics[f'Vote@{k}'] = _metric(vote, straggler if vote is not None else None,
                                       output if vote is not None else None, total if vote is not None else None)
-    if first.get('selector_called'):
+    if first.get('selector_configured') or first.get('selector_called'):
         selection = first.get('selection') or {}
         winner = next((r for r in scored if r['agent'] == selection.get('agent')
                        and r['trial'] == selection.get('trial')), None)
         extra_out, extra_in = first.get('selector_output_tokens'), first.get('selector_input_tokens')
+        scored_choice = complete and winner is not None
         metrics[f'Select@{k}'] = _metric(
-            float(winner['reward'] >= 1) if complete and winner is not None else None,
-            first.get('latency_s') if complete and first.get('latency_complete') else None,
-            output + extra_out if complete and output is not None and extra_out is not None else None,
-            total + extra_out + extra_in if complete and None not in (total, extra_out, extra_in) else None,
+            float(winner['reward'] >= 1) if scored_choice else None,
+            first.get('latency_s') if scored_choice and first.get('latency_complete') else None,
+            output + extra_out if scored_choice and output is not None and extra_out is not None else None,
+            total + extra_out + extra_in if scored_choice and None not in (total, extra_out, extra_in) else None,
         )
     return metrics
 
@@ -330,8 +400,7 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
     for row in rows:
         if row.get('selected') is not False:
             jobs[(row.get('_source', ''), row.get('job'))].append(row)
-    tasks = defaultdict(list)
-    modes = {}
+    cohorts = []
     for entries in jobs.values():
         latest = {}
         for row in entries:
@@ -340,20 +409,28 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
                 if agent not in latest or (row.get('trial') and (not latest[agent].get('trial') or
                         export.trial_order(row['trial']) > export.trial_order(latest[agent]['trial']))):
                     latest[agent] = row
-        task_names = {r.get('task') for r in latest.values()} - {None, ''}
-        settled = all(r.get('status') not in export.UNSETTLED for r in entries)
+        cohorts.append((list(latest.values()), all(r.get('status') not in export.UNSETTLED for r in entries)))
+    answer_arms = {(row.get('axes') or {}).get('arm')
+                   for group, _ in cohorts for row in group
+                   if row.get('mode') == 'parallel' and not row.get('stop_on_success')
+                   and voting.canonical(row.get('answer'))}
+    tasks = defaultdict(list)
+    modes = {}
+    for latest, settled in cohorts:
+        task_names = {r.get('task') for r in latest} - {None, ''}
         for task in task_names:
-            group = [r for r in latest.values() if r.get('task') == task]
+            group = [r for r in latest if r.get('task') == task]
             first = group[0]
             label = (first.get('axes') or {}).get('arm')
             mode = first.get('mode')
             scored = [r for r in group if settled and r.get('trial') and not r.get('exception_type')
                       and r.get('agent_outcome') in (None, 'completed')
                       and type(r.get('reward')) in (int, float) and math.isfinite(r['reward'])]
-            complete = (len(scored) == len(latest) and
+            planned = first.get('planned_agents')
+            complete = (len(scored) == len(latest) and (planned is None or len(scored) == planned) and
                         all(r.get('run_outcome') in (None, 'completed') for r in group))
             if mode == 'parallel':
-                for metric, values in _parallel(group, first, complete, scored).items():
+                for metric, values in _parallel(group, first, complete, scored, vote_enabled=label in answer_arms).items():
                     arm = f'{label} {metric}' if label and label != mode else metric
                     tasks[arm, task].append(values)
                     kind = 'solo' if metric == 'S1' else metric.split('@')[0].lower()
@@ -362,13 +439,14 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
             arm = str(label or (f'Team@{first.get("planned_agents") or len(group)}' if mode == 'team'
                                 else mode or 'default'))
             if mode:
-                modes[arm] = (mode, label or mode)
+                modes[arm] = (mode, None)
             accuracy = statistics.fmean(float(r['reward'] >= 1) for r in group) if complete else None
             if mode == 'team' and first.get('stop_on_success'):
                 accuracy = 1.0 if any(r['reward'] >= 1 for r in scored) else 0.0 if complete else None
             tokens = first.get('tokens') or {}
             output, inp = ((tokens.get('output'), tokens.get('total_input'))
-                           if accuracy is not None and len(task_names) == 1 else (None, None))
+                           if accuracy is not None and len(task_names) == 1
+                           and (planned is None or len(group) == planned) else (None, None))
             total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
             seconds = first.get('latency_s') if accuracy is not None and first.get('latency_complete') and len(task_names) == 1 else None
             tasks[arm, task].append(_metric(accuracy, seconds, output, total))

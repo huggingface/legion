@@ -1393,6 +1393,8 @@ class SwarmSpec(BaseModel):
                        or ts.harbor.resources for ts in self.types.values())):
             raise ValueError("parallel mode requires one fixed Harbor type with at least two agents, "
                              "a loop, and no shared resources or spawn")
+        if self.mode == "parallel" and any(ts.harbor.team or ts.harbor.roster for ts in self.types.values()):
+            raise ValueError("parallel mode does not use team instructions or a shared roster")
         if self.mode == "serial" and (self.spawn or sum(t.replicas for t in self.types.values()) != 1
                                       or any(t.replicas_ramp for t in self.types.values())):
             raise ValueError("serial mode requires one fixed agent")
@@ -1502,6 +1504,12 @@ class SwarmSpec(BaseModel):
                     raise ValueError(
                         f"{r.provider_name}.urls: {url} would be each worker's own node under "
                         "compute slurm: list the server node's address")
+        if self.selector and self.selector.inference:
+            for url in self.selector.inference.urls or []:
+                if kind == "hf-jobs" and private_url(url):
+                    raise ValueError("selector.inference.urls: the HF Jobs controller needs a public URL")
+                if kind == "slurm" and loopback_url(url):
+                    raise ValueError("selector.inference.urls: use the server node's address for Slurm")
         return self
 
     def inference_blocks(self) -> dict[str, Inference]:
