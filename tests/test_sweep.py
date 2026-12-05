@@ -318,16 +318,18 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     assert [a["attempt_id"] for a in row["attempts"]] == [run.name]
 
 
-@pytest.mark.parametrize("mode,started,winner_reward,failed_trial,expected", [
-    ("team", 4, 1, False, 1.0),
-    ("team", 4, 0, False, 0.0),
-    ("team", 1, 1, False, 1.0),
-    ("team", 1, 0, False, None),
-    ("team", 4, 1, True, None),
-    ("serial", 1, 1, False, 1.0),
+@pytest.mark.parametrize("mode,started,winner_reward,peer_error,expected", [
+    ("team", 4, 1, None, 1.0),
+    ("team", 4, 0, None, 0.0),
+    ("team", 1, 1, None, 1.0),
+    ("team", 1, 0, None, None),
+    ("team", 4, 1, "AgentTimeoutError", None),
+    ("team", 4, 1, "CancelledError", 1.0),
+    ("team", 4, 0, "CancelledError", None),
+    ("serial", 1, 1, None, 1.0),
 ])
 def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, started,
-                                                  winner_reward, failed_trial, expected):
+                                                  winner_reward, peer_error, expected):
     """The CLI resumes an auto-released cell, waits for grades, and scores the maze outcome."""
     source = Path(__file__).resolve().parents[1] / "experiments/s3-maze"
     experiment = shutil.copytree(source, tmp_path / "experiment")
@@ -360,8 +362,8 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
     def keep_results():
         for index, agent in enumerate(names[:started]):
             trial = base / agent / "trials" / f"{run.name}-{agent}-t1"
-            if failed_trial and index == 1:
-                trial_result(trial, trial.name, reward=None, error="AgentTimeoutError")
+            if peer_error and index == 1:
+                trial_result(trial, trial.name, reward=None, error=peer_error)
             else:
                 trial_result(trial, trial.name, reward=winner_reward if index == 0 else 0)
         record = base / results.WORKERS / "worker-1/incarnation.json"

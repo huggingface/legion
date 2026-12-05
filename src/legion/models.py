@@ -2148,6 +2148,8 @@ class LoopMeta(BaseModel):
 
     kind: Literal["loop", "final"]
     final_id: str | None = None  # identifies one final round across retries and worker moves
+    final_agents: list[str] | None = None  # participants at the loop stop
+    message_ids: list[int] | None = None  # messages delivered by this wake or notice
     type: str
     round: int | None = None  # None: the worker numbers it (its own next round)
     started_at: datetime | None = None  # when the loop started, for {elapsed}
@@ -2162,8 +2164,10 @@ class LoopMeta(BaseModel):
     @model_serializer(mode="wrap")
     def _dump(self, handler):
         out = handler(self)
-        if isinstance(out, dict) and out.get("final_id") is None:
-            out.pop("final_id", None)
+        if isinstance(out, dict):
+            for key in ("final_id", "final_agents", "message_ids"):
+                if out.get(key) is None:
+                    out.pop(key, None)
         return out
 
 

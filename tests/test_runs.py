@@ -290,6 +290,8 @@ def test_loops(tiny):
                 if e["name"] == "loop.prompt"] == [("loop", 1, "start"), ("loop", 2, "turn_end"),
                                                    ("loop", 3, "turn_end"),
                                                    ("final", 3, "final: max_rounds")]
+        final = next(e["data"] for e in evs if e["name"] == "loop.prompt" and e["data"]["kind"] == "final")
+        assert final["final_agents"] == sorted((w0, w1)) and final["final_id"] and final["prompt_id"]
         assert [e["data"] for e in evs if e["name"] == "loop.stopped"] == [
             {"reason": "max_rounds", "round": 3, "active": True}]
         seq = [e["name"] for e in evs

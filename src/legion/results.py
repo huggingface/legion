@@ -219,15 +219,27 @@ def load(path: str | Path) -> RunResult:
 
 
 def _with_latency(run: RunResult) -> RunResult:
-    """Attach an available derived latency without replaying the run."""
+    """Attach complete latency at the standard rates."""
     # Defer the redaction stack until a run is loaded; CLI startup stays lightweight.
+    from legion import latency
     from legion.redact import safe_file
 
-    path = safe_file(run.root, "latency.json")
-    doc = _read(path) if path else None
-    value = doc.get("latency_s") if isinstance(doc, dict) else None
-    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-        run.latency_s = value
+    path, record = (safe_file(run.root, name) for name in ("latency.json", latency.RECORD))
+    if not path or not record or _missing_agents(run):
+        return run
+    meta = _read(path)
+    if not isinstance(meta, dict):
+        return run
+    try:
+        if latency.recorded_rates(meta) != latency.recorded_rates({}):
+            return run
+        replay = latency.replay_evidence(meta, latency.read_summaries(record), {a.name for a in run.agents},
+                                         selector_configured=run.selector_configured,
+                                         output={a.name: a.tokens.output for a in run.agents if a.tokens})
+        if replay["latency_complete"] and not (meta["latency_s"] == 0 and run.tokens and run.tokens.output):
+            run.latency_s = meta["latency_s"]
+    except (OSError, ValueError):
+        pass
     return run
 
 

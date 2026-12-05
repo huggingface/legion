@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import shlex
@@ -478,20 +477,13 @@ def results_(
                 def interval(value, suffix=''):
                     mean, ci = value['mean'], value['ci95']
                     return '—' if mean is None else f"{mean:.3f}{suffix}" + (f" [{ci[0]:.3f}, {ci[1]:.3f}]" if ci else '')
-                from legion import stats  # Paired deltas use only tasks shared with the baseline.
-
+                baseline_pairs = {p['arm']: p for p in data['pairwise'] if p['baseline'] == data['baseline']}
                 rows = []
                 for name, value in data['arms'].items():
                     acc, lat = value['accuracy'], value['latency_s']
-                    paired = [(item['arms'][data['baseline']], item['arms'][name]) for item in data['per_task']
-                              if data['baseline'] in item['arms'] and name in item['arms']]
-                    diffs = [b['accuracy'] - a['accuracy'] for a, b in paired
-                             if a.get('accuracy') is not None and b.get('accuracy') is not None]
-                    ratios = [a['latency_s'] / b['latency_s'] for a, b in paired
-                              if a.get('latency_s') is not None and b.get('latency_s') is not None and b['latency_s'] > 0
-                              and math.isfinite(a['latency_s'] / b['latency_s'])]
-                    delta = stats.paired(diffs)['delta'] if diffs else None
-                    ratio = stats.summary(ratios)['mean'] if ratios else None
+                    pair = baseline_pairs.get(name)
+                    delta = (pair['accuracy'] or {}).get('delta') if pair else (0.0 if acc['tasks'] else None)
+                    ratio = pair['speedup']['mean'] if pair else (1.0 if (lat['mean'] or 0) > 0 else None)
                     output = value['tokens']['output_mean']
                     rows.append([name, interval(acc), _num(delta, '{:+.3f}'), interval(lat, 's'), _num(ratio, '{:.2f}'), _num(output, '{:.0f}')])
                 _table(rows, ['Arm', 'Accuracy (95% CI)', 'Δ vs baseline', 'Latency (95% CI)', 'vs baseline (×)', 'Output Tok'])
@@ -499,7 +491,8 @@ def results_(
                     speedup = pair['speedup']['mean']
                     accuracy = pair['accuracy']
                     typer.echo(f"{pair['arm']} vs {pair['baseline']}: speedup {_num(speedup, '{:.2f}')}×; paired accuracy delta {_num(accuracy['delta'] if accuracy else None, '{:+.3f}')}, p={_num(accuracy['p_one_sided'] if accuracy else None, '{:.3g}')}")
-                    typer.echo(f"  paired tasks {pair['paired_tasks']} (accuracy {accuracy['tasks'] if accuracy else 0}); "
+                    typer.echo(f"  paired tasks {pair['paired_tasks']} (accuracy {(accuracy or {}).get('tasks', 0)}, "
+                               f"latency {(pair['latency'] or {}).get('tasks', 0)}, speedup {pair['speedup']['tasks']}); "
                                f"unmatched {pair['arm']} {pair['arm_only_tasks']}, "
                                f"{pair['baseline']} {pair['baseline_only_tasks']}")
             return

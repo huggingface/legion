@@ -270,7 +270,7 @@ class AgentRuntime:
     async def prompt(self, text: str, *, prompt_id: str | None = None, timeout: str | None = None,
                      loop: LoopMeta | None = None) -> None:
         if loop is not None:
-            text = self._loop_prompt(text, loop)
+            text = self._loop_prompt(text, loop, prompt_id)
         if timeout:
             self._next_timeout = parse_duration(timeout).total_seconds()
         if prompt_id:  # joins the turn in flight, or starts the next one
@@ -305,9 +305,11 @@ class AgentRuntime:
             self.buffer.append(text)
 
     def _defer_buffer(self, reason: str) -> None:
-        self._pids = []
+        pids, self._pids = self._pids, []
         for text in self.buffer:
-            self.emit("prompt_deferred", {"text": text, "reason": reason, **self._loop_untaken()})
+            self.emit("prompt_deferred", {"text": text, "reason": reason, **self._loop_untaken(),
+                                          **({"prompt_ids": pids} if pids else {})})
+            pids = []
         self.buffer.clear()
 
     async def harness_env(self) -> dict[str, str]:
@@ -630,7 +632,7 @@ class AgentRuntime:
             self.state.final_id, self.state.final_output_tokens = meta.final_id, 0
             self.save_state()
 
-    def _loop_prompt(self, template: str, meta: LoopMeta) -> str:
+    def _loop_prompt(self, template: str, meta: LoopMeta, prompt_id: str | None = None) -> str:
         """Number and render a loop prompt; record it as a `loop_prompt` event."""
         if meta.kind == "loop":
             # a wake prompt outside max_rounds (counted false) keeps the current round
@@ -642,9 +644,16 @@ class AgentRuntime:
             if self.loop is not None:
                 self._loop_end("final")
         self._loop_inflight = meta
+        evidence = {}
+        if meta.message_ids is not None:
+            evidence["message_ids"] = meta.message_ids
+        if meta.final_agents is not None:
+            evidence.update(final_id=meta.final_id, final_agents=meta.final_agents)
+        if evidence and prompt_id:
+            evidence["prompt_id"] = prompt_id
         self.emit("loop_prompt", {"kind": meta.kind, "round": meta.round, "why": meta.why,
                                   **({} if meta.counted else {"counted": False}),
-                                  **({"wake": True} if meta.wake else {})})
+                                  **({"wake": True} if meta.wake else {}), **evidence})
         return render(template, meta, spend=self.spend_usd(), last_summary=self.state.last_summary,
                       now=utcnow(), workspace=self.workdir_stats.summary()
                       if self.workdir_stats else None)

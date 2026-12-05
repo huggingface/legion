@@ -5,7 +5,7 @@ import pytest
 import respx
 from typer.testing import CliRunner
 
-from legion import comparison, evidence, export, latency
+from legion import comparison, evidence, export, latency, stats
 from legion.cli import app
 from legion.evidence import load_paths
 from legion.selector import select
@@ -234,6 +234,74 @@ def test_mixed_arm_comparison_and_axis_grouping(tmp_path):
         comparison.compare([tmp_path], group_by='missing')
 
 
+def test_paired_speedup_is_ratio_of_means_and_cli_exposes_sample_sizes(tmp_path):
+    rows = []
+    for task, baseline, arm, reward in [('x', 10, 1, 1), ('y', 1, 20, None)]:
+        for name, seconds in [('baseline', baseline), ('other', arm)]:
+            rows.append({'job': f'{name}-{task}', 'task': task, 'agent': 'a', 'trial': 't1',
+                         'mode': 'parallel', 'planned_agents': 1, 'latency_complete': True,
+                         'new_prefill': 0, 'agent_latency_s': seconds, 'worker_latency_complete': True,
+                         'reward': reward, 'axes': {'arm': name}})
+    # A native unparsed selector retains latency even though it drops out of accuracy.
+    rows = [{**r, 'reward': 1, 'selector_configured': True, 'latency_s': r['agent_latency_s'],
+             'selection': {'agent': 'a', 'trial': 't1'} if r['reward'] else None} for r in rows]
+    (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    data = comparison.compare([tmp_path], baseline='baseline Select@1')
+    pair = next(p for p in data['pairwise']
+                if p['baseline'] == 'baseline Select@1' and p['arm'] == 'other Select@1')
+    assert pair['speedup'] == {'mean': 11 / 21, 'median': 5.025, 'ci95': [0.05, 10], 'tasks': 2}
+    assert pair['accuracy']['tasks'] == 1 and pair['latency']['tasks'] == 2
+    result = CliRunner().invoke(app, ['results', str(tmp_path), '--baseline', 'baseline Select@1'])
+    assert result.exit_code == 0, result.output
+    assert 'other Select@1 vs baseline Select@1: speedup 0.52×' in result.output
+    assert '(accuracy 1, latency 2, speedup 2)' in result.output
+
+
+def test_speedup_keeps_zero_denominator_tasks_in_the_pair():
+    assert stats.speedup([(3, 0), (1, 2)]) == {'mean': 2, 'median': .5, 'ci95': None, 'tasks': 2}
+    assert stats.speedup([(0, 0)]) == {'mean': None, 'median': None, 'ci95': None, 'tasks': 1}
+
+
+def test_index_without_summary_preserves_recorded_rates_and_rejects_invalid_metadata(tmp_path):
+    bucket = tmp_path / 'bucket'
+    trial_result(bucket / 'agent/a/harness/results/t1', 't1')
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+    out = tmp_path / 'out'
+    export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False),
+                  prefill_rate=120, decode_rate=10)
+    (out / 'summary.json').unlink()
+    assert comparison.compare([out])['rates'] == {'prefill_rate': 120, 'decode_rate': 10}
+    assert comparison.compare([out], decode_rate=20)['rates'] == {'prefill_rate': 120, 'decode_rate': 20}
+    meta = out / 'run/latency.json'
+    meta.write_text(json.dumps({**json.loads(meta.read_text()), 'decode_rate': 0}))
+    with pytest.raises(ValueError, match='finite and positive'):
+        comparison.compare([out])
+
+
+@pytest.mark.parametrize('mode', [None, 'parallel'])
+def test_raw_replay_checks_rates_and_ignores_symlinked_metadata(tmp_path, mode):
+    bundle = make_two_agent_bundle(tmp_path, answers=False)
+    doc = json.loads((bundle / 'run.json').read_text())
+    doc['spec']['mode'] = mode
+    (bundle / 'run.json').write_text(json.dumps(doc))
+    streams = [[{'format': latency.FORMAT, 'agent': name, 'sources': {'s': 1}},
+                {'type': 'call', 'ts': 2, 'new': 5, 'out': 10}] for name in ('a', 'b')]
+    meta = latency.derive(streams, prefill_rate=100, decode_rate=10) | {'board': True}
+    (bundle / 'latency.jsonl').write_text(''.join(latency.dumps(st) for st in streams))
+    metadata = bundle / 'latency.json'
+    metadata.write_text(json.dumps(meta))
+    first = comparison.compare([bundle])
+    assert first['rates'] == {'prefill_rate': 100, 'decode_rate': 10}
+    metadata.write_text(json.dumps({**meta, 'prefill_rate': -1}))
+    with pytest.raises(ValueError, match='finite and positive'):
+        comparison.compare([bundle])
+    if mode is None:
+        outside = tmp_path / 'latency.json'
+        metadata.rename(outside)
+        metadata.symlink_to(outside)
+        assert all(r['latency_s'] is None for r in evidence.load_paths([bundle]))
+
+
 def test_latest_trial_selected_for_each_agent():
     old = row('job', 'task', 'old', 0, 10, 1)
     current = {**old, 'trial': 't2', 'answer': None, 'reward': 1}
@@ -270,7 +338,7 @@ def test_incomplete_jobs_do_not_contribute_metrics(bad):
     pytest.param({'run_outcome': 'timeout'}, {}, None, False, id='timed-out-run'),
     pytest.param({}, {'reward': None, 'exception_type': 'AgentTimeoutError'}, None, False, id='timed-out-peer'),
     pytest.param({}, {'agent_outcome': 'worker_lost'}, None, False, id='lost-peer'),
-    pytest.param({'status': 'completed', 'run_outcome': 'unknown'}, None, 1, False, id='verified-short-sweep'),
+    pytest.param({'status': 'completed', 'run_outcome': 'unknown'}, None, 1, True, id='verified-short-sweep'),
     pytest.param({'run_outcome': 'harness_error'}, {
         'reward': None, 'exception_type': 'CancelledError', 'agent_outcome': 'harness_error',
     }, 1, True, id='standalone-cancelled-peer'),
@@ -284,7 +352,7 @@ def test_first_success_requires_clean_run(mode, arm, run, peer, accuracy, cost):
     if peer is not None:
         rows.append({**winner, 'agent': 'b', 'reward': 0, 'agent_latency_s': 4, **peer})
     assert evidence.summarize(rows)['per_task'][0]['arms'][arm] == {
-        'accuracy': accuracy, 'latency_s': 4 if cost else None,
+        'accuracy': accuracy, 'latency_s': 3 if cost else None,
         'output_tokens': 20 if cost else None, 'total_tokens': 30 if cost else None,
     }
 

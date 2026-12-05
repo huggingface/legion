@@ -41,7 +41,7 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -766,6 +766,8 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             "reasons": run.reasons if run else [], "axes": source.axes,
             "selected": source.selected, "mode": mode, "planned_agents": planned,
             "stop_on_success": race}
+    if source.status is None and race and local_doc and local_doc.get("stop_reason") == "success":
+        base["status"] = "completed"  # a clean local success may end before all peers have a Trial
     rows, trial_results, pairs = [], [], set()
     found = agents(source, run)
     harnesses = {}
@@ -880,6 +882,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         derived = run_latency(found, harnesses, board.get("board.jsonl"), job, secrets,
                               independent=mode == "parallel", selector_record=selector_record,
                               local_events=run.root / "events" if local_doc else None,
+                              output_tokens={n: u.output for n, u in usage_by_agent.items() if u is not None},
                               parallel_latency=parallel_latency, prefill_rate=prefill_rate,
                               decode_rate=decode_rate)
     except Exception as exc:  # noqa: BLE001 - a side result: never the export's failure
@@ -892,18 +895,28 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     trial_agents = {r['agent'] for r in rows if r.get('agent') and r.get('trial')}
     missing = planned is not None and (len(found) < planned or len(trial_agents) < planned)
     missing = missing or bool(run and {a.name for a in run.agents} != set(found))
-    run_usage = None if missing else token_accounting.add(list(usage_by_agent.values()) + removed)
-    replay = latency.replay_evidence(derived or {}, summaries, trial_agents,
+    verified_win = race and any(r.get("reward") is not None and r["reward"] >= 1
+                                and not r.get("exception_type") for r in rows)
+    active = trial_agents | {n for n, usage in usage_by_agent.items() if usage is not None}
+    active |= {s[0]["agent"] for s in summaries if s[0].get("sources") and s[0]["agent"] in found}
+    usage = [usage_by_agent.get(n) for n in sorted(active)] if verified_win else list(usage_by_agent.values())
+    run_usage = token_accounting.add(usage + removed) if not missing or verified_win else None
+    reported = {n: u.output for n, u in usage_by_agent.items() if u is not None}
+    meta = derived or {}
+    replay = latency.replay_evidence(meta, summaries, trial_agents, output=reported,
                                      selector_configured=selector_configured,
                                      missing_agents=missing or bool(local_doc and local_doc.get('removed_agents')))
-    clock = (derived or {}).get("agents", {})
+    clock = meta.get("agents", {})
+    complete_clocks = latency.complete_agent_clocks(
+        meta, summaries, reported, communicating=mode == "team" and (planned or len(found)) > 1)
     for row in rows:
         row |= {**replay,
                 "tokens": run_usage.model_dump() if run_usage else None,
                 "agent_tokens": (u.model_dump() if (u := usage_by_agent.get(row.get("agent"))) else None),
                 "trial_tokens": (t.model_dump() if (t := trial_usage.get((row.get("agent"), row.get("trial")))) else None),
-                "latency_s": (derived or {}).get("latency_s"),
-                "agent_latency_s": clock.get(row.get("agent"))}
+                "latency_s": meta.get("latency_s"),
+                "agent_latency_s": clock.get(row.get("agent")),
+                "agent_latency_complete": row.get("agent") in complete_clocks}
     started = min((r.started_at for r in trial_results if r.started_at), default=None) or (
         run.started_at if run else None)
     finished = max((r.finished_at for r in trial_results if r.finished_at), default=None) or (
@@ -937,20 +950,24 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
                 job: Path, secrets: Secrets, *, parallel_latency: bool = True,
                 independent: bool = False, selector_record: Sequence[dict] = (),
                 local_events: Path | None = None,
+                output_tokens: Mapping[str, int | None] | None = None,
                 prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE) -> dict | None:
     """The run's derived latency (legion.latency), with what it is missing; each agent's
     summary goes to `<job>/latency.jsonl`, one after another. None when no agent kept sessions."""
-    jobs, missing, parents = [], [], {}
+    jobs, missing, event_files = [], [], {}
     for agent in found.values():
         sessions = agent.sessions()
         harness = harnesses[agent.name]
         if sessions is None or harness not in latency.REPLAYED:
             missing.append(agent.name)
             continue
+        if safe_file(sessions.parent, latency.MISSING_SESSIONS):
+            missing.append(agent.name)
         jobs.append((agent.name, harness, sessions, load(HARNESSES[harness].agent).SESSION_GLOB))
         events = (safe_file(local_events, f"{agent.name}.jsonl") if local_events else None) or (
             safe_file(agent.home, f"sessions/{agent.name}.jsonl") if agent.home else None)
-        parents[agent.name] = latency.parent_of(events) if events else None
+        if events:
+            event_files[agent.name] = events
     if not jobs and not selector_record:
         return None
     index, heads = latency.Board(board), []
@@ -958,7 +975,12 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
 
     def summaries(f):
         for summary in latency.summarize_all(jobs, parallel=parallel_latency):
-            summary[0]["parent"] = parents[summary[0]["agent"]]
+            name = summary[0]["agent"]
+            if events := event_files.get(name):
+                summary[0]["parent"] = latency.parent_of(events)
+                latency.annotate_prompts(summary, events)
+            if output_tokens is not None and output_tokens.get(name) is not None:
+                summary[0]["output_tokens"] = output_tokens[name]
             f.write(secrets.clean(latency.dumps(summary).encode()))  # whole lines: no secret spans two
             heads.append(summary[0])
             yield summary
@@ -975,6 +997,8 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
     finally:
         part.unlink(missing_ok=True)
     skipped = {h["agent"]: h["skipped"] for h in heads if h["skipped"]}
+    if selector_record and selector_record[0].get("skipped"):
+        skipped[latency.SELECTOR] = selector_record[0]["skipped"]
     if index.skipped:
         skipped["board.jsonl"] = index.skipped
     # a lower bound when agents or the board are missing

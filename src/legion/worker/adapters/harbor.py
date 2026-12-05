@@ -138,7 +138,7 @@ class HarborAdapter:
         """The kept Trials' files, without those still being written (write_scrubbed's
         TMP_SUFFIX, a restore's PART_SUFFIX), the latency summary and Antigravity's usage
         totals (LegionAntigravity.read_turn)."""
-        kept = (self.home / latency.RECORD, self.home / "agy-usage.json")
+        kept = (self.home / latency.RECORD, self.home / latency.MISSING_SESSIONS, self.home / "agy-usage.json")
         return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()
                 and not p.name.endswith((TMP_SUFFIX, PART_SUFFIX))] + [
             p for p in kept if p.is_file()]

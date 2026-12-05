@@ -105,8 +105,8 @@ with the bucket and compare the resulting summaries using
 A sweep can use `stop_on_success: true` with a trusted `success_check`. The driver's
 completion check recognizes the controller's success release, then waits for workers to
 drain and Harbor to grade. A sweep with a full cohort uses the verifier results even if
-they disagree with the sidecar. If success ends the run before all agents start, the
-recorded winning Trial must verify a pass and every started Trial must grade cleanly.
+they disagree with the sidecar. A short cohort or cancelled losing Trials require a verified
+pass from the recorded winning Trial. Other Trial errors still fail the attempt.
 
 ## Trajectory selection
 

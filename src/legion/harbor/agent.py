@@ -44,6 +44,7 @@ from harbor.agents.installed.pi import Pi
 from harbor.models.agent.context import AgentContext
 from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
 
+from legion.latency import MISSING_SESSIONS
 from legion.models import DEFAULT_PI_MAX_TOKENS, OUTPUT_MARGIN_TOKENS, TokenUsage
 from legion.worker.adapters.base import AdapterEvent, pi_tokens, transient_error
 from legion.world.protocol import TOKEN_HEADER
@@ -570,7 +571,10 @@ class TurnServer:
                     old = kept.stat()
                     if (old.st_size, old.st_mtime_ns) == (now.st_size, now.st_mtime_ns):
                         continue  # unchanged since the last copy (which keeps the mtime)
-                self._copy_agent_file(path, source, now, kept)
+                if not self._copy_agent_file(path, source, now, kept):
+                    marker = home.parent / MISSING_SESSIONS
+                    with suppress(FileExistsError):
+                        marker.touch(exist_ok=False)
 
     def _copy_agent_file(self, path, source, now, target):
         """Copy the agent's file `path` (open as `source`, its fstat `now`) to `target` with its
@@ -585,7 +589,7 @@ class TurnServer:
         if now.st_size > SESSION_CAP or sparse:
             self.logger.warning(f"{path}: {now.st_size} bytes{', sparse' if sparse else ''}, "
                                 f"over {SESSION_CAP} or with holes: not copied")
-            return
+            return False
         temporary = target.with_name(f".{target.name}.tmp")
         with temporary.open("wb") as out:
             left = SESSION_CAP  # it may grow after the fstat
@@ -595,6 +599,7 @@ class TurnServer:
             os.fchmod(out.fileno(), stat.S_IMODE(now.st_mode))
         os.utime(temporary, ns=(now.st_atime_ns, now.st_mtime_ns))
         os.replace(temporary, target)
+        return os.fstat(source.fileno()).st_size <= SESSION_CAP
 
     async def _restore(self, environment):
         """Upload the saved sessions, so the first turn continues them."""

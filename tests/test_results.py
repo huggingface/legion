@@ -663,8 +663,18 @@ def test_local_event_directory_symlink_is_not_read(tmp_path):
 
 def test_load_includes_recorded_derived_latency(tmp_path):
     root = local_bundle(tmp_path, [(1, ['a'], 'drained')], workers={'w0': 0})
-    (root / 'latency.json').write_text('{"latency_s": 2.5}')
+    names = {agent.name for agent in results.load(root).agents}
+    meta = root / 'latency.json'
+    meta.write_text('{"latency_s": 2.5, "board": true}')
+    assert results.load(root).latency_s is None
+    (root / 'latency.jsonl').write_text(''.join(
+        json.dumps({'format': 'legion-latency/1', 'agent': name, 'sources': {'s.jsonl': 1}}) + '\n'
+        for name in sorted(names)))
     assert results.load(root).latency_s == 2.5
+    meta.write_text('{"latency_s": 2.5, "board": true, "skipped": {"_selector": 1}, "missing_sessions": ["a"]}')
+    assert results.load(root).latency_s is None
+    meta.write_text('{"latency_s": 2.5, "board": true, "prefill_rate": 1, "decode_rate": 1}')
+    assert results.load(root).latency_s is None
 
 
 def test_compare_export_summaries_and_cli(tmp_path):

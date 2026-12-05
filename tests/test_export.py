@@ -484,7 +484,8 @@ def test_derived_latency_replays_the_five_rules(tmp_path):
                                    PI_GLOB) for name, e in sessions.items()]
     summaries[1][0]["parent"] = latency.parent_of(events)
     assert summaries[1][0] == {"format": latency.FORMAT, "agent": "worker", "harness": "pi",
-                               "parent": "lead", "skipped": 0, "sources": {"s.jsonl": 975}}
+                               "parent": "lead", "skipped": 0, "sources": {"s.jsonl": 975},
+                               "replay_version": latency.REPLAY_VERSION}
     derived = latency.derive(summaries, latency.Board(board), prefill_rate=100, decode_rate=10)
     assert derived["agents"] == {"lead": 67.6, "peer": 34.5, "worker": 40.6}
     assert (derived["latency_s"], derived["critical_agent"]) == (67.6, "lead")
@@ -573,7 +574,65 @@ def test_codex_and_claude_code_sessions_map_to_the_summary(tmp_path):
     assert [(r["ts"] - T0, r["type"], r.get("new"), r.get("out"), r.get("start"))
             for r in summary[1:]] == [
         (0, "prompt", None, None, None), (0, "prompt", None, None, None),
-        (3, "call", 300, 40, None), (5, "call", 300, 9, None), (12, "tool", None, None, T0 + 3)]
+        (2, "call", 300, 40, None), (5, "call", 300, 9, None), (12, "tool", None, None, T0 + 3)]
+
+
+def test_codex_counts_output_only_calls_without_totals_and_pairs_local_shell(tmp_path):
+    def item(t, payload, kind="response_item"):
+        return {"timestamp": at(t), "type": kind, "payload": payload}
+
+    def count(t, output):
+        return item(t, {"type": "token_count", "info": {
+            "last_token_usage": {"input_tokens": 0, "output_tokens": output}}}, "event_msg")
+
+    session = jsonl(tmp_path / "rollout-1.jsonl", [
+        item(1, {"type": "local_shell_call", "id": "c1",
+                 "action": {"command": ["legion-tool message_board.post"]}}),
+        item(2, {"type": "local_shell_call_output", "id": "c1", "output": '{"id":7,"channel_id":1,"seq":1}'}),
+        count(3, 20), count(4, 5),
+    ])
+    summary = latency.summarize("a", "codex", session.parent, "*.jsonl")
+    assert [(r["ts"] - T0, r["type"]) for r in summary[1:]] == [
+        (1, "call"), (2, "tool"), (2, "posted"), (4, "call")]
+    result = latency.derive([summary], decode_rate=1)
+    assert result["call_output_tokens"] == {"a": 25}
+    assert result["latency_s"] == 26
+
+
+def test_legacy_coalesced_notices_include_all_lines_and_hidden_senders(tmp_path):
+    board = jsonl(tmp_path / "board.jsonl", [
+        {"message": {"id": i, "sender": {"external_id": sender},
+                     "thread_id": thread, "created_at": T0 + 1}}
+        for i, sender, thread in [(1, "b", 11), (2, "c", 12), (3, "d", 12)]
+    ])
+    notice = "New for you since your last round: "
+    session = jsonl(tmp_path / "a/s.jsonl", pi_entries(
+        ("user", 2, f"go\n\n{notice}b mentioned you in thread 11\n\n{notice}c, +1 more in thread 12"),
+        ("call", 3, 0, 1, [])))
+    a = latency.summarize("a", "pi", session.parent, PI_GLOB)
+    others = [[{"format": latency.FORMAT, "agent": name},
+               {"type": "call", "ts": T0 + 1, "new": 0, "out": out}]
+              for name, out in [("b", 5), ("c", 2), ("d", 7)]]
+    assert len(a[1]["notices"]) == 2
+    assert latency.derive([a, *others], latency.Board(board), decode_rate=1)["agents"]["a"] == 8
+    a[1]["notices"].pop()  # the first notice contributes independently
+    assert latency.derive([a, *others], latency.Board(board), decode_rate=1)["agents"]["a"] == 6
+
+
+def test_export_marks_output_tokens_with_no_session_calls_incomplete(tmp_path):
+    bucket = tmp_path / "bucket"
+    trial = bucket / "agent/a/harness/results/t1"
+    trial_result(trial, "t1")
+    data = json.loads((trial / "result.json").read_text())
+    data["agent_result"] = {"n_input_tokens": 100, "n_output_tokens": 5000}
+    (trial / "result.json").write_text(json.dumps(data))
+    jsonl(bucket / "agent/a/harness/sessions/s.jsonl", [{"type": "session", "id": "s"}])
+    out = tmp_path / "out"
+    row, = export.export([export.Source("run", bucket=bucket)], out, export.Secrets(shell=False))
+    assert row["tokens"]["output"] == 5000
+    assert not row["latency_complete"] and not row["agent_latency_complete"]
+    meta = json.loads((out / "run/latency.json").read_text())
+    assert meta["incomplete_agents"] == ["a"]
 
 
 def test_unreadable_lines_and_rows_are_skipped_and_counted(tmp_path):

@@ -61,7 +61,8 @@ files and the board export are then only in the Slurm run directory: export the 
                                               exception_type, steps, tokens, agent_tokens, trial_tokens,
                                               mode, planned_agents, stop_on_success,
                                               latency_s, agent_latency_s (seconds at the replay rates),
-                                              latency_complete, worker_latency_complete, new_prefill,
+                                              latency_complete, worker_latency_complete, agent_latency_complete,
+                                              new_prefill,
                                               selector_configured, selector_called, selection,
                                               selector_input_tokens, selector_output_tokens
                                               An empty job's row has trial: null
@@ -87,11 +88,12 @@ follows the Claude Opus 5.5 system card. It is time at reference serving speeds,
 it can exceed the run's real duration (a fast endpoint) or fall short of it (a slow one).
 
 `latency.json` holds `latency_s` (the run's), each agent's clock under `agents`, the
-`critical_agent`, the rates, and what the value lacks: `missing_sessions` (agents that kept no
-sessions, and Antigravity agents, whose SQLite files cannot be replayed yet), `board` (whether
-board evidence was supplied), `independent` (true for parallel mode), and `skipped`
-(the unreadable lines or fields by agent and board). With missing
-sessions, or with a missing board in a communicating run, `latency_s` is a lower bound.
+`critical_agent`, the rates, and the replayed `call_output_tokens` by agent. `missing_sessions`
+names agents with absent or skipped session files and Antigravity agents whose SQLite
+sessions cannot be replayed. `incomplete_agents` includes clocks that depend on missing
+evidence. `board` records whether board evidence was supplied, `independent` indicates
+parallel mode, and `skipped` counts unreadable evidence from the agents, selector, and board.
+Missing required evidence makes the corresponding clock a lower bound.
 An explicit `mode: parallel` needs only the independent worker streams. If the computation fails, `latency.json`
 holds `latency_s: null` and the `error`, and the export goes on. Each index row has the run's
 `latency_s` and its agent's clock, `agent_latency_s`.
@@ -108,8 +110,10 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    nor does a `message_board.wait` call (a blocked wait for messages).
 4. **Messages.** A spawned agent starts at its parent's clock at the spawn. An agent moves its
    clock to the sender's clock at the send, if that is later than its own, when it is shown a
-   board message (the board export gives its sender and `created_at`) or gets a `spawn.prompt`
-   (a child's report to its parent, or a parent's prompt to a child).
+   board message or gets a `spawn.prompt` (a child's report to its parent, or a parent's prompt to a
+   child). Replay joins the sender's post result by message ID and falls back to the board's
+   `created_at` for uncaptured posts. New wake prompts record the delivered IDs. Older
+   prompts resolve each of their notice lines against the board.
 5. **Latency.** The run's is the largest clock over its agents. For a parallel run with a
    selector, the controller adds a `_selector` stream. Its `after` field names the workers
    whose completed clocks it joins. Its calls add prefill and output time to the largest
@@ -120,6 +124,11 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    The controller writes this stream to the run's `latency.jsonl` in the local bundle or
    bucket. Export combines it with the worker streams and preserves the selected Trial ID.
    Missing selector usage leaves Select@k latency unscored while worker metrics can still replay.
+
+A final round joins all participating pre-final clocks when its stop reason is `quiet`,
+`agents_done`, `max_rounds`, `agent_output_tokens`, or `agent_usd`. Deadline and manual
+releases can reach each participant independently. Legacy events without a reason
+replay without a final-round join.
 
 The rates are the report's 15,000 (prefill) and 50 (decode) tokens per second. Each agent's
 summary in `<job>/latency.jsonl` counts tokens, so `legion.latency.derive` re-rates a run.
@@ -167,8 +176,10 @@ reads the session files line by line itself (a process pool for many agents, at 
 its CPU quota allows and 16): older runs, or sessions that changed after the agent's last burst.
 Both give the same summary. The export writes every agent's summary one after another to
 `<job>/latency.jsonl` (each starts with its header line), scrubbed as it comes. Pass 2 indexes
-the board once, reduces each summary to flat arrays as it comes (no summary is kept in memory),
-and replays them in wall-clock order at the given rates. The summary format, `legion-latency/1`, one JSON
+the board once, builds a graph of agent steps and dependencies, and replays in topological
+order at the given rates. Wall times and agent names break ties. Contradictory edges in a
+cycle fall back to wall-clock order for the affected lane head and mark its clock incomplete.
+The summary format, `legion-latency/1`, one JSON
 object per line, times in epoch seconds and tokens (not seconds); pass 2 refuses another
 format:
 
@@ -178,7 +189,8 @@ format:
 | selector header | `format`, `agent: _selector`, `after` (workers to join), `model`, `selected` (agent and Trial ID), `sources`, `skipped` |
 | `call` | `ts` (call or selector batch completion), `new` (new prompt tokens), `out` (output tokens). Selector calls also record `prompt_tokens` and `cached_prompt_tokens`. |
 | `tool` | `start`, `ts`: tools ran then (disjoint; waits left out) |
-| `prompt` | `ts`, `notice` (the notice line, if any) |
+| `prompt` | `ts`, optional `message_ids` and `prompt_ids`, `final` (round ID, reason, participants), or legacy `notice` / `notices` |
+| `posted` | `ts`, `ids` (messages returned by the sender's post tool) |
 | `seen` | `ts`, `ids` (board messages in msgboard's serialization), `refs` (`[id, sender]` from compact lines) |
 | `spawned` | `ts`, `child`: a `spawn.spawn` result named it |
 | `sent` | `ts`, `to`: a `spawn.prompt` to that agent returned |

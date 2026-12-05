@@ -927,16 +927,18 @@ def _results_present(run: Path, agents: list[str], expected: int,
     trials = {name: own for name, own in results._trials(run, run / "results" / run.name).items() if own}
     if not trials or trials.keys() - set(agents) or len(trials) > expected:
         return False
-    # Every started Trial must finish grading. A search can stop before its peers even
-    # start, but only a verified winning Trial justifies a short cohort.
-    if any(not own[-1].outcome.completed for own in trials.values()):
-        return False
+    ungraded = {agent: own[-1] for agent, own in trials.items() if not own[-1].outcome.completed}
     if success is None:
-        return len(trials) == expected and trials.keys() == set(agents)
+        return not ungraded and len(trials) == expected and trials.keys() == set(agents)
     winner = next((trial for trial in trials.get(success["agent"], ())
                    if trial.name == success["trial_id"] and trial.outcome.completed), None)
-    return winner is not None and (len(trials) == expected or
-                                   winner.reward is not None and winner.reward >= 1)
+    if winner is None or success["agent"] in ungraded:
+        return False
+    if len(trials) == expected and not ungraded:
+        return True
+    # An actual win can end peers before their Trials start or while they are being cancelled.
+    return (winner.reward is not None and winner.reward >= 1
+            and all(trial.exception_type == "CancelledError" for trial in ungraded.values()))
 
 
 def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None,

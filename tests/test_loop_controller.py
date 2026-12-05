@@ -188,6 +188,9 @@ async def test_duration_loop_rounds_then_final(sim):
     assert set(fin) == {A0, A1} and fin[A0]["text"] == "wrap up"
     assert fin[A0]["loop"]["kind"] == "final" and fin[A0]["loop"]["why"] == "final: max_rounds"
     assert fin[A0]["loop"]["round"] == 2
+    recorded = [data for kind, data in sim.swarm_events() if kind == "final_round"]
+    assert {d["agent"]: d["prompt_id"] for d in recorded} == {a: p["prompt_id"] for a, p in fin.items()}
+    assert all(d["reason"] == "max_rounds" and d["agents"] == [A0, A1] for d in recorded)
     for a in (A0, A1):
         await sim.turn(a, fin[a])
     sim.tick()
@@ -894,12 +897,14 @@ async def test_comms_events_wake_the_loop(sim):
     assert list(got) == [A0] and got[A0]["loop"]["why"] == "wake: message_board.mention"
     # by default a wake is not a round: it carries round 1 again and leaves the count alone
     assert got[A0]["loop"]["round"] == 1 and got[A0]["loop"]["counted"] is False
+    assert got[A0]["loop"]["message_ids"] == [7, 8]
     await sim.turn(A0, got[A0])
     sim.tick(3)
     assert await sim.commands() == []
     wake = [d for k, d in sim.swarm_events() if k == "loop_wake"]
     assert wake == [{"type": "researcher", "agent": A0, "reason": "message_board.mention", "events": 2,
-                     "coalesced": 1, "round": 1, "counted": False, "wakes": 1}]
+                     "coalesced": 1, "round": 1, "counted": False, "wakes": 1,
+                     "message_ids": [7, 8], "prompt_id": got[A0]["prompt_id"]}]
     assert [e["type"] for e in sim.store.read_events(A0, 0)].count("loop_wake") == 1
     st = (await sim.c.get("/swarms/demo/loop")).json()[0]
     assert st["rounds_total"] == 2 and st["wakes_total"] == 1

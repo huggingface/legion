@@ -286,8 +286,8 @@ class LoopEngine:
         self.turn_state = turn_state or (
             lambda a, w, now: agent_state(a, w, now, store.liveness(a["swarm"])))
         self._lock = threading.RLock()
-        # agent -> first, last, why, events: queued wakes not yet sent
-        self._wakes: dict[str, tuple[float, float, list[str], int]] = {}
+        # agent -> first, last, why, events, message IDs: queued wakes not yet sent
+        self._wakes: dict[str, tuple[float, float, list[str], int, set[int]]] = {}
         self._stops: dict[str, float] = {}  # agent -> last StopCommand under the hard budget stop
 
     # ------------------------------------------------------------------ events out
@@ -305,7 +305,7 @@ class LoopEngine:
         before the activity of the turn that just ended."""
         return self._lock
 
-    def wake(self, agent: str, reason: str) -> bool:
+    def wake(self, agent: str, reason: str, *, msg_id: int | None = None) -> bool:
         """Queue the agent's loop prompt (debounced WAKE_DEBOUNCE s, held until `wake.min_gap`
         after its last wake prompt, skip_pending), e.g. for a comms mention. Only for a running
         loop whose `on:` lists `reason` (or its prefix before ':') in a swarm the hard budget
@@ -333,8 +333,10 @@ class LoopEngine:
             if _wake_capped(ts.loop, st, now):
                 self._wakes.pop(agent, None)
                 return False
-            first, _, why, n = self._wakes.get(agent, (now, now, [], 0))
-            self._wakes[agent] = (first, now, [*why, reason][-10:], n + 1)
+            first, _, why, n, ids = self._wakes.get(agent, (now, now, [], 0, set()))
+            if type(msg_id) is int:
+                ids.add(msg_id)
+            self._wakes[agent] = (first, now, [*why, reason][-10:], n + 1, ids)
             return True
 
     def notice(self, agent: str, reason: str, data: dict[str, Any]) -> bool:
@@ -379,7 +381,7 @@ class LoopEngine:
                 self.notice(agent, reason, data)
             except Exception:  # a notice never costs the wake
                 log.exception("loop notice failed for %s", agent)
-            return self.wake(agent, f"{source}.{reason}")
+            return self.wake(agent, f"{source}.{reason}", msg_id=data.get("msg_id"))
 
     def control(self, swarm: str, type_name: str, action: str, final: bool = True) -> LoopStatus:
         """POST /swarms/{swarm}/loop start|stop: stop (optionally without the final round) or start
@@ -1016,6 +1018,8 @@ class LoopEngine:
         self._stop_workers(swarm, type_name, L, reason, now)
         if final and ts.loop is not None and ts.loop.final is not None:
             L["state"], L["final_at"] = "final", now
+            L["final_agents"] = sorted(a["name"] for a in self.store.list_agents(swarm, type_name)
+                                       if not a["removing"])
         else:
             L["state"] = "done"
         self.store.put_loop(swarm, type_name, L)
@@ -1062,6 +1066,7 @@ class LoopEngine:
         return LoopMeta(                   # {elapsed} as 0 until a loop_start carries it
             kind=kind, type=type_name, round=round,
             final_id=f"{L.get('run')}:{L.get('final_at')}" if kind == "final" else None,
+            final_agents=L.get("final_agents") if kind == "final" else None,
             started_at=None if start is None else _ts(start),
             wall_s=max(0.0, until_deadline(until, start if start is not None else now)
                        - (start if start is not None else now)) if until else None,
@@ -1079,7 +1084,8 @@ class LoopEngine:
             arm["fetched"] = None  # a new command to wait for
         cmd = LoopStartCommand(
             agent=a["name"], text=with_notices(lp.prompt, line),
-            meta=self._meta(ts, type_name, L, "loop", round=st["rounds"], why="turn_end", now=now),
+            meta=self._meta(ts, type_name, L, "loop", round=st["rounds"], why="turn_end", now=now).model_copy(
+                update={"message_ids": arm.get("message_ids") if line else None}),
             max_rounds=lp.while_.max_rounds, run=L.get("run"),
             start_text=None if lp.start_prompt is None else with_notices(lp.start_prompt, line),
             # until_from: first_turn before the first turn: no deadline yet; the controller's
@@ -1279,12 +1285,17 @@ class LoopEngine:
         noticed: dict[str, int] = {}  # agent -> pending notices its due loop prompt names
         for name, cmd in due.items():
             pending = states[name].get("notices") if lp.notices else None
+            ids = self._wakes[name][4].copy() if name in wakes else set()
             if pending and cmd.loop is not None and cmd.loop.kind == "loop":
-                due[name] = cmd.model_copy(update={"text": with_notices(cmd.text, notice_line(pending))})
+                cmd = cmd.model_copy(update={"text": with_notices(cmd.text, notice_line(pending))})
+                ids.update(n["msg_id"] for n in pending if type(n["msg_id"]) is int)
                 noticed[name] = len(pending)
             elif states[name].get("notices") and not lp.notices:
                 states[name]["notices"] = []  # switched off: nothing kept for later
                 changed.add(name)
+            if ids and cmd.loop is not None:
+                cmd = cmd.model_copy(update={"loop": cmd.loop.model_copy(update={"message_ids": sorted(ids)})})
+            due[name] = cmd
         sent = set(self.send(spec.swarm, type_name, [a for a in agents if a["name"] in due],
                              lambda a: due[a["name"]])) if due else set()
         for name in sent:
@@ -1304,7 +1315,8 @@ class LoopEngine:
                 self._event(spec.swarm, "loop_wake", {
                     "type": type_name, "agent": name, "reason": meta.why.removeprefix("wake: "),
                     "events": wakes[name], "coalesced": wakes[name] - 1, "round": meta.round,
-                    "counted": meta.counted, "wakes": st["wakes"]}, agent=name)
+                    "counted": meta.counted, "wakes": st["wakes"], "prompt_id": due[name].prompt_id,
+                    "message_ids": meta.message_ids or []}, agent=name)
         for name in changed:
             self.store.put_loop_agent(name, spec.swarm, type_name, states[name])
         if sent:
@@ -1338,7 +1350,8 @@ class LoopEngine:
         pending = st.get("notices") or []
         if pending:
             st["notice_armed"] = {"line": notice_line(pending), "at": now, "n": len(pending),
-                                  "fetched": None}
+                                  "fetched": None,
+                                  "message_ids": sorted({n["msg_id"] for n in pending if type(n["msg_id"]) is int})}
             st["notices"] = []
             return True
         if arm:  # used, nothing new: the plain prompt again
@@ -1356,7 +1369,7 @@ class LoopEngine:
         if _wake_capped(lp, st, now):  # e.g. `wake.max` lowered by a re-apply
             self._wakes.pop(name, None)
             return None
-        first, last, why, n = w
+        first, last, why, n, _ = w
         if now - last < WAKE_DEBOUNCE and now - first < WAKE_MAX_DELAY:
             return None
         gap = parse_duration(lp.wake.min_gap).total_seconds()
@@ -1428,7 +1441,11 @@ class LoopEngine:
             changed.add(name)
             if again:
                 continue
-            self._event(spec.swarm, "final_round", {"type": type_name, "agent": name}, agent=name)
+            meta = due[name].loop
+            self._event(spec.swarm, "final_round", {
+                "type": type_name, "agent": name, "reason": L.get("reason"), "agents": L.get("final_agents"),
+                "prompt_id": due[name].prompt_id, "final_id": meta.final_id,
+            }, agent=name)
         for name in changed:
             self.store.put_loop_agent(name, spec.swarm, type_name, states[name])
         live = [states[a["name"]] for a in agents]

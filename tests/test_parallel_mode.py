@@ -298,6 +298,22 @@ def test_remote_selector_inherits_generation_budget_and_turn_timeout(remote_run,
         'Do not explain further. Finish with only <choice>k</choice> for an integer k from 1 to 2.')
 
 
+def test_remote_selector_keeps_a_graded_candidate_without_text(remote_run, store, respx_mock):
+    app, spec, agents, bucket, _ = remote_run()
+    prefix = f'{spec.swarm}/agent/{agents[0]}/harness/results/t2/'
+    for path in bucket.list(prefix):
+        if path.endswith(('trajectory.json', 'answer.txt')):
+            del bucket.files[path]
+    route = respx_mock.post(REMOTE_URL + '/chat/completions').respond(200, json=_reply('<choice>1</choice>'))
+    _release(app, store, spec.swarm)
+    with TestClient(app, headers={'Authorization': f'Bearer {TOKEN}'}) as client:
+        response = client.post(f'/swarms/{spec.swarm}/selection')
+    assert response.status_code == 200 and response.json()['recorded']
+    messages = json.loads(route.calls[0].request.content)['messages']
+    assert '[no output]' in messages[-1]['content']
+    assert 'Solution 2' in messages[-1]['content']
+
+
 @pytest.mark.parametrize('failure,code', [
     ('http', 502), ('auth', 502), ('missing', 409), ('missing-agent', 409),
     ('bad-verifier', 409), ('failed-step', 409),
@@ -376,7 +392,37 @@ def test_selector_free_race_exports_pass_without_answers(tmp_path):
     arms = comparison.compare([out])['arms']
     assert set(arms) == {'Pass@2'}
     assert arms['Pass@2']['accuracy']['mean'] == 1
-    assert arms['Pass@2']['latency_s']['mean'] == 3
+    assert arms['Pass@2']['latency_s']['mean'] == 2
+
+
+@pytest.mark.parametrize('depends_on_peer', [False, True])
+def test_team_race_missing_peer_session_only_blocks_dependent_winner(tmp_path, depends_on_peer):
+    source = _bucket_run(tmp_path / 'race', 'team', [10, 20], race=True)
+    peer = source.bucket / 'agent/a2/harness/sessions/s.jsonl'
+    peer.unlink()
+    if depends_on_peer:
+        board = source.bucket / '_workers/w/resources/message_board/board.jsonl'
+        write(board, json.dumps({'message': {'id': 7, 'created_at': 1796083199, 'thread_id': 7,
+                                             'sender': {'external_id': 'a2'}}}) + '\n')
+        winner = source.bucket / 'agent/a1/harness/sessions/s.jsonl'
+        prompt = {'type': 'message', 'timestamp': '2026-12-01T00:00:00Z',
+                  'message': {'role': 'user', 'content': 'New for you since your last round: a2 in thread 7'}}
+        winner.write_text(json.dumps(prompt) + '\n' + winner.read_text())
+    out = tmp_path / 'out'
+    export.export([source], out, export.Secrets(shell=False), prefill_rate=100, decode_rate=10)
+    arm = comparison.compare([out])['arms']['Team@2']
+    assert arm['accuracy']['mean'] == 1
+    assert arm['latency_s']['mean'] == (None if depends_on_peer else 2)
+    assert arm['tokens']['output_mean'] == 30
+
+
+@pytest.mark.parametrize('mode,arm', [('parallel', 'Pass@2'), ('team', 'Team@2')])
+def test_losing_race_keeps_full_cohort_straggler(tmp_path, mode, arm):
+    source = _bucket_run(tmp_path / 'race', mode, [10, 20], race=True, rewards=[0, 0])
+    out = tmp_path / 'out'
+    export.export([source], out, export.Secrets(shell=False), prefill_rate=100, decode_rate=10)
+    assert comparison.compare([out])['per_task'][0]['arms'][arm] == {
+        'accuracy': 0, 'latency_s': 3, 'output_tokens': 30, 'total_tokens': 230}
 
 
 @pytest.mark.parametrize('experiment,filenames', [
@@ -466,6 +512,11 @@ def test_local_selector_degradation_preserves_workers(tiny, selection_endpoint, 
         assert select['latency_s']['mean'] is None
         assert select['tokens']['output_mean'] is None
         assert select['tokens']['total_mean'] is None
+    if case == 'no-usage':
+        record = latency.read_selector(bundle / latency.RECORD)
+        assert len(record) == 1 and record[0]['skipped'] == 1
+        (meta,) = out.glob('*/latency.json')
+        assert json.loads(meta.read_text())['skipped'][latency.SELECTOR] == 1
 
 
 @pytest.mark.parametrize('record', ['missing', 'empty', 'invalid-json', 'multiple', 'no-calls'])
@@ -498,6 +549,8 @@ def test_votes_include_answer_free_losses_and_handle_conflicting_grades(tmp_path
     export.export([good, loss, conflict], out, export.Secrets(shell=False))
     data = comparison.compare([out])
     votes = {row['task']: row['arms']['Vote@2']['accuracy'] for row in data['per_task']}
+    assert next(row for row in data['per_task'] if row['task'] == 'conflict')['arms']['Vote@2'] == {
+        'accuracy': None, 'latency_s': pytest.approx(0.407), 'output_tokens': 30, 'total_tokens': 230}
     assert votes == {'good': .5, 'loss': 0, 'conflict': None}
     assert data['arms']['Vote@2']['accuracy']['mean'] == .25
     alone = tmp_path / 'no-answer-arm'
@@ -523,9 +576,15 @@ def test_race_outcomes_and_bucket_only_partial_cohorts(tmp_path, mode, race, rew
     metric = comparison.compare([out])['arms'][arm]
     assert metric['accuracy']['mean'] == expected
     if len(rewards) < planned:
-        assert all(r['tokens'] is None and not r['latency_complete'] and not r['worker_latency_complete']
-                   for r in rows)
-        assert metric['latency_s']['mean'] is None and metric['tokens']['output_mean'] is None
+        assert all(not r['latency_complete'] and not r['worker_latency_complete'] for r in rows)
+        if expected == 1:
+            assert metric['latency_s']['mean'] == pytest.approx(100 / latency.PREFILL_RATE + 10 / latency.DECODE_RATE, abs=.001)
+            assert metric['tokens']['output_mean'] == 10
+            rerated = comparison.compare([out], prefill_rate=100, decode_rate=10)
+            assert rerated['arms'][arm]['latency_s']['mean'] == 2
+        else:
+            assert all(r['tokens'] is None for r in rows)
+            assert metric['latency_s']['mean'] is None and metric['tokens']['output_mean'] is None
 
 
 def test_named_team_and_derived_serial_arms(tmp_path):
@@ -732,4 +791,4 @@ def test_team_partial_cohort_cannot_publish_latency_from_a_stale_index():
            'latency_s': 10, 'tokens': {'output': 100, 'total_input': 200}}
     result = evidence.summarize([row])
     assert result['per_task'][0]['arms']['Team@4'] == {
-        'accuracy': 1.0, 'latency_s': None, 'output_tokens': None, 'total_tokens': None}
+        'accuracy': 1.0, 'latency_s': None, 'output_tokens': 100, 'total_tokens': 300}

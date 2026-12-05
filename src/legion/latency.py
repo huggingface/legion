@@ -7,8 +7,8 @@ Two passes, so a run of many large sessions fits in memory:
   their text. The worker records it after every burst (`Recorder`, reading only new lines), and
   `summarize` uses that record while it still matches the sessions. `summarize_all` runs agents
   in a process pool.
-- pass 2 (`derive`): index the board once, merge the summaries in wall-clock order, and apply
-  the rules at the given rates.
+- pass 2 (`derive`): index the board, link causal steps across agents, and replay the graph at
+  the given rates.
 """
 
 from __future__ import annotations
@@ -20,11 +20,11 @@ import math
 import multiprocessing
 import os
 import re
-from array import array
 from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -34,6 +34,8 @@ from legion.redact import safe_file
 FORMAT = "legion-latency/1"
 SELECTOR = "_selector"
 RECORD = "latency.jsonl"  # the summary the worker records in the agent's harness home
+MISSING_SESSIONS = ".sessions-incomplete"  # session files the harness could not keep
+REPLAY_VERSION = 2  # exact post anchors and call ordering in cached worker summaries
 PREFILL_RATE = 15_000.0  # tokens/s, the paper's constants
 DECODE_RATE = 50.0
 POOL_MIN = 8  # agents: fewer are summarized in this process (a pool costs more than it saves)
@@ -48,6 +50,9 @@ NAME = re.compile(r'\\*"name\\*":\s*\\*"([\w.-]+)')  # spawn.spawn's ack
 COMMAND = re.compile(r"legion-tool\s+([\w.]+)")  # the legion tool a command runs (the first)
 TARGET = re.compile(r'\\*"agent\\*":\s*\\*"([\w.-]+)')  # spawn.prompt's argument
 THREADS = re.compile(r"threads? (\d+(?:, \d+)*)")
+MORE = re.compile(r"\+\d+ more")
+FINAL_BARRIER_REASONS = frozenset({"quiet", "agents_done", "max_rounds", "agent_output_tokens", "agent_usd"})
+_UNSET = object()
 # harnesses whose sessions pass 1 replays; Antigravity's are SQLite files, not JSON lines, so its
 # agents count as missing sessions (the run's latency is then a lower bound)
 REPLAYED = ("pi", "codex", "claude-code")
@@ -96,6 +101,7 @@ class _Pass1:
         self.called: dict = {}  # a tool call's id -> (its start, kind)
         self.done: set = set()  # Claude Code: tool results already counted
         self.totals: dict = {}  # Codex: each rollout's last token total
+        self.tool_starts: dict[Path, float] = {}  # Codex: tools emitted by the call being counted
         self.tools: list[tuple[float, float]] = []
         self.events: list[dict] = []
         self.bad = [0]
@@ -110,6 +116,8 @@ class _Pass1:
             return None
         if m.group(1) == WAIT:
             return ("wait",)
+        if m.group(1) == "message_board.post":
+            return ("post",)
         if m.group(1) == "spawn.prompt" and (to := TARGET.search(text, m.end())):
             return ("sent", to.group(1))
         return ("spawn",) if m.group(1) == "spawn.spawn" else None
@@ -123,13 +131,19 @@ class _Pass1:
             self.events += [{"type": "spawned", "ts": end, "child": c} for c in NAME.findall(text)]
         ids = sorted({int(i) for i in MESSAGE.findall(text)})
         refs = sorted({(int(i), who) for i, who in COMPACT.findall(text)})
+        if kind == ("post",) and ids:
+            self.events.append({"type": "posted", "ts": end, "ids": ids})
+            return
         if ids or refs:
             self.events.append({"type": "seen", "ts": end, "ids": ids, "refs": [list(r) for r in refs]})
 
     def prompt(self, ts: float, text: str) -> None:
         event = {"type": "prompt", "ts": ts}
-        if NOTICE_HEAD in text:
-            event["notice"] = text.split(NOTICE_HEAD, 1)[1].split("\n", 1)[0]
+        notices = [part.split("\n", 1)[0] for part in text.split(NOTICE_HEAD)[1:]]
+        if notices:
+            event["notice"] = notices[0]
+        if len(notices) > 1:
+            event["notices"] = notices
         self.events.append(event)
 
     def entry(self, path: Path, e: dict) -> None:
@@ -168,21 +182,26 @@ class _Pass1:
         if kind == "token_count":
             info = p.get("info") or {}
             u = info.get("last_token_usage")
-            if u and info.get("total_token_usage") != self.totals.get(path):  # repeats: one call
-                self.totals[path] = info.get("total_token_usage")
-                self.calls.append((ts, _int(u.get("input_tokens")), _int(u.get("output_tokens")),
+            total = info.get("total_token_usage")
+            if u and (total is None or total != self.totals.get(path, _UNSET)):
+                self.totals[path] = total
+                completed = min(ts, self.tool_starts.pop(path, ts))
+                self.calls.append((completed, _int(u.get("input_tokens")), _int(u.get("output_tokens")),
                                    False, path))
         elif e.get("type") == "compacted" or kind == "context_compacted":
+            self.tool_starts.pop(path, None)
             self.calls.append((ts, 0, 0, True, path))  # no usage recorded for the summary call
         elif e.get("type") != "response_item":
             return
         elif kind in ("function_call", "custom_tool_call", "local_shell_call"):
             args = p.get("arguments") or p.get("input") or p.get("action")
-            self.called[path, p.get("call_id")] = (ts, self.kind(p.get("name"), args))
-        elif kind in ("function_call_output", "custom_tool_call_output"):
-            start, tool = self.called.pop((path, p.get("call_id")), (ts, None))
+            self.tool_starts.setdefault(path, ts)
+            self.called[path, p.get("call_id") or p.get("id")] = (ts, self.kind(p.get("name"), args))
+        elif kind in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
+            start, tool = self.called.pop((path, p.get("call_id") or p.get("id")), (ts, None))
             self.tool(start, ts, tool, _text(p.get("output")))
         elif kind == "message" and p.get("role") == "user":
+            self.tool_starts.pop(path, None)
             self.prompt(ts, _text(p.get("content")))
 
     def claude_code(self, path: Path, ts: float, e: dict) -> None:
@@ -202,7 +221,7 @@ class _Pass1:
                 "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
             key = m.get("id") or object()  # no id: a call of its own
             old = self.merged.get(key, (ts, prompt, 0, False, chain))
-            self.merged[key] = (max(ts, old[0]), prompt,
+            self.merged[key] = (min(ts, old[0]), prompt,
                                 max(_int(u.get("output_tokens")), old[2]), False, old[4])
             for b in m.get("content") or ():
                 if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") not in self.done:
@@ -224,7 +243,7 @@ class _Pass1:
         records, prev = [], {}
         calls = sorted([*self.calls, *self.merged.values()], key=lambda c: c[0])
         for ts, prompt, out, full, chain in calls:
-            if not (prompt or full):
+            if not (prompt or out or full):
                 continue  # a call without usage (an error, a synthetic message)
             last = prev.get(chain, 0)
             new = prompt if full else incremental_prefill(prompt, last)
@@ -237,7 +256,11 @@ class _Pass1:
                 blocks[-1][1] = max(blocks[-1][1], end)
             else:
                 blocks.append([start, end])
-        records += [{"type": "tool", "ts": end, "start": start} for start, end in blocks]
+        boundaries = sorted({r["ts"] for r in self.events})
+        for start, end in blocks:
+            cuts = boundaries[bisect_right(boundaries, start):bisect_left(boundaries, end)]
+            records += [{"type": "tool", "ts": right, "start": left}
+                        for left, right in zip([start, *cuts], [*cuts, end], strict=True)]
         records += self.events
         records.sort(key=lambda r: r["ts"])
         return [{"format": FORMAT, "agent": agent, "harness": harness, "parent": None,
@@ -270,6 +293,9 @@ class Recorder:
                     self.state.entry(path, e)
         summary = self.state.summary(self.agent, self.harness)
         summary[0]["sources"] = {p.relative_to(root).as_posix(): n for p, n in sorted(self.read.items())}
+        if safe_file(root.parent, MISSING_SESSIONS):
+            summary[0]["missing_sessions"] = True
+        summary[0]["replay_version"] = REPLAY_VERSION
         return summary
 
     def _lines(self, path: Path, f):
@@ -307,7 +333,9 @@ def recorded(home: Path, glob: str) -> list[dict] | None:
             summary = [json.loads(line) for line in f]
         sizes = {p.relative_to(sessions).as_posix(): p.stat().st_size for p in sessions.glob(glob)
                  if safe_file(sessions, p.relative_to(sessions))}
-        if summary[0]["format"] == FORMAT and summary[0]["sources"] == sizes:
+        if (summary[0]["format"] == FORMAT and summary[0].get("replay_version") == REPLAY_VERSION
+                and summary[0]["sources"] == sizes
+                and bool(summary[0].get("missing_sessions")) == bool(safe_file(home, MISSING_SESSIONS))):
             return summary
     except (*BAD, OSError):
         pass
@@ -316,9 +344,62 @@ def recorded(home: Path, glob: str) -> list[dict] | None:
 
 def parent_of(events: Path) -> str | None:
     """The spawning agent, from legion's event log (`session_started`)."""
-    with events.open(encoding="utf-8", errors="replace") as f:
-        return next((e["data"]["parent"] for e in entries(f)
-                     if isinstance(e.get("data"), dict) and e["data"].get("parent")), None)
+    return next((data["parent"] for kind, _, data in _event_records(events)
+                 if kind == "session_started" and data.get("parent")), None)
+
+
+def _event_records(path: Path):
+    """Read both a worker's JSONL and the controller's copy of its events."""
+    with path.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                entry = json.loads(line)
+                kind, data = entry["type"], entry.get("data", {})
+                if kind == "custom":
+                    kind = entry.get("customType")
+                elif "customType" in data:  # the controller wraps the worker payload
+                    kind, data = data["customType"], data["data"]
+                if isinstance(data, dict):
+                    yield kind, _ts(entry.get("timestamp") or entry["ts"]), data
+            except BAD:
+                continue
+
+
+def annotate_prompts(summary: list[dict], path: Path) -> None:
+    """Attach exact delivery data to the first session prompt that can carry it."""
+    prompts = sorted((r for r in summary[1:] if r.get("type") == "prompt"), key=lambda r: r["ts"])
+    times = [r["ts"] for r in prompts]
+    deferred, worker_ids, deliveries = set(), set(), []
+    for kind, ts, data in _event_records(path):
+        pid = data.get("prompt_id")
+        if kind == "prompt_deferred":
+            if pid:
+                deferred.add(pid)
+            deferred.update(data.get("prompt_ids") or ())
+        elif kind in ("loop_prompt", "loop_wake", "final_round"):
+            ids = data.get("message_ids")
+            final = None
+            participants = data.get("final_agents" if kind == "loop_prompt" else "agents")
+            reason = (data.get("why") or "").removeprefix("final: ") if kind == "loop_prompt" else data.get("reason")
+            if participants and reason and data.get("final_id"):
+                final = {"agents": participants, "reason": reason, "id": data["final_id"]}
+            if ids is not None or final:
+                if kind == "loop_prompt" and pid:
+                    worker_ids.add(pid)
+                deliveries.append((ts, pid, kind, ids, final))
+    for ts, pid, kind, ids, final in deliveries:
+        if pid in deferred or (pid in worker_ids and kind != "loop_prompt"):
+            continue
+        at = bisect_left(times, ts)
+        if at == len(prompts):
+            continue  # a queued prompt with no session evidence of delivery
+        row = prompts[at]
+        if ids is not None:
+            row["message_ids"] = sorted(set(row.get("message_ids", ())) | set(ids))
+        if final:
+            row["final"] = final
+        if pid:
+            row["prompt_ids"] = sorted(set(row.get("prompt_ids", ())) | {pid})
 
 
 def _summarize(job: tuple) -> list[dict]:
@@ -366,7 +447,8 @@ class Board:
 
     def __init__(self, path: Path | None) -> None:
         self.messages: dict[int, tuple[str, float]] = {}
-        self.times: dict[tuple, list[float]] = defaultdict(list)  # (sender,) or (thread, sender)
+        self.untracked: set[int] = set()
+        self.times: dict[tuple, list[tuple[float, int]]] = defaultdict(list)
         self.threads: dict[int, set[str]] = defaultdict(set)
         self.skipped = 0
         with path.open(encoding="utf-8", errors="replace") if path else open(os.devnull) as f:
@@ -378,161 +460,241 @@ class Board:
     def _add(self, line: str) -> None:
         try:
             m = json.loads(line)["message"]
-            sender, at = (m.get("sender") or {}).get("external_id"), float(m["created_at"])
+            identity = m.get("sender") or {}
+            sender, at = identity.get("external_id"), float(m["created_at"])
             thread, mid = int(m.get("thread_id") or m["id"]), int(m["id"])
-            if not isinstance(sender, str):
+            if not isinstance(sender, str) or (identity.get("identity_type") or identity.get("type")) == "user":
+                self.untracked.add(mid)
                 return  # a person or an unnamed sender: no clock to catch up with
             self.messages[mid] = (sender, at)
-            self.times[sender,].append(at)
-            self.times[thread, sender].append(at)
+            self.times[sender,].append((at, mid))
+            self.times[thread, sender].append((at, mid))
             self.threads[thread].add(sender)
         except BAD:
             self.skipped += bool(line.strip())
 
-    def newest(self, key: tuple, ts: float) -> float | None:
+    def newest(self, key: tuple, ts: float) -> int | None:
         times = self.times.get(key, ())
-        n = bisect_right(times, ts)
-        return times[n - 1] if n else None
+        n = bisect_right(times, (ts, math.inf))
+        return times[n - 1][1] if n else None
 
     def notice(self, line: str, ts: float, me: str):
-        """(sender, created_at) of what a notice line names. A notice names senders and threads,
-        not messages: each named sender's newest message in the thread before the prompt."""
+        """Legacy notices resolve to each named sender's latest message before the prompt."""
         for part in line.split("; "):
             m = THREADS.search(part)
             threads = [int(t) for t in re.findall(r"\d+", m.group(1))] if m else []
             names = {w.lstrip("@") for w in re.findall(r"@?[\w.-]+", part)}
             keys = [(s,) for s in names if (s,) in self.times]
-            if threads:  # the named senders in each thread, else everyone in it
-                keys = [(t, s) for t in threads
-                        for s in (names & self.threads.get(t, set()) or self.threads.get(t, ()))]
+            if threads:
+                keys = []
+                for t in threads:
+                    senders = self.threads.get(t, set())
+                    relevant = senders if MORE.search(part) else names & senders or senders
+                    keys.extend((t, s) for s in relevant)
             for key in keys:
-                if key[-1] != me and (at := self.newest(key, ts)) is not None:
-                    yield key[-1], at
+                if key[-1] != me and (mid := self.newest(key, ts)) is not None:
+                    yield mid
 
 
-def _newest(hits) -> list[tuple[str, float]]:
-    """One catch-up per sender, to its newest message: a clock never goes back, so older ones
-    from the same sender cannot raise it."""
-    return list(dict(sorted(hits, key=lambda h: h[1])).items())
+@dataclass(slots=True)
+class _Step:
+    ts: float
+    seconds: float = 0.0
+    event: dict | None = None
 
 
-class _Items:
-    """One agent's replay steps as flat arrays: wall time, seconds to add or the send time to
-    catch up with, the sender (an index into derive's names; -1: seconds to add) and the order
-    the steps were made in, which breaks ties."""
+_Node = tuple[str, int]
 
-    __slots__ = ("order", "sender", "ts", "value")
 
-    def __init__(self) -> None:
-        self.ts, self.value, self.sender, self.order = array("d"), array("d"), array("i"), array("q")
+def _topological(lanes: dict[str, list[_Step]], edges: dict[_Node, set[_Node]],
+                 incomplete: set[str], missing: set[_Node]) -> tuple[dict[str, float], set[str]]:
+    """Replay lane order and cross-agent dependencies with deterministic Kahn ordering."""
+    outgoing = defaultdict(list)
+    indegree = {}
+    for target, sources in edges.items():
+        indegree[target] = len(sources) + bool(target[1])
+        for source in sources:
+            outgoing[source].append(target)
+    next_step = dict.fromkeys(lanes, 0)
+    clocks: dict[str, list[float]] = {name: [] for name in lanes}
+    tainted: dict[str, list[bool]] = {name: [] for name in lanes}
 
-    def add(self, ts: float, value: float, sender: int, order: int) -> None:
-        self.ts.append(ts)
-        self.value.append(value)
-        self.sender.append(sender)
-        self.order.append(order)
+    def key(node: _Node) -> tuple[float, str, int]:
+        name, i = node
+        return lanes[name][i].ts, name, i
 
-    def sort(self) -> None:
-        """By wall time, seconds before catch-ups, then the order made."""
-        keys = sorted(range(len(self.ts)), key=lambda k: (self.ts[k], self.sender[k] >= 0,
-                                                          self.order[k]))
-        for name in self.__slots__:
-            column = getattr(self, name)
-            setattr(self, name, array(column.typecode, (column[k] for k in keys)))
-
-    def steps(self, name: str):
-        for k in range(len(self.ts)):
-            yield self.ts[k], self.sender[k] >= 0, self.order[k], name, k
+    ready = [key((name, 0)) for name, steps in lanes.items() if steps and not indegree.get((name, 0))]
+    heapq.heapify(ready)
+    remaining = sum(map(len, lanes.values()))
+    while remaining:
+        if ready:
+            _, name, i = heapq.heappop(ready)
+        else:
+            # Conflicting causal evidence forms a cycle. Break cross-agent edges at the
+            # earliest pending lane head, preserving all per-agent ordering.
+            _, name, i = min(key((n, k)) for n, k in next_step.items() if k < len(lanes[n]))
+            missing.add((name, i))
+        node = name, i
+        value = clocks[name][-1] if i else 0.0
+        bad = (tainted[name][-1] if i else name in incomplete) or node in missing
+        for sender, k in edges.get(node, ()):
+            if k < len(clocks[sender]):
+                value = max(value, clocks[sender][k])
+                bad = bad or tainted[sender][k]
+        clocks[name].append(value + lanes[name][i].seconds)
+        tainted[name].append(bad)
+        next_step[name] = i + 1
+        remaining -= 1
+        successors = outgoing.get(node, [])
+        if i + 1 < len(lanes[name]):
+            successors.append((name, i + 1))
+        for target in successors:
+            target_name, k = target
+            if k < next_step[target_name]:
+                continue  # a cross-edge already broken to resolve a cycle
+            indegree[target] = indegree.get(target, 1) - 1
+            if not indegree[target]:
+                heapq.heappush(ready, key(target))
+    return ({name: values[-1] if values else 0.0 for name, values in clocks.items()},
+            {name for name, values in tainted.items() if values and values[-1]} | incomplete)
 
 
 def derive(summaries: Iterable[list[dict]], board: Board | None = None,
            prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE) -> dict:
-    """Pass 2: merge the summaries in wall-clock order under the five rules. Returns the
-    latency, each agent's clock and the critical agent. `summaries` may be a generator: each
-    summary is reduced to flat arrays (`_Items`) as it comes and not kept."""
+    """Replay the five rules over each agent's steps and their causal dependencies."""
     validate_rates(prefill_rate, decode_rate)
     board = board or Board(None)
-    heads, prompts, first, items = {}, {}, {}, {}
-    names: dict[str, int] = {}  # every sender a step refers to -> its index
-    spawns, sends = [], []  # resolved once every agent's header and prompts are known
-    order = 0
+    heads, lanes, outputs = {}, {}, {}
     selection = None
     for summary in summaries:
-        if summary[0].get("format") != FORMAT:
-            raise ValueError(f"unknown summary format {summary[0].get('format')!s}, not {FORMAT}")
-        me = summary[0]["agent"]
-        if me == SELECTOR:
+        head = summary[0]
+        if head.get("format") != FORMAT:
+            raise ValueError(f"unknown summary format {head.get('format')!s}, not {FORMAT}")
+        name = head["agent"]
+        if name == SELECTOR:
             if selection is not None:
                 raise ValueError("duplicate selector replay stream")
             selection = summary
             continue
-        heads[me], own = summary[0], items.setdefault(me, _Items())
-        prompts[me] = array("d", (r["ts"] for r in summary[1:] if r["type"] == "prompt"))
-        if len(summary) > 1:
-            first[me] = summary[1]["ts"]
-        for r in summary[1:]:
-            ts, kind, hits = r["ts"], r["type"], ()
+        steps: list[_Step] = []
+        heads[name], lanes[name], outputs[name] = head, steps, 0
+        if head.get("parent") and len(summary) > 1:
+            steps.append(_Step(min(row["ts"] for row in summary[1:]) - 1e-6,
+                               event={"type": "start", "parent": head["parent"]}))
+        for row in summary[1:]:
+            ts, kind = row["ts"], row["type"]
             if kind == "call":
-                own.add(ts, r["new"] / prefill_rate + r["out"] / decode_rate, -1, order)
-                order += 1
+                steps.append(_Step(ts, row["new"] / prefill_rate + row["out"] / decode_rate))
+                outputs[name] += row["out"]
             elif kind == "tool":
-                own.add(ts, ts - r["start"], -1, order)
-                order += 1
-            elif kind == "prompt" and r.get("notice"):
-                hits = board.notice(r["notice"], ts, me)
-            elif kind == "seen":
-                found = [board.messages.get(i) for i in r["ids"]]
-                found += [m for i, who in r["refs"] if (m := board.messages.get(i)) and m[0] == who]
-                hits = (m for m in found if m and m[0] != me)
+                steps.append(_Step(ts, ts - row["start"]))
+            else:
+                steps.append(_Step(ts, event=row))
+        # At identical wall times a prompt enters the context before its call.
+        steps.sort(key=lambda step: (step.ts, (step.event or {}).get("type") != "prompt"))
+
+    times = {name: [s.ts for s in steps] for name, steps in lanes.items()}
+    posts, spawns, prompts, finals = {}, {}, defaultdict(list), defaultdict(dict)
+    deliveries = []
+    for name in sorted(lanes):
+        for i, step in enumerate(lanes[name]):
+            row = step.event or {}
+            kind, node = row.get("type"), (name, i)
+            if kind == "posted":
+                for mid in row["ids"]:
+                    sender = board.messages.get(mid)
+                    if sender is None or sender[0] == name:
+                        posts.setdefault(mid, node)
             elif kind == "spawned":
-                spawns.append((me, r["child"], ts))
+                spawns.setdefault((name, row["child"]), node)
+            elif kind == "prompt":
+                prompts[name].append(node)
+                if (final := row.get("final")) and final["reason"] in FINAL_BARRIER_REASONS:
+                    finals[final["id"]].setdefault(name, node)
             elif kind == "sent":
-                sends.append((me, ts, r["to"], order))
-                order += 1
-            for who, at in _newest(hits):
-                own.add(ts, at, names.setdefault(who, len(names)), order)
-                order += 1
-    spawned = {}  # child -> spawn time, from its parent's spawn result
-    for parent, child, ts in spawns:
-        if heads.get(child, {}).get("parent") == parent:
-            spawned.setdefault(child, ts)
-    for me, ts, to, made in sends:  # it arrives as the target's next prompt
-        if (times := prompts.get(to)) is not None and (n := bisect_left(times, ts)) < len(times):
-            items[to].add(times[n], ts, names.setdefault(me, len(names)), made)
-    for child, head in heads.items():
-        start = spawned.get(child, math.inf)
-        if child in first:  # no spawn result, or one after the child began: its first event
-            start = min(start, first[child] - 1e-6)
-        if head.get("parent") in heads and start < math.inf:
-            items[child].add(start, start, names.setdefault(head["parent"], len(names)), order)
-            order += 1
-    for steps in items.values():
-        steps.sort()
-    senders = list(names)
-    clock = dict.fromkeys(heads, 0.0)
-    walls = {n: array("d") for n in heads}
-    clocks = {n: array("d") for n in heads}
-    for ts, catch_up, _, name, k in heapq.merge(*(s.steps(n) for n, s in items.items())):
-        steps = items[name]
-        if catch_up:
-            sender = senders[steps.sender[k]]
-            n = bisect_right(walls.get(sender, ()), steps.value[k])
-            clock[name] = max(clock[name], clocks[sender][n - 1] if n else 0.0)
-        else:
-            clock[name] += steps.value[k]
-        walls[name].append(ts)
-        clocks[name].append(clock[name])
+                deliveries.append((node, row["to"]))
+
+    edges: dict[_Node, set[_Node]] = defaultdict(set)
+    missing: set[_Node] = set()
+    incomplete = {name for name, head in heads.items() if head.get("skipped")
+                  or head.get("missing_sessions") or ("sources" in head and not head["sources"])
+                  or (head.get("output_tokens") or 0) > 0 and outputs[name] == 0}
+
+    def catch_up(target: _Node, sender: str, at: float, anchor: _Node | None = None) -> None:
+        if sender == target[0]:
+            return
+        if sender not in lanes:
+            missing.add(target)
+        elif anchor is not None:
+            edges[target].add(anchor)
+        elif n := bisect_right(times[sender], at):
+            edges[target].add((sender, n - 1))
+        elif sender in incomplete:
+            missing.add(target)
+
+    for name in sorted(lanes):
+        for i, step in enumerate(lanes[name]):
+            node, row = (name, i), step.event or {}
+            kind = row.get("type")
+            if kind == "start":
+                parent = row["parent"]
+                anchor = spawns.get((parent, name))
+                if anchor is not None and times[parent][anchor[1]] > step.ts + 1e-6:
+                    anchor = None  # the first child event predates the spawn receipt
+                catch_up(node, parent, times[parent][anchor[1]] if anchor else step.ts, anchor)
+                continue
+            if kind == "prompt":
+                ids = row.get("message_ids")
+                if ids is None:
+                    notices = row.get("notices") or [row.get("notice") or ""]
+                    ids = {mid for line in notices for mid in board.notice(line, step.ts, name)}
+                refs = {mid: None for mid in ids}
+                if (final := row.get("final")) and final["reason"] in FINAL_BARRIER_REASONS:
+                    for peer in final["agents"]:
+                        if peer == name:
+                            continue
+                        if peer in finals[final["id"]]:
+                            _, boundary = finals[final["id"]][peer]
+                            if boundary:
+                                edges[node].add((peer, boundary - 1))
+                            elif peer in incomplete:
+                                missing.add(node)
+                        else:
+                            catch_up(node, peer, step.ts)
+            elif kind == "seen":
+                refs = dict.fromkeys(row.get("ids", ()))
+                refs.update(row.get("refs", ()))
+            else:
+                continue
+            for mid, expected_sender in refs.items():
+                anchor, message = posts.get(mid), board.messages.get(mid)
+                if anchor is not None and expected_sender in (None, anchor[0]):
+                    catch_up(node, anchor[0], step.ts, anchor)
+                elif message is not None and expected_sender in (None, message[0]):
+                    catch_up(node, *message)
+                elif kind == "prompt" and "message_ids" in row and mid not in board.untracked:
+                    missing.add(node)
+
+    prompt_times = {name: [times[name][i] for _, i in nodes] for name, nodes in prompts.items()}
+    for (sender, i), target in deliveries:
+        n = bisect_left(prompt_times.get(target, ()), times[sender][i])
+        if n < len(prompts.get(target, ())):
+            catch_up(prompts[target][n], sender, times[sender][i], (sender, i))
+
+    clock, incomplete = _topological(lanes, edges, incomplete, missing)
     if selection is not None:
         after = _selector_after(selection[0])
         if set(after) - clock.keys():
             raise ValueError("selector replay is missing worker dependencies")
-        seconds = sum(row["new"] / prefill_rate + row["out"] / decode_rate
-                      for row in _selector_calls(selection))
+        calls = _selector_calls(selection)
+        seconds = sum(row["new"] / prefill_rate + row["out"] / decode_rate for row in calls)
         clock[SELECTOR] = max(clock[name] for name in after) + seconds
-    critical = max(clock, key=clock.get, default=None)
+        outputs[SELECTOR] = sum(row["out"] for row in calls)
+    critical = max(sorted(clock), key=clock.get, default=None)
     return {"latency_s": round(clock[critical], 3) if critical else None,
             "critical_agent": critical,
             "agents": {n: round(c, 3) for n, c in sorted(clock.items())},
+            "call_output_tokens": dict(sorted(outputs.items())), "incomplete_agents": sorted(incomplete),
             "prefill_rate": prefill_rate, "decode_rate": decode_rate}
 
 
@@ -550,6 +712,39 @@ def validate_rates(prefill_rate: float, decode_rate: float) -> None:
     if not all(type(v) in (int, float) and math.isfinite(v) and v > 0
                for v in (prefill_rate, decode_rate)):
         raise ValueError('the prefill and decode rates must be finite and positive')
+
+
+def recorded_rates(meta: dict) -> dict:
+    """Rates for stored clocks. Older records without either field used the defaults."""
+    if "prefill_rate" not in meta and "decode_rate" not in meta:
+        return {"prefill_rate": PREFILL_RATE, "decode_rate": DECODE_RATE}
+    rates = {key: meta.get(key) for key in ("prefill_rate", "decode_rate")}
+    validate_rates(**rates)
+    return rates
+
+
+def complete_agent_clocks(meta: dict, summaries: list[list[dict]],
+                          output: dict[str, int | None] | None = None, *,
+                          communicating: bool = False) -> set[str]:
+    """The clocks whose sessions and known causal dependencies were available."""
+    skipped = meta.get("skipped") or {}
+    if meta.get("error") or not isinstance(skipped, dict) or skipped.get("board.jsonl"):
+        return set()
+    if communicating and (not meta.get("board") or "incomplete_agents" not in meta and meta.get("missing_sessions")):
+        return set()
+    missing = set(meta.get("missing_sessions") or ()) | set(meta.get("incomplete_agents") or ())
+    clocks = meta.get("agents") or {}
+    complete = set()
+    for head, *calls in summaries:
+        name, seconds = head.get("agent"), clocks.get(head.get("agent"))
+        if (name in missing or not head.get("sources") or head.get("skipped") or head.get("missing_sessions")
+                or not _valid_tokens(seconds)):
+            continue
+        expected = (output or {}).get(name) or head.get("output_tokens") or 0
+        if expected > 0 and (seconds == 0 or not any(r.get("out") for r in calls if r.get("type") == "call")):
+            continue
+        complete.add(name)
+    return complete
 
 
 def incremental_prefill(prompt: float, previous_prompt: float) -> float:
@@ -624,13 +819,17 @@ def read_selector(path: Path) -> list[dict]:
 
 
 def replay_evidence(meta: dict, summaries: list[list[dict]], agents: set[str],
-                    *, selector_configured: bool = False, missing_agents: bool = False) -> dict:
+                    *, selector_configured: bool = False, missing_agents: bool = False,
+                    output: dict[str, int | None] | None = None) -> dict:
     """Index fields shared by local-run and exported evidence."""
     selection = next((s for s in summaries if s[0].get("agent") == SELECTOR), [])
     head = selection[0] if selection else {}
     workers = [r for stream in summaries if stream[0].get("agent") != SELECTOR for r in stream]
     worker_complete, new = validate_summary(meta, workers, agents)
     worker_complete = worker_complete and not missing_agents
+    complete_clocks = complete_agent_clocks(meta, summaries, output)
+    if meta.get("agents") is not None:
+        worker_complete = worker_complete and agents <= complete_clocks
     configured = selector_configured or bool(selection)
     complete = worker_complete and not configured
     calls = [r for r in selection[1:] if r.get("type") == "call"]
@@ -648,7 +847,8 @@ def replay_evidence(meta: dict, summaries: list[list[dict]], agents: set[str],
             "selector_output_tokens": usage("out")}
 
 
-def validate_summary(meta: dict, lines: list[dict], agents: set[str]) -> tuple[bool, int | None]:
+def validate_summary(meta: dict, lines: list[dict], agents: set[str], *,
+                     output_tokens: int | None = None) -> tuple[bool, int | None]:
     """Return completeness and new-prefill tokens for a replay summary."""
     if (not isinstance(meta, dict) or not isinstance(lines, list) or not lines
             or not all(isinstance(line, dict) for line in lines)
@@ -677,9 +877,13 @@ def validate_summary(meta: dict, lines: list[dict], agents: set[str]) -> tuple[b
         reachable = extended
     complete = bool(agents <= known and known == reachable
                     and (len(known) == 1 or meta.get('board') is True or meta.get('independent') is True)
-                    and all(h.get('sources') and not h.get('skipped') for h in headers)
-                    and not any(meta.get(k) for k in ('missing_sessions', 'skipped', 'error')))
+                    and all(h.get('sources') and not h.get('skipped') and not h.get('missing_sessions') for h in headers)
+                    and not any(meta.get(k) for k in ('missing_sessions', 'error', 'incomplete_agents')))
+    skipped = meta.get('skipped') or {}
+    complete = complete and isinstance(skipped, dict) and not any(n != SELECTOR or selectors for n in skipped)
     calls = [line for line in lines if line.get('type') == 'call']
+    if (output_tokens or 0) > 0 and (value == 0 or not any(line.get('out') for line in calls)):
+        complete = False
     counts = [line.get('new') for line in calls]
     new = sum(counts) if complete and counts and all(type(v) is int and v >= 0 for v in counts) else None
     return complete, new

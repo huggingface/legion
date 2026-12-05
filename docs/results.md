@@ -79,13 +79,20 @@ legion results exports/parallel exports/serial exports/team --baseline S1
 
 Parallel exports include these metrics automatically. Vote@k is included when an arm has
 canonical answers. A fully graded task with no answers and no correct Trials scores zero.
-Conflicting grades for the same answer leave the vote unscored. A
-first-success parallel search reports Pass@k because a check can end the other searches
-early. First-success team runs also use any verified success for accuracy.
+Conflicting grades for the same answer leave vote accuracy unscored. Complete worker
+latency and token usage still count. First-success parallel and team runs score a verified
+win using the earliest winning Trial's derived clock and the recorded usage of searches
+that ran. A winning clock requires its own session and any peer evidence it depends on.
+A fully graded race with no winner uses the largest worker clock.
 Incomplete evidence leaves the affected task metrics unscored. Each task has equal weight
 in the arm summary. A selector response without a parseable choice leaves Select@k accuracy
 unscored. Complete selector usage still contributes to latency and token totals. Both rate
 flags replay the recorded calls, including those from the selector.
+
+Pairwise speedup is the ratio of the baseline's mean latency to the comparison arm's mean
+latency over the same paired latency-complete tasks. The 95% interval resamples task pairs.
+JSON also reports the median of defined per-task ratios. Zero-latency tasks stay in the
+paired count. A zero denominator leaves its ratio undefined.
 
 With `selector: {}`, the first call uses the workers' explicit `inference.max_tokens` when
 set. The fallback is the loop's per-agent output budget or 32,768 tokens, capped at half the

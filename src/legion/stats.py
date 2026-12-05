@@ -81,3 +81,25 @@ def summary(values: list[float], seed: int = 0, draws: int = 10000) -> dict:
     return {'mean': statistics.fmean(values), 'median': statistics.median(values),
             'ci95': [samples[int(.025 * (draws - 1))], samples[int(.975 * (draws - 1))]] if samples else None,
             'tasks': n}
+
+
+def speedup(pairs: list[tuple[float, float]], seed: int = 0, draws: int = 10000) -> dict:
+    """Ratio of paired latency means, with a percentile bootstrap over whole pairs."""
+    def ratio(sample):
+        baseline, arm = zip(*sample, strict=True)
+        denominator = math.fsum(arm)
+        value = math.fsum(baseline) / denominator if denominator > 0 else None
+        return value if value is not None and math.isfinite(value) else None
+
+    n = len(pairs)
+    mean = ratio(pairs) if pairs else None
+    ratios = [a / b for a, b in pairs if b > 0 and math.isfinite(a / b)]
+    ci = None
+    if n > 1 and mean is not None:
+        rng = random.Random(seed)
+        samples = [ratio(rng.choices(pairs, k=n)) for _ in range(draws)]
+        # A zero-denominator resample has no finite ratio. Keep the full task count.
+        if all(x is not None for x in samples):
+            samples.sort()
+            ci = [samples[int(.025 * (draws - 1))], samples[int(.975 * (draws - 1))]]
+    return {'mean': mean, 'median': statistics.median(ratios) if ratios else None, 'ci95': ci, 'tasks': n}

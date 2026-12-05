@@ -60,9 +60,7 @@ def _evaluate(spec: SwarmSpec, agents: dict[str, Path], env: Mapping[str, str]) 
             raise SelectionError(f"{name}: no finished, graded Trial", 409)
         trials.append(trial.name)
         candidate = selector.extract(trial, None, cfg.artifact, sessions=export.safe_dir(home, "sessions"))
-        if not candidate[0]:
-            raise SelectionError(f"{name}: no candidate text in the finished Trial", 409)
-        candidates.append(candidate)
+        candidates.append((candidate[0] or "[no output]", candidate[1]))
 
     # Hash the whole run name so identical attempt suffixes don't fix the order across a sweep.
     offset = int.from_bytes(hashlib.sha256(spec.swarm.encode()).digest()[:8], "big") % len(names)
@@ -86,10 +84,9 @@ def _evaluate(spec: SwarmSpec, agents: dict[str, Path], env: Mapping[str, str]) 
         cached = entry.get("cached_prompt_tokens") or 0
         if type(prompt) is not int or type(out) is not int:
             header["skipped"] += 1
-        new = 0
-        if prompt is not None:
-            new = latency.incremental_prefill(prompt, previous_prompt)
-            previous_prompt = prompt
+            continue
+        new = latency.incremental_prefill(prompt, previous_prompt)
+        previous_prompt = prompt
         calls.append({"type": "call", "ts": ts, "new": new,
                       "out": out or 0, "prompt_tokens": prompt, "cached_prompt_tokens": cached})
     return [header, *calls]

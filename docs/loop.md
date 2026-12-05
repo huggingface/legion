@@ -310,9 +310,9 @@ key never reaches workers (`worker_type_spec`).
 Swarm stream (`GET /swarms/{s}/events`, `legion status <swarm> --events`): `loop_started {type, mode,
 every, restart}`, `loop_tick {type, prompted, rounds}` (only on ticks that sent
 something), `loop_updated {type}`, `loop_stopped {type, reason, rounds_total, dropped}`,
-`final_round {type, agent}`, `final_done {type, sent, done, skipped}`,
+`final_round {type, agent, reason, agents, prompt_id, final_id}`, `final_done {type, sent, done, skipped}`,
 `budget_stop {phase, cost_usd, budget_usd, threshold_usd?}`, `budget_cleared`,
-`loop_wake {type, agent, reason, events, coalesced, round, counted, wakes}` (a wake prompt was
+`loop_wake {type, agent, reason, events, coalesced, round, counted, wakes, prompt_id, message_ids}` (a wake prompt was
 sent: `reason` the wake sources, `events` the wakes folded into it, `coalesced = events - 1`,
 `wakes` the agent's wake prompts so far; also in the agent's stream),
 `loop_max_turns {type, agent, kind: loop|final, round, calls}` (a turn ended at
@@ -322,7 +322,9 @@ sent: `reason` the wake sources, `events` the wakes folded into it, `coalesced =
 Agent stream (from the worker): `loop_prompt {kind: loop|final, round, why}`
 right before the turn it starts, `loop_stopped {reason, round, active}` when a worker-side loop
 ends, and `turn_ended` carries `tool_calls` (tool calls in the turn). A wake
-prompt outside the round count has `counted: false` in its `loop_prompt`. The controller also writes `final_round` into the agent's stream.
+prompt outside the round count has `counted: false` in its `loop_prompt`. Prompts that carry board
+messages also record their IDs. Final prompts carry their round ID and participant list. The
+controller also writes `final_round` into the agent's stream.
 
 ### Commands and API
 

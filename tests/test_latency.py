@@ -22,6 +22,74 @@ def test_validate_summary_requires_complete_replay():
     assert latency.validate_summary({'latency_s': 1}, lines, {'a'}) == (True, 17)
     assert latency.validate_summary({'missing_sessions': ['b']}, lines, {'a', 'b'}) == (False, None)
     assert latency.validate_summary({'latency_s': 1}, lines + [lines[0]], {'a'}) == (False, None)
+    assert latency.validate_summary({'latency_s': 0}, lines[:1], {'a'}, output_tokens=5) == (False, None)
+
+
+def stream(name, *steps):
+    return [{'format': latency.FORMAT, 'agent': name, 'sources': {'session': 1}, 'skipped': 0}, *steps]
+
+
+def call(ts, seconds):
+    return {'type': 'call', 'ts': ts, 'new': 0, 'out': seconds}
+
+
+@pytest.mark.parametrize('reason,expected', [
+    ('quiet', 12), ('agents_done', 12), ('max_rounds', 12), ('agent_output_tokens', 12),
+    ('agent_usd', 12), ('until', 7), ('manual', 7), (None, 7),
+])
+def test_final_barrier_joins_only_pre_final_participant_clocks(reason, expected):
+    def final(ts):
+        return {'type': 'prompt', 'ts': ts,
+                'final': {'id': 'round', 'reason': reason, 'agents': ['a', 'b']}}
+    a = stream('a', call(1, 3), final(2), call(3, 4))
+    b = stream('b', call(19, 8), final(20), call(21, 20))
+    outside = stream('outside', call(1, 70))
+    assert latency.derive([outside, b, a], decode_rate=1)['agents'] == {
+        'a': expected, 'b': 28, 'outside': 70}
+
+
+def test_exact_post_anchors_ignore_host_skew_and_later_sender_work(tmp_path):
+    board_file = tmp_path / 'board.jsonl'
+    board_file.write_text('{"message":{"id":7,"sender":{"external_id":"a"},"created_at":1}}\n'
+                          '{"message":{"id":8,"sender":{"external_id":"b"},"created_at":1}}\n'
+                          '{"message":{"id":9,"sender":{"external_id":"a"},"created_at":2}}\n')
+    a = stream('a', call(10, 8), {'type': 'posted', 'ts': 11, 'ids': [7]},
+               call(12, 90), {'type': 'posted', 'ts': 13, 'ids': [9]})
+    b = stream('b', {'type': 'prompt', 'ts': 4, 'message_ids': [7], 'notice': 'a in thread 9'},
+               call(5, 6), {'type': 'posted', 'ts': 6, 'ids': [8]})
+    c = stream('c', {'type': 'seen', 'ts': 1, 'ids': [], 'refs': [[8, 'b']]}, call(2, 3))
+    first = latency.derive([a, b, c], latency.Board(board_file), decode_rate=1)
+    assert first['agents'] == {'a': 98, 'b': 14, 'c': 17}
+    assert latency.derive([c, b, a], latency.Board(board_file), decode_rate=1) == first
+
+
+def test_causal_cycle_break_is_deterministic():
+    a = stream('a', {'type': 'prompt', 'ts': 1, 'message_ids': [2]}, call(2, 3),
+               {'type': 'posted', 'ts': 3, 'ids': [1]})
+    b = stream('b', {'type': 'prompt', 'ts': 1, 'message_ids': [1]}, call(2, 5),
+               {'type': 'posted', 'ts': 3, 'ids': [2]})
+    result = latency.derive([b, a], decode_rate=1)
+    assert result['agents'] == {'a': 3, 'b': 8}
+    assert result['incomplete_agents'] == ['a', 'b']
+    assert latency.derive([a, b], decode_rate=1) == result
+
+
+def test_prompt_delivery_uses_worker_evidence_and_never_deferred_wakes(tmp_path):
+    events = tmp_path / 'events.jsonl'
+    events.write_text(
+        '{"type":"loop_wake","ts":"1970-01-01T00:00:01Z","data":{"prompt_id":"ok","message_ids":[77]}}\n'
+        '{"type":"custom","customType":"loop_prompt","timestamp":"1970-01-01T00:00:03Z",'
+        '"data":{"prompt_id":"ok","message_ids":[7,8]}}\n'
+        '{"type":"custom","customType":"loop_prompt","timestamp":"1970-01-01T00:00:02Z",'
+        '"data":{"prompt_id":"lost","message_ids":[99]}}\n'
+        '{"type":"custom","customType":"prompt_deferred","timestamp":"1970-01-01T00:00:02Z",'
+        '"data":{"prompt_id":"lost"}}\n'
+    )
+    summary = stream('a', {'type': 'prompt', 'ts': 2}, {'type': 'prompt', 'ts': 4})
+    latency.annotate_prompts(summary, events)
+    assert summary[1] == {'type': 'prompt', 'ts': 2}
+    assert summary[2]['message_ids'] == [7, 8]
+    assert summary[2]['prompt_ids'] == ['ok']
 
 
 @pytest.mark.parametrize('bad', [None, True, 0, -1, float('inf'), float('nan')])
