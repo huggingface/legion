@@ -177,8 +177,8 @@ models on your own servers.
   confirmed whether agy's `output_tokens` already includes it. A relaunched worker restoring
   agy's SQLite session is not yet run live.
 - Behind `resources.gateway`, Antigravity's thinking is priced as output, from Gemini's own
-  `usageMetadata` (`thoughtsTokenCount`); not yet run live (docker's plain-http host alias, the
-  jobs proxy passing `x-goog-api-key`).
+  `usageMetadata` (`thoughtsTokenCount`). Run live on HF Jobs (HF Sandbox); docker/podman over
+  plain http not yet run.
 - Derived latency ([export](export.md#derived-latency)) does not replay Antigravity's sessions
   (SQLite, not JSON lines): its agents count as `missing_sessions`.
 
