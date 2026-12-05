@@ -140,8 +140,8 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
             options = {'cache': cache, 'offline': spec is None, 'draws': draws}
             if spec is not None:
                 # The spec loader is needed only for live selection.
-                from legion.selector_config import from_spec
-                options['model'], options['inference'] = from_spec(spec)
+                from legion.selector_config import request_from_spec
+                options['model'], options['inference'], options['timeout'] = request_from_spec(spec)
             chosen = select(pool, sizes=select_sizes, seed=seed, prefill_rate=data['rates']['prefill_rate'],
                             decode_rate=data['rates']['decode_rate'], **options)
             for size in select_sizes:

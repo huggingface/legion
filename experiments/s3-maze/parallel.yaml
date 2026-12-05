@@ -19,10 +19,8 @@ task:
   revision: 0dfa43b3a7e996f3abdf6fa9286d900dfd128998
 agents:
   count: ${N:-4}
-stop_on_success: true
-success_check:
-  service: maze
-  command: python3 -I -S /app/success.py
+stop_on_success: false
+selector: {}
 environment:
   backend: podman
 workers:

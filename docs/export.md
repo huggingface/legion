@@ -115,6 +115,8 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    whose completed clocks it joins. Its calls add prefill and output time to the largest
    worker clock. Rule 1 charges the first prompt in full and the growth of the retry prompt.
    A shorter retry prompt is charged in full. Provider cache counts are recorded for reference.
+   A corrective retry asks for the choice alone and generates at most 128 tokens when thinking
+   is disabled. Both calls contribute to the same replay stream.
    The controller writes this stream to the run's `latency.jsonl` in the local bundle or
    bucket. Export combines it with the worker streams and preserves the selected Trial ID.
    Missing selector usage leaves Select@k latency unscored while worker metrics can still replay.

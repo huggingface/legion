@@ -48,7 +48,7 @@ def _evaluate(spec: SwarmSpec, agents: dict[str, Path], env: Mapping[str, str]) 
     from legion import export, results, selector
 
     cfg = spec.selector
-    model, inference = selector_config.for_parallel_run(spec)
+    model, inference, timeout = selector_config.for_parallel_run(spec)
     names = sorted(agents)
     candidates, trials = [], []
     for name in names:
@@ -70,7 +70,7 @@ def _evaluate(spec: SwarmSpec, agents: dict[str, Path], env: Mapping[str, str]) 
     usage = []
     try:
         index = selector.choose([candidates[i] for i in order], model=model, inference=inference,
-                                usage=usage, env=env, namespace=spec.namespace)
+                                usage=usage, env=env, namespace=spec.namespace, timeout=timeout)
     except (ValueError, httpx.HTTPError, httpx.StreamError) as exc:
         raise SelectionError(safe_error(exc, [env.get(inference.key_env or "", "")])) from None
     winner = order[index] if index is not None else None

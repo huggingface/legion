@@ -87,6 +87,12 @@ in the arm summary. A selector response without a parseable choice leaves Select
 unscored. Complete selector usage still contributes to latency and token totals. Both rate
 flags replay the recorded calls, including those from the selector.
 
+With `selector: {}`, the first call uses the workers' explicit `inference.max_tokens` when
+set. The fallback is the loop's per-agent output budget or 32,768 tokens, capped at half the
+known context window. Selector requests use the worker turn timeout, with a minimum of 120
+seconds. If the first response needs correction, the selector asks for the choice alone and
+caps the second response at 128 tokens when thinking is disabled.
+
 ## Outcomes
 
 `Outcome` is a string enum. `completed` is the only benchmark result. Every other value is an

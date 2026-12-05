@@ -787,7 +787,8 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
             _save(run, attempt)
         if select and not attempt.failure and not attempt.stuck_ended:
             try:
-                result = api.finalize_selection(run.name)
+                worker = next(iter(live_spec.types.values()), None) if live_spec else None
+                result = api.finalize_selection(run.name, turn_timeout=worker.turn_timeout if worker else None)
                 if not result.get("recorded"):
                     raise ClientError("the controller did not record selector calls")
             except ClientError as exc:
@@ -1381,6 +1382,7 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
     # Only sweeps with selection need the evidence and selector modules.
     from legion import evidence, export
     from legion.selector import select
+    from legion.selector_config import selector_timeout
 
     cfg = plan.config.selector
     solo_cells, _ = _selector_cells(cfg, plan.cells)
@@ -1405,11 +1407,14 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
     role = roles[0]
     model = cfg.model or role.model or first.model
     inference = cfg.inference or role.inference or first.inference
+    timeout = selector_timeout((role.workers and role.workers.turn_timeout) or first.workers.turn_timeout)
     for cell in solo_cells[1:]:
         other_roles = list(cell.spec.roles().values())
         if len(other_roles) != 1:
             raise ValueError('selector: solo cell must contain one role')
         other = other_roles[0]
+        timeout = max(timeout, selector_timeout((other.workers and other.workers.turn_timeout)
+                                                or cell.spec.workers.turn_timeout))
         if (cfg.model is None and (other.model or cell.spec.model) != model or
                 cfg.inference is None and (other.inference or cell.spec.inference) != inference):
             raise ValueError('selector: solo cells disagree on model/inference; set selector overrides')
@@ -1436,7 +1441,8 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
     solo_runs = evidence.runs(solo_rows, 1.0, selection=True)
     def calculate(options):
         return select(solo_runs, sizes=[cfg.size], seed=cfg.seed, **options)
-    options = {'model': model, 'inference': inference, 'cache': cache, 'draws': cfg.draws, 'env': env}
+    options = {'model': model, 'inference': inference, 'cache': cache, 'draws': cfg.draws, 'env': env,
+               'timeout': timeout}
     from legion.selector import cache_config, cache_inference
 
     # A complete cache needs no endpoint or credentials, regardless of provider.

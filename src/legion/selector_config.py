@@ -6,7 +6,14 @@ import os
 
 import yaml
 
-from legion.models import Inference, SwarmSpec
+from legion.models import DEFAULT_PI_MAX_TOKENS, Inference, SwarmSpec, parse_duration
+
+DEFAULT_SELECTOR_TIMEOUT = 120.0
+
+
+def selector_timeout(turn_timeout: str | None) -> float:
+    """Selector request timeout in seconds, with a floor for short worker turns."""
+    return max(DEFAULT_SELECTOR_TIMEOUT, parse_duration(turn_timeout or '0s').total_seconds())
 
 
 def from_types(spec: dict, agent_type: str | None = None) -> tuple[str, Inference] | None:
@@ -37,17 +44,24 @@ def from_types(spec: dict, agent_type: str | None = None) -> tuple[str, Inferenc
     return model, block
 
 
-def for_parallel_run(spec: SwarmSpec) -> tuple[str, Inference]:
-    """Use the worker's pinned endpoint and context window unless the selector overrides them."""
+def for_parallel_run(spec: SwarmSpec) -> tuple[str, Inference, float]:
+    """Resolve the selector's model, generation budget and timeout for a parallel run."""
     cfg = spec.selector
     if cfg is None:
         raise ValueError('run has no selector')
-    worker = next(iter(spec.types.values())).resolved_model
+    ts = next(iter(spec.types.values()))
+    worker = ts.resolved_model
     inference = cfg.inference or worker.inference
-    if (cfg.inference is None and cfg.model in (None, worker.model_id)
-            and worker.context_window is not None):
-        inference = inference.model_copy(update={'context_window': worker.context_window})
-    return cfg.model or worker.model_id, inference
+    if cfg.inference is None:
+        if cfg.model in (None, worker.model_id) and worker.context_window is not None:
+            inference = inference.model_copy(update={'context_window': worker.context_window})
+        if inference.max_tokens is None:
+            budget = ts.loop.while_.agent_output_tokens if ts.loop else None
+            cap = budget or DEFAULT_PI_MAX_TOKENS
+            if inference.context_window is not None:
+                cap = min(cap, max(1, inference.context_window // 2))
+            inference = inference.model_copy(update={'max_tokens': cap})
+    return cfg.model or worker.model_id, inference, selector_timeout(ts.turn_timeout)
 
 
 def from_run(run, agent: str) -> tuple[str, Inference] | None:
@@ -92,6 +106,11 @@ def from_run(run, agent: str) -> tuple[str, Inference] | None:
 
 
 def from_spec(path) -> tuple[str, Inference]:
+    model, inference, _ = request_from_spec(path)
+    return model, inference
+
+
+def request_from_spec(path) -> tuple[str, Inference, float]:
     """Read spec settings with Legion substitution without pinning or fetching tasks."""
     from legion.harbor.spec import Spec
     from legion.specrender import render
@@ -102,13 +121,15 @@ def from_spec(path) -> tuple[str, Inference]:
         raise ValueError(f'{path}: invalid YAML') from None
     if isinstance(data, dict) and 'task' in data:
         spec = Spec.model_validate(data)
-        values = [(r.model or spec.model, r.inference or spec.inference)
-                  for r in spec.roles().values()]
+        roles = spec.roles().values()
+        values = [(r.model or spec.model, r.inference or spec.inference) for r in roles]
         if not values or any(value != values[0] for value in values[1:]):
             raise ValueError('selector spec must resolve one model and inference block')
-        return values[0]
+        timeout = max(selector_timeout((r.workers and r.workers.turn_timeout) or spec.workers.turn_timeout)
+                      for r in roles)
+        return *values[0], timeout
     spec = SwarmSpec.model_validate(data)
     value = from_types(spec.model_dump(mode='json'))
     if value is None:
         raise ValueError('selector spec must resolve one model and inference block')
-    return value
+    return *value, max(selector_timeout(ts.turn_timeout) for ts in spec.types.values())

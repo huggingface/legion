@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from legion.models import AGENT_NAME_RE, SwarmSpec
+from legion.selector_config import selector_timeout
 
 
 class ClientError(Exception):
@@ -268,9 +269,11 @@ class Client:
         return self._call("POST", f"/swarms/{spec.swarm}/preflight",
                           json=spec.model_dump(mode="json"), timeout=300)
 
-    def finalize_selection(self, swarm: str) -> dict:
+    def finalize_selection(self, swarm: str, *, turn_timeout: str | None = None) -> dict:
         """Record the choice for a fully drained remote parallel run."""
-        return self._call("POST", f"/swarms/{swarm}/selection", timeout=480)
+        # Two choice calls may each take three request attempts, with time for backoff and sync.
+        timeout = 6 * selector_timeout(turn_timeout) + 300
+        return self._call("POST", f"/swarms/{swarm}/selection", timeout=timeout)
 
     def start_servers(self, spec: SwarmSpec) -> list[dict]:
         """Start the spec's `hf_jobs` servers (or reattach to the running ones); the controller

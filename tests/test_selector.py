@@ -200,8 +200,9 @@ def test_selector_retries_and_counts_both_calls(monkeypatch):
                                   'usage': {'prompt_tokens': 130, 'completion_tokens': 10,
                                             'prompt_tokens_details': {'cached_tokens': 0}}})])
     result = select(_solo_pool(), sizes=[2], model='m', url='http://test/v1', draws=1,
-                    prefill_rate=100, decode_rate=10)
+                    prefill_rate=100, decode_rate=10, timeout=360)
     assert route.call_count == 3
+    assert all(call.request.extensions['timeout']['read'] == 360 for call in route.calls)
     assert result['sizes'][2]['latency_s']['mean'] == pytest.approx(5.3)
     assert result['sizes'][2]['output_tokens'] == 50
 
@@ -321,6 +322,8 @@ task:
   selector: sample
   revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 model: test-model
+workers:
+  turn_timeout: 20m
 inference:
   urls: [http://test/v1]
   api_key_env: UNUSUAL_SELECTOR_CREDENTIAL
@@ -328,6 +331,7 @@ inference:
     secret = 'some-secret-credential-123'
     monkeypatch.setenv('UNUSUAL_SELECTOR_CREDENTIAL', secret)
     def fail(*args, **kwargs):
+        assert kwargs['timeout'] == 1200
         raise ValueError(f'client setup failed: {secret}')
     monkeypatch.setattr('legion.selector.httpx.Client', fail)
     result = CliRunner().invoke(app, ['results', str(out), '--select', '2', '--selector-spec', str(spec)])

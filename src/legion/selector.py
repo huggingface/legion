@@ -24,6 +24,7 @@ from huggingface_hub import get_token
 from legion import export, latency, stats
 from legion.harbor.results import safe_error
 from legion.models import Inference
+from legion.selector_config import DEFAULT_SELECTOR_TIMEOUT
 
 MAX_TEXT = 64000
 DRAWS = 4
@@ -394,9 +395,11 @@ def _messages(candidates: list[tuple[str, str | None]], budget: int) -> list[dic
 
 def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, model: str,
             inference: Inference, messages: list[dict], size: int, usage: list[dict]) -> int | None:
+    max_output = _max_output(inference)
     for attempt in range(2):
+        limit = min(max_output, 128) if attempt and inference.reasoning_effort == 'off' else max_output
         payload = {'model': inference.request_model(model), 'messages': messages,
-                   'temperature': TEMPERATURE, 'max_tokens': _max_output(inference)}
+                   'temperature': TEMPERATURE, 'max_tokens': limit}
         if (kwargs := inference.thinking_template_kwargs()) is not None:
             payload['chat_template_kwargs'] = kwargs
         elif inference.reasoning_effort not in (None, 'off', 'on'):
@@ -413,12 +416,13 @@ def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, m
         if attempt == 0:
             if visible := clean.strip()[-1000:]:
                 messages = [*messages, {'role': 'assistant', 'content': visible}]
-            messages = [*messages, {'role': 'user', 'content': f'Finish with <choice>k</choice> for an integer k from 1 to {size}.'}]
+            messages = [*messages, {'role': 'user', 'content':
+                        f'Do not explain further. Finish with only <choice>k</choice> for an integer k from 1 to {size}.'}]
     return None
 
 
 def choose(candidates: list[tuple[str, str | None]], *, model: str, inference: Inference,
-           usage: list[dict], env=None, namespace: str = '') -> int | None:
+           usage: list[dict], env=None, namespace: str = '', timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> int | None:
     """Make one choice among finished candidates, returning a zero-based index."""
     if len(candidates) < 2 or any(not _text(text) for text, _ in candidates):
         raise ValueError('selection requires at least two candidates with text')
@@ -429,7 +433,7 @@ def choose(candidates: list[tuple[str, str | None]], *, model: str, inference: I
     messages = _messages(candidates, _prompt_budget(inference))
     calls = []
     try:
-        with httpx.Client(timeout=120, headers=headers) as client:
+        with httpx.Client(timeout=timeout, headers=headers) as client:
             index = _choose(client, endpoints, 0, key, model, inference, messages, len(candidates), calls)
     except (httpx.HTTPError, httpx.StreamError) as exc:
         raise ValueError(safe_error(exc, [key])) from None
@@ -441,7 +445,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
            prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE,
            model: str | None = None, inference: Inference | None = None, url: str | None = None,
            api_key_env: str | None = None, cache: Path | None = None, draws: int = DRAWS,
-           offline: bool = False, env=None) -> dict:
+           offline: bool = False, env=None, timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> dict:
     """Select from evidence-loaded solo runs, reporting task-balanced results at each size."""
     if type(draws) is not int or draws < 1 or not sizes or any(type(n) is not int or n < 1 for n in sizes):
         raise ValueError('selector draws and sizes must be positive integers')
@@ -485,7 +489,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
     headers = {'Authorization': f'Bearer {key}'} if key else {}
     workers = min(32, inference.max_working or max(4, 8 * len(endpoints)))
     limits = httpx.Limits(max_connections=max(100, workers), max_keepalive_connections=workers)
-    with (nullcontext(None) if offline else httpx.Client(timeout=120, headers=headers, limits=limits)) as client, ThreadPoolExecutor(max_workers=workers) as executor:
+    with (nullcontext(None) if offline else httpx.Client(timeout=timeout, headers=headers, limits=limits)) as client, ThreadPoolExecutor(max_workers=workers) as executor:
         try:
             pending_tasks = []
             for detail in details:
@@ -510,9 +514,12 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         candidates = rng.sample(pool, n)
                         rng.shuffle(candidates)
                         messages = _messages([r['candidate'] for r in candidates], budget_chars)
-                        identity = {'version': 4, **cache_identity, 'messages': messages, 'task': task,
+                        identity = {'version': 5, **cache_identity, 'messages': messages, 'task': task,
                                     'size': n, 'draw': draw, 'seed': seed, 'temperature': TEMPERATURE}
                         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+                        if offline and digest not in saved:  # existing caches retain their original selection evidence
+                            identity['version'] = 4
+                            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
                         offset = request_number
                         request_number += 1
                         def choose(digest=digest, messages=messages, offset=offset, n=n, task=task):

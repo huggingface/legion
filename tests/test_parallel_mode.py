@@ -200,14 +200,17 @@ REMOTE_URL = 'http://selector.example/v1'
 
 @pytest.fixture
 def remote_run(tmp_path, store, jobs, settings, clock):
-    def setup(name='sweep-001-cell-r0', *, selector_key=None, missing=False):
+    def setup(name='sweep-001-cell-r0', *, selector_key=None, missing=False, inherit=False):
         bucket = MemoryStore()
         app = create_app(store, TOKEN, buckets=lambda _: bucket, loop_interval=0, servers_interval=0)
         spec = compile_spec(Spec.model_validate({
             **BASE, 'name': name, 'compute': {'kind': 'slurm', 'partition': 'cpu'},
             'bucket_id': 'ns/results',
-            'selector': {'inference': {'urls': [REMOTE_URL], 'api_key_env': selector_key}},
-            'inference': {'urls': ['http://workers.example/v1']},
+            'selector': {} if inherit else {'inference': {'urls': [REMOTE_URL], 'api_key_env': selector_key}},
+            'inference': {'urls': [REMOTE_URL if inherit else 'http://workers.example/v1'],
+                          'reasoning_effort': 'off', 'context_window': 262144},
+            'workers': {'turn_timeout': '6m'},
+            'loop': {'prompt': 'Solve', 'while': {'until': '1m', 'agent_output_tokens': 32768}},
         }), TASK)
         store.put_swarm(spec, clock().timestamp())
         reconcile(store, jobs, clock(), settings)
@@ -274,6 +277,25 @@ def test_remote_selection_waits_for_drain_rotates_and_reuses_bucket_record(remot
     arms = comparison.compare([out])['arms']
     assert arms['Select@2']['accuracy']['mean'] == 0
     assert arms['Pass@2']['accuracy']['mean'] == 1
+
+
+def test_remote_selector_inherits_generation_budget_and_turn_timeout(remote_run, store, respx_mock):
+    app, spec, _, _, _ = remote_run(inherit=True)
+    route = respx_mock.post(REMOTE_URL + '/chat/completions').mock(side_effect=[
+        httpx.Response(200, json=_reply('unclear')),
+        httpx.Response(200, json=_reply('<choice>1</choice>', prompt=100, cached=0)),
+    ])
+    _release(app, store, spec.swarm)
+    with TestClient(app, headers={'Authorization': f'Bearer {TOKEN}'}) as client:
+        response = client.post(f'/swarms/{spec.swarm}/selection')
+    assert response.status_code == 200, response.text
+    assert response.json()['selected']
+    requests = [call.request for call in route.calls]
+    first, retry = [json.loads(request.content) for request in requests]
+    assert (first['max_tokens'], retry['max_tokens']) == (32768, 128)
+    assert all(request.extensions['timeout']['read'] == 360 for request in requests)
+    assert retry['messages'][-1]['content'] == (
+        'Do not explain further. Finish with only <choice>k</choice> for an integer k from 1 to 2.')
 
 
 @pytest.mark.parametrize('failure,code', [
@@ -371,10 +393,15 @@ def test_single_mode_experiment_specs(experiment, filenames):
         swarm = compile_spec(spec, spec.task.model_dump())
         assert swarm.inference.urls == ['http://model.example/v1']
         assert swarm.mode == spec.mode
+        if spec.mode == 'parallel':
+            _, inference, timeout = selector_config.for_parallel_run(swarm)
+            assert inference.max_tokens == 32768
+            assert timeout == (360 if experiment == 'aops-math' else 1200)
     assert not specs[0].resources and specs[2].resources['message_board']
     assert specs[1].agents.count == 1
-    assert bool(specs[0].selector) == (experiment == 'aops-math')
-    assert specs[0].stop_on_success == (experiment == 's3-maze')
+    assert specs[0].selector is not None and specs[0].selector.inference is None
+    assert not specs[0].stop_on_success and specs[0].success_check is None
+    assert all(s.selector is None for s in specs[1:])
 
 
 @pytest.mark.parametrize('experiment,count', [('aops-math', 200), ('s3-maze', 32)])
@@ -390,6 +417,9 @@ def test_single_mode_sweeps_share_the_same_tasks(monkeypatch, experiment, count)
         selected = {cell.spec.task.selector for cell in plan.cells}
         assert len(selected) == len(plan.cells) == count
         assert {cell.spec.model for cell in plan.cells} == {'Qwen/Qwen3.5-9B'}
+        assert all((cell.spec.selector is not None) == (mode == 'parallel') for cell in plan.cells)
+        if mode == 'parallel':
+            assert all(cell.spec.inference.context_window == 262144 for cell in plan.cells)
         if experiment == 's3-maze':
             assert selected == {f'maze-t{i:02d}' for i in range(1, 33)}
             assert all(cell.spec.stop_on_success == (mode != 'parallel') for cell in plan.cells)
@@ -518,11 +548,12 @@ def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, mo
     worker = {'urls': ['http://worker.example/v1'], 'context_window': 16000}
     spec = compile_spec(Spec.model_validate({**BASE, 'selector': {}, 'inference': worker}), TASK)
     spec.types['agent'].resolved_model.context_window = 32000
-    model, block = selector_config.for_parallel_run(spec)
+    model, block, timeout = selector_config.for_parallel_run(spec)
     assert model == BASE['model'] and block.urls == worker['urls'] and block.context_window == 32000
+    assert block.max_tokens == 16000 and timeout == 1800
     spec.selector.model = 'other'
-    _, block = selector_config.for_parallel_run(spec)
-    assert block.context_window == 16000
+    _, block, _ = selector_config.for_parallel_run(spec)
+    assert block.context_window == 16000 and block.max_tokens == 8000
     assert ('CUSTOM_SELECTOR_KEY', 'selector.inference.api_key_env') in rundir.secret_names({
         'selector': {'inference': {'api_key_env': 'CUSTOM_SELECTOR_KEY'}}})
     with pytest.raises(ValueError, match='selector.inference.urls'):
@@ -543,6 +574,23 @@ def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, mo
     assert latency.selector_call_latency(usage, 100, 10) == 1.8
 
 
+@pytest.mark.parametrize('worker_cap,selector_block,expected', [
+    (None, {}, 2048),
+    (8192, {}, 8192),
+    (8192, {'inference': {'urls': [REMOTE_URL]}}, None),
+    (8192, {'inference': {'urls': [REMOTE_URL], 'max_tokens': 512}}, 512),
+])
+def test_selector_budget_prefers_explicit_caps(worker_cap, selector_block, expected):
+    spec = compile_spec(Spec.model_validate({
+        **BASE, 'selector': selector_block, 'workers': {'turn_timeout': '30s'},
+        'loop': {'prompt': 'Solve', 'while': {'until': '1m', 'agent_output_tokens': 2048}},
+        'inference': {'urls': [REMOTE_URL], 'max_tokens': worker_cap},
+    }), TASK)
+    _, inference, timeout = selector_config.for_parallel_run(spec)
+    assert inference.max_tokens == expected
+    assert timeout == 120
+
+
 @pytest.fixture
 def drain_api(tmp_path, monkeypatch, respx_mock):
     run = tmp_path / 'parallel'
@@ -551,6 +599,7 @@ def drain_api(tmp_path, monkeypatch, respx_mock):
     spec = compile_spec(Spec.model_validate({
         **BASE, 'compute': 'slurm', 'bucket_id': 'ns/results', 'selector': {},
         'inference': {'urls': ['http://workers.example/v1']},
+        'workers': {'turn_timeout': '20m'},
     }), TASK)
     api = Client({'LEGION_URL': origin, 'LEGION_TOKEN': TOKEN, 'LEGION_RUN_DIR': str(run)})
     swarm = origin + f'/swarms/{run.name}'
@@ -574,6 +623,7 @@ def test_stop_reports_failed_selection_and_still_ends_controller(drain_api):
     run, api, _, selector_call, ended = drain_api
     result = ops.stop(api, run.name, release=True)
     assert selector_call.call_count == 1
+    assert selector_call.calls[0].request.extensions['timeout']['read'] > 2 * 1200
     assert result['selection'] == {'error': 'no finished, graded Trial'}
     assert result['down']['checkpoint'] == 1
     assert ended == [f'legion-ctl-{run.name}']
@@ -591,6 +641,8 @@ def test_sweep_drains_and_retries_failed_selection_without_pausing(drain_api, mo
     assert attempt.drained
     assert ended == [f'legion-ctl-{run.name}']
     assert selector_call.call_count == (0 if stuck else 1)
+    if not stuck:
+        assert selector_call.calls[0].request.extensions['timeout']['read'] > 2 * 1200
     assert attempt.failure == (None if stuck else 'selector_failed')
 
 

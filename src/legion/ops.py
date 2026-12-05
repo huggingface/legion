@@ -728,7 +728,8 @@ def stop(api: Client, swarm: str, *, types: list[str] | None = None,
                     and all((t.get("loop") or {}).get("state") == "done"
                             for t in released["status"]["types"].values())):
                 try:
-                    done["selection"] = api.finalize_selection(swarm)
+                    worker = next(iter((released["spec"].get("types") or {}).values()), {})
+                    done["selection"] = api.finalize_selection(swarm, turn_timeout=worker.get("turn_timeout"))
                 except ClientError as exc:
                     done["selection"] = {"error": exc.detail or str(exc)}
             done["down"] = down(api, swarm, released["spec"])

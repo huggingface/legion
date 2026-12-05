@@ -8,7 +8,7 @@ overrides:
     kind: slurm
     partition: ${SLURM_PARTITION:-}
   bucket_id: ${BUCKET_ID:-}
-  stop_on_success: false  # leave independent searches uncensored for S1 and Pass@4
-  success_check: null
+  inference:
+    context_window: 262144
 matrix:
   problem: maze-tasks.yaml

@@ -367,9 +367,9 @@ Each Trial uses a compose stack with an agent container and a trusted `maze` sid
 holds the tree. Run it with podman or local Docker.
 
 The [three specs](../experiments/s3-maze/README.md) use the same pinned trees and model.
-The team shares a board and claims doors before exploring. The parallel and serial agents
-search independently. By default the sidecar signals the first exit and the controller
-drains the run.
+The team shares a board and claims doors before exploring. Team and serial runs drain
+on the first exit reported by the sidecar. In parallel runs, four independent searches
+finish before the selector chooses a Trial.
 
 For a Slurm run, supply a profile with a worker partition and a bucket. Export `VENV`
 and `BUCKET_ID` with the profile's virtual environment and qualified bucket, and set

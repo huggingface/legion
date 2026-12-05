@@ -6,15 +6,16 @@ with `--task.selector maze-t01` through `maze-t32`.
 
 | Spec | Search |
 | --- | --- |
-| [parallel.yaml](parallel.yaml) | Four independent agents |
+| [parallel.yaml](parallel.yaml) | Four independent agents and a controller-side selector |
 | [serial.yaml](serial.yaml) | One agent with up to 90 minutes and six rounds |
 | [team.yaml](team.yaml) | Four agents sharing a message board |
 
 The task enforces 210 moves per Trial in every mode. The team and serial sweeps stop on the
 first exit reported by the maze sidecar, then drain and grade the Trials. A team scores 1.0
-when any teammate's verifier confirms a solve. The parallel sweep lets all independent
-searches finish so S1 measures an uncensored single-agent attempt and Pass@4 measures
-whether any of the four solves. All sweeps use the same 32 trees.
+when any teammate's verifier confirms a solve. Parallel runs let all four searches
+finish. S1 measures single-agent accuracy, Pass@4 measures whether any search solves
+the maze, and Select@4 uses the verifier result of the Trial chosen by the selector.
+All sweeps use the same 32 trees.
 
 Use a vLLM server with tool calling at an address reachable from the controller and Trial
 containers. Set `SERVER_URL` to its API base URL. If the server requires authentication,
