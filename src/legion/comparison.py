@@ -13,12 +13,15 @@ from legion import evidence, latency, stats, voting
 
 
 def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline: str | None = None,
-            group_by: str = 'arm', prefill_rate: float | None = None,
+            group_by: str = 'arm', metric: str = 'accuracy', prefill_rate: float | None = None,
             decode_rate: float | None = None, vote: list[int] | None = None,
             select: list[int] | None = None, selector_cache: Path | None = None,
             selector_spec: Path | None = None, selector_draws: int | None = None,
             selector_artifacts: list[str] | None = None, seed: int | None = None) -> dict:
-    """Compare export summaries, recomputing from replay evidence when rates change."""
+    """Compare task scores, replaying evidence for rewards or new latency rates."""
+    evidence.validate_metric(metric)
+    if metric == 'reward' and (vote or select):
+        raise ValueError('--metric reward is incompatible with --vote and --select')
     group_by = group_by.removeprefix('axes.')
     if (selector_cache is not None or selector_spec is not None or selector_draws is not None
             or selector_artifacts is not None or seed is not None) and not select:
@@ -43,7 +46,10 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         doc = json.loads(summary_path.read_text()) if has_summary else None
         if has_summary and (not isinstance(doc, dict) or doc.get('format') != 'legion-summary/1'):
             raise ValueError(f'{summary_path}: unknown summary format')
-        if doc and group_by == 'arm' and prefill_rate is None and decode_rate is None:
+        if metric == 'reward' and has_summary and not (summary_path.parent / 'index.jsonl').is_file():
+            raise ValueError(f'{summary_path}: --metric reward requires the accompanying index.jsonl')
+        if (metric == 'accuracy' and doc and doc.get('metric', 'accuracy') == metric
+                and group_by == 'arm' and prefill_rate is None and decode_rate is None):
             data = doc
         else:
             rows = evidence.load_paths([path])
@@ -56,7 +62,7 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
             dr = decode_rate if decode_rate is not None else existing.get('decode_rate', latency.DECODE_RATE)
             if prefill_rate is not None or decode_rate is not None:
                 rows = evidence.rerate(rows, prefill_rate=pr, decode_rate=dr)
-            data = evidence.summarize(rows, prefill_rate=pr, decode_rate=dr)
+            data = evidence.summarize(rows, metric=metric, prefill_rate=pr, decode_rate=dr)
         if rates is not None and rates != data['rates']:
             raise ValueError('exports have different rates; provide --prefill-rate and --decode-rate')
         rates = data['rates']
@@ -98,16 +104,18 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         left_tasks = {task for task, values in tasks.items() if left in values}
         right_tasks = {task for task, values in tasks.items() if right in values}
         paired_rows = [(value[left], value[right]) for value in tasks.values() if left in value and right in value]
-        accuracy = [b['accuracy'] - a['accuracy'] for a, b in paired_rows if a.get('accuracy') is not None and b.get('accuracy') is not None]
+        differences = [b[metric] - a[metric] for a, b in paired_rows
+                       if a.get(metric) is not None and b.get(metric) is not None]
         latency_rows = [(a['latency_s'], b['latency_s']) for a, b in paired_rows if a.get('latency_s') is not None and b.get('latency_s') is not None]
         speedups = [a / b for a, b in latency_rows if b > 0 and math.isfinite(a / b)]
         pairs.append({'baseline': left, 'arm': right, 'paired_tasks': len(left_tasks & right_tasks),
                       'baseline_only_tasks': len(left_tasks - right_tasks), 'arm_only_tasks': len(right_tasks - left_tasks),
-                      'accuracy': stats.paired(accuracy) if accuracy else None,
+                      metric: stats.paired(differences) if differences else None,
                       'latency': stats.paired([a - b for a, b in latency_rows]) if latency_rows else None,
                       'speedup': stats.summary(speedups)})
     return {'format': 'legion-summary/1', 'rates': rates, 'baseline': baseline, 'arms': all_arms,
-            'pairwise': pairs, 'per_task': [{'task': task, 'arms': value} for task, value in sorted(tasks.items())]}
+            'pairwise': pairs, 'per_task': [{'task': task, 'arms': value} for task, value in sorted(tasks.items())],
+            **({'metric': metric} if metric == 'reward' else {})}
 
 
 def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: list[int],

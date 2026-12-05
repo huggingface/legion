@@ -5,6 +5,7 @@ run end to end."""
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -687,6 +688,78 @@ def test_compare_export_summaries_and_cli(tmp_path):
     result = CliRunner().invoke(app, ['results', '--arm', f'base={paths[0]}', '--arm', f'candidate={paths[1]}'])
     assert result.exit_code == 0, result.output
     assert 'Accuracy (95% CI)' in result.output
+
+
+def test_compare_fractional_reward_exports_and_cli(tmp_path):
+    rows = []
+    for arm, task, rewards in [('solo', 'x', [0.0]), ('solo', 'y', [.35]),
+                               ('team', 'x', [.35, .85]), ('team', 'y', [1.0, 1.0]),
+                               ('team', 'z', [.35])]:
+        rows.extend({'job': f'{arm}-{task}', 'task': task, 'trial': 't1', 'agent': f'a{i}',
+                     'reward': reward, 'axes': {'arm': arm}, 'new_prefill': 10,
+                     'latency_complete': True, 'latency_s': 4 if arm == 'solo' else 2}
+                    for i, reward in enumerate(rewards))
+    index = tmp_path / 'index.jsonl'
+    index.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    data = comparison.compare([index], baseline='solo', metric='reward')
+    summary = tmp_path / 'summary.json'
+    write(summary, evidence.summarize(rows, prefill_rate=1500, decode_rate=200))
+    with_summary = comparison.compare([summary], baseline='solo', metric='reward')
+    assert with_summary['rates'] == {'prefill_rate': 1500, 'decode_rate': 200}
+    assert {**data, 'rates': with_summary['rates']} == with_summary
+    assert comparison.compare([tmp_path], baseline='solo', metric='reward') == with_summary
+    assert data['metric'] == 'reward'
+    team = data['arms']['team']['reward']
+    assert team['mean'] == pytest.approx(.65)
+    assert team['ci95'] == pytest.approx([.35, 1.0])
+    assert team['tasks'] == 3
+    assert data['per_task'][0]['arms']['team']['reward'] == pytest.approx(.6)
+    pair, = data['pairwise']
+    assert pair['paired_tasks'] == 2 and pair['arm_only_tasks'] == 1
+    assert pair['reward']['tasks'] == 2
+    assert pair['reward']['delta'] == pytest.approx(.625)
+    assert pair['reward']['se'] == pytest.approx(.025)
+    assert pair['reward']['ci95'] == pytest.approx([.6, .65])
+    assert pair['reward']['p_one_sided'] == pytest.approx(.5 - math.atan(25) / math.pi)
+    assert pair['speedup']['mean'] == 2
+
+    runner = CliRunner()
+    args = ['results', str(summary), '--baseline', 'solo']
+    result = runner.invoke(app, [*args, '--metric', 'reward', '--json'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == with_summary
+    result = runner.invoke(app, [*args, '--metric', 'reward'])
+    assert result.exit_code == 0, result.output
+    assert 'Reward (95% CI)' in result.output and 'Accuracy' not in result.output
+    assert 'paired reward delta +0.625, p=0.0127' in result.output
+
+    index.unlink()
+    result = runner.invoke(app, [*args, '--metric', 'reward'])
+    assert result.exit_code == 1 and 'requires the accompanying index.jsonl' in result.output
+    default = runner.invoke(app, [*args, '--json'])
+    explicit = runner.invoke(app, [*args, '--metric', 'accuracy', '--json'])
+    assert default.exit_code == explicit.exit_code == 0
+    assert default.output == explicit.output
+    accuracy = json.loads(default.output)
+    assert 'metric' not in accuracy and 'reward' not in accuracy['arms']['team']
+    assert accuracy['arms']['team']['accuracy']['mean'] == pytest.approx(1 / 3)
+
+
+def test_raw_run_reward_cli_and_option_errors(tmp_path):
+    run = slurm_run(tmp_path, {agent: {**DONE, 'task_name': 'x', 'verifier_result': {'rewards': {'reward': reward}}}
+                              for agent, reward in [('agent-001', .35), ('agent-002', .85)]})
+    args = ['results', str(run)]
+    runner = CliRunner()
+    result = runner.invoke(app, [*args, '--metric', 'reward', '--json'])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data['arms'][run.name]['reward']['mean'] == pytest.approx(.6)
+    for option, size in [('--vote', 'run'), ('--select', '2')]:
+        result = runner.invoke(app, [*args, '--metric', 'reward', option, size])
+        assert result.exit_code == 1
+        assert '--metric reward is incompatible' in result.output and option in result.output
+    result = runner.invoke(app, [*args, '--metric', 'score'])
+    assert result.exit_code == 2 and '--metric' in result.output
 
 
 def test_baseline_orientation_and_unmatched_tasks(tmp_path):

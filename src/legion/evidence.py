@@ -274,10 +274,16 @@ def runs(rows: list[dict], threshold: float, *, selection: bool = False) -> list
 
 
 
-def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_RATE,
+def validate_metric(metric: str) -> None:
+    if metric not in ('accuracy', 'reward'):
+        raise ValueError(f"unknown metric {metric!r}; expected 'accuracy' or 'reward'")
+
+
+def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float = latency_module.PREFILL_RATE,
               decode_rate: float = latency_module.DECODE_RATE, seed: int = 0,
               draws: int = 10000) -> dict:
-    """Aggregate task-weighted accuracy, latency and token evidence by sweep arm."""
+    """Aggregate task-weighted scores, latency and token evidence by sweep arm."""
+    validate_metric(metric)
     latency_module.validate_rates(prefill_rate, decode_rate)
     jobs = defaultdict(list)
     for row in rows:
@@ -304,12 +310,15 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
                            and not r.get('exception_type')
                            and type(r.get('reward')) in (int, float)
                            and math.isfinite(r['reward']) for r in latest.values()))
-            accuracy = statistics.fmean(float(r['reward'] >= 1) for r in group) if complete else None
+            score = None
+            if complete:
+                rewards = [r['reward'] for r in group]
+                score = statistics.fmean(reward >= 1 for reward in rewards) if metric == 'accuracy' else statistics.fmean(rewards)
             tokens = first.get('tokens') or {}
             output, inp = ((tokens.get('output'), tokens.get('total_input'))
                            if complete and len(task_names) == 1 else (None, None))
             total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
-            tasks[arm, task].append({'accuracy': accuracy,
+            tasks[arm, task].append({metric: score,
                                      'latency_s': first.get('latency_s') if complete and first.get('latency_complete') and len(task_names) == 1 else None,
                                      'output': output, 'total': total})
     aligned, arms = [], {}
@@ -317,18 +326,18 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
         def mean(field, records=records):
             values = [r[field] for r in records]
             return statistics.fmean(values) if values and all(type(x) in (int, float) and math.isfinite(x) for x in values) else None
-        aligned.append({'arm': arm, 'task': task, 'accuracy': mean('accuracy'),
+        aligned.append({'arm': arm, 'task': task, metric: mean(metric),
                         'latency_s': mean('latency_s'), 'output_tokens': mean('output'),
                         'total_tokens': mean('total')})
     for arm in sorted({r['arm'] for r in aligned}):
         group = [r for r in aligned if r['arm'] == arm]
         def values(field, group=group):
             return [r[field] for r in group if r[field] is not None]
-        accuracy = stats.summary(values('accuracy'), seed, draws)
+        score = stats.summary(values(metric), seed, draws)
         latency = stats.summary(values('latency_s'), seed, draws)
         outputs, totals = values('output_tokens'), values('total_tokens')
         arms[arm] = {'kind': arm, 'tasks': len(group),
-                     'accuracy': {'mean': accuracy['mean'], 'ci95': accuracy['ci95'], 'tasks': accuracy['tasks']},
+                     metric: {'mean': score['mean'], 'ci95': score['ci95'], 'tasks': score['tasks']},
                      'latency_s': latency,
                      'tokens': {'output_mean': statistics.fmean(outputs) if outputs else None,
                                 'total_mean': statistics.fmean(totals) if totals else None}}
@@ -336,7 +345,8 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
     per_task = [{'task': task, 'arms': {r['arm']: {k: v for k, v in r.items() if k not in ('arm', 'task')}
                                        for r in aligned if r['task'] == task}} for task in task_names]
     return {'format': 'legion-summary/1', 'rates': {'prefill_rate': prefill_rate, 'decode_rate': decode_rate},
-            'tasks': task_names, 'arms': arms, 'per_task': per_task}
+            'tasks': task_names, 'arms': arms, 'per_task': per_task,
+            **({'metric': metric} if metric == 'reward' else {})}
 
 
 def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list[dict]:

@@ -46,8 +46,22 @@ can be compared with `--arm NAME=PATH` and `--baseline NAME`:
 legion results --arm solo=runs/solo-export --arm team=runs/team-export --baseline solo --json
 ```
 
-The table gives accuracy, paired differences, complete derived latency and speedups, and output
-tokens. `--json` also includes aligned `per_task` data and all pairwise tests. Repeat `--vote K`
+For fractional verifier scores such as hidden-test pass rates, use `--metric reward`.
+
+```sh
+legion results exports/solo exports/team --baseline solo --metric reward
+```
+
+Reward mode averages the latest finite verifier reward across agents within each run and task,
+then averages runs for each task and weights tasks equally. The table reports scores in reward
+units and shows paired differences on shared scored tasks. With `--json`, `metric` is `"reward"`
+and `reward` holds the score in `arms`, `per_task` and `pairwise`. Arm and paired confidence
+intervals bootstrap tasks, and pairwise results include the standard error and one-sided p-value.
+Use a run directory or an export's `index.jsonl`. Passing the export directory or its `summary.json`
+also reads that index. `--vote` and `--select` require `--metric accuracy`, the default.
+
+The default table gives accuracy, paired differences, complete derived latency and speedups, and
+output tokens. `--json` also includes aligned `per_task` data and all pairwise tests. Repeat `--vote K`
 for majority voting over solo runs and `--select K --selector-cache PATH` to replay cached
 selection; `--selector-spec PATH` permits live selection. Set `--selector-draws` to the number
 of draws in a cache when it differs from four. Use `--selector-seed` and repeatable

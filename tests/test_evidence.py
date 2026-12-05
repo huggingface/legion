@@ -241,6 +241,39 @@ def test_latest_trial_selected_for_each_agent():
     assert result[0]['votes'] == [(None, True)]
 
 
+def test_reward_summary_weights_runs_and_tasks_equally():
+    first = row('one', 'x', None, 0.0, 10, 1)
+    rows = [first, {**first, 'agent': 'b', 'reward': .35},
+            {**first, 'trial': 't2', 'reward': .85},
+            row('two', 'x', None, 1.0, 10, 1),
+            row('three', 'y', None, 1.25, 10, 1)]
+    data = evidence.summarize(rows, metric='reward')
+    # Task x is the mean of two run scores (0.6 and 1.0), regardless of team size.
+    assert data['metric'] == 'reward'
+    assert [task['arms']['default']['reward'] for task in data['per_task']] == pytest.approx([.8, 1.25])
+    assert data['arms']['default']['reward']['mean'] == pytest.approx(1.025)
+    assert data['arms']['default']['reward']['ci95'] == pytest.approx([.8, 1.25])
+    assert data['arms']['default']['reward']['tasks'] == 2
+
+
+@pytest.mark.parametrize('reward', [None, float('nan'), float('inf'), True])
+def test_reward_summary_requires_finite_numeric_rewards(reward):
+    first = row('team', 'x', None, .35, 10, 1)
+    data = evidence.summarize([first, {**first, 'agent': 'b', 'reward': reward}], metric='reward')
+    assert data['per_task'][0]['arms']['default']['reward'] is None
+    assert data['arms']['default']['reward'] == {'mean': None, 'ci95': None, 'tasks': 0}
+
+
+def test_comparison_validates_metric_and_binary_options(tmp_path):
+    with pytest.raises(ValueError, match='unknown metric'):
+        evidence.summarize([], metric='REWARD')
+    with pytest.raises(ValueError, match='unknown metric'):
+        comparison.compare([tmp_path], metric='score')
+    for option in ('vote', 'select'):
+        with pytest.raises(ValueError, match=fr'--metric reward is incompatible.*--{option}'):
+            comparison.compare([tmp_path], metric='reward', **{option: [2]})
+
+
 @pytest.mark.parametrize('bad', ['running', 'missing_task', 'failed'])
 def test_incomplete_jobs_do_not_contribute_metrics(bad):
     first = {'job': 'one', 'task': 'x', 'agent': 'a', 'trial': 't1', 'reward': 1,
