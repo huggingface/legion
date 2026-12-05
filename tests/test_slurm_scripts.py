@@ -4,10 +4,13 @@ secrets in a private file only."""
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -110,11 +113,18 @@ def test_harbor_worker_runs_on_the_node_with_the_jobs_own_podman(tmp_path, contr
     image = tmp_path / "worker.sqsh"
     image.write_text("")
     health = tmp_path / "health.log"
+    auth = tmp_path / "prior-auth.json"
+    other = {"other.example": {"auth": "cHJpb3I6cGFzcw=="}}
+    original = {"auths": other | {"cr.hf.co": {"identitytoken": "previous-login"}}}
+    auth.write_text(json.dumps(original))
     script, env_file = make_run(tmp_path, f"""\
 for _ in $(seq 100); do [ -s {health} ] && break; sleep 0.05; done  # the health checks started
 {{ echo "compose=$PODMAN_COMPOSE_PROVIDER podman=$(command -v podman) env_token=${{HF_TOKEN:-none}}"
   echo "xdg=$XDG_RUNTIME_DIR git_prompt=$GIT_TERMINAL_PROMPT"
   echo "home=$HOME tmp=${{TMPDIR:-unset}}"
+  test "$REGISTRY_AUTH_FILE" = "${{XDG_RUNTIME_DIR%/*}}/auth.json" || exit 80
+  [ "$(stat -c %a "$REGISTRY_AUTH_FILE")" = 600 ] || exit 81
+  cat "$REGISTRY_AUTH_FILE"; echo
   podman info --format '{{{{.Store.GraphRoot}}}}'; cat "$LEGION_WORKER_SECRETS_FILE"
   printf 'protocol=https\\nhost=huggingface.co\\n\\n' | git credential fill | grep password=
   env | grep -c hf_tok; }} > {log}
@@ -122,24 +132,33 @@ exit 75""", env_extra="LEGION_HARNESS=harbor\n", cluster_extra=f"CONTAINER_IMAGE
     venv = script.parents[2] / "venv"
     (venv / "bin" / "podman-compose").write_text("#!/bin/sh\nexit 0\n")
     (venv / "bin" / "podman-compose").chmod(0o755)
-    (venv / "bin" / "python").write_text(
-        f'#!/bin/bash\necho "$* hf=${{HF_TOKEN:-none}} legion=${{LEGION_TOKEN:-none}}" > {health}\n')
+    (venv / "bin" / "python").write_text(f'''#!/bin/bash
+if [ "$1" = -I ]; then
+  [ -z "${{HF_TOKEN:-}}" ] || exit 82
+  exec "{sys.executable}" "$@"
+fi
+echo "$* hf=${{HF_TOKEN:-none}} legion=${{LEGION_TOKEN:-none}}" > {health}
+''')
     inherited = tmp_path if controller_home_exists else tmp_path / "controller-node-only"
     r = subprocess.run(["bash", str(script), str(env_file)],
                        env={"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(inherited),
-                            "TMPDIR": str(inherited)},
+                            "TMPDIR": str(inherited), "REGISTRY_AUTH_FILE": str(auth)},
                        capture_output=True, text=True, timeout=30, check=False)
     assert r.returncode == 75, r.stdout + r.stderr  # legion-worker's exit code, through the wait
-    compose, xdg, home, graphroot, *secrets, password, in_env = log.read_text().splitlines()
+    compose, xdg, home, registry, graphroot, *secrets, password, in_env = log.read_text().splitlines()
     local = Path(graphroot).parent
     try:
         assert (local / "hf-token").stat().st_mode & 0o777 == 0o600
+        assert not (local / "auth.json").exists()
         expected = (f"home={tmp_path} tmp={tmp_path}" if controller_home_exists
                     else f"home={local}/home tmp=unset")
         assert home == expected
     finally:
         shutil.rmtree(local)  # the job's /tmp takes it on the cluster
     assert (password, in_env) == ("password=hf_tok", "0")
+    assert json.loads(registry)["auths"] == other | {
+        "cr.hf.co": {"auth": base64.b64encode(b"oauth2:hf_tok").decode()}}
+    assert json.loads(auth.read_text()) == original
     assert compose == (f"compose={venv}/bin/podman-compose podman={local}/bin/podman "
                        "env_token=none")
     assert xdg == f"xdg={local}/runtime git_prompt=0" and local.parent == Path("/tmp")
