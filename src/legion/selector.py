@@ -32,7 +32,8 @@ DRAWS = 4
 TEMPERATURE = 0
 _CONTEXT_LENGTH = re.compile(
     r'context_length_exceeded|max(?:imum)? context length|context window|max_model_len|'
-    r'maximum model length|prompt is too long|reduce the length of the input prompt', re.IGNORECASE,
+    r'maximum model length|prompt is too long|reduce the length of the input prompt|'
+    r'(?:longer than|exceeds?).*context length|inputs.*max_new_tokens', re.IGNORECASE,
 )
 
 
@@ -406,7 +407,7 @@ def _post(client: httpx.Client, endpoints: list[str], offset: int, payload: dict
             continue
         if not response.is_success:
             message = safe_error(ValueError(f'selector HTTP {response.status_code}: {response.text[:300]}'), [key])
-            if response.status_code == 400 and _CONTEXT_LENGTH.search(response.text):
+            if response.status_code in (400, 413, 422) and _CONTEXT_LENGTH.search(response.text):
                 raise _ContextLengthError(message)
             raise ValueError(message)
         return response

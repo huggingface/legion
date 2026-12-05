@@ -268,6 +268,34 @@ def test_selector_halves_context_without_spending_a_choice_attempt():
     assert [call['completion_tokens'] for call in usage] == [4, 8]
 
 
+@pytest.mark.parametrize('status,error', [
+    (400, 'The prompt is longer than the context length of 4096 tokens.'),
+    (413, 'The token count exceeds the configured context length.'),
+    (422, 'Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096.'),
+])
+@respx.mock
+def test_selector_recovers_from_provider_context_errors(status, error):
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=[
+        httpx.Response(status, json={'error': error}),
+        httpx.Response(200, json={'choices': [{'message': {'content': '<choice>1</choice>'}}]}),
+    ])
+    inference = Inference(urls=['http://test/v1'], context_window=4096, reasoning_effort='off')
+    candidates = [('0123456789' * 800, 'problem')] * 2
+    assert choose(candidates, model='m', inference=inference, usage=[]) == 0
+    original, resized = [json.loads(call.request.content)['messages'][1]['content'] for call in route.calls]
+    assert len(resized) * 2 == pytest.approx(len(original), abs=50)
+
+
+@pytest.mark.parametrize('status', [413, 422])
+@respx.mock
+def test_selector_does_not_resize_on_unrelated_request_errors(status):
+    route = respx.post('http://test/v1/chat/completions').respond(status, json={'error': 'Invalid request'})
+    inference = Inference(urls=['http://test/v1'])
+    with pytest.raises(ValueError, match=fr'HTTP {status}.*Invalid request'):
+        choose([('dense' * 8000, None)] * 2, model='m', inference=inference, usage=[])
+    assert route.call_count == 1
+
+
 @respx.mock
 def test_selector_persists_resized_draw_for_offline_replay(tmp_path):
     route = respx.post('http://test/v1/chat/completions').mock(side_effect=[

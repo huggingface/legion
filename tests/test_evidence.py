@@ -286,6 +286,24 @@ def test_vote_keeps_graded_tokens_without_clocks_but_rejects_ungraded_cohorts(re
     assert metrics['total_tokens'] == (35 if expected else None)
 
 
+@pytest.mark.parametrize('race', [False, True])
+def test_multi_task_parallel_withholds_job_costs(race):
+    rows = [{'job': 'parallel', 'agent': agent, 'trial': 't1', 'task': task, 'mode': 'parallel',
+             'planned_agents': None, 'reward': 1, 'answer': '1', 'stop_on_success': race,
+             'agent_latency_s': 2, 'worker_latency_complete': True, 'latency_s': 4, 'latency_complete': True,
+             'selector_configured': not race, 'selection': {'agent': agent, 'trial': 't1'},
+             'selector_output_tokens': 3, 'selector_input_tokens': 2, 'tokens': {'output': 30, 'total_input': 10}}
+            for agent, task in [('a', 'x'), ('b', 'y')]]
+    summary = evidence.summarize(rows)
+    for task in summary['per_task']:
+        arms = task['arms']
+        assert set(arms) == ({'Pass@1'} if race else {'Pass@1', 'S1', 'Vote@1', 'Select@1'})
+        for values in arms.values():
+            assert values['accuracy'] == 1
+            assert values['output_tokens'] is None and values['total_tokens'] is None
+            assert values['latency_s'] == (2 if race else None)
+
+
 @pytest.mark.parametrize('zero_run', [False, True])
 def test_index_only_drops_zero_clocks_with_positive_output(tmp_path, zero_run):
     rows = [{'job': 'parallel', 'agent': name, 'trial': 't1', 'task': 'x', 'mode': 'parallel',
@@ -437,16 +455,16 @@ def test_incomplete_jobs_do_not_contribute_metrics(bad, metric):
     assert arm['tokens']['output_mean'] is None
 
 
-@pytest.mark.parametrize('mode,arm', [('parallel', 'Parallel@2'), ('team', 'Team@2')])
-def test_reward_race_needs_full_grades_and_uses_verified_winner_clock(mode, arm):
+@pytest.mark.parametrize('mode,arm,latency_s', [('parallel', 'Parallel@2', 10), ('team', 'Team@2', 12)])
+def test_reward_race_needs_full_grades_and_uses_full_cohort_latency(mode, arm, latency_s):
     winner = {'job': 'race', 'agent': 'a', 'trial': 't1', 'task': 'maze', 'reward': 1,
               'mode': mode, 'stop_on_success': True, 'planned_agents': 2, 'agent_latency_s': 2,
-              'agent_latency_complete': True, 'latency_s': 10, 'latency_complete': True,
-              'tokens': {'output': 20, 'total_input': 10}}
+              'agent_latency_complete': True, 'worker_latency_complete': True,
+              'latency_s': 12, 'latency_complete': True, 'tokens': {'output': 20, 'total_input': 10}}
     peer = {**winner, 'agent': 'b', 'reward': .5, 'agent_latency_s': 10}
     summary = evidence.summarize([winner, peer], metric='reward')
     assert summary['per_task'][0]['arms'][arm] == {
-        'reward': .75, 'latency_s': 2, 'output_tokens': 20, 'total_tokens': 30}
+        'reward': .75, 'latency_s': latency_s, 'output_tokens': 20, 'total_tokens': 30}
     partial = evidence.summarize([winner, {**peer, 'reward': None, 'exception_type': 'CancelledError'}],
                                  metric='reward')
     assert all(value is None for value in partial['per_task'][0]['arms'][arm].values())

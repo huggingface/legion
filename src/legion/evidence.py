@@ -457,17 +457,17 @@ def _straggler_clock(rows: list[dict]) -> float | None:
 
 
 def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict], *,
-              clean: bool, vote_enabled: bool) -> dict[str, dict]:
+              clean: bool, single_task: bool, vote_enabled: bool) -> dict[str, dict]:
     """Each fixed cohort contributes one observation per metric, with its own token cost."""
     k = first.get('planned_agents') or len(group)
     race = first.get('stop_on_success')
     correct = [r for r in scored if r['reward'] >= 1]
     complete = complete and len(scored) == k
     clocks = [r.get('agent_latency_s') for r in group]
-    full_cohort = clean and len(group) == k
+    full_cohort = clean and single_task and len(group) == k
     straggler = _straggler_clock(group) if full_cohort else None
     won_race = race and clean and bool(correct)
-    tokens = (first.get('tokens') or {}) if full_cohort or won_race else {}
+    tokens = (first.get('tokens') or {}) if full_cohort or (single_task and won_race) else {}
     output, inp = tokens.get('output'), tokens.get('total_input')
     total = inp + output if inp is not None and output is not None else None
     passed = float(bool(correct)) if complete or won_race else None
@@ -499,7 +499,7 @@ def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]
         scored_choice = complete and winner is not None
         metrics[f'Select@{k}'] = _metric(
             float(winner['reward'] >= 1) if scored_choice else None,
-            first.get('latency_s') if complete and first.get('latency_complete') else None,
+            first.get('latency_s') if complete and full_cohort and first.get('latency_complete') else None,
             output + extra_out if complete and output is not None and extra_out is not None else None,
             total + extra_out + extra_in if complete and None not in (total, extra_out, extra_in) else None,
         )
@@ -539,6 +539,7 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
     modes = {}
     for latest, valid_status in cohorts:
         task_names = {r.get('task') for r in latest} - {None, ''}
+        single_task = len(task_names) == 1
         graded = [r for r in latest if r.get('task') and r.get('trial') and not r.get('exception_type')
                   and r.get('agent_outcome') in (None, 'completed')
                   and type(r.get('reward')) in (int, float) and math.isfinite(r['reward'])]
@@ -554,7 +555,7 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
             complete = clean and len(graded) == len(latest) and (planned is None or len(graded) == planned)
             if mode == 'parallel' and metric == 'accuracy':
                 for name, values in _parallel(group, first, complete, scored, clean=clean,
-                                              vote_enabled=label in answer_arms).items():
+                                              single_task=single_task, vote_enabled=label in answer_arms).items():
                     arm = f'{label} {name}' if label and label != mode else name
                     tasks[arm, task].append(values)
                     kind = 'solo' if name == 'S1' else name.split('@')[0].lower()
@@ -564,8 +565,7 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
             arm = str(label or ({'team': f'Team@{k}', 'parallel': f'Parallel@{k}'}.get(mode) or mode or 'default'))
             if mode:
                 modes[arm] = (mode, None)
-            use_winner = race and clean and (mode == 'team' if metric == 'accuracy'
-                                            else complete and mode in ('team', 'parallel'))
+            use_winner = metric == 'accuracy' and mode == 'team' and race and clean
             winners = [r for r in scored if r['reward'] >= 1] if use_winner else []
             score = None
             if metric == 'reward':
@@ -576,8 +576,8 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
             elif complete:
                 score = statistics.fmean(r['reward'] >= 1 for r in scored)
             tokens = first.get('tokens') or {}
-            full_cohort = clean and score is not None and len(task_names) == 1 and (planned is None or len(group) == planned)
-            have_usage = full_cohort or bool(winners and len(task_names) == 1)
+            full_cohort = clean and score is not None and single_task and (planned is None or len(group) == planned)
+            have_usage = full_cohort or bool(winners and single_task)
             output, inp = (tokens.get('output'), tokens.get('total_input')) if have_usage else (None, None)
             total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
             seconds = None
