@@ -649,15 +649,16 @@ def check_board(spec: SwarmSpec, env: Mapping[str, str], *, cache: InitCache | N
 def check_venv(env: Mapping[str, str]) -> Check:
     venv = env.get("WORKER_VENV") or env.get("VENV")  # the Slurm scripts' names (common.sh)
     py = f"{venv}/bin/python" if venv else sys.executable
+    modules = "legion.worker, legion.harbor.registry_auth"
     try:
-        r = subprocess.run([py, "-I", "-c", "import legion.worker"], capture_output=True,
+        r = subprocess.run([py, "-I", "-c", f"import {modules}"], capture_output=True,
                            text=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError) as e:
         return Check("venv", False, f"{py}: {type(e).__name__}: {e}")
     if r.returncode:
         tail = (r.stderr.strip().splitlines() or ["?"])[-1]
-        return Check("venv", False, f"{py} cannot import legion.worker: {tail}")
-    return Check("venv", True, f"{py} imports legion.worker")
+        return Check("venv", False, f"{py} cannot import {modules}: {tail}")
+    return Check("venv", True, f"{py} imports {modules}")
 
 
 def _sinfo(argv: list[str]) -> subprocess.CompletedProcess:

@@ -10,6 +10,7 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import re
 import shlex
 import sys
@@ -25,14 +26,17 @@ from harbor.environments.podman import PodmanEnvironment
 from harbor.environments.tar_transfer import pack_dir_to_bytes
 from harbor.utils.env import is_sensitive_env_key
 
+from legion.redact import Scrubber
 from legion.secrets_file import secret_env
 from legion.worker.adapters.base import InfraError
 
 from .config import HOST_ALIASES
+from .registry_auth import basic_auth, compose_auth
 
 log = logging.getLogger(__name__)
 
 _EXEC_ENV = contextvars.ContextVar("legion_exec_env", default=None)
+_REGISTRY_ENV = contextvars.ContextVar("legion_registry_env", default=None)
 # Harbor's egress kernel probe (EgressProbe): its image pulled at the worker's Harbor setup,
 # PULL_TRIES times at most, PULL_BACKOFF s before the second (doubling), each pull bounded by
 # PULL_TIMEOUT s; a failed probe run again up to PROBE_RETRIES times, PROBE_BACKOFF s first
@@ -42,6 +46,26 @@ PROBE_RETRIES, PROBE_BACKOFF = 3, 5.0
 # threads), and the classes whose probe passed: never probed or cleared again (EgressProbe)
 _PROBE_LOCK = threading.Lock()
 _EGRESS_OK: set[type] = set()
+
+
+def _prepare_registry_auth(token, runtime, environ):
+    # Keep credentials outside the run and build context even if TMPDIR is in either.
+    tmp = "/tmp" if os.name != "nt" else None
+    directory = tempfile.TemporaryDirectory(prefix="legion-registry-", dir=tmp)
+    try:
+        overrides = compose_auth(Path(directory.name), token, environ,
+                                 podman=runtime.engine[0] == "podman",
+                                 compose_v2=runtime.compose[-1:] != ("--in-pod=false",))
+    except BaseException:
+        directory.cleanup()
+        raise
+    return directory, overrides
+
+
+def _discard_registry_auth(preparation):
+    if not preparation.cancelled() and preparation.exception() is None:
+        directory, _ = preparation.result()
+        directory.cleanup()
 
 
 class _EnvOffArgv:
@@ -63,6 +87,10 @@ class _EnvOffArgv:
         self._secret_names |= frozenset(names)
 
     async def _run_docker_compose_command(self, command, *args, **kwargs):
+        if command[:1] in (["build"], ["pull"], ["up"]) and (
+            token := (secret_env().get("HF_TOKEN") or "").strip()
+        ):
+            return await self._with_registry_auth(token, command, *args, **kwargs)
         if command[:1] != ["exec"]:
             return await super()._run_docker_compose_command(command, *args, **kwargs)
         command, values, i = list(command), {}, 1
@@ -78,8 +106,43 @@ class _EnvOffArgv:
         finally:
             _EXEC_ENV.reset(token)
 
-    def _compose_env_vars(self, *args, **kwargs):
-        return {**super()._compose_env_vars(*args, **kwargs), **(_EXEC_ENV.get() or {})}
+    async def _with_registry_auth(self, token, command, *args, **kwargs):
+        prepare = asyncio.create_task(asyncio.to_thread(
+            _prepare_registry_auth, token, type(self).runtime(), os.environ.copy()))
+        try:
+            directory, overrides = await asyncio.shield(prepare)
+        except asyncio.CancelledError:
+            # The auth thread may still be writing. It owns the directory until it returns.
+            prepare.add_done_callback(_discard_registry_auth)
+            raise
+        with directory:
+            scrubber = Scrubber.of([token, basic_auth(token)])
+
+            def redact(text):
+                return scrubber.sub(text.encode()).decode()
+
+            context = _REGISTRY_ENV.set(overrides)
+            try:
+                result = await super()._run_docker_compose_command(command, *args, **kwargs)
+            except RuntimeError as exc:
+                if (message := redact(str(exc))) != str(exc):
+                    raise RuntimeError(message) from None
+                raise
+            finally:
+                _REGISTRY_ENV.reset(context)
+            for field in ("stdout", "stderr"):
+                if (value := getattr(result, field)) is not None:
+                    setattr(result, field, redact(value))
+            return result
+
+    def _compose_env_vars(self, include_os_env=True):
+        env = super()._compose_env_vars(include_os_env=include_os_env)
+        # A task's explicit env is independent of the worker's registry credentials.
+        if include_os_env and not any("HF_TOKEN" in source for source in (
+            self._compose_task_env or {}, self._persistent_env or {},
+        )):
+            env.pop("HF_TOKEN", None)
+        return {**env, **(_REGISTRY_ENV.get() or {}), **(_EXEC_ENV.get() or {})}
 
 
 class EgressProbeFailed(InfraError):

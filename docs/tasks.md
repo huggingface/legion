@@ -60,6 +60,20 @@ paths from the publishing machine. Build and verify it with Harbor before
 publishing, including a known successful submission and an incorrect submission.
 Commit the task to the dataset and record the full commit SHA.
 
+### Use a private Hub container image
+
+Set the task's `[environment].docker_image` to `cr.hf.co/<owner>/<image>:<tag>`, or use
+that reference in a `FROM` instruction in `environment/Dockerfile`. The same options
+apply to a separate verifier through `[verifier.environment].docker_image` or its
+Dockerfile. Public Hub images can be pulled anonymously.
+
+For a private image, the worker needs an `HF_TOKEN` with read access to the
+[container repository](https://huggingface.co/docs/hub/containers). Export `HF_TOKEN`
+before a local launch, or set it in the [Slurm cluster secrets file](slurm.md#cluster-profile).
+Local runs can also use their engine's existing registry login. Legion supplies the
+credentials to the host container client through a private temporary file. The task and
+verifier can refer to the image by name and keep their own runtime secrets separate.
+
 ## Grade in the verifier
 
 A task grades itself. Its grading lives in `tests/`: Harbor runs `tests/test.sh` after the

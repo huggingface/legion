@@ -4,10 +4,14 @@ secrets in a private file only."""
 
 from __future__ import annotations
 
+import base64
+import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -88,14 +92,18 @@ while [ $# -gt 0 ]; do
   esac
 done
 case ${{1:-}} in
-  info) [ -d "$HOME" ] && [ -d "${{TMPDIR:-/tmp}}" ] && echo "$root";;
+  info)
+    [ -z "${{HF_TOKEN:-}}${{LEGION_TOKEN:-}}${{OPENAI_API_KEY:-}}${{LEGION_WORLD_ADMIN_TOKEN:-}}" ] || exit 82
+    [ -d "$HOME" ] && [ -d "${{TMPDIR:-/tmp}}" ] && echo "$root";;
   unshare) shift; "$@";;
 esac
 """
 
 
 @pytest.mark.parametrize("controller_home_exists", [True, False])
-def test_harbor_worker_runs_on_the_node_with_the_jobs_own_podman(tmp_path, controller_home_exists):
+@pytest.mark.parametrize("auth_source", ["explicit", "runtime", "blank-token"])
+def test_harbor_worker_runs_on_the_node_with_the_jobs_own_podman(tmp_path, controller_home_exists,
+                                                               auth_source):
     """LEGION_HARNESS=harbor: no container even with an image set; legion-worker runs here with
     the upstream podman setup (this job's storage, podman-compose, health checks), gets its
     secrets in the file only (and the health checks none), git gets the HF token for
@@ -110,40 +118,79 @@ def test_harbor_worker_runs_on_the_node_with_the_jobs_own_podman(tmp_path, contr
     image = tmp_path / "worker.sqsh"
     image.write_text("")
     health = tmp_path / "health.log"
+    runtime = tmp_path / "inherited-runtime"
+    (runtime / "containers").mkdir(parents=True)
+    auth = runtime / "containers/auth.json" if auth_source == "runtime" else tmp_path / "prior-auth.json"
+    other = {"other.example": {"auth": "cHJpb3I6cGFzcw=="}}
+    helpers = {"mirror.example": "some-helper"}
+    original = {
+        "auths": other | {"cr.hf.co": {"identitytoken": "previous-login"},
+                          "HTTPS://CR.HF.CO/v2/": {"identitytoken": "previous-legacy-login"},
+                          "cr.hf.co/my-org": {"identitytoken": "previous-scoped-login"}},
+        "credHelpers": helpers | {"HTTP://CR.HF.CO/v2/": "previous-helper",
+                                  "cr.hf.co/my-org": "previous-scoped-helper"},
+    }
+    auth.write_text(json.dumps(original))
+    auth.chmod(0o600)
+    blank = auth_source == "blank-token"
+    expected_path = shlex.quote(str(auth)) if blank else '"${XDG_RUNTIME_DIR%/*}/auth.json"'
+    git_check = ("echo 'no lookup'" if blank else "printf 'protocol=https\\nhost=huggingface.co\\n\\n'"
+                 " | git credential fill | grep password=")
     script, env_file = make_run(tmp_path, f"""\
 for _ in $(seq 100); do [ -s {health} ] && break; sleep 0.05; done  # the health checks started
 {{ echo "compose=$PODMAN_COMPOSE_PROVIDER podman=$(command -v podman) env_token=${{HF_TOKEN:-none}}"
   echo "xdg=$XDG_RUNTIME_DIR git_prompt=$GIT_TERMINAL_PROMPT"
   echo "home=$HOME tmp=${{TMPDIR:-unset}}"
+  test "$REGISTRY_AUTH_FILE" = {expected_path} || exit 80
+  [ "$(stat -c %a "$REGISTRY_AUTH_FILE")" = 600 ] || exit 81
+  [ "$(stat -c %a "${{XDG_RUNTIME_DIR%/*}}/hf-token")" = 600 ] || exit 83
+  cat "$REGISTRY_AUTH_FILE"; echo
   podman info --format '{{{{.Store.GraphRoot}}}}'; cat "$LEGION_WORKER_SECRETS_FILE"
-  printf 'protocol=https\\nhost=huggingface.co\\n\\n' | git credential fill | grep password=
+  {git_check}
   env | grep -c hf_tok; }} > {log}
 exit 75""", env_extra="LEGION_HARNESS=harbor\n", cluster_extra=f"CONTAINER_IMAGE={image}\n")
+    if blank:
+        run_env = script.parents[1] / "run.env"
+        run_env.write_text(run_env.read_text().replace("HF_TOKEN=hf_tok", "HF_TOKEN='  '"))
     venv = script.parents[2] / "venv"
     (venv / "bin" / "podman-compose").write_text("#!/bin/sh\nexit 0\n")
     (venv / "bin" / "podman-compose").chmod(0o755)
-    (venv / "bin" / "python").write_text(
-        f'#!/bin/bash\necho "$* hf=${{HF_TOKEN:-none}} legion=${{LEGION_TOKEN:-none}}" > {health}\n')
+    (venv / "bin" / "python").write_text(f'''#!/bin/bash
+if [ "$1" = -I ]; then
+  [ -z "${{HF_TOKEN:-}}${{LEGION_TOKEN:-}}${{OPENAI_API_KEY:-}}${{LEGION_WORLD_ADMIN_TOKEN:-}}" ] || exit 82
+  exec "{sys.executable}" "$@"
+fi
+echo "$* hf=${{HF_TOKEN:-none}} legion=${{LEGION_TOKEN:-none}}" > {health}
+''')
     inherited = tmp_path if controller_home_exists else tmp_path / "controller-node-only"
+    env = {"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(inherited),
+           "TMPDIR": str(inherited), "XDG_RUNTIME_DIR": str(runtime),
+           "XDG_CONFIG_HOME": str(tmp_path / "inherited-config")}
+    if auth_source != "runtime":
+        env["REGISTRY_AUTH_FILE"] = str(auth)
     r = subprocess.run(["bash", str(script), str(env_file)],
-                       env={"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(inherited),
-                            "TMPDIR": str(inherited)},
-                       capture_output=True, text=True, timeout=30, check=False)
+                       env=env, capture_output=True, text=True, timeout=30, check=False)
     assert r.returncode == 75, r.stdout + r.stderr  # legion-worker's exit code, through the wait
-    compose, xdg, home, graphroot, *secrets, password, in_env = log.read_text().splitlines()
+    compose, xdg, home, registry, graphroot, *secrets, password, in_env = log.read_text().splitlines()
     local = Path(graphroot).parent
     try:
-        assert (local / "hf-token").stat().st_mode & 0o777 == 0o600
+        assert not (local / "hf-token").exists()
+        assert not (local / "auth.json").exists()
         expected = (f"home={tmp_path} tmp={tmp_path}" if controller_home_exists
                     else f"home={local}/home tmp=unset")
         assert home == expected
     finally:
         shutil.rmtree(local)  # the job's /tmp takes it on the cluster
-    assert (password, in_env) == ("password=hf_tok", "0")
+    assert (password, in_env) == (("no lookup" if blank else "password=hf_tok"), "0")
+    merged = {"auths": other | {"cr.hf.co": {"auth": base64.b64encode(b"oauth2:hf_tok").decode()}},
+              "credHelpers": helpers}
+    assert json.loads(registry) == (original if blank else merged)
+    assert json.loads(auth.read_text()) == original
     assert compose == (f"compose={venv}/bin/podman-compose podman={local}/bin/podman "
                        "env_token=none")
     assert xdg == f"xdg={local}/runtime git_prompt=0" and local.parent == Path("/tmp")
-    assert secrets == ["LEGION_TOKEN=tok", "HF_TOKEN=hf_tok", "OPENAI_API_KEY=key"]
+    assert secrets == ["LEGION_TOKEN=tok", "HF_TOKEN=  " if blank else "HF_TOKEN=hf_tok",
+                       "OPENAI_API_KEY=key"]
     assert health.read_text() == "-m legion.harbor.podman_healthchecks hf=none legion=none\n"
     calls = podman_log.read_text().splitlines()
     assert "srun" not in calls and all(c.startswith(f"--root {local}/graphroot ") for c in calls)

@@ -373,9 +373,14 @@ the job's own podman storage in `/tmp/legion-podman.*` (left to the job's own `/
 tmpfs), `podman-compose` from the venv (a legion dependency, Python 3.12+), podman's
 health checks run by `python -m legion.harbor.podman_healthchecks` (compute nodes have no user
 systemd), and the upstream git credential helper for huggingface.co (private task repos), which
-reads `HF_TOKEN` from a 0600 file there. At exit the job's containers are stopped, within
-KillWait. With `--cgroup-manager cgroupfs` and no user systemd, conmon and the containers should
-stay in the job's cgroup (Slurm's `Contain` kills them, the memory ladder sees them): unverified
+reads `HF_TOKEN` from a 0600 file there. For private `cr.hf.co` images, give the worker's
+`HF_TOKEN` read access to the container repository. The worker prepares a 0600 Podman auth
+file in the same job-local directory, keeps entries for other registries, and exports its
+path as `REGISTRY_AUTH_FILE`. Podman uses it for image pulls and Dockerfile base images
+in both the agent and separate verifier. The job removes both credential files at exit and stops
+its containers within KillWait. With `--cgroup-manager cgroupfs` and no user systemd,
+conmon and the containers should stay in the job's cgroup (Slurm's `Contain` kills
+them, the memory ladder sees them): unverified
 on compute nodes so far.
 
 For a task whose network policy is narrower than public (`allowlist`, `no_network`), Harbor
