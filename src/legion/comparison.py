@@ -18,13 +18,14 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
             select: list[int] | None = None, selector_cache: Path | None = None,
             selector_spec: Path | None = None, selector_draws: int | None = None,
             selector_artifacts: list[str] | None = None, seed: int | None = None) -> dict:
-    """Compare task scores, replaying evidence for rewards or new latency rates."""
+    """Compare task scores, replaying evidence when the summary does not match."""
     evidence.validate_metric(metric)
-    if metric == 'reward' and (vote or select):
-        raise ValueError('--metric reward is incompatible with --vote and --select')
+    selector_options = any(option is not None for option in
+                           (selector_cache, selector_spec, selector_draws, selector_artifacts, seed))
+    if metric == 'reward' and (vote or select or selector_options):
+        raise ValueError('--metric reward is incompatible with --vote, --select and selector options')
     group_by = group_by.removeprefix('axes.')
-    if (selector_cache is not None or selector_spec is not None or selector_draws is not None
-            or selector_artifacts is not None or seed is not None) and not select:
+    if selector_options and not select:
         raise ValueError('selector options require --select')
     if selector_draws is not None and (type(selector_draws) is not int or selector_draws < 1):
         raise ValueError('selector draws must be a positive integer')
@@ -46,10 +47,10 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         doc = json.loads(summary_path.read_text()) if has_summary else None
         if has_summary and (not isinstance(doc, dict) or doc.get('format') != 'legion-summary/1'):
             raise ValueError(f'{summary_path}: unknown summary format')
-        if metric == 'reward' and has_summary and not (summary_path.parent / 'index.jsonl').is_file():
-            raise ValueError(f'{summary_path}: --metric reward requires the accompanying index.jsonl')
-        if (metric == 'accuracy' and doc and doc.get('metric', 'accuracy') == metric
-                and group_by == 'arm' and prefill_rate is None and decode_rate is None):
+        matches_metric = doc is not None and doc.get('metric', 'accuracy') == metric
+        if has_summary and not matches_metric and not (summary_path.parent / 'index.jsonl').is_file():
+            raise ValueError(f'{summary_path}: --metric {metric} requires the accompanying index.jsonl')
+        if matches_metric and group_by == 'arm' and prefill_rate is None and decode_rate is None:
             data = doc
         else:
             rows = evidence.load_paths([path])

@@ -246,20 +246,22 @@ def test_reward_summary_weights_runs_and_tasks_equally():
     rows = [first, {**first, 'agent': 'b', 'reward': .35},
             {**first, 'trial': 't2', 'reward': .85},
             row('two', 'x', None, 1.0, 10, 1),
-            row('three', 'y', None, 1.25, 10, 1)]
+            row('three', 'y', None, 1.25, 10, 1),
+            row('four', 'z', None, -.5, 10, 1)]
     data = evidence.summarize(rows, metric='reward')
     # Task x is the mean of two run scores (0.6 and 1.0), regardless of team size.
     assert data['metric'] == 'reward'
-    assert [task['arms']['default']['reward'] for task in data['per_task']] == pytest.approx([.8, 1.25])
-    assert data['arms']['default']['reward']['mean'] == pytest.approx(1.025)
-    assert data['arms']['default']['reward']['ci95'] == pytest.approx([.8, 1.25])
-    assert data['arms']['default']['reward']['tasks'] == 2
+    assert [task['arms']['default']['reward'] for task in data['per_task']] == pytest.approx([.8, 1.25, -.5])
+    assert data['arms']['default']['reward']['mean'] == pytest.approx((.8 + 1.25 - .5) / 3)
+    assert data['arms']['default']['reward']['ci95'] == pytest.approx([-.5, 1.25])
+    assert data['arms']['default']['reward']['tasks'] == 3
 
 
-@pytest.mark.parametrize('reward', [None, float('nan'), float('inf'), True])
+@pytest.mark.parametrize('reward', [None, float('nan'), float('inf'), float('-inf'), True, False])
 def test_reward_summary_requires_finite_numeric_rewards(reward):
     first = row('team', 'x', None, .35, 10, 1)
-    data = evidence.summarize([first, {**first, 'agent': 'b', 'reward': reward}], metric='reward')
+    other = {**first, 'agent': 'b'}
+    data = evidence.summarize([first, other, {**other, 'trial': 't2', 'reward': reward}], metric='reward')
     assert data['per_task'][0]['arms']['default']['reward'] is None
     assert data['arms']['default']['reward'] == {'mean': None, 'ci95': None, 'tasks': 0}
 
@@ -275,7 +277,8 @@ def test_comparison_validates_metric_and_binary_options(tmp_path):
 
 
 @pytest.mark.parametrize('bad', ['running', 'missing_task', 'failed'])
-def test_incomplete_jobs_do_not_contribute_metrics(bad):
+@pytest.mark.parametrize('metric', ['accuracy', 'reward'])
+def test_incomplete_jobs_do_not_contribute_metrics(bad, metric):
     first = {'job': 'one', 'task': 'x', 'agent': 'a', 'trial': 't1', 'reward': 1,
              'tokens': {'output': 20, 'total_input': 10}, 'latency_s': 4, 'latency_complete': True}
     second = {**first, 'agent': 'b'}
@@ -285,10 +288,10 @@ def test_incomplete_jobs_do_not_contribute_metrics(bad):
         second['task'] = None
     else:
         second['agent_outcome'] = 'harness_error'
-    data = evidence.summarize([first, second])
+    data = evidence.summarize([first, second], metric=metric)
     arm = data['arms']['default']
-    assert arm['accuracy']['mean'] is None
-    assert arm['accuracy']['tasks'] == 0
+    assert arm[metric]['mean'] is None
+    assert arm[metric]['tasks'] == 0
     assert arm['latency_s']['tasks'] == 0
     assert arm['tokens']['output_mean'] is None
 

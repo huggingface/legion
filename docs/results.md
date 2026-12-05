@@ -46,19 +46,24 @@ can be compared with `--arm NAME=PATH` and `--baseline NAME`:
 legion results --arm solo=runs/solo-export --arm team=runs/team-export --baseline solo --json
 ```
 
-For fractional verifier scores such as hidden-test pass rates, use `--metric reward`.
+Use `--metric reward` to compare finite numeric verifier rewards, including fractional scores
+such as hidden-test pass rates.
 
 ```sh
 legion results exports/solo exports/team --baseline solo --metric reward
 ```
 
-Reward mode averages the latest finite verifier reward across agents within each run and task,
-then averages runs for each task and weights tasks equally. The table reports scores in reward
+Reward mode averages each agent's latest Trial reward within each completed run and task. A run
+contributes only when every agent's latest Trial has a finite numeric reward. The arm score
+averages runs within each task, then weights tasks equally. The table reports scores in reward
 units and shows paired differences on shared scored tasks. With `--json`, `metric` is `"reward"`
 and `reward` holds the score in `arms`, `per_task` and `pairwise`. Arm and paired confidence
 intervals bootstrap tasks, and pairwise results include the standard error and one-sided p-value.
-Use a run directory or an export's `index.jsonl`. Passing the export directory or its `summary.json`
-also reads that index. `--vote` and `--select` require `--metric accuracy`, the default.
+
+Use a run directory or an export's `index.jsonl`. A `summary.json` with the requested metric
+works on its own with the default grouping and recorded rates. To switch metrics, keep the
+export's `index.jsonl` alongside the summary. `--vote`, `--select` and selector options require
+`--metric accuracy`, the default.
 
 The default table gives accuracy, paired differences, complete derived latency and speedups, and
 output tokens. `--json` also includes aligned `per_task` data and all pairwise tests. Repeat `--vote K`

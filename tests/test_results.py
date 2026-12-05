@@ -745,6 +745,24 @@ def test_compare_fractional_reward_exports_and_cli(tmp_path):
     assert accuracy['arms']['team']['accuracy']['mean'] == pytest.approx(1 / 3)
 
 
+def test_compare_standalone_reward_summary(tmp_path):
+    rows = [{'job': 'one', 'task': 'x', 'agent': 'a', 'trial': 't1', 'reward': .35,
+             'axes': {'arm': 'solo'}}]
+    summary = tmp_path / 'summary.json'
+    write(summary, evidence.summarize(rows, metric='reward'))
+
+    runner = CliRunner()
+    args = ['results', str(summary), '--json', '--metric']
+    reward = runner.invoke(app, [*args, 'reward'])
+    assert reward.exit_code == 0, reward.output
+    data = json.loads(reward.output)
+    assert data['metric'] == 'reward'
+    assert data['arms']['solo']['reward'] == {'mean': .35, 'ci95': None, 'tasks': 1}
+    accuracy = runner.invoke(app, [*args, 'accuracy'])
+    assert accuracy.exit_code == 1
+    assert '--metric accuracy requires the accompanying index.jsonl' in accuracy.output
+
+
 def test_raw_run_reward_cli_and_option_errors(tmp_path):
     run = slurm_run(tmp_path, {agent: {**DONE, 'task_name': 'x', 'verifier_result': {'rewards': {'reward': reward}}}
                               for agent, reward in [('agent-001', .35), ('agent-002', .85)]})
@@ -760,6 +778,16 @@ def test_raw_run_reward_cli_and_option_errors(tmp_path):
         assert '--metric reward is incompatible' in result.output and option in result.output
     result = runner.invoke(app, [*args, '--metric', 'score'])
     assert result.exit_code == 2 and '--metric' in result.output
+
+
+@pytest.mark.parametrize(('option', 'value'), [
+    ('--selector-cache', 'cache.jsonl'), ('--selector-spec', 'spec.yaml'),
+    ('--selector-draws', '2'), ('--selector-artifact', '/proof'), ('--selector-seed', '0'),
+])
+def test_reward_cli_rejects_selector_options_without_select(tmp_path, option, value):
+    result = CliRunner().invoke(app, ['results', str(tmp_path), '--metric', 'reward', option, value])
+    assert result.exit_code == 1
+    assert '--metric reward is incompatible with --vote, --select and selector options' in result.output
 
 
 def test_baseline_orientation_and_unmatched_tasks(tmp_path):
