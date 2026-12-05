@@ -377,7 +377,7 @@ reads `HF_TOKEN` from a 0600 file there. For private `cr.hf.co` images, give the
 `HF_TOKEN` read access to the container repository. The worker prepares a 0600 Podman auth
 file in the same job-local directory, keeps entries for other registries, and exports its
 path as `REGISTRY_AUTH_FILE`. Podman uses it for image pulls and Dockerfile base images
-in both the agent and separate verifier. The job removes the auth file at exit and stops
+in both the agent and separate verifier. The job removes both credential files at exit and stops
 its containers within KillWait. With `--cgroup-manager cgroupfs` and no user systemd,
 conmon and the containers should stay in the job's cgroup (Slurm's `Contain` kills
 them, the memory ladder sees them): unverified

@@ -148,7 +148,7 @@ and verify the new template. Daytona is not a Legion backend.
 ### Use a private Hub container image
 
 Public `cr.hf.co` images can be pulled anonymously. To publish a private image with
-OpenEnv, use `--private --no-verify-public` to skip the anonymous pull preflight.
+OpenEnv, use `--private` and skip the anonymous pull preflight with `--no-verify-public`.
 In Legion, point `[environment].docker_image` or `[verifier.environment].docker_image`
 at the private tag or digest, or use it in a Dockerfile `FROM` instruction.
 
@@ -255,16 +255,16 @@ The `grep` covers `legion`, `LEGION_*` and `.legion/`: a task that names them de
 Legion, and that part belongs in `experiments/<exp>/`. Run it over any generators, graders or
 scripts outside `tasks/` too.
 
-`harbor run` uses Docker by default; add `-e podman` where there is no Docker. For a
-private `cr.hf.co` image, log in to the engine before running these standalone checks.
-For example, run `printf '%s' "$HF_TOKEN" | docker login cr.hf.co -u oauth2 --password-stdin`
-or substitute `podman`.
+`harbor run` uses Docker by default. Add `-e podman` to use Podman. Standalone Harbor
+uses the engine's existing login for private `cr.hf.co` images. To log in, run
+`printf '%s' "$HF_TOKEN" | docker login cr.hf.co -u oauth2 --password-stdin` or substitute
+`podman`.
 
 For a verifier with `network_mode = "allowlist"`, plain Harbor 0.25.0 on podman needs a
-Compose V2 provider behind `podman compose` (docker-compose over `podman.socket`): it applies the allowlist with
-`compose exec --no-TTY`, which podman-compose 1.x, as on the HF cluster, rejects. Legion's
-`podman` backend works around this ([envs.py](../src/legion/harbor/envs.py)), so the same task
-runs under Legion either way.
+Compose V2 provider behind `podman compose` (docker-compose over `podman.socket`). Harbor
+applies the allowlist with `compose exec --no-TTY`, which podman-compose 1.x, as on the HF
+cluster, rejects. Legion's [`podman` backend](../src/legion/harbor/envs.py) works around
+this, so the same task runs under Legion either way.
 
 ## Where things live
 
