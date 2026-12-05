@@ -63,6 +63,41 @@ def test_exact_post_anchors_ignore_host_skew_and_later_sender_work(tmp_path):
     assert latency.derive([c, b, a], latency.Board(board_file), decode_rate=1) == first
 
 
+@pytest.mark.parametrize('ids,refs', [([7], [[7, 'done']]), ([], [[7, 'a'], [7, 'done']])])
+def test_read_ids_and_each_compact_ref_are_independent(ids, refs):
+    a = stream('a', call(10, 8), {'type': 'posted', 'ts': 11, 'ids': [7]})
+    b = stream('b', {'type': 'seen', 'ts': 2, 'ids': ids, 'refs': refs}, call(3, 1))
+    assert latency.derive([b, a], decode_rate=1)['agents']['b'] == 9
+
+
+@pytest.mark.parametrize('legacy_gap', ['partial', 'missing', 'skipped', 'empty-source', 'zero-output'])
+def test_legacy_team_requires_all_worker_evidence(legacy_gap):
+    one, two = stream('a', call(1, 1)), stream('b', call(2, 2))
+    meta = {'latency_s': 2, 'board': True, 'agents': {'a': 1, 'b': 2}}
+    assert latency.complete_agent_clocks(meta, [one, two], communicating=True) == {'a', 'b'}
+    if legacy_gap == 'missing':
+        meta['missing_sessions'] = ['b']
+    if legacy_gap == 'skipped':
+        meta['skipped'] = {'b': 1}
+    if legacy_gap == 'empty-source':
+        two[0]['sources'] = {}
+    if legacy_gap == 'zero-output':
+        two = stream('b')
+        meta['agents']['b'] = 0
+    assert not latency.complete_agent_clocks(meta, [one, two], {'a': 1, 'b': 2},
+                                             communicating=True, partial_cohort=legacy_gap == 'partial')
+
+
+def test_rounded_zero_replay_requires_positive_calls_when_output_was_reported():
+    meta = {'latency_s': 0.0}
+    assert not latency.replay_evidence(meta, [stream('a')], {'a'}, output={'a': 1})['latency_complete']
+    worker = stream('a', call(1, 1))
+    meta = latency.derive([worker], decode_rate=10_000)
+    assert meta['latency_s'] == 0
+    assert latency.replay_evidence(meta, [worker], {'a'}, output={'a': 1})['latency_complete']
+    assert latency.complete_agent_clocks(meta, [worker], {'a': 1}) == {'a'}
+
+
 def test_causal_cycle_break_is_deterministic():
     a = stream('a', {'type': 'prompt', 'ts': 1, 'message_ids': [2]}, call(2, 3),
                {'type': 'posted', 'ts': 3, 'ids': [1]})
@@ -90,6 +125,18 @@ def test_prompt_delivery_uses_worker_evidence_and_never_deferred_wakes(tmp_path)
     assert summary[1] == {'type': 'prompt', 'ts': 2}
     assert summary[2]['message_ids'] == [7, 8]
     assert summary[2]['prompt_ids'] == ['ok']
+
+
+def test_empty_wake_ids_keep_legacy_notice_and_dropped_prompt_never_attaches(tmp_path):
+    events = tmp_path / 'events.jsonl'
+    events.write_text(
+        '{"type":"loop_wake","ts":"1970-01-01T00:00:01Z","data":{"prompt_id":"empty","message_ids":[]}}\n'
+        '{"type":"loop_wake","ts":"1970-01-01T00:00:01Z","data":{"prompt_id":"lost","message_ids":[7]}}\n'
+        '{"type":"prompt_deferred","ts":"1970-01-01T00:00:02Z","data":{"prompt_id":"lost","reason":"dropped"}}\n'
+    )
+    prompt = {'type': 'prompt', 'ts': 3, 'notice': 'a in thread 7'}
+    latency.annotate_prompts(stream('b', prompt), events)
+    assert prompt == {'type': 'prompt', 'ts': 3, 'notice': 'a in thread 7'}
 
 
 @pytest.mark.parametrize('bad', [None, True, 0, -1, float('inf'), float('nan')])

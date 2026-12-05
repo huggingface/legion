@@ -393,17 +393,18 @@ def shipped_folders(spec_file: Path) -> list[Path]:
     return [Path(str(data[f"{k}_dir"])) for k in ("tools", "resources") if data.get(f"{k}_dir")]
 
 
-def copy_experiment_tree(src: Path, dst: Path, *, exclude: Path | None = None,
+def copy_experiment_tree(src: Path, dst: Path, *, exclude: Path | tuple[Path, ...] | None = None,
                          symlinks: bool = False) -> None:
     """Copy inputs, checking excluded file identities even below linked directories."""
-    excluded = exclude.stat() if exclude is not None else None
+    paths = (exclude,) if isinstance(exclude, Path) else exclude or ()
+    excluded = tuple(path.stat() for path in paths)
 
     def ignore(directory: str, names: list[str]) -> set[str]:
         ignored = {"__pycache__"}
-        if excluded is not None:
+        if excluded:
             for name in names:
                 path = Path(directory) / name
-                if path.exists() and os.path.samestat(path.stat(), excluded):
+                if path.exists() and any(os.path.samestat(path.stat(), item) for item in excluded):
                     ignored.add(name)
         return ignored
 
@@ -411,7 +412,7 @@ def copy_experiment_tree(src: Path, dst: Path, *, exclude: Path | None = None,
 
 
 def copy_experiment(src: Path | None, dst: Path, rep: InitReport,
-                    need: str | None = "spec.yaml", *, exclude: Path | None = None) -> None:
+                    need: str | None = "spec.yaml", *, exclude: Path | tuple[Path, ...] | None = None) -> None:
     """Copy the experiment folder (links followed; any folder holding `need`) into an absent or
     empty `dst`; else report how the copy differs from `src`, and change nothing."""
     if dst.is_dir() and any(dst.iterdir()):

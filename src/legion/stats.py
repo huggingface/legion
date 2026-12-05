@@ -85,6 +85,11 @@ def summary(values: list[float], seed: int = 0, draws: int = 10000) -> dict:
 
 def speedup(pairs: list[tuple[float, float]], seed: int = 0, draws: int = 10000) -> dict:
     """Ratio of paired latency means, with a percentile bootstrap over whole pairs."""
+    if type(draws) is not int or draws < 1:
+        raise ValueError('speedup draws must be a positive integer')
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for pair in pairs for v in pair):
+        raise ValueError('speedup latencies must be finite non-negative numbers')
+
     def ratio(sample):
         baseline, arm = zip(*sample, strict=True)
         denominator = math.fsum(arm)

@@ -35,7 +35,7 @@ FORMAT = "legion-latency/1"
 SELECTOR = "_selector"
 RECORD = "latency.jsonl"  # the summary the worker records in the agent's harness home
 MISSING_SESSIONS = ".sessions-incomplete"  # session files the harness could not keep
-REPLAY_VERSION = 2  # exact post anchors and call ordering in cached worker summaries
+REPLAY_VERSION = 3  # preserve reads chained with posts and normalize shell argv
 PREFILL_RATE = 15_000.0  # tokens/s, the paper's constants
 DECODE_RATE = 50.0
 POOL_MIN = 8  # agents: fewer are summarized in this process (a pool costs more than it saves)
@@ -111,7 +111,10 @@ class _Pass1:
         """What a tool call is to the rules: a wait, a spawn, a report (`sent`), or plain."""
         if name in SUBAGENT_TOOLS:
             return ("wait",)
+        argv = args.get("command") if isinstance(args, dict) else None
         text = args if isinstance(args, str) else json.dumps(args)
+        if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv):
+            text = " ".join(argv) + " " + text
         if not (m := COMMAND.search(text)):  # by the command run, not words in its arguments
             return None
         if m.group(1) == WAIT:
@@ -133,7 +136,6 @@ class _Pass1:
         refs = sorted({(int(i), who) for i, who in COMPACT.findall(text)})
         if kind == ("post",) and ids:
             self.events.append({"type": "posted", "ts": end, "ids": ids})
-            return
         if ids or refs:
             self.events.append({"type": "seen", "ts": end, "ids": ids, "refs": [list(r) for r in refs]})
 
@@ -377,15 +379,15 @@ def annotate_prompts(summary: list[dict], path: Path) -> None:
                 deferred.add(pid)
             deferred.update(data.get("prompt_ids") or ())
         elif kind in ("loop_prompt", "loop_wake", "final_round"):
+            if kind == "loop_prompt" and pid:
+                worker_ids.add(pid)
             ids = data.get("message_ids")
             final = None
             participants = data.get("final_agents" if kind == "loop_prompt" else "agents")
             reason = (data.get("why") or "").removeprefix("final: ") if kind == "loop_prompt" else data.get("reason")
             if participants and reason and data.get("final_id"):
                 final = {"agents": participants, "reason": reason, "id": data["final_id"]}
-            if ids is not None or final:
-                if kind == "loop_prompt" and pid:
-                    worker_ids.add(pid)
+            if ids or final:
                 deliveries.append((ts, pid, kind, ids, final))
     for ts, pid, kind, ids, final in deliveries:
         if pid in deferred or (pid in worker_ids and kind != "loop_prompt"):
@@ -394,7 +396,7 @@ def annotate_prompts(summary: list[dict], path: Path) -> None:
         if at == len(prompts):
             continue  # a queued prompt with no session evidence of delivery
         row = prompts[at]
-        if ids is not None:
+        if ids:
             row["message_ids"] = sorted(set(row.get("message_ids", ())) | set(ids))
         if final:
             row["final"] = final
@@ -645,10 +647,10 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
                 continue
             if kind == "prompt":
                 ids = row.get("message_ids")
-                if ids is None:
+                if not ids:
                     notices = row.get("notices") or [row.get("notice") or ""]
                     ids = {mid for line in notices for mid in board.notice(line, step.ts, name)}
-                refs = {mid: None for mid in ids}
+                refs = [(mid, None) for mid in ids]
                 if (final := row.get("final")) and final["reason"] in FINAL_BARRIER_REASONS:
                     for peer in final["agents"]:
                         if peer == name:
@@ -662,17 +664,17 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
                         else:
                             catch_up(node, peer, step.ts)
             elif kind == "seen":
-                refs = dict.fromkeys(row.get("ids", ()))
-                refs.update(row.get("refs", ()))
+                refs = [(mid, None) for mid in row.get("ids", ())]
+                refs.extend(row.get("refs", ()))
             else:
                 continue
-            for mid, expected_sender in refs.items():
+            for mid, expected_sender in refs:
                 anchor, message = posts.get(mid), board.messages.get(mid)
                 if anchor is not None and expected_sender in (None, anchor[0]):
                     catch_up(node, anchor[0], step.ts, anchor)
                 elif message is not None and expected_sender in (None, message[0]):
                     catch_up(node, *message)
-                elif kind == "prompt" and "message_ids" in row and mid not in board.untracked:
+                elif kind == "prompt" and row.get("message_ids") and mid not in board.untracked:
                     missing.add(node)
 
     prompt_times = {name: [times[name][i] for _, i in nodes] for name, nodes in prompts.items()}
@@ -723,27 +725,41 @@ def recorded_rates(meta: dict) -> dict:
     return rates
 
 
+def worker_names(meta: dict, summaries: list[list[dict]]) -> set[str]:
+    """Workers named by replay evidence, including workers without a Trial or a session."""
+    return ({s[0]["agent"] for s in summaries} | set(meta.get("agents") or {})
+            | set(meta.get("missing_sessions") or ())) - {SELECTOR}
+
+
+def _has_output(rows) -> bool:
+    return any(row.get("type") == "call" and _valid_tokens(out := row.get("out")) and out > 0 for row in rows)
+
+
 def complete_agent_clocks(meta: dict, summaries: list[list[dict]],
                           output: dict[str, int | None] | None = None, *,
-                          communicating: bool = False) -> set[str]:
+                          communicating: bool = False, partial_cohort: bool = False) -> set[str]:
     """The clocks whose sessions and known causal dependencies were available."""
     skipped = meta.get("skipped") or {}
     if meta.get("error") or not isinstance(skipped, dict) or skipped.get("board.jsonl"):
         return set()
-    if communicating and (not meta.get("board") or "incomplete_agents" not in meta and meta.get("missing_sessions")):
+    if communicating and not meta.get("board"):
         return set()
     missing = set(meta.get("missing_sessions") or ()) | set(meta.get("incomplete_agents") or ())
     clocks = meta.get("agents") or {}
     complete = set()
     for head, *calls in summaries:
         name, seconds = head.get("agent"), clocks.get(head.get("agent"))
-        if (name in missing or not head.get("sources") or head.get("skipped") or head.get("missing_sessions")
+        if (name in missing or skipped.get(name) or not head.get("sources") or head.get("skipped") or head.get("missing_sessions")
                 or not _valid_tokens(seconds)):
             continue
         expected = (output or {}).get(name) or head.get("output_tokens") or 0
-        if expected > 0 and (seconds == 0 or not any(r.get("out") for r in calls if r.get("type") == "call")):
+        if expected > 0 and not _has_output(calls):
             continue
         complete.add(name)
+    if communicating and "incomplete_agents" not in meta and (
+            partial_cohort or meta.get("missing_sessions") or skipped.keys() - {SELECTOR}
+            or worker_names(meta, summaries) - complete):
+        return set()
     return complete
 
 
@@ -820,12 +836,13 @@ def read_selector(path: Path) -> list[dict]:
 
 def replay_evidence(meta: dict, summaries: list[list[dict]], agents: set[str],
                     *, selector_configured: bool = False, missing_agents: bool = False,
-                    output: dict[str, int | None] | None = None) -> dict:
+                    output: dict[str, int | None] | None = None, output_tokens: int | None = None) -> dict:
     """Index fields shared by local-run and exported evidence."""
     selection = next((s for s in summaries if s[0].get("agent") == SELECTOR), [])
     head = selection[0] if selection else {}
     workers = [r for stream in summaries if stream[0].get("agent") != SELECTOR for r in stream]
-    worker_complete, new = validate_summary(meta, workers, agents)
+    reported = output_tokens if output_tokens is not None else sum(v or 0 for v in (output or {}).values())
+    worker_complete, new = validate_summary(meta, workers, agents, output_tokens=reported)
     worker_complete = worker_complete and not missing_agents
     complete_clocks = complete_agent_clocks(meta, summaries, output)
     if meta.get("agents") is not None:
@@ -834,7 +851,7 @@ def replay_evidence(meta: dict, summaries: list[list[dict]], agents: set[str],
     complete = worker_complete and not configured
     calls = [r for r in selection[1:] if r.get("type") == "call"]
     if worker_complete and calls and not head.get("skipped"):
-        complete, new = validate_summary(meta, [*workers, *selection], agents)
+        complete, new = validate_summary(meta, [*workers, *selection], agents, output_tokens=reported)
 
     def usage(field: str) -> int | None:
         values = [call.get(field) for call in calls]
@@ -882,7 +899,7 @@ def validate_summary(meta: dict, lines: list[dict], agents: set[str], *,
     skipped = meta.get('skipped') or {}
     complete = complete and isinstance(skipped, dict) and not any(n != SELECTOR or selectors for n in skipped)
     calls = [line for line in lines if line.get('type') == 'call']
-    if (output_tokens or 0) > 0 and (value == 0 or not any(line.get('out') for line in calls)):
+    if (output_tokens or 0) > 0 and not _has_output(calls):
         complete = False
     counts = [line.get('new') for line in calls]
     new = sum(counts) if complete and counts and all(type(v) is int and v >= 0 for v in counts) else None

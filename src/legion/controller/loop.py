@@ -865,9 +865,12 @@ class LoopEngine:
         n = self.store.drop_prompts(swarm, keep=keep, type_name=type_name, dropped=out)
         for agent, body in out:
             try:
-                meta = json.loads(body).get("loop") or {}
+                prompt = json.loads(body)
             except ValueError:
                 continue
+            meta = prompt.get("loop") or {}
+            if meta and (prompt_id := prompt.get("prompt_id")):
+                self._event(swarm, "prompt_deferred", {"prompt_id": prompt_id, "reason": "dropped"}, agent=agent)
             st = self.store.get_loop_agent(agent)
             if st is None or not meta:
                 continue
@@ -1085,7 +1088,7 @@ class LoopEngine:
         cmd = LoopStartCommand(
             agent=a["name"], text=with_notices(lp.prompt, line),
             meta=self._meta(ts, type_name, L, "loop", round=st["rounds"], why="turn_end", now=now).model_copy(
-                update={"message_ids": arm.get("message_ids") if line else None}),
+                update={"message_ids": (arm.get("message_ids") or None) if line else None}),
             max_rounds=lp.while_.max_rounds, run=L.get("run"),
             start_text=None if lp.start_prompt is None else with_notices(lp.start_prompt, line),
             # until_from: first_turn before the first turn: no deadline yet; the controller's
@@ -1316,7 +1319,7 @@ class LoopEngine:
                     "type": type_name, "agent": name, "reason": meta.why.removeprefix("wake: "),
                     "events": wakes[name], "coalesced": wakes[name] - 1, "round": meta.round,
                     "counted": meta.counted, "wakes": st["wakes"], "prompt_id": due[name].prompt_id,
-                    "message_ids": meta.message_ids or []}, agent=name)
+                    **({"message_ids": meta.message_ids} if meta.message_ids else {})}, agent=name)
         for name in changed:
             self.store.put_loop_agent(name, spec.swarm, type_name, states[name])
         if sent:
@@ -1351,7 +1354,7 @@ class LoopEngine:
         if pending:
             st["notice_armed"] = {"line": notice_line(pending), "at": now, "n": len(pending),
                                   "fetched": None,
-                                  "message_ids": sorted({n["msg_id"] for n in pending if type(n["msg_id"]) is int})}
+                                  "message_ids": sorted({n["msg_id"] for n in pending if type(n["msg_id"]) is int}) or None}
             st["notices"] = []
             return True
         if arm:  # used, nothing new: the plain prompt again

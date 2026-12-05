@@ -16,6 +16,7 @@ import logging
 import os
 import random
 import shutil
+import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -645,11 +646,11 @@ class AgentRuntime:
                 self._loop_end("final")
         self._loop_inflight = meta
         evidence = {}
-        if meta.message_ids is not None:
+        if meta.message_ids:
             evidence["message_ids"] = meta.message_ids
         if meta.final_agents is not None:
             evidence.update(final_id=meta.final_id, final_agents=meta.final_agents)
-        if evidence and prompt_id:
+        if prompt_id:
             evidence["prompt_id"] = prompt_id
         self.emit("loop_prompt", {"kind": meta.kind, "round": meta.round, "why": meta.why,
                                   **({} if meta.counted else {"counted": False}),
@@ -758,7 +759,8 @@ class AgentRuntime:
             return
         # `loop.start_prompt`: the agent's first round of this run (again if that one was deferred)
         text = lp.start_text if lp.start_text is not None and self.state.loop_round == 0 else lp.text
-        await self.prompt(text, loop=lp.meta.model_copy(update={"round": None, "why": why}))
+        await self.prompt(text, prompt_id=uuid.uuid4().hex if lp.meta.message_ids else None,
+                          loop=lp.meta.model_copy(update={"round": None, "why": why}))
 
     # ------------------------------------------------------------------ control
     @property

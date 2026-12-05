@@ -227,6 +227,8 @@ def _with_latency(run: RunResult) -> RunResult:
     path, record = (safe_file(run.root, name) for name in ("latency.json", latency.RECORD))
     if not path or not record or _missing_agents(run):
         return run
+    if run.compute == "local" and (_bundle(run.root) or {}).get("removed_agents"):
+        return run
     meta = _read(path)
     if not isinstance(meta, dict):
         return run
@@ -235,8 +237,9 @@ def _with_latency(run: RunResult) -> RunResult:
             return run
         replay = latency.replay_evidence(meta, latency.read_summaries(record), {a.name for a in run.agents},
                                          selector_configured=run.selector_configured,
-                                         output={a.name: a.tokens.output for a in run.agents if a.tokens})
-        if replay["latency_complete"] and not (meta["latency_s"] == 0 and run.tokens and run.tokens.output):
+                                         output={a.name: a.tokens.output for a in run.agents if a.tokens},
+                                         output_tokens=run.tokens.output if run.tokens else None)
+        if replay["latency_complete"]:
             run.latency_s = meta["latency_s"]
     except (OSError, ValueError):
         pass

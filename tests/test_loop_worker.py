@@ -204,6 +204,21 @@ async def test_a_deferred_loop_prompt_is_not_a_round(tmp_path):
     assert rt.state.loop_round == 0 and ad.sent == []
 
 
+async def test_worker_notice_prompt_id_survives_startup_buffer_deferral(tmp_path):
+    rt, ad = runtime(tmp_path, idle_grace="5s")
+    cmd = start()
+    rt.start_loop(cmd.model_copy(update={"meta": meta(round=0, message_ids=[7])}))
+    await until(lambda: custom(rt, "loop_prompt"))
+    rt.allow_starts = False
+    await rt.setup(restore=False)
+    await until(lambda: custom(rt, "prompt_deferred"))
+    [prompt] = custom(rt, "loop_prompt")
+    [deferred] = custom(rt, "prompt_deferred")
+    assert prompt["message_ids"] == [7] and prompt["prompt_id"]
+    assert deferred["prompt_ids"] == [prompt["prompt_id"]] and not ad.sent
+    await rt.stop()
+
+
 async def test_a_wake_outside_the_round_count_keeps_the_round(tmp_path):
     """`counted: false` (wake.counts_as_round false): the prompt carries the current round,
     the counter does not move, and a deferral gives nothing back."""

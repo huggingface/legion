@@ -700,6 +700,9 @@ def sweep(
     secrets: Annotated[Path | None, typer.Option(help="Mode 600 secrets file for legion init.")] = None,
     plan: Annotated[bool, typer.Option("--plan", help="Print cells and task pins without submitting.")] = False,
     json_output: bool = typer.Option(False, "--json", help="With --plan, print JSON."),
+    match_tokens: Annotated[Path | None, typer.Option(
+        "--match-tokens", help="Match each single-agent cell to its task's output budget in a team export."
+    )] = None,
     abandon: Annotated[list[str] | None, typer.Option(
         "--abandon", help="Cancel an open attempt's Slurm jobs and mark it abandoned so a resume can retry it (repeatable)."
     )] = None,
@@ -728,7 +731,7 @@ def sweep(
         spec_overrides = parse(ctx.meta.get("spec_args", []), Spec)
         profile = profile_path(profile)
         planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets,
-                                         overrides=spec_overrides)
+                                         overrides=spec_overrides, match_tokens=match_tokens)
         if plan:
             cells = [{**cell.describe(), "bucket_id": cell.spec.bucket_id,
                       "inference": {"urls": cell.spec.inference.urls}} for cell in planned.cells]

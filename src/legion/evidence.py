@@ -121,6 +121,14 @@ def _latency_metadata(path: Path | None) -> dict:
     return meta
 
 
+def _clock_scope(mode: str | None, planned: int | None, agents: set[str], meta: dict,
+                 streams: list[list[dict]]) -> dict[str, bool]:
+    observed = latency_module.worker_names(meta, streams) | agents
+    streamed = {s[0]['agent'] for s in streams} - {latency_module.SELECTOR}
+    return {'communicating': mode == 'team' and max(planned or 0, len(observed)) > 1,
+            'partial_cohort': len(agents) < (planned or 0) or bool(observed - streamed)}
+
+
 def replay_rates(rows: list[dict], *, rerating: bool = False) -> dict:
     measured = {tuple(latency_module.recorded_rates(r.get('_rates') or {}).values()) for r in rows
                 if r.get('latency_s') is not None or r.get('agent_latency_complete')}
@@ -256,13 +264,16 @@ def _mode_rows(run: results.RunResult, selector_artifacts: list[str] | None) -> 
     replay = latency_module.replay_evidence(
         meta, streams, trial_agents, selector_configured=configured,
         missing_agents=missing or bool(doc and doc.get("removed_agents")), output=output,
+        output_tokens=run.tokens.output if run.tokens else None,
     )
     complete_clocks = latency_module.complete_agent_clocks(
-        meta, streams, output, communicating=run.mode == "team" and (run.planned_agents or len(run.agents)) > 1)
+        meta, streams, output, **_clock_scope(run.mode, run.planned_agents, trial_agents, meta, streams))
     tokens = run.tokens
     if missing and run.stop_on_success:
-        active = trial_agents | {a.name for a in run.agents if a.tokens}
-        tokens = token_accounting.add([a.tokens for a in run.agents if a.name in active]
+        usage = {a.name: a.tokens for a in run.agents if a.tokens}
+        active = trial_agents | usage.keys()
+        active |= {s[0]['agent'] for s in streams if s[0].get('sources') and s[0]['agent'] != latency_module.SELECTOR}
+        tokens = token_accounting.add([usage.get(name) for name in sorted(active)]
                                       + (results.local_removed_tokens(run.root, doc, active) if doc else []))
     rows = []
     for agent in run.agents:
@@ -327,16 +338,17 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
                     complete = complete and replay_ok
             else:
                 new, complete = replay_new, replay_ok
-            if (total_output or 0) > 0 and row.get('latency_s') == 0:
-                complete = False
+            zero_run = not record and (total_output or 0) > 0 and row.get('latency_s') == 0
+            zero_agents = {r.get('agent') for r in cohort if not record and r.get('agent_latency_s') == 0
+                           and ((r.get('agent_tokens') or {}).get('output') or 0) > 0}
             clocks = latency_module.complete_agent_clocks(
-                meta, streams, output, communicating=row.get('mode') == 'team'
-                and (row.get('planned_agents') or len(agents)) > 1)
+                meta, streams, output, **_clock_scope(row.get('mode'), row.get('planned_agents'), agents, meta, streams))
             have_clocks = record is not None and meta.get('agents') is not None
             all_clocks = agents <= clocks
-            complete = complete and (not have_clocks or all_clocks)
-            cache[name] = (new if complete else None, complete, meta, clocks, have_clocks, all_clocks)
-        new, complete, meta, clocks, has_record, all_clocks = cache[name]
+            complete = complete and not (zero_run or zero_agents) and (not have_clocks or all_clocks)
+            cache[name] = (new if complete else None, complete, meta, clocks, have_clocks, all_clocks,
+                           zero_run, zero_agents)
+        new, complete, meta, clocks, has_record, all_clocks, zero_run, zero_agents = cache[name]
         row['new_prefill'] = row['_new_prefill'] = new
         row['latency_complete'] = complete
         row['_rates'] = latency_module.recorded_rates(meta)
@@ -347,8 +359,13 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
             row['agent_latency_s'] = meta['agents'].get(row.get('agent')) if row['agent_latency_complete'] else None
             if not all_clocks:
                 row['worker_latency_complete'] = False
-        elif not row.get('agent_latency_complete', row.get('worker_latency_complete', complete)):
-            row['agent_latency_s'] = None
+        else:
+            if zero_run or zero_agents:
+                row['worker_latency_complete'] = False
+            if zero_run or row.get('agent') in zero_agents:
+                row['agent_latency_complete'] = False
+            if not row.get('agent_latency_complete', row.get('worker_latency_complete', complete)):
+                row['agent_latency_s'] = None
         row['_source'] = str(index.resolve())
         if selector_artifacts is not None:
             trial = export.safe_dir(index.parent / name, row.get('trial') or '')
@@ -411,8 +428,7 @@ def _winning_clock(winners: list[dict]) -> float | None:
     clocks = []
     for row in winners:
         clock = row.get('agent_latency_s')
-        if (not row.get('agent_latency_complete', row.get('worker_latency_complete', row.get('latency_complete')))
-                or clock is None or clock == 0 and ((row.get('agent_tokens') or {}).get('output') or 0) > 0):
+        if not row.get('agent_latency_complete', row.get('worker_latency_complete', row.get('latency_complete'))) or clock is None:
             return None
         clocks.append(clock)
     return min(clocks) if clocks else None
@@ -467,9 +483,8 @@ def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]
                 vote = voting.vote_score(votes)
             except ValueError:
                 pass  # Contradictory verifier rewards make the vote unscorable.
-        metrics[f'Vote@{k}'] = _metric(vote, straggler,
-                                      output if full_cohort and known_latency else None,
-                                      total if full_cohort and known_latency else None)
+        metrics[f'Vote@{k}'] = _metric(vote, straggler if complete else None,
+                                      output if complete else None, total if complete else None)
     if first.get('selector_configured') or first.get('selector_called'):
         selection = first.get('selection') or {}
         winner = next((r for r in scored if r['agent'] == selection.get('agent')
@@ -624,9 +639,10 @@ def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list
         result = latency_module.derive(summaries, board, prefill_rate, decode_rate)
         reported = {r.get('agent'): (r.get('agent_tokens') or {}).get('output') for r in group}
         first = group[0]
-        clocks = latency_module.complete_agent_clocks(
-            {**meta, **result}, summaries, reported, communicating=first.get('mode') == 'team'
-            and (first.get('planned_agents') or len(agents)) > 1)
+        scope = _clock_scope(first.get('mode'), first.get('planned_agents'), agents, meta, summaries)
+        clocks = latency_module.complete_agent_clocks({**meta, **result}, summaries, reported, **scope)
+        if scope['communicating'] and 'incomplete_agents' not in meta:
+            clocks &= latency_module.complete_agent_clocks(meta, summaries, reported, **scope)
         worker_complete = worker_complete and agents <= clocks and not result['incomplete_agents']
         rates = {'prefill_rate': prefill_rate, 'decode_rate': decode_rate}
         output.extend({**row, 'latency_s': result['latency_s'] if worker_complete and row.get('latency_complete') else None,

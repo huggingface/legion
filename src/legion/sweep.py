@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import secrets
@@ -128,6 +129,7 @@ class Plan:
     source_hash: str
     credentials: tuple[str, ...] = field(repr=False)
     overrides: dict[str, Any] = field(default_factory=dict, repr=False)
+    token_evidence: Path | None = None
 
 
 def _selector_cells(config: SelectorConfig, cells: list[Cell]) -> tuple[list[Cell], list[Cell]]:
@@ -250,8 +252,79 @@ def _sweep_error(exc: BaseException, credentials: tuple[str, ...]) -> str:
     return safe_error(ValueError(details), credentials)
 
 
+def _team_token_budgets(path: Path) -> tuple[Path, dict[str, tuple[str, Any]]]:
+    """One team arm's task-level output totals from an export."""
+    # Only token-matched plans need the export reader.
+    from legion import evidence
+
+    if path.is_dir():
+        candidates = (path / "summary.json", path / "index.jsonl")
+        source = next((file for file in candidates if file.is_file()), None)
+    else:
+        source = path if path.name in ("summary.json", "index.jsonl") and path.is_file() else None
+    if source is None:
+        raise ValueError(f"--match-tokens {path}: expected an export with summary.json or index.jsonl")
+    if source.name == "index.jsonl":
+        doc = evidence.summarize(evidence.load_paths([source]), draws=1)
+    else:
+        doc = json.loads(source.read_text())
+    items = doc.get("per_task") if isinstance(doc, dict) else None
+    arms = doc.get("arms", {}) if isinstance(doc, dict) else {}
+    if not isinstance(items, list) or not isinstance(arms, dict) or any(
+            not isinstance(row, dict) or not isinstance(row.get("arms"), dict) for row in items):
+        raise ValueError(f"--match-tokens {source}: invalid task-level export summary")
+    names = set(arms) | {name for row in items for name in row["arms"]}
+    teams = set()
+    for name in names:
+        metadata = arms.get(name)
+        kind = metadata.get("kind") if isinstance(metadata, dict) else None
+        if kind == "team" or (kind in (None, name) and re.fullmatch(r"team(?:@\d+)?", name, re.IGNORECASE)):
+            teams.add(name)
+    if len(teams) != 1:
+        raise ValueError(f"--match-tokens {source}: expected a single unambiguous team arm")
+    team = next(iter(teams))
+    budgets = {}
+    for row in items:
+        if team not in row["arms"]:
+            continue
+        task, metrics = row.get("task"), row["arms"][team]
+        if not isinstance(task, str) or not task.rsplit("/", 1)[-1] or not isinstance(metrics, dict):
+            raise ValueError(f"--match-tokens {source}: invalid task or team metrics")
+        leaf = task.rsplit("/", 1)[-1]
+        if leaf in budgets:
+            raise ValueError(f"--match-tokens {source}: ambiguous task {leaf!r} ({budgets[leaf][0]!r}, {task!r})")
+        budgets[leaf] = task, metrics.get("output_tokens")
+    return source, budgets
+
+
+def _match_cell_tokens(raw: dict, rendered: dict, budgets: dict[str, tuple[str, Any]]) -> None:
+    task_spec = rendered.get("task")
+    task = task_spec.get("selector") if isinstance(task_spec, dict) else None
+    if not isinstance(task, str) or not task:
+        raise ValueError("--match-tokens requires a single task.selector per sweep cell")
+    match = budgets.get(task.rsplit("/", 1)[-1])
+    if match is None or ("/" in task and task != match[0]):
+        raise ValueError(f"--match-tokens: task {task!r} is missing from the team export")
+    count = match[1]
+    if type(count) not in (int, float) or not math.isfinite(count) or count <= 0:
+        raise ValueError(f"--match-tokens: task {task!r} requires positive output_tokens")
+    agents = rendered.get("agents")
+    roles = agents.get("roles") if isinstance(agents, dict) else None
+    role_loops = ([name for name, role in roles.items() if isinstance(role, dict) and role.get("loop") is not None]
+                  if isinstance(roles, dict) else [])
+    loop = roles[role_loops[0]]["loop"] if len(role_loops) == 1 else rendered.get("loop")
+    if not isinstance(loop, dict) or not isinstance(loop.get("while"), dict):
+        raise ValueError(f"--match-tokens: task {task!r} requires loop.while")  # noqa: TRY004
+    final_spec = loop.get("final")
+    final = final_spec.get("agent_output_tokens") if isinstance(final_spec, dict) else None
+    if final is not None and (type(final) is not int or final < 1):
+        raise ValueError(f"--match-tokens: task {task!r} has invalid loop.final.agent_output_tokens")
+    target = raw["agents"]["roles"][role_loops[0]] if len(role_loops) == 1 else raw
+    target["loop"]["while"]["agent_output_tokens"] = max(1, round(count) - (final or 0))
+
+
 def make_plan(path: Path, *, profile: str | Path | None = None, secrets_file: Path | None = None,
-              overrides: dict[str, Any] | None = None) -> Plan:
+              overrides: dict[str, Any] | None = None, match_tokens: Path | None = None) -> Plan:
     """Expand and validate a matrix without contacting a controller, Hub or scheduler."""
     profile = profile_path(profile)
     env = dict(os.environ)
@@ -267,13 +340,14 @@ def make_plan(path: Path, *, profile: str | Path | None = None, secrets_file: Pa
         credentials += tuple(file_values.values())
         env.update(file_values)
     try:
-        return _plan(path, profile, secrets_file, env, credentials, overrides or {})
+        return _plan(path, profile, secrets_file, env, credentials, overrides or {}, match_tokens)
     except (OSError, TypeError, ValueError) as exc:
         raise ValueError(_sweep_error(exc, credentials)) from None
 
 
 def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
-          env: dict[str, str], credentials: tuple[str, ...], overrides: dict[str, Any]) -> Plan:
+          env: dict[str, str], credentials: tuple[str, ...], overrides: dict[str, Any],
+          match_tokens: Path | None = None) -> Plan:
     if "name" in overrides:
         raise ValueError("--name: sweep assigns a unique name to each attempt")
     config_data = _yaml(path)
@@ -290,6 +364,12 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         if cache.is_absolute() or not cache.parts or '..' in cache.parts or not config.selector.cache.strip():
             raise ValueError('selector.cache must be a relative file path inside the sweep root')
     source = (path.parent / config.spec).resolve()
+    token_evidence, budgets = None, None
+    if match_tokens is not None:
+        match_tokens = match_tokens.expanduser().resolve()
+        evidence_file, budgets = _team_token_budgets(match_tokens)
+        token_evidence = evidence_file if match_tokens == source.parent else match_tokens
+    excluded = tuple(p for p in (secrets_file, token_evidence) if p is not None)
     base = _yaml(source)
     base = overlay(base, config.overrides, delete_none=True)
     if is_yaml(profile):
@@ -297,7 +377,7 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary) / "experiment"
         rundir.copy_experiment(source.parent, stage, rundir.InitReport(),
-                               need=source.name, exclude=secrets_file)
+                               need=source.name, exclude=excluded)
         source_hash = _tree_hash(stage)
     axes = sorted(config.matrix)
     for axis in axes:
@@ -315,6 +395,8 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         raw = overlay(raw, overrides, delete_none=True)
         # The actual attempt gets its own name, independent of any name in the base spec.
         raw = deepcopy({**raw, "name": f"sweep-{key}"})
+        if budgets is not None:
+            _match_cell_tokens(raw, substitute(raw, env), budgets)
         spec = Spec.model_validate(substitute(raw, env))
         dependencies = _bind_dependencies(raw, spec, source.parent, secrets_file)
         spec = Spec.model_validate(substitute(raw, env))
@@ -328,6 +410,8 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         else:
             dependency_hash = _digest({})
         roles = spec.roles()
+        if budgets is not None and (len(roles) != 1 or next(iter(roles.values())).count != 1):
+            raise ValueError(f"--match-tokens {labels}: each sweep cell must have one agent")
         if (spec.compute.kind != "slurm" or spec.spawn
                 or any(role.ramp is not None or role.count == 0 for role in roles.values())):
             raise ValueError(f"{labels}: sweeps need a fixed-team Slurm spec")
@@ -350,7 +434,7 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         fingerprint_config.pop('selector')  # Existing sweeps retain their resume fingerprint.
     fingerprint = _digest([fingerprint_config, [c.fingerprint for c in cells],
                            hashlib.sha256(profile.read_bytes()).hexdigest() if profile else None])
-    return Plan(config, source, cells, fingerprint, source_hash, credentials, deepcopy(overrides))
+    return Plan(config, source, cells, fingerprint, source_hash, credentials, deepcopy(overrides), token_evidence)
 
 
 class Attempt(BaseModel):
@@ -407,7 +491,8 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
     with tempfile.TemporaryDirectory(dir=run) as temporary:
         stage = Path(temporary) / rundir.EXPERIMENT
         rundir.copy_experiment(plan.source.parent, stage, rundir.InitReport(),
-                               need=plan.source.name, exclude=secrets_file)
+                               need=plan.source.name,
+                               exclude=tuple(p for p in (secrets_file, plan.token_evidence) if p is not None))
         if _tree_hash(stage) != plan.source_hash:
             raise ValueError("experiment files changed since the sweep was planned")
         staged_deps = Path(temporary) / "dependencies"
@@ -938,7 +1023,8 @@ def _results_present(run: Path, agents: list[str], expected: int,
         return True
     # An actual win can end peers before their Trials start or while they are being cancelled.
     return (winner.reward is not None and winner.reward >= 1
-            and all(trial.exception_type == "CancelledError" for trial in ungraded.values()))
+            and all(trial.exception_type == "CancelledError" or trial.result_sha256 is None
+                    for trial in ungraded.values()))
 
 
 def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None,

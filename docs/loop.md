@@ -329,8 +329,9 @@ controller also writes `final_round` into the agent's stream.
 ### Commands and API
 
 - `PromptCommand.loop: LoopMeta` (optional, omitted from the wire when unset): `text` is a
-  template; `LoopMeta {kind, type, round, started_at, wall_s, cap_usd, why, counted, wake, final_id}` is what
-  the worker renders it with. `round: null` lets the worker number it; `final_id` identifies a final round across retries.
+  template. The worker renders it using `LoopMeta {kind, type, round, started_at, wall_s, cap_usd, why, counted, wake, final_id, final_agents, message_ids}`.
+  `round: null` lets the worker number it. `final_id` identifies a final round across retries,
+  `final_agents` records its participants, and `message_ids` records the board messages delivered with the prompt.
 - `LoopStartCommand {agent, text, start_text, meta, max_rounds, deadline, run, refresh}` and
   `LoopStopCommand {agent, reason}`: worker-side `turn_end`. `start_text` (`loop.start_prompt`)
   is sent instead of `text` while the worker's round count for the run is 0. Workers never

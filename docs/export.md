@@ -124,6 +124,8 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    The controller writes this stream to the run's `latency.jsonl` in the local bundle or
    bucket. Export combines it with the worker streams and preserves the selected Trial ID.
    Missing selector usage leaves Select@k latency unscored while worker metrics can still replay.
+   Selector prompts can include ATIF tool calls and bounded tool observations alongside agent
+   messages. The context window sets the candidate text budget when it is known.
 
 A final round joins all participating pre-final clocks when its stop reason is `quiet`,
 `agents_done`, `max_rounds`, `agent_output_tokens`, or `agent_usd`. Deadline and manual
@@ -151,12 +153,11 @@ What each harness records, and what is approximated:
 - Rule 2 uses the measured intervals, so read-only tools that a harness ran one after another
   count in full.
 - Rule 3: a wait the agent writes itself (`sleep`, a polling loop) counts as tool time.
-- Rule 4: a board message counts as shown when its id is in a tool result (msgboard's JSON or a
-  compact `#id sender` line), or when a loop or wake prompt's notices name it. A notice names
-  senders and threads, not messages, so it counts each named sender's newest message in the
-  thread created before the prompt. A `spawn.prompt` arrives as the target's next prompt after
-  the call returned. The sender's clock is read at the send, by wall time, so clock skew
-  between the board and the workers shifts it slightly. A spawn happens when the parent's
+- Rule 4: a board message counts as shown when its ID appears in a tool result or a prompt's
+  delivered message IDs. Legacy notices resolve to the newest message for each named sender
+  in the thread before the prompt. Replay joins to the sender's post tool result when captured.
+  The board timestamp is the fallback and can shift the join under clock skew. A
+  `spawn.prompt` arrives as the target's next prompt after the call returned. A spawn happens when the parent's
   `spawn.spawn` result names the child, or just before the child's first event when that is
   earlier (or no result names it); the parent
   comes from the child's `session_started` event. `legion prompt --children` is the operator's,

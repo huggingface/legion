@@ -27,6 +27,7 @@ from legion.models import Inference
 from legion.selector_config import DEFAULT_SELECTOR_TIMEOUT
 
 MAX_TEXT = 64000
+MAX_OBSERVATION = 4000
 DRAWS = 4
 TEMPERATURE = 0
 
@@ -60,6 +61,34 @@ def artifact_paths(artifacts: list[str]) -> tuple[Path, ...]:
         else:
             paths.extend((Path(rel), Path(f'artifacts/{rel}')))
     return tuple(paths)
+
+
+def _trajectory_step(step: dict):
+    message = _text(step.get('message'))
+    if message and step.get('source') == 'agent':
+        yield message
+    calls = step.get('tool_calls')
+    names = {}
+    for call in calls if isinstance(calls, list) else ():
+        if isinstance(call, dict) and (name := _text(call.get('function_name'))):
+            if isinstance(call_id := call.get('tool_call_id'), str):
+                names[call_id] = name
+            arguments = json.dumps(call.get('arguments', {}), ensure_ascii=False, sort_keys=True)
+            yield f'Tool call {name}: {arguments}'
+    observation = step.get('observation')
+    results = observation.get('results') if isinstance(observation, dict) else None
+    if isinstance(results, list):
+        lines = []
+        for result in results:
+            if isinstance(result, dict) and (content := _text(result.get('content'))):
+                call_id = result.get('source_call_id')
+                name = names.get(call_id, call_id) if isinstance(call_id, str) else None
+                label = f'Tool observation {name}' if name else 'Tool observation'
+                lines.append(f'{label}: {_cap(content, MAX_OBSERVATION)}')
+        if lines:
+            yield _cap('\n'.join(lines), MAX_OBSERVATION)
+    elif text := _text(observation):
+        yield f'Tool observation: {_cap(text, MAX_OBSERVATION)}'
 
 
 def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: Path | None = None) -> tuple[str | None, str | None]:
@@ -96,12 +125,13 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
             text = _text(step.get('message'))
             if text and step.get('source') == 'user' and not problem:
                 problem = text
-            if text and step.get('source') == 'agent':
-                assistant_messages.append(text)
+            assistant_messages.extend(_trajectory_step(step))
         if assistant_messages:
             trajectory_candidate = '\n\n'.join(assistant_messages)
     session_candidate = None
-    for root in (sessions, export.safe_dir(trial, 'agent/pi/sessions')):
+    need_session = candidate is None and trajectory_candidate is None
+    roots = (sessions, export.safe_dir(trial, 'agent/pi/sessions')) if need_session or not problem else ()
+    for root in roots:
         if root is None:
             continue
         for path in sorted(root.rglob('*.jsonl')):
@@ -109,19 +139,22 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
             if not safe:
                 continue
             assistant_messages = []
-            for line in safe.read_text(errors='replace').splitlines():
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                message = entry.get('message') if isinstance(entry, dict) else None
-                if not isinstance(message, dict):
-                    continue
-                text = _text(message.get('content'))
-                if text and message.get('role') == 'user' and not problem:
-                    problem = text
-                if text and message.get('role') == 'assistant':
-                    assistant_messages.append(text)
+            with safe.open(errors='replace') as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    message = entry.get('message') if isinstance(entry, dict) else None
+                    if not isinstance(message, dict):
+                        continue
+                    text = _text(message.get('content'))
+                    if text and message.get('role') == 'user' and not problem:
+                        problem = text
+                        if not need_session:
+                            break
+                    if text and need_session and message.get('role') == 'assistant':
+                        assistant_messages.append(text)
             if assistant_messages:
                 session_candidate = '\n\n'.join(assistant_messages)
     if not answer:
@@ -138,7 +171,7 @@ def extract(trial: Path, answer: str | None, artifacts: list[str], *, sessions: 
         if candidate and answer:
             candidate += '\n\nFinal answer: ' + answer
         candidate = candidate or answer
-    return (_cap(candidate, MAX_TEXT) if candidate else None, _cap(problem, MAX_TEXT) if problem else None)
+    return candidate, problem
 
 
 def config(model: str, url: str | None, api_key_env: str | None, artifacts: list[str] = ()) -> tuple[str, str, str]:
@@ -380,7 +413,7 @@ def _visible(reply: str) -> str:
 def _prompt_budget(inference: Inference) -> int:
     # Reserve room for the protocol, system prompt and corrective retry.
     context = inference.context_window
-    return min(MAX_TEXT, max(1, context - _max_output(inference) - 1024) * 3) if context else MAX_TEXT
+    return max(1, context - _max_output(inference) - 2048) * 3 if context else MAX_TEXT
 
 
 def _messages(candidates: list[tuple[str, str | None]], budget: int) -> list[dict]:

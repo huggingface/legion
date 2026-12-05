@@ -1185,6 +1185,10 @@ async def test_removing_final_drops_its_queued_prompts(sim):
     st = (await sim.c.get("/swarms/demo/loop")).json()[0]
     assert (st["state"], st["final_sent"]) == ("done", 0)
     assert sim.swarm_events()[-1][1]["dropped"] == 2
+    queued = {d["prompt_id"] for kind, d in sim.swarm_events() if kind == "final_round"}
+    dropped = {d["prompt_id"] for kind, d in sim.swarm_events()
+               if kind == "prompt_deferred" and d["reason"] == "dropped"}
+    assert len(queued) == 2 and queued == dropped
 
 
 async def test_finish_never_resends_a_fetched_final(sim):

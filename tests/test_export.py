@@ -587,16 +587,34 @@ def test_codex_counts_output_only_calls_without_totals_and_pairs_local_shell(tmp
 
     session = jsonl(tmp_path / "rollout-1.jsonl", [
         item(1, {"type": "local_shell_call", "id": "c1",
-                 "action": {"command": ["legion-tool message_board.post"]}}),
+                 "action": {"command": ["legion-tool", "message_board.post"]}}),
         item(2, {"type": "local_shell_call_output", "id": "c1", "output": '{"id":7,"channel_id":1,"seq":1}'}),
         count(3, 20), count(4, 5),
+        item(5, {"type": "local_shell_call", "id": "wait",
+                 "action": {"command": ["legion-tool", "message_board.wait"]}}),
+        item(15, {"type": "local_shell_call_output", "id": "wait", "output": "{}"}),
     ])
     summary = latency.summarize("a", "codex", session.parent, "*.jsonl")
     assert [(r["ts"] - T0, r["type"]) for r in summary[1:]] == [
-        (1, "call"), (2, "tool"), (2, "posted"), (4, "call")]
+        (1, "call"), (2, "tool"), (2, "posted"), (2, "seen"), (4, "call")]
     result = latency.derive([summary], decode_rate=1)
     assert result["call_output_tokens"] == {"a": 25}
     assert result["latency_s"] == 26
+
+
+def test_chained_board_post_keeps_peer_reads(tmp_path):
+    session = jsonl(tmp_path / 's.jsonl', pi_entries(
+        ('call', 1, 0, 1, [('c', 'legion-tool message_board.post && legion-tool message_board.read',
+                            '{"id":8,"channel_id":1,"seq":2}\n{"id":7,"channel_id":1,"seq":1}\n#7 done',
+                            2, 0)])))
+    b = latency.summarize('b', 'pi', session.parent, PI_GLOB)
+    assert next(r for r in b if r.get('type') == 'seen')['ids'] == [7, 8]
+    board = jsonl(tmp_path / 'board.jsonl', [
+        {'message': {'id': mid, 'sender': {'external_id': who}, 'created_at': T0 + 1}}
+        for mid, who in [(7, 'a'), (8, 'b')]])
+    a = [{'format': latency.FORMAT, 'agent': 'a'}, {'type': 'call', 'ts': T0 + 8, 'new': 0, 'out': 6},
+         {'type': 'posted', 'ts': T0 + 9, 'ids': [7]}]
+    assert latency.derive([b, a], latency.Board(board), decode_rate=1)['agents']['b'] == 6
 
 
 def test_legacy_coalesced_notices_include_all_lines_and_hidden_senders(tmp_path):

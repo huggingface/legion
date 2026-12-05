@@ -299,7 +299,9 @@ def test_remote_selector_inherits_generation_budget_and_turn_timeout(remote_run,
 
 
 def test_remote_selector_keeps_a_graded_candidate_without_text(remote_run, store, respx_mock):
-    app, spec, agents, bucket, _ = remote_run()
+    name = next(f'rotated-{i}' for i in range(30)
+                if int.from_bytes(hashlib.sha256(f'rotated-{i}'.encode()).digest()[:8], 'big') % 2 == 1)
+    app, spec, agents, bucket, _ = remote_run(name)
     prefix = f'{spec.swarm}/agent/{agents[0]}/harness/results/t2/'
     for path in bucket.list(prefix):
         if path.endswith(('trajectory.json', 'answer.txt')):
@@ -308,7 +310,8 @@ def test_remote_selector_keeps_a_graded_candidate_without_text(remote_run, store
     _release(app, store, spec.swarm)
     with TestClient(app, headers={'Authorization': f'Bearer {TOKEN}'}) as client:
         response = client.post(f'/swarms/{spec.swarm}/selection')
-    assert response.status_code == 200 and response.json()['recorded']
+    assert response.status_code == 200
+    assert response.json() == {'recorded': True, 'selected': {'agent': agents[1], 'trial': 't2'}}
     messages = json.loads(route.calls[0].request.content)['messages']
     assert '[no output]' in messages[-1]['content']
     assert 'Solution 2' in messages[-1]['content']
@@ -414,6 +417,9 @@ def test_team_race_missing_peer_session_only_blocks_dependent_winner(tmp_path, d
     assert arm['accuracy']['mean'] == 1
     assert arm['latency_s']['mean'] == (None if depends_on_peer else 2)
     assert arm['tokens']['output_mean'] == 30
+    rerated = comparison.compare([out], prefill_rate=200, decode_rate=20)['arms']['Team@2']
+    assert rerated['latency_s']['mean'] == (None if depends_on_peer else 1)
+    assert rerated['tokens']['output_mean'] == 30
 
 
 @pytest.mark.parametrize('mode,arm', [('parallel', 'Pass@2'), ('team', 'Team@2')])

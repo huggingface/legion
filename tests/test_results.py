@@ -675,6 +675,11 @@ def test_load_includes_recorded_derived_latency(tmp_path):
     assert results.load(root).latency_s is None
     meta.write_text('{"latency_s": 2.5, "board": true, "prefill_rate": 1, "decode_rate": 1}')
     assert results.load(root).latency_s is None
+    meta.write_text('{"latency_s": 2.5, "board": true}')
+    (root / 'run.json').write_text(json.dumps({
+        **json.loads((root / 'run.json').read_text()), 'removed_agents': [{'name': 'removed'}],
+    }))
+    assert results.load(root).latency_s is None
 
 
 def test_compare_export_summaries_and_cli(tmp_path):

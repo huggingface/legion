@@ -262,6 +262,79 @@ def test_speedup_keeps_zero_denominator_tasks_in_the_pair():
     assert stats.speedup([(0, 0)]) == {'mean': None, 'median': None, 'ci95': None, 'tasks': 1}
 
 
+@pytest.mark.parametrize('draws', [0, -1, True, 1.5])
+def test_speedup_rejects_invalid_draws(draws):
+    with pytest.raises(ValueError, match='positive integer'):
+        stats.speedup([(1, 2)], draws=draws)
+
+
+@pytest.mark.parametrize('latency_s', [-1, float('nan'), float('inf'), '5', True])
+def test_speedup_rejects_invalid_latencies(latency_s):
+    with pytest.raises(ValueError, match='finite non-negative'):
+        stats.speedup([(1, latency_s)])
+
+
+@pytest.mark.parametrize('reward,worker_latency,expected', [(1, False, 30), (None, True, None)])
+def test_vote_keeps_graded_tokens_without_clocks_but_rejects_ungraded_cohorts(reward, worker_latency, expected):
+    rows = [{'job': 'parallel', 'agent': 'a', 'trial': 't1', 'task': 'x', 'mode': 'parallel',
+             'planned_agents': 2, 'answer': '1', 'reward': 1, 'worker_latency_complete': worker_latency,
+             'agent_latency_s': 10 if worker_latency else None, 'tokens': {'output': 30, 'total_input': 5}}]
+    rows.append({**rows[0], 'agent': 'b', 'reward': reward})
+    metrics = evidence.summarize(rows)['per_task'][0]['arms']['Vote@2']
+    assert metrics['latency_s'] is None
+    assert metrics['output_tokens'] == expected
+    assert metrics['total_tokens'] == (35 if expected else None)
+
+
+@pytest.mark.parametrize('zero_run', [False, True])
+def test_index_only_drops_zero_clocks_with_positive_output(tmp_path, zero_run):
+    rows = [{'job': 'parallel', 'agent': name, 'trial': 't1', 'task': 'x', 'mode': 'parallel',
+             'planned_agents': 2, 'reward': 1, 'worker_latency_complete': True, 'latency_complete': True,
+             'agent_latency_s': 0, 'latency_s': 0 if zero_run else 5, 'new_prefill': 1,
+             'agent_tokens': {} if zero_run else {'output': 2}, 'tokens': {'output': 4, 'total_input': 5}}
+            for name in ('a', 'b')]
+    index = tmp_path / 'index.jsonl'
+    index.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    loaded = evidence.load_paths([index])
+    assert all(r['agent_latency_s'] is None and not r['agent_latency_complete']
+               and not r['worker_latency_complete'] for r in loaded)
+    assert comparison.compare([index])['arms']['Pass@2']['latency_s']['mean'] is None
+
+
+def test_spawned_team_requires_board_when_only_the_lead_has_a_trial(tmp_path):
+    job = tmp_path / 'team'
+    job.mkdir()
+    index = tmp_path / 'index.jsonl'
+    row = {'job': 'team', 'agent': 'lead', 'trial': 't1', 'task': 'x', 'mode': 'team',
+           'reward': 1, 'stop_on_success': True, 'agent_latency_s': 2,
+           'latency_s': 2, 'new_prefill': 0, 'agent_latency_complete': True, 'worker_latency_complete': False}
+    index.write_text(json.dumps(row) + '\n')
+    streams = [[{'format': latency.FORMAT, 'agent': name, 'parent': parent, 'sources': {'s': 1}},
+                {'type': 'call', 'ts': 1, 'new': 0, 'out': 100}]
+               for name, parent in [('lead', None), ('helper', 'lead')]]
+    (job / 'latency.jsonl').write_text(''.join(latency.dumps(s) for s in streams))
+    (job / 'latency.json').write_text(json.dumps({**latency.derive(streams), 'board': False}))
+    loaded, = evidence.load_paths([index])
+    assert not loaded['agent_latency_complete'] and loaded['agent_latency_s'] is None
+    rerated, = evidence.rerate([{**row, '_source': str(index)}], prefill_rate=100, decode_rate=10)
+    assert not rerated['agent_latency_complete'] and rerated['agent_latency_s'] is None
+
+
+def test_partial_raw_race_cost_counts_untrialed_peers_with_sessions(tmp_path):
+    bundle = make_two_agent_bundle(tmp_path, answers=False)
+    doc = json.loads((bundle / 'run.json').read_text())
+    doc['spec'].update(mode='team', stop_on_success=True)
+    doc['stop_reason'] = 'success'
+    (bundle / 'run.json').write_text(json.dumps(doc))
+    (bundle / 'agents/_harbor/b/trials/r-b-t1/result.json').unlink()
+    streams = [[{'format': latency.FORMAT, 'agent': name, 'sources': {'s': 1}},
+                {'type': 'call', 'ts': 1, 'new': 0, 'out': 10}] for name in ('a', 'b')]
+    (bundle / 'latency.jsonl').write_text(''.join(latency.dumps(s) for s in streams))
+    (bundle / 'latency.json').write_text(json.dumps({**latency.derive(streams), 'board': True}))
+    winner, = evidence.load_paths([bundle])
+    assert winner['agent_tokens']['output'] == 10 and winner['tokens'] is None
+
+
 def test_index_without_summary_preserves_recorded_rates_and_rejects_invalid_metadata(tmp_path):
     bucket = tmp_path / 'bucket'
     trial_result(bucket / 'agent/a/harness/results/t1', 't1')

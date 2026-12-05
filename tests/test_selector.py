@@ -12,7 +12,7 @@ from legion.cli import app
 from legion.evidence import load_paths
 from legion.harbor.results import safe_error
 from legion.models import Inference
-from legion.selector import extract, select
+from legion.selector import choose, extract, select
 from legion.selector_config import from_run, from_spec, selector_timeout
 from tests.conftest import make_spec
 from tests.evidence_helpers import row
@@ -135,7 +135,60 @@ def test_full_trajectory_precedes_answer(tmp_path):
     write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
         {'source': 'agent', 'message': 'reason ' * 20000}]}))
     candidate, _ = extract(tmp_path, None, [])
-    assert len(candidate) <= 64000 and candidate.endswith('Final answer: 42')
+    assert len(candidate) > 64000 and candidate.endswith('Final answer: 42')
+
+
+def test_atif_extracts_calls_and_bounded_observations_without_agent_prose(tmp_path):
+    write(tmp_path / 'artifacts/app/answer.txt', 'done')
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'user', 'message': 'Try a command'},
+        {'source': 'agent', 'message': '', 'tool_calls': [
+            {'tool_call_id': 'c1', 'function_name': 'maze_move', 'arguments': {'room': 'red'}}],
+         'observation': {'results': [{'source_call_id': 'c1', 'content': [
+             {'type': 'text', 'text': 'FIRST' + 'X' * 8000 + 'LAST'}]}]}},
+        {'source': 'agent', 'message': 'Next step', 'tool_calls': [
+            {'tool_call_id': 'c2', 'function_name': 'maze_look', 'arguments': {}}],
+         'observation': {'results': [{'source_call_id': 'c2', 'content': 'Exit spotted'}]}},
+    ]}))
+    candidate, problem = extract(tmp_path, None, [])
+    assert problem == 'Try a command'
+    assert candidate.startswith('Tool call maze_move: {"room": "red"}\n\nTool observation maze_move: FIRST')
+    assert '[truncated]' in candidate and 'LAST' in candidate
+    assert candidate.count('X') < 4000
+    assert 'Next step\n\nTool call maze_look: {}\n\nTool observation maze_look: Exit spotted' in candidate
+    assert candidate.endswith('Final answer: done')
+
+
+@respx.mock
+def test_selector_budget_scales_past_legacy_cap():
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}]})
+    text = 'x' * 90000 + 'DETAIL AT 90000' + 'y' * 90000 + '\nFinal answer: 42'
+    candidates = [(text, 'Independent task')] * 4
+    for window in (None, 262144):
+        inference = Inference(urls=['http://test/v1'], max_tokens=32768, context_window=window)
+        assert choose(candidates, model='m', inference=inference, usage=[]) == 0
+    small, large = [json.loads(call.request.content)['messages'][1]['content'] for call in route.calls]
+    assert 'DETAIL AT 90000' not in small and small.count('Final answer: 42') == 4
+    assert large.count('DETAIL AT 90000') == large.count('Final answer: 42') == 4
+    budget = (262144 - 32768 - 2048) * 3
+    assert budget - 10 < len(large) < budget + 100
+
+
+@respx.mock
+def test_cache_identity_includes_tool_feedback(tmp_path):
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}]})
+    cache, pool = tmp_path / 'cache.jsonl', _solo_pool()
+    path = tmp_path / 'agent/trajectory.json'
+    for feedback in ('first', 'first', 'changed'):
+        write(path, json.dumps({'steps': [{'source': 'agent', 'message': 'Action', 'observation': {
+            'results': [{'content': feedback}]}}]}))
+        pool[0]['candidate'] = extract(tmp_path, None, [])
+        select(pool, sizes=[2], model='m', url='http://test/v1', draws=1, cache=cache)
+    assert route.call_count == 2
+    keys = [json.loads(line).get('key') for line in cache.read_text().splitlines()[1:]]
+    assert len(set(keys)) == 2
 
 
 def test_slurm_selector_metadata_and_invalid_yaml(tmp_path):

@@ -905,10 +905,12 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     meta = derived or {}
     replay = latency.replay_evidence(meta, summaries, trial_agents, output=reported,
                                      selector_configured=selector_configured,
-                                     missing_agents=missing or bool(local_doc and local_doc.get('removed_agents')))
+                                     missing_agents=missing or bool(local_doc and local_doc.get('removed_agents')),
+                                     output_tokens=run_usage.output if run_usage else None)
     clock = meta.get("agents", {})
     complete_clocks = latency.complete_agent_clocks(
-        meta, summaries, reported, communicating=mode == "team" and (planned or len(found)) > 1)
+        meta, summaries, reported, communicating=mode == "team" and max(planned or 0, len(found)) > 1,
+        partial_cohort=missing)
     for row in rows:
         row |= {**replay,
                 "tokens": run_usage.model_dump() if run_usage else None,
