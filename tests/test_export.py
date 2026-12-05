@@ -593,6 +593,9 @@ def test_codex_counts_output_only_calls_without_totals_and_pairs_local_shell(tmp
         item(5, {"type": "local_shell_call", "id": "wait",
                  "action": {"command": ["legion-tool", "message_board.wait"]}}),
         item(15, {"type": "local_shell_call_output", "id": "wait", "output": "{}"}),
+        item(20, {"type": "function_call", "call_id": "wait-json", "name": "shell",
+                  "arguments": json.dumps({"command": ["legion-tool", "message_board.wait"]})}),
+        item(30, {"type": "function_call_output", "call_id": "wait-json", "output": "{}"}),
     ])
     summary = latency.summarize("a", "codex", session.parent, "*.jsonl")
     assert [(r["ts"] - T0, r["type"]) for r in summary[1:]] == [

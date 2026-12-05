@@ -557,7 +557,7 @@ class LoopEngine:
         if not self.store.swarm_flags(spec.swarm).get("released"):  # once; _keep_stopped re-stops
             self.pause(spec.swarm, interrupt=True, release=True, reason="task_success",
                        by="controller")
-        self.store.drop_prompts(spec.swarm)
+        self._drop(spec.swarm)
         now = self.clock().timestamp()
         for name, loop in self.store.get_loops(spec.swarm).items():
             if name in spec.types and loop["state"] in ("running", "final"):

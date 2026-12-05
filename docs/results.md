@@ -99,9 +99,11 @@ set. The fallback is the loop's per-agent output budget or 32,768 tokens, capped
 known context window. Selector requests use the worker turn timeout, with a minimum of 120
 seconds. If the first response needs correction, the selector asks for the choice alone and
 caps the second response at 128 tokens when thinking is disabled.
-The selector reads agent messages, tool names and arguments, and bounded tool observations
-from ATIF trajectories. It shares the available text budget across candidates using the model's
-context window, with a 64,000-character fallback when the window is unknown.
+The selector reads agent messages, tool names, bounded arguments, and bounded tool observations
+from ATIF trajectories or Pi sessions. It budgets up to two characters per available context
+token, with a 64,000-character starting budget when the window is unknown. If the provider
+rejects a request for exceeding its context length, Legion halves the text budget and retries
+while it can still shorten the prompt.
 
 ## Outcomes
 

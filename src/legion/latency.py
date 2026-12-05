@@ -35,7 +35,7 @@ FORMAT = "legion-latency/1"
 SELECTOR = "_selector"
 RECORD = "latency.jsonl"  # the summary the worker records in the agent's harness home
 MISSING_SESSIONS = ".sessions-incomplete"  # session files the harness could not keep
-REPLAY_VERSION = 3  # preserve reads chained with posts and normalize shell argv
+REPLAY_VERSION = 4  # normalize shell argv in Codex JSON-string arguments
 PREFILL_RATE = 15_000.0  # tokens/s, the paper's constants
 DECODE_RATE = 50.0
 POOL_MIN = 8  # agents: fewer are summarized in this process (a pool costs more than it saves)
@@ -111,8 +111,13 @@ class _Pass1:
         """What a tool call is to the rules: a wait, a spawn, a report (`sent`), or plain."""
         if name in SUBAGENT_TOOLS:
             return ("wait",)
-        argv = args.get("command") if isinstance(args, dict) else None
         text = args if isinstance(args, str) else json.dumps(args)
+        if isinstance(args, str) and args.lstrip().startswith("{"):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                pass  # a plain shell command can also start with a brace
+        argv = args.get("command") if isinstance(args, dict) else None
         if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv):
             text = " ".join(argv) + " " + text
         if not (m := COMMAND.search(text)):  # by the command run, not words in its arguments

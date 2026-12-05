@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -397,7 +397,10 @@ def copy_experiment_tree(src: Path, dst: Path, *, exclude: Path | tuple[Path, ..
                          symlinks: bool = False) -> None:
     """Copy inputs, checking excluded file identities even below linked directories."""
     paths = (exclude,) if isinstance(exclude, Path) else exclude or ()
-    excluded = tuple(path.stat() for path in paths)
+    excluded = []
+    for path in paths:
+        with suppress(FileNotFoundError):
+            excluded.append(path.stat())
 
     def ignore(directory: str, names: list[str]) -> set[str]:
         ignored = {"__pycache__"}

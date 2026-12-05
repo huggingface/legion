@@ -1407,16 +1407,17 @@ async def test_a_loop_hashed_before_the_field_deletions_resumes_quietly(sim):
 async def test_success_heartbeat_stops_once_and_survives_restart(sim, enabled):
     from legion.controller.loop import LoopEngine
 
-    await sim.apply({"prompt": "work", "while": {"max_rounds": 3}})
+    await sim.apply({"prompt": "work", "every": "30s", "while": {"max_rounds": 3}})
     spec = sim.store.get_swarm("demo")["spec"]
     spec.stop_on_success = enabled
     spec.types["researcher"].harbor.config["success_check"] = {
         "service": "puzzle", "command": "check"}
     response = await sim.c.put("/swarms/demo", json=spec.model_dump(mode="json"))
     assert response.status_code == 200
+    await sim.heartbeat()
     sim.tick()
-    await sim.heartbeat(working=(A0, A1))
-    await sim.commands()
+    queued = {row["agent"]: json.loads(row["body"])["prompt_id"] for row in sim.store.prompts_for_worker(W0)}
+    assert queued.keys() == {A0, A1}
     # A transcript claim must never invoke the policy.
     await sim.events(A0, ("task_success", {"success": True}))
     assert sim.store.get_control("demo", "success") is None
@@ -1433,7 +1434,11 @@ async def test_success_heartbeat_stops_once_and_survives_restart(sim, enabled):
     winner = sim.store.get_control("demo", "success")
     assert bool(winner) is enabled
     if not enabled:
+        assert sim.store.pending_counts("demo") == {A0: 1, A1: 1}
         return
+    for agent, prompt_id in queued.items():
+        dropped = [e["data"] for e in sim.store.read_events(agent, 0) if e["type"] == "prompt_deferred"]
+        assert dropped == [{"prompt_id": prompt_id, "reason": "dropped"}]
     assert winner["agent"] == A0
     assert sim.store.swarm_flags("demo")["released"]["reason"] == "task_success"
     commands = await sim.commands()

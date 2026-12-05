@@ -206,7 +206,8 @@ def test_match_tokens_renders_task_selectors_and_matches_role_specific_loops(mat
     assert matched.cells[0].raw["agents"]["roles"]["solo"]["loop"]["final"]["agent_output_tokens"] == "${FINAL_BUDGET}"
 
 
-def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, monkeypatch):
+@pytest.mark.parametrize('matched', [False, True])
+def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, monkeypatch, matched):
     calls = []
 
     async def pin_tasks(settings, names):
@@ -223,12 +224,22 @@ def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, 
     monkeypatch.setenv("HF_TOKEN", "test-only")
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
     monkeypatch.setattr(rundir, "check_providers", lambda spec, env: rundir.Check("providers", True))
-    plan = make_plan(matrix)
+    match_tokens = matrix.parent / "team" if matched else None
+    if match_tokens is not None:
+        match_tokens.mkdir()
+        _token_summary(match_tokens / "summary.json", [("task-a", 100), ("task-b", 200)])
+    plan = make_plan(matrix, match_tokens=match_tokens)
     cache = rundir.InitCache()
     for index in range(2):
         run = tmp_path / f"run-{index}"
         run.mkdir()
         sweep._prepare(plan, plan.cells[0], run, None, None, cache)
+        if match_tokens is not None:
+            spec = yaml.safe_load((run / "experiment/spec.yaml").read_text())
+            assert spec["loop"]["while"]["agent_output_tokens"] == 100
+            assert not (run / "experiment/team").exists()
+            if index == 0:
+                match_tokens.rename(tmp_path / "moved-team")
     assert calls == ["task-a"]
 
 

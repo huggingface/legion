@@ -312,7 +312,7 @@ every, restart}`, `loop_tick {type, prompted, rounds}` (only on ticks that sent
 something), `loop_updated {type}`, `loop_stopped {type, reason, rounds_total, dropped}`,
 `final_round {type, agent, reason, agents, prompt_id, final_id}`, `final_done {type, sent, done, skipped}`,
 `budget_stop {phase, cost_usd, budget_usd, threshold_usd?}`, `budget_cleared`,
-`loop_wake {type, agent, reason, events, coalesced, round, counted, wakes, prompt_id, message_ids}` (a wake prompt was
+`loop_wake {type, agent, reason, events, coalesced, round, counted, wakes, prompt_id, message_ids?}` (a wake prompt was
 sent: `reason` the wake sources, `events` the wakes folded into it, `coalesced = events - 1`,
 `wakes` the agent's wake prompts so far; also in the agent's stream),
 `loop_max_turns {type, agent, kind: loop|final, round, calls}` (a turn ended at
