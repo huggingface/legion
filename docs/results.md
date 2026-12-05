@@ -83,8 +83,9 @@ Conflicting grades for the same answer leave the vote unscored. A
 first-success parallel search reports Pass@k because a check can end the other searches
 early. First-success team runs also use any verified success for accuracy.
 Incomplete evidence leaves the affected task metrics unscored. Each task has equal weight
-in the arm summary. The selector's output tokens are included in Select@k. Both rate flags
-replay the recorded calls, including those from the selector.
+in the arm summary. A selector response without a parseable choice leaves Select@k accuracy
+unscored. Complete selector usage still contributes to latency and token totals. Both rate
+flags replay the recorded calls, including those from the selector.
 
 ## Outcomes
 

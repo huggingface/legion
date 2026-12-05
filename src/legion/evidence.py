@@ -402,9 +402,9 @@ def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]
         scored_choice = complete and winner is not None
         metrics[f'Select@{k}'] = _metric(
             float(winner['reward'] >= 1) if scored_choice else None,
-            first.get('latency_s') if scored_choice and first.get('latency_complete') else None,
-            output + extra_out if scored_choice and output is not None and extra_out is not None else None,
-            total + extra_out + extra_in if scored_choice and None not in (total, extra_out, extra_in) else None,
+            first.get('latency_s') if complete and first.get('latency_complete') else None,
+            output + extra_out if complete and output is not None and extra_out is not None else None,
+            total + extra_out + extra_in if complete and None not in (total, extra_out, extra_in) else None,
         )
     return metrics
 

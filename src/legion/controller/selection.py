@@ -80,12 +80,17 @@ def _evaluate(spec: SwarmSpec, agents: dict[str, Path], env: Mapping[str, str]) 
     # All calls follow the worker barrier, and a corrective call follows the first.
     ts = time.time()
     calls = []
+    previous_prompt = 0
     for entry in usage:
         prompt, out = entry.get("prompt_tokens"), entry.get("completion_tokens")
         cached = entry.get("cached_prompt_tokens") or 0
-        if not all(type(n) is int for n in (prompt, cached, out)) or cached > prompt:
+        if type(prompt) is not int or type(out) is not int:
             header["skipped"] += 1
-        calls.append({"type": "call", "ts": ts, "new": max(0, (prompt or 0) - cached),
+        new = 0
+        if prompt is not None:
+            new = latency.incremental_prefill(prompt, previous_prompt)
+            previous_prompt = prompt
+        calls.append({"type": "call", "ts": ts, "new": new,
                       "out": out or 0, "prompt_tokens": prompt, "cached_prompt_tokens": cached})
     return [header, *calls]
 

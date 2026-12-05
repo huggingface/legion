@@ -194,13 +194,15 @@ def test_selector_retries_and_counts_both_calls(monkeypatch):
     route = respx.post('http://test/v1/chat/completions').mock(side_effect=[
         httpx.Response(429, headers={'Retry-After': '0'}),
         httpx.Response(200, json={'choices': [{'message': {'content': 'invalid'}}],
-                                  'usage': {'prompt_tokens': 100, 'completion_tokens': 10}}),
+                                  'usage': {'prompt_tokens': 100, 'completion_tokens': 10,
+                                            'prompt_tokens_details': {'cached_tokens': 40}}}),
         httpx.Response(200, json={'choices': [{'message': {'content': '1'}}],
-                                  'usage': {'prompt_tokens': 100, 'completion_tokens': 10}})])
+                                  'usage': {'prompt_tokens': 130, 'completion_tokens': 10,
+                                            'prompt_tokens_details': {'cached_tokens': 0}}})])
     result = select(_solo_pool(), sizes=[2], model='m', url='http://test/v1', draws=1,
                     prefill_rate=100, decode_rate=10)
     assert route.call_count == 3
-    assert result['sizes'][2]['latency_s']['mean'] == pytest.approx(6)
+    assert result['sizes'][2]['latency_s']['mean'] == pytest.approx(5.3)
     assert result['sizes'][2]['output_tokens'] == 50
 
 
@@ -247,6 +249,7 @@ def test_multiple_endpoints_and_tagged_reasoning():
     assert result['sizes'][2]['accuracy']['mean'] is not None
     assert {url for url, _ in bodies} == {'http://a/v1/chat/completions', 'http://b/v1/chat/completions'}
     assert all(body['chat_template_kwargs'] == {'enable_thinking': False} for _, body in bodies)
+    assert all(body['max_tokens'] == 2048 for _, body in bodies)
 
 
 @respx.mock

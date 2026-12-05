@@ -241,7 +241,7 @@ def cache_config(path: Path) -> tuple[str, Inference]:
 def _max_output(inference: Inference) -> int:
     if inference.max_tokens is not None:
         return inference.max_tokens
-    limit = 512 if inference.reasoning_effort == 'off' else 4096
+    limit = 2048 if inference.reasoning_effort == 'off' else 4096
     return min(limit, max(1, inference.context_window // 2)) if inference.context_window else limit
 
 

@@ -83,9 +83,9 @@ def selection_endpoint():
         def do_POST(self):
             assert self.path == '/v1/chat/completions'
             requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
-            # Force one corrective call, and account for the cached prefix of the second call.
-            choice = 'unclear' if len(requests) == 1 else '<choice>1</choice>'
-            status, payload = outcomes.pop(0) if outcomes else (200, _reply(choice))
+            # The corrective call grows the prompt even though the endpoint reports a cache miss.
+            default = _reply('unclear') if len(requests) == 1 else _reply('<choice>1</choice>', prompt=100, cached=0)
+            status, payload = outcomes.pop(0) if outcomes else (200, default)
             body = json.dumps(payload)
             self.send_response(status)
             self.end_headers()
@@ -104,10 +104,10 @@ def selection_endpoint():
             thread.join()
 
 
-def _reply(choice):
+def _reply(choice, *, prompt=80, cached=30):
     return {'choices': [{'message': {'content': choice}}],
-            'usage': {'prompt_tokens': 80, 'completion_tokens': 10,
-                      'prompt_tokens_details': {'cached_tokens': 30}}}
+            'usage': {'prompt_tokens': prompt, 'completion_tokens': 10,
+                      'prompt_tokens_details': {'cached_tokens': cached}}}
 
 
 def _run_local(tiny, url, *, selector_block=None):
@@ -144,7 +144,7 @@ def test_controller_selects_after_local_trials_and_results_rerates(tiny, selecti
     assert head['agent'] == latency.SELECTOR
     assert len(head['after']) == 2
     assert head['selected']['agent'] in head['after']
-    assert [(call['new'], call['out']) for call in calls] == [(50, 10), (50, 10)]
+    assert [(call['new'], call['out']) for call in calls] == [(80, 10), (20, 10)]
     assert [r['model'] for r in requests] == ['chooser', 'chooser']
     assert requests[0]['messages'][1]['content'].count('Candidate ') == 2
     rows = evidence.load_paths([bundle])
@@ -405,7 +405,7 @@ def test_single_mode_sweeps_share_the_same_tasks(monkeypatch, experiment, count)
 def test_local_selector_degradation_preserves_workers(tiny, selection_endpoint, case):
     url, requests, outcomes = selection_endpoint
     if case == 'no-choice':
-        outcomes[:] = [(200, _reply('unclear'))] * 2
+        outcomes[:] = [(200, _reply('unclear')), (200, _reply('unclear', prompt=100, cached=0))]
     elif case == 'no-usage':
         outcomes.append((200, {'choices': [{'message': {'content': '1'}}]}))
     else:
@@ -415,18 +415,28 @@ def test_local_selector_degradation_preserves_workers(tiny, selection_endpoint, 
     assert raw['stop_reason'] == 'idle'
     assert bool((bundle / latency.RECORD).exists()) == (case != 'http-error')
     assert len(requests) == (2 if case == 'no-choice' else 1)
+    complete = case == 'no-choice'
+    assert all(r['latency_complete'] == complete for r in evidence.load_paths([bundle]))
     out = tiny.root / 'export'
     tiny.legion('export', str(bundle), '--out', str(out))
     rows = evidence.load_paths([out])
-    assert all(r['selector_configured'] and r['worker_latency_complete'] and not r['latency_complete']
-               and r['new_prefill'] is None for r in rows)
+    assert all(r['selector_configured'] and r['worker_latency_complete'] for r in rows)
+    assert all(r['latency_complete'] == complete and (r['new_prefill'] is not None) == complete for r in rows)
     rerated = comparison.compare([out], prefill_rate=100, decode_rate=10)
     arms = rerated['arms']
     assert arms['S1']['accuracy']['mean'] == arms['Pass@2']['accuracy']['mean'] == 1
     assert arms['Pass@2']['latency_s']['mean'] is not None
-    assert arms['Select@2']['accuracy']['mean'] == (1 if case == 'no-usage' else None)
-    assert arms['Select@2']['latency_s']['mean'] is None
-    assert arms['Select@2']['tokens']['output_mean'] is None
+    select, passed = arms['Select@2'], arms['Pass@2']
+    assert select['accuracy']['mean'] == (1 if case == 'no-usage' else None)
+    if complete:
+        assert select['accuracy']['tasks'] == 0
+        assert select['latency_s']['mean'] == pytest.approx(passed['latency_s']['mean'] + 3)
+        assert select['tokens']['output_mean'] == passed['tokens']['output_mean'] + 20
+        assert select['tokens']['total_mean'] == passed['tokens']['total_mean'] + 200
+    else:
+        assert select['latency_s']['mean'] is None
+        assert select['tokens']['output_mean'] is None
+        assert select['tokens']['total_mean'] is None
 
 
 @pytest.mark.parametrize('record', ['missing', 'empty', 'invalid-json', 'multiple', 'no-calls'])
@@ -530,7 +540,7 @@ def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, mo
     usage = []
     assert selector.choose([candidate, ('43', None)], model='m', inference=inference, env={}, usage=usage) == 0
     assert route.calls[0].request.headers['authorization'] == 'Bearer saved-login-token'
-    assert latency.selector_call_latency(usage, 100, 10) == 1.5
+    assert latency.selector_call_latency(usage, 100, 10) == 1.8
 
 
 @pytest.fixture

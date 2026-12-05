@@ -227,7 +227,7 @@ class _Pass1:
             if not (prompt or full):
                 continue  # a call without usage (an error, a synthetic message)
             last = prev.get(chain, 0)
-            new = prompt if full or prompt < last else prompt - last
+            new = prompt if full else incremental_prefill(prompt, last)
             prev[chain] = 0 if full else prompt
             if new or out:
                 records.append({"type": "call", "ts": ts, "new": new, "out": out})
@@ -552,17 +552,23 @@ def validate_rates(prefill_rate: float, decode_rate: float) -> None:
         raise ValueError('the prefill and decode rates must be finite and positive')
 
 
+def incremental_prefill(prompt: float, previous_prompt: float) -> float:
+    """Replay Rule 1, charging the full prompt when the context shrinks."""
+    return prompt if prompt < previous_prompt else prompt - previous_prompt
+
+
 def selector_call_latency(usage: list[dict], prefill_rate: float = PREFILL_RATE,
                           decode_rate: float = DECODE_RATE) -> float | None:
     """Replay selector calls from their prompt and completion token counts."""
     validate_rates(prefill_rate, decode_rate)
     total = 0.0
+    previous_prompt = 0
     for call in usage:
         prompt, completion = call.get('prompt_tokens'), call.get('completion_tokens')
-        cached = call.get('cached_prompt_tokens') or 0
-        if not all(_valid_tokens(v) for v in (prompt, completion, cached)) or cached > prompt:
+        if not all(_valid_tokens(v) for v in (prompt, completion)):
             return None
-        total += (prompt - cached) / prefill_rate + completion / decode_rate
+        total += incremental_prefill(prompt, previous_prompt) / prefill_rate + completion / decode_rate
+        previous_prompt = prompt
     return total
 
 
@@ -628,18 +634,18 @@ def replay_evidence(meta: dict, summaries: list[list[dict]], agents: set[str],
     configured = selector_configured or bool(selection)
     complete = worker_complete and not configured
     calls = [r for r in selection[1:] if r.get("type") == "call"]
-    if worker_complete and calls and head.get("selected"):
+    if worker_complete and calls and not head.get("skipped"):
         complete, new = validate_summary(meta, [*workers, *selection], agents)
 
     def usage(field: str) -> int | None:
         values = [call.get(field) for call in calls]
-        return sum(values) if values and all(type(v) is int and v >= 0 for v in values) else None
+        return sum(values) if values and not head.get("skipped") and all(type(v) is int and v >= 0 for v in values) else None
 
     return {"latency_complete": complete, "worker_latency_complete": worker_complete,
             "new_prefill": new if complete else None, "selector_configured": configured,
             "selection": head.get("selected"), "selector_called": bool(head.get("sources")),
             "selector_input_tokens": usage("prompt_tokens"),
-            "selector_output_tokens": usage("out") if not head.get("skipped") else None}
+            "selector_output_tokens": usage("out")}
 
 
 def validate_summary(meta: dict, lines: list[dict], agents: set[str]) -> tuple[bool, int | None]:

@@ -69,11 +69,10 @@ files and the board export are then only in the Slurm run directory: export the 
 ```
 
 The index distinguishes complete worker replay from complete run replay. With a configured
-selector, `latency_complete` also requires a valid choice and complete call usage.
+selector, `latency_complete` also requires complete selector call usage.
 `selection` contains the chosen agent and Trial ID when available. Missing or corrupt selector
-evidence leaves worker metrics available. In conventional and controller-side selection,
-reported cached prompt tokens are subtracted from prefill. Token totals use reported input and
-output counts.
+evidence leaves worker metrics available. Conventional and controller-side selector prefill
+follow the same incremental rule as worker calls. Token totals use reported input and output counts.
 
 The compiled spec comes from the controller's checkpoint in the bucket
 (`controller/<swarm>/state.db`). Only its `swarms` table is read, from a private temporary folder,
@@ -114,7 +113,8 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
 5. **Latency.** The run's is the largest clock over its agents. For a parallel run with a
    selector, the controller adds a `_selector` stream. Its `after` field names the workers
    whose completed clocks it joins. Its calls add prefill and output time to the largest
-   worker clock. Prefill subtracts the provider's reported cached prompt tokens when present.
+   worker clock. Rule 1 charges the first prompt in full and the growth of the retry prompt.
+   A shorter retry prompt is charged in full. Provider cache counts are recorded for reference.
    The controller writes this stream to the run's `latency.jsonl` in the local bundle or
    bucket. Export combines it with the worker streams and preserves the selected Trial ID.
    Missing selector usage leaves Select@k latency unscored while worker metrics can still replay.

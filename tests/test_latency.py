@@ -8,6 +8,9 @@ from legion.cli import app
 def test_straggler_and_selector_call_latency():
     assert latency.straggler([1, 2, 3], 2) == pytest.approx(8 / 3)
     assert latency.selector_call_latency([{'prompt_tokens': 100, 'completion_tokens': 10}], 100, 10) == 2
+    calls = [{'prompt_tokens': prompt, 'completion_tokens': 10, 'cached_prompt_tokens': cached}
+             for prompt, cached in [(100, 40), (130, 0), (90, 70)]]
+    assert latency.selector_call_latency(calls, 100, 10) == pytest.approx(5.2)
     assert latency.selector_call_latency([{'prompt_tokens': None, 'completion_tokens': 10}]) is None
     with pytest.raises(ValueError):
         latency.selector_call_latency([], 0, 1)
