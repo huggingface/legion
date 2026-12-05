@@ -323,8 +323,17 @@ lists the team's N slots, `<team>-s01` to `<team>-sNN` (see above). It runs one 
 Sandboxes, with the board on a public Space chosen for that run. `HF_TOKEN` needs dataset read
 access, Jobs permission, and create/write access to the board's Space and storage bucket.
 `HF_INFERENCE_TOKEN` is the agents' inference key. `TEAM` picks another team of four (e.g.
-`TEAM=agg-p07-n04`); for another size, set both `--agents.count` and `--workers.agents_per_worker` and list that many slots with `--task.selector`. The dataset README
-documents the task and its Harbor verifier. See [Slurm](slurm.md) for cluster runs.
+`TEAM=agg-p07-n04`). For another size, set both `--agents.count` and
+`--workers.agents_per_worker` and list that many slots with `--task.selector`. The dataset
+update adds sizes 6 and 12 for a total of seven sizes (1, 2, 4, 6, 8, 12, 16). To use those
+new sizes, update `task.revision` to the merged Hub commit. The dataset README documents the
+task and its Harbor verifier. See [Slurm](slurm.md) for cluster runs.
+
+The recipe gives each agent 8,192 output tokens for work. Board activity wakes agents after
+kickoff. The work phase ends when all agents reach their cap, the team is idle with nothing
+pending for 45 seconds, or the 15-minute work deadline is reached. Each live agent then gets
+one final prompt and a fresh 1,024 output tokens. Agents that have already submitted leave
+`/app/answer.json` as it is. The rest write their best answer once and stop.
 
 The example omits `namespace`: sandboxes use `HF_TOKEN`'s personal account and router calls
 use the inference key's default billing account with no bill-to header. `BOARD_SPACE` is
