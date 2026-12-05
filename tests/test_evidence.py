@@ -260,6 +260,35 @@ def test_incomplete_jobs_do_not_contribute_metrics(bad):
     assert arm['tokens']['output_mean'] is None
 
 
+@pytest.mark.parametrize('mode,arm', [('parallel', 'Pass@2'), ('team', 'Team@2')])
+@pytest.mark.parametrize('run,peer,accuracy,cost', [
+    pytest.param({'status': 'infrastructure_failure'}, {}, None, False, id='failed-sweep'),
+    pytest.param({'status': 'infrastructure_failure'}, None, None, False, id='failed-partial-sweep'),
+    pytest.param({'run_outcome': 'preempted'}, {}, None, False, id='preempted'),
+    pytest.param({'run_outcome': 'worker_replaced'}, None, None, False, id='replaced'),
+    pytest.param({'run_outcome': 'worker_lost'}, None, None, False, id='lost'),
+    pytest.param({'run_outcome': 'timeout'}, {}, None, False, id='timed-out-run'),
+    pytest.param({}, {'reward': None, 'exception_type': 'AgentTimeoutError'}, None, False, id='timed-out-peer'),
+    pytest.param({}, {'agent_outcome': 'worker_lost'}, None, False, id='lost-peer'),
+    pytest.param({'status': 'completed', 'run_outcome': 'unknown'}, None, 1, False, id='verified-short-sweep'),
+    pytest.param({'run_outcome': 'harness_error'}, {
+        'reward': None, 'exception_type': 'CancelledError', 'agent_outcome': 'harness_error',
+    }, 1, True, id='standalone-cancelled-peer'),
+])
+def test_first_success_requires_clean_run(mode, arm, run, peer, accuracy, cost):
+    winner = {'job': 'race', 'task': 'maze', 'agent': 'a', 'trial': 't1', 'reward': 1,
+              'mode': mode, 'planned_agents': 2, 'stop_on_success': True,
+              'latency_complete': True, 'worker_latency_complete': True, 'latency_s': 4,
+              'agent_latency_s': 3, 'tokens': {'output': 20, 'total_input': 10}, **run}
+    rows = [winner]
+    if peer is not None:
+        rows.append({**winner, 'agent': 'b', 'reward': 0, 'agent_latency_s': 4, **peer})
+    assert evidence.summarize(rows)['per_task'][0]['arms'][arm] == {
+        'accuracy': accuracy, 'latency_s': 4 if cost else None,
+        'output_tokens': 20 if cost else None, 'total_tokens': 30 if cost else None,
+    }
+
+
 def test_rerate_spawned_helper_and_reject_unsafe_or_corrupt_files(tmp_path):
     root = tmp_path / 'out'
     job = root / 'job'

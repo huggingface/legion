@@ -86,6 +86,7 @@ def load_paths(paths: list[Path], *, threshold: float = 1.0, selector_artifacts:
                     part = _local_rows(source.run_dir, threshold=threshold, selector_artifacts=selector_artifacts)
                     for row in part:
                         row['axes'] = source.axes
+                        row['status'] = source.status
                     batch.extend(part)
                 else:
                     with tempfile.TemporaryDirectory() as tmp:
@@ -344,7 +345,23 @@ def _metric(accuracy, seconds, output, total) -> dict:
     return {'accuracy': accuracy, 'latency_s': seconds, 'output': output, 'total': total}
 
 
-def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict], *, vote_enabled: bool) -> dict[str, dict]:
+def _clean_cohort(rows: list[dict], planned: int | None, *, race: bool) -> bool:
+    # Results can label expected race cancellations as harness errors.
+    cancelled = {r['agent'] for r in rows if race and r.get('exception_type') == 'CancelledError'
+                 and r.get('agent_outcome') in (None, 'completed', 'harness_error')}
+    outcomes = {None, 'completed'}
+    if cancelled:
+        outcomes.add('harness_error')
+    # A sweep can verify a winner before some peers start. Results labels the missing peers unknown.
+    if race and planned is not None and len(rows) < planned and all(r.get('status') == 'completed' for r in rows):
+        outcomes.add('unknown')
+    return all(r.get('run_outcome') in outcomes and
+               (r['agent'] in cancelled or
+                (not r.get('exception_type') and r.get('agent_outcome') in (None, 'completed'))) for r in rows)
+
+
+def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict], *,
+              clean: bool, vote_enabled: bool) -> dict[str, dict]:
     """Each fixed cohort contributes one observation per metric, with its own token cost."""
     k = first.get('planned_agents') or len(group)
     race = first.get('stop_on_success')
@@ -352,11 +369,12 @@ def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]
     complete = complete and len(scored) == k
     clocks = [r.get('agent_latency_s') for r in group]
     known_latency = first.get('worker_latency_complete') and all(c is not None for c in clocks)
-    straggler = max(clocks) if known_latency and len(group) == k else None
-    tokens = (first.get('tokens') or {}) if len(group) == k else {}
+    full_cohort = clean and len(group) == k
+    straggler = max(clocks) if full_cohort and known_latency else None
+    tokens = (first.get('tokens') or {}) if full_cohort else {}
     output, inp = tokens.get('output'), tokens.get('total_input')
     total = inp + output if inp is not None and output is not None else None
-    passed = float(bool(correct)) if complete or (race and correct) else None
+    passed = float(bool(correct)) if complete or (race and clean and correct) else None
     metrics = {f'Pass@{k}': _metric(passed, straggler if passed is not None else None,
                                    output if passed is not None else None, total if passed is not None else None)}
     votes = [(r.get('answer'), r['reward'] >= 1) for r in scored]
@@ -409,28 +427,30 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
                 if agent not in latest or (row.get('trial') and (not latest[agent].get('trial') or
                         export.trial_order(row['trial']) > export.trial_order(latest[agent]['trial']))):
                     latest[agent] = row
-        cohorts.append((list(latest.values()), all(r.get('status') not in export.UNSETTLED for r in entries)))
+        cohorts.append((list(latest.values()), all(r.get('status') in (None, 'completed') for r in entries)))
     answer_arms = {(row.get('axes') or {}).get('arm')
                    for group, _ in cohorts for row in group
                    if row.get('mode') == 'parallel' and not row.get('stop_on_success')
                    and voting.canonical(row.get('answer'))}
     tasks = defaultdict(list)
     modes = {}
-    for latest, settled in cohorts:
+    for latest, valid_status in cohorts:
         task_names = {r.get('task') for r in latest} - {None, ''}
         for task in task_names:
             group = [r for r in latest if r.get('task') == task]
             first = group[0]
             label = (first.get('axes') or {}).get('arm')
             mode = first.get('mode')
-            scored = [r for r in group if settled and r.get('trial') and not r.get('exception_type')
+            scored = [r for r in group if r.get('trial') and not r.get('exception_type')
                       and r.get('agent_outcome') in (None, 'completed')
                       and type(r.get('reward')) in (int, float) and math.isfinite(r['reward'])]
             planned = first.get('planned_agents')
-            complete = (len(scored) == len(latest) and (planned is None or len(scored) == planned) and
-                        all(r.get('run_outcome') in (None, 'completed') for r in group))
+            race = bool(first.get('stop_on_success'))
+            clean = valid_status and _clean_cohort(latest, planned, race=race)
+            complete = clean and len(scored) == len(latest) and (planned is None or len(scored) == planned)
             if mode == 'parallel':
-                for metric, values in _parallel(group, first, complete, scored, vote_enabled=label in answer_arms).items():
+                for metric, values in _parallel(group, first, complete, scored, clean=clean,
+                                                vote_enabled=label in answer_arms).items():
                     arm = f'{label} {metric}' if label and label != mode else metric
                     tasks[arm, task].append(values)
                     kind = 'solo' if metric == 'S1' else metric.split('@')[0].lower()
@@ -441,10 +461,10 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
             if mode:
                 modes[arm] = (mode, None)
             accuracy = statistics.fmean(float(r['reward'] >= 1) for r in group) if complete else None
-            if mode == 'team' and first.get('stop_on_success'):
-                accuracy = 1.0 if any(r['reward'] >= 1 for r in scored) else 0.0 if complete else None
+            if mode == 'team' and race:
+                accuracy = 1.0 if clean and any(r['reward'] >= 1 for r in scored) else 0.0 if complete else None
             tokens = first.get('tokens') or {}
-            full_cohort = accuracy is not None and len(task_names) == 1 and (planned is None or len(group) == planned)
+            full_cohort = clean and accuracy is not None and len(task_names) == 1 and (planned is None or len(group) == planned)
             output, inp = (tokens.get('output'), tokens.get('total_input')) if full_cohort else (None, None)
             total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
             seconds = first.get('latency_s') if full_cohort and first.get('latency_complete') else None

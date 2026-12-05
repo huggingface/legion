@@ -397,7 +397,10 @@ def local_sources(path: Path) -> list[Source]:
     if (path / "results").is_dir() or (path / "attempt.json").is_file() or (
             path / "results").is_symlink() or (path / "attempt.json").is_symlink():
         check_run_dir(path)
-        return [Source(check_name(results.load(path).swarm), run_dir=path)]
+        receipt = load_json(safe_file(path, results.RECEIPT))
+        status = receipt.get("phase") if isinstance(receipt, dict) else None
+        return [Source(check_name(results.load(path).swarm), run_dir=path,
+                       status=status if isinstance(status, str) else None)]
     if subdirs(path) and (any(safe_dir(path, f"{t.name}/{a.name}/harness") for t in subdirs(path)
                               for a in subdirs(t)) or safe_dir(path, "_workers")):
         return [Source(check_name(path.name), bucket=path)]

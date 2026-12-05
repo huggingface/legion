@@ -1029,7 +1029,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 if isinstance(success, dict) and all(isinstance(success.get(k), str) and success[k]
                                                      for k in ("agent", "trial_id")):
                     attempt.success = {k: success[k] for k in ("agent", "trial_id")}
-                finished = bool(success) or _finished(status, cell.agents)
+                finished = bool(attempt.success) or _finished(status, cell.agents)
                 if not finished and _stuck_after_loop(
                     status, cell.agents, time.time(), plan.config.stuck_timeout
                 ):
@@ -1045,7 +1045,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     attempt.failure = "run_timeout"
                 elif status.get("released") and not finished:
                     attempt.failure = "released_before_completion"
-                elif finished and not success and any(
+                elif finished and not attempt.success and any(
                     agent.get("done_reason") == "errors"
                     for loop in api.loops(run.name) for agent in (loop.get("per_agent") or {}).values()
                 ):

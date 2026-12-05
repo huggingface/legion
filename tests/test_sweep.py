@@ -420,10 +420,15 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
     assert attempt.success == {"agent": winner, "trial_id": task_success["trial_id"]}
     assert attempt.failure == ("missing_or_failed_trials" if expected is None else None)
     if expected is not None:
+        arm = "Team@4" if mode == "team" else "serial"
         out = tmp_path / "export"
         export.export(export.local_sources(tmp_path / "runs"), out, export.Secrets(shell=False))
         doc = json.loads((out / "summary.json").read_text())
-        assert doc["arms"]["Team@4" if mode == "team" else "serial"]["accuracy"]["mean"] == expected
+        assert doc["arms"][arm]["accuracy"]["mean"] == expected
+        if started < len(names):
+            for path in (tmp_path / "runs", run):
+                raw = evidence.summarize(evidence.load_paths([path]))
+                assert raw["per_task"][0]["arms"][arm]["accuracy"] == expected
 
 
 def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
