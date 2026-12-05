@@ -78,6 +78,7 @@ run_worker() {
 podman_cleanup() {
   local p=$PODMAN_LOCAL/bin/podman  # by path: a plain `podman` here would be the user's storage
   [ -z "${HEALTH_PID:-}" ] || kill "$HEALTH_PID" 2>/dev/null
+  rm -f -- "$PODMAN_LOCAL/auth.json"
   [ -x "$p" ] || return 0
   timeout 10 "$p" stop --all --time 5 >/dev/null 2>&1
   timeout 10 "$p" rm --all --force >/dev/null 2>&1
@@ -132,8 +133,8 @@ if [ "${LEGION_HARNESS:-}" = harbor ]; then
   if [ -n "${TMPDIR:-}" ] && { [ ! -d "$TMPDIR" ] || [ ! -w "$TMPDIR" ]; }; then
     unset TMPDIR
   fi
-  export XDG_RUNTIME_DIR=$PODMAN_LOCAL/runtime HF_XET_CACHE=$PODMAN_LOCAL/xet GIT_TERMINAL_PROMPT=0
-  mkdir -p "$XDG_RUNTIME_DIR" "$PODMAN_LOCAL/bin" || die "cannot create $PODMAN_LOCAL"
+  export HF_XET_CACHE=$PODMAN_LOCAL/xet GIT_TERMINAL_PROMPT=0
+  mkdir -p "$PODMAN_LOCAL/runtime" "$PODMAN_LOCAL/bin" || die "cannot create $PODMAN_LOCAL"
   # `podman compose` prints a banner about its external provider on the stderr of every call,
   # `compose exec` included, where Harbor reads a command's output
   printf '[engine]\ncompose_warning_logs = false\n' > "$PODMAN_LOCAL/containers.conf" \
@@ -152,7 +153,12 @@ if [ "${LEGION_HARNESS:-}" = harbor ]; then
     export "GIT_CONFIG_KEY_${git_slot}=credential.https://huggingface.co.helper" \
       "GIT_CONFIG_VALUE_${git_slot}=!f() { if [ \"\$1\" = get ]; then echo username=hf_user; printf password=; cat '$PODMAN_LOCAL/hf-token'; fi; }; f"
     export GIT_CONFIG_COUNT=$((git_slot + 1))
+    # Pass the token via stdin and expose only the credentials file path to Podman.
+    env -u HF_TOKEN "$VENV/bin/python" -I -m legion.harbor.registry_auth "$PODMAN_LOCAL/auth.json" \
+      < "$PODMAN_LOCAL/hf-token" || die "cannot set up cr.hf.co credentials"
+    export REGISTRY_AUTH_FILE=$PODMAN_LOCAL/auth.json
   fi
+  export XDG_RUNTIME_DIR=$PODMAN_LOCAL/runtime
   # Explicit engine flags work on the cluster's Podman 4.9 and avoid user storage.
   cat > "$PODMAN_LOCAL/bin/podman" <<EOF
 #!/bin/bash
@@ -174,7 +180,7 @@ EOF
   export PATH="$PODMAN_LOCAL/bin:$PATH"
   # Prevent inherited remote-engine settings from bypassing this job's storage.
   unset CONTAINER_HOST CONTAINER_CONNECTION DOCKER_HOST
-  [ "$(podman info --format '{{.Store.GraphRoot}}')" = "$PODMAN_LOCAL/graphroot" ] \
+  [ "$(env -u HF_TOKEN podman info --format '{{.Store.GraphRoot}}')" = "$PODMAN_LOCAL/graphroot" ] \
     || die "podman does not use this job's storage $PODMAN_LOCAL/graphroot"
 elif [ -z "$CONTAINER_IMAGE" ]; then
   run_worker  # exec: legion-worker is this job's shell from here on (signals reach it directly)
