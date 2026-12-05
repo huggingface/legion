@@ -69,7 +69,7 @@ Dockerfile. Public Hub images can be pulled anonymously.
 
 For a private image, the worker needs an `HF_TOKEN` with read access to the
 [container repository](https://huggingface.co/docs/hub/containers). Export `HF_TOKEN`
-before a local launch, or supply it in the [Slurm secrets file](slurm.md#worker-secrets-file).
+before a local launch, or set it in the [Slurm cluster secrets file](slurm.md#cluster-profile).
 Local runs can also use their engine's existing registry login. Legion supplies the
 credentials to the host container client through a private temporary file. The task and
 verifier can refer to the image by name and keep their own runtime secrets separate.

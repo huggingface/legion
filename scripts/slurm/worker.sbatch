@@ -78,10 +78,10 @@ run_worker() {
 podman_cleanup() {
   local p=$PODMAN_LOCAL/bin/podman  # by path: a plain `podman` here would be the user's storage
   [ -z "${HEALTH_PID:-}" ] || kill "$HEALTH_PID" 2>/dev/null
-  rm -f -- "$PODMAN_LOCAL/auth.json"
+  env "${unset_args[@]}" rm -f -- "$PODMAN_LOCAL/auth.json" "$PODMAN_LOCAL/hf-token"
   [ -x "$p" ] || return 0
-  timeout 10 "$p" stop --all --time 5 >/dev/null 2>&1
-  timeout 10 "$p" rm --all --force >/dev/null 2>&1
+  env "${unset_args[@]}" timeout 10 "$p" stop --all --time 5 >/dev/null 2>&1
+  env "${unset_args[@]}" timeout 10 "$p" rm --all --force >/dev/null 2>&1
 }
 
 if [ "${1:-}" = --inner ]; then  # in the container (srun below): the batch shell's environment came along
@@ -118,6 +118,9 @@ PODMAN_LOCAL=
 log "worker=$WORKER_ID incarnation=${WORKER_INCARNATION:0:8}... swarm=$SWARM type=$TYPE deadline=$DEADLINE ctl=$CTL_HOST container=${CONTAINER_IMAGE:-<none>} harness=${LEGION_HARNESS:-?}"
 if [ "${LEGION_HARNESS:-}" = harbor ]; then
   # ---------------------------------------------------------------- harbor: rootless podman here
+  # Podman can start its long-lived rootless pause process during the storage check.
+  unset_args=(-u HF_TOKEN -u LEGION_WORLD_ADMIN_TOKEN)
+  for v in $SECRET_NAMES; do unset_args+=(-u "$v"); done
   export PODMAN_COMPOSE_PROVIDER=$VENV/bin/podman-compose
   export LEGION_RESULTS_DIR=$RUN_DIR/results  # Trial results and exports outlive WORK_ROOT
   [ -x "$PODMAN_COMPOSE_PROVIDER" ] || die "$PODMAN_COMPOSE_PROVIDER is missing: install legion in $VENV"
@@ -154,9 +157,9 @@ if [ "${LEGION_HARNESS:-}" = harbor ]; then
       "GIT_CONFIG_VALUE_${git_slot}=!f() { if [ \"\$1\" = get ]; then echo username=hf_user; printf password=; cat '$PODMAN_LOCAL/hf-token'; fi; }; f"
     export GIT_CONFIG_COUNT=$((git_slot + 1))
     # Pass the token via stdin and expose only the credentials file path to Podman.
-    env -u HF_TOKEN "$VENV/bin/python" -I -m legion.harbor.registry_auth "$PODMAN_LOCAL/auth.json" \
+    env "${unset_args[@]}" "$VENV/bin/python" -I -m legion.harbor.registry_auth "$PODMAN_LOCAL/auth.json" \
       < "$PODMAN_LOCAL/hf-token" || die "cannot set up cr.hf.co credentials"
-    export REGISTRY_AUTH_FILE=$PODMAN_LOCAL/auth.json
+    [ ! -f "$PODMAN_LOCAL/auth.json" ] || export REGISTRY_AUTH_FILE=$PODMAN_LOCAL/auth.json
   fi
   export XDG_RUNTIME_DIR=$PODMAN_LOCAL/runtime
   # Explicit engine flags work on the cluster's Podman 4.9 and avoid user storage.
@@ -180,7 +183,7 @@ EOF
   export PATH="$PODMAN_LOCAL/bin:$PATH"
   # Prevent inherited remote-engine settings from bypassing this job's storage.
   unset CONTAINER_HOST CONTAINER_CONNECTION DOCKER_HOST
-  [ "$(env -u HF_TOKEN podman info --format '{{.Store.GraphRoot}}')" = "$PODMAN_LOCAL/graphroot" ] \
+  [ "$(env "${unset_args[@]}" podman info --format '{{.Store.GraphRoot}}')" = "$PODMAN_LOCAL/graphroot" ] \
     || die "podman does not use this job's storage $PODMAN_LOCAL/graphroot"
 elif [ -z "$CONTAINER_IMAGE" ]; then
   run_worker  # exec: legion-worker is this job's shell from here on (signals reach it directly)
@@ -222,7 +225,7 @@ if [ -n "$PODMAN_LOCAL" ]; then
   run_worker &  # exec in a subshell: SRUN_PID is legion-worker
   SRUN_PID=$!
   # shellcheck disable=SC2086  # SECRET_NAMES: one name per word
-  unset $SECRET_NAMES LEGION_WORLD_ADMIN_TOKEN  # legion-worker has them; the processes below never
+  unset $SECRET_NAMES HF_TOKEN LEGION_WORLD_ADMIN_TOKEN  # legion-worker has them; the processes below never
   # shortcut: not restarted if it fails (a `podman ps` error), after which health-gated compose
   # services stay `starting`; restart it in a loop if that shows up
   "$VENV/bin/python" -m legion.harbor.podman_healthchecks &

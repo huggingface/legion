@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -27,10 +28,13 @@ def _read(path: Path, *, legacy: bool = False) -> dict:
         config = json.loads(path.read_text(encoding="utf-8"))
         if legacy:
             config = {"auths": config}
-        if not isinstance(config, dict) or any(
-            not isinstance(config.get(key, {}), dict) for key in ("auths", "credHelpers")
-        ):
+        if not isinstance(config, dict):
             raise ValueError
+        for key in ("auths", "credHelpers"):
+            if config.get(key) is None:
+                config.pop(key, None)
+            elif not isinstance(config[key], dict):
+                raise ValueError
         return config
     except FileNotFoundError:
         return {}
@@ -46,8 +50,12 @@ def _write(path: Path, config: dict) -> None:
         json.dump(config, out)
 
 
+def _home(env: Mapping[str, str]) -> Path:
+    return Path(env["HOME"]) if env.get("HOME") else Path.home()
+
+
 def _docker_dir(env: Mapping[str, str]) -> Path:
-    return Path(env.get("DOCKER_CONFIG") or Path.home() / ".docker").absolute()
+    return Path(env.get("DOCKER_CONFIG") or _home(env) / ".docker").absolute()
 
 
 def _podman_config(env: Mapping[str, str]) -> dict:
@@ -59,7 +67,7 @@ def _podman_config(env: Mapping[str, str]) -> dict:
 
     # An explicit authfile replaces Podman's default search. Bring along the credentials
     # it would have found in its other files, with the runtime file taking precedence.
-    home = Path.home()
+    home = _home(env)
     xdg_config = Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "containers/auth.json"
     if sys.platform == "linux":
         runtime = env.get("XDG_RUNTIME_DIR")
@@ -83,7 +91,13 @@ def _has_auth(entry) -> bool:
     return isinstance(entry, dict) and bool(entry.get("auth") or entry.get("identitytoken"))
 
 
-def _helper_has_auth(helper: str, env: Mapping[str, str]) -> bool:
+def _registry_host(key: str) -> str:
+    return key.lower().removeprefix("https://").removeprefix("http://").partition("/")[0]
+
+
+def _helper_has_auth(helper: object, env: Mapping[str, str]) -> bool:
+    if not isinstance(helper, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", helper):
+        return False
     try:
         result = subprocess.run(
             [f"docker-credential-{helper}", "get"], input=f"{REGISTRY}\n",
@@ -94,43 +108,76 @@ def _helper_has_auth(helper: str, env: Mapping[str, str]) -> bool:
         return False
 
 
-def _with_hf_auth(config: dict, token: str, env: Mapping[str, str], *, docker: bool) -> bool:
-    """Add fallback HF credentials in place. Return whether the config changed."""
-    auths = config.setdefault("auths", {})
+def _hf_login(config: dict, env: Mapping[str, str], *, docker: bool) -> tuple[str, str | dict] | None:
+    """Find an existing registry-wide login, including legacy URL keys."""
     helpers = config.get("credHelpers", {})
-    helper = helpers.get(REGISTRY, config.get("credsStore") if docker else None)
-    if helper:
-        if _helper_has_auth(helper, env):
-            return False
+    if REGISTRY in helpers:
+        candidates = [helpers[REGISTRY]]
+    else:
+        candidates = [value for key, value in helpers.items() if _registry_host(key) == REGISTRY]
         if docker:
-            # An empty registry-specific helper selects the file store for this registry.
-            config.setdefault("credHelpers", {})[REGISTRY] = ""
-        else:
-            helpers.pop(REGISTRY, None)
-    elif any(
-        _has_auth(value) and (key == REGISTRY or key.rstrip("/") == f"https://{REGISTRY}")
-        for key, value in auths.items()
-    ):
+            candidates.append(config.get("credsStore"))
+    for helper in candidates:
+        if _helper_has_auth(helper, env):
+            return "credHelpers", helper
+
+    auths = config.get("auths", {})
+    if _has_auth(entry := auths.get(REGISTRY)):
+        return "auths", entry
+    for key, entry in auths.items():
+        # Bare paths in Podman auths scope a credential to their namespace/repository.
+        if (_registry_host(key) == REGISTRY and _has_auth(entry)
+                and (key.lower().startswith(("http://", "https://"))
+                     or key.lower().rstrip("/") == REGISTRY)):
+            return "auths", entry
+    return None
+
+
+def _without_hf(entries: dict) -> dict:
+    return {key: value for key, value in entries.items() if _registry_host(key) != REGISTRY}
+
+
+def _with_hf_auth(config: dict, token: str, env: Mapping[str, str], *, docker: bool,
+                  podman_fallback: bool = False) -> bool:
+    """Use an existing login or add the HF token. Return whether the config changed."""
+    login = _hf_login(config, env, docker=docker)
+    if login is None and podman_fallback:
+        # Compose V2 sends Docker credentials to the Podman API. Bring across the
+        # existing Podman login so Compose can use it too.
+        login = _hf_login(_podman_config(env), env, docker=False)
+    field, credential = login or ("auths", {"auth": basic_auth(token)})
+
+    helpers = config.get("credHelpers", {})
+    default = config.get("credsStore") if docker else None
+    active_helper = helpers.get(REGISTRY, default)
+    has_alias = any(key != REGISTRY and _registry_host(key) == REGISTRY for key in helpers)
+    current = active_helper if field == "credHelpers" else (
+        None if active_helper else config.get("auths", {}).get(REGISTRY))
+    if current == credential and not has_alias:
         return False
 
-    auths[REGISTRY] = {"auth": basic_auth(token)}
+    config["credHelpers"] = _without_hf(helpers)
+    if field == "auths" and default:
+        # An empty registry-specific helper selects Docker's file store for this registry.
+        config["credHelpers"][REGISTRY] = ""
+    config.setdefault(field, {})[REGISTRY] = credential
     return True
 
 
 def write_podman_auth(path: Path, token: str, env: Mapping[str, str]) -> None:
     """Create a Slurm job's authfile in its private Podman directory."""
     config = _podman_config(env)
-    auths = config.get("auths", {})
-    config["auths"] = {key: value for key, value in auths.items()
-                       if key.removeprefix("https://").partition("/")[0] != REGISTRY}
-    config.get("credHelpers", {}).pop(REGISTRY, None)
+    config["auths"] = _without_hf(config.get("auths", {}))
+    if "credHelpers" in config:
+        config["credHelpers"] = _without_hf(config["credHelpers"])
     config["auths"][REGISTRY] = {"auth": basic_auth(token)}
     _write(path, config)
 
 
-def compose_auth(directory: Path, token: str, env: Mapping[str, str], *, podman: bool) -> dict[str, str]:
+def compose_auth(directory: Path, token: str, env: Mapping[str, str], *, podman: bool,
+                 compose_v2: bool = False) -> dict[str, str]:
     """Prepare a temporary config override for a single Compose subprocess."""
-    if podman:
+    if podman and not compose_v2:
         config = _podman_config(env)
         if not _with_hf_auth(config, token, env, docker=False):
             return {}
@@ -140,13 +187,14 @@ def compose_auth(directory: Path, token: str, env: Mapping[str, str], *, podman:
 
     original = _docker_dir(env)
     config = _read(original / "config.json")
-    if not _with_hf_auth(config, token, env, docker=True):
+    if not _with_hf_auth(config, token, env, docker=True, podman_fallback=podman):
         return {}
 
-    # Docker looks up its CLI plugins, contexts and Buildx state next to config.json.
-    for name in ("cli-plugins", "contexts", "buildx"):
-        if (original / name).exists():
-            (directory / name).symlink_to(original / name, target_is_directory=True)
+    # Docker looks up TLS files, CLI plugins, contexts and Buildx state next to config.json.
+    if original.is_dir():
+        for entry in original.iterdir():
+            if entry.name != "config.json" and entry != directory:
+                (directory / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
     _write(directory / "config.json", config)
     return {"DOCKER_CONFIG": str(directory)}
 
