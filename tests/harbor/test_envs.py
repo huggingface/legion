@@ -9,9 +9,12 @@ import importlib.metadata
 import json
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import podman_compose
 import pytest
 from harbor.environments import e2b, hf_sandbox, podman
 from harbor.environments.base import ExecResult
@@ -23,6 +26,7 @@ from harbor.models.trial.paths import TrialPaths
 
 from legion import secrets_file
 from legion.harbor import envs, launch
+from legion.harbor import podman_compose as compose_wrapper
 from legion.harbor.config import Config
 from legion.harbor.envs import E2B, ENVIRONMENTS, HFSandbox, sandbox_name
 
@@ -279,6 +283,43 @@ async def test_a_bare_exec_secret_interpolates_in_podman_compose(monkeypatch, tm
     (exec_argv,) = [line for line in log.read_text().splitlines() if line.startswith("exec ")]
     assert "--env TOKEN=s3cret " in exec_argv  # the compose file, interpolated
     assert "--env HF_TOKEN " in exec_argv and "HF_TOKEN=" not in exec_argv
+
+
+@pytest.mark.parametrize(("caller_value", "expected"), [(None, "1"), ("0", "0")])
+def test_podman_compose_preserves_or_defaults_network_compat(monkeypatch, caller_value, expected):
+    key = "PODMAN_COMPOSE_DEFAULT_NET_BEHAVIOR_COMPAT"
+    monkeypatch.setenv(key, caller_value or "")
+    if caller_value is None:
+        monkeypatch.delenv(key)
+    seen = []
+    monkeypatch.setattr(podman_compose, "main", lambda: seen.append(os.environ.get(key)))
+    # Restore the provider's interpolation function after the wrapper patches it.
+    monkeypatch.setattr(podman_compose, "rec_subs", podman_compose.rec_subs)
+
+    compose_wrapper.main()
+
+    assert seen == [expected]
+
+
+def test_podman_compose_parses_implicit_default_network(monkeypatch, tmp_path):
+    monkeypatch.delenv("PODMAN_COMPOSE_DEFAULT_NET_BEHAVIOR_COMPAT", raising=False)
+    monkeypatch.delenv("PODMAN_COMPOSE_DOCKER_COMPOSE_COMPAT", raising=False)
+    (tmp_path / "compose.yaml").write_text("""\
+services:
+  main:
+    image: alpine
+    networks: [default, internal_net]
+networks:
+  internal_net:
+    internal: true
+""")
+    result = subprocess.run(
+        [sys.executable, "-I", "-m", "legion.harbor.podman_compose",
+         "--in-pod=false", "--dry-run", "-f", "compose.yaml", "config", "--services"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "main"
 
 
 PROBE_IMAGE = docker.DockerEnvironment._EGRESS_CONTROL_KERNEL_PROBE_IMAGE

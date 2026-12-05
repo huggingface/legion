@@ -1,5 +1,5 @@
-"""podman-compose 1.5 (legion's pinned provider), run by legion's Podman environment in place of
-`podman compose` / `podman-compose` when Harbor picked that dialect, with one fix.
+"""podman-compose 1.5 (legion's pinned provider), run by legion's Podman environment when
+Harbor picks that dialect. Enable Compose v2's implicit default network by default.
 
 legion.harbor.envs passes a secret to `compose exec` as a bare `--env NAME`, its value in this
 process's environment, so it stays out of the argv. podman-compose 1.5 also merges the exec's
@@ -24,6 +24,7 @@ def rec_subs(value, subs_dict):
 
 
 def main():
+    os.environ.setdefault("PODMAN_COMPOSE_DEFAULT_NET_BEHAVIOR_COMPAT", "1")
     podman_compose.rec_subs = rec_subs  # its own recursive calls find this one too
     podman_compose.main()
 
