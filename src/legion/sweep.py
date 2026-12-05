@@ -7,7 +7,6 @@ import getpass
 import hashlib
 import itertools
 import json
-import math
 import os
 import re
 import secrets
@@ -329,9 +328,9 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         else:
             dependency_hash = _digest({})
         roles = spec.roles()
-        if (spec.compute.kind != "slurm" or spec.spawn or spec.stop_on_success
+        if (spec.compute.kind != "slurm" or spec.spawn
                 or any(role.ramp is not None or role.count == 0 for role in roles.values())):
-            raise ValueError(f"{labels}: sweeps need a fixed-team Slurm spec that grades every agent")
+            raise ValueError(f"{labels}: sweeps need a fixed-team Slurm spec")
         models = [spec.inference, *(role.inference for role in roles.values())]
         if any(inference and inference.hf_jobs for inference in models) and config.selector is None:
             raise ValueError(f"{labels}: provide existing inference endpoints for a sweep")
@@ -370,6 +369,7 @@ class Attempt(BaseModel):
     run_id: str | None = None
     attempt: int | None = None
     stuck_ended: bool = False  # ended by stuck_timeout after every loop stopped (scoreable if verified)
+    success: dict[str, str] | None = None  # the controller's accepted agent and Trial ID
     drained: bool = False  # worker release and drain completed
     selector_server_held: bool = False  # the controller must remain live until selection
     selector_server_jobs: list[str] = Field(default_factory=list)
@@ -775,7 +775,7 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
             raise _Paused("workers are still draining; resume to check again")
 
     try:
-        if not status.get("released"):
+        if not status.get("released") and not attempt.success:
             api.stop(
                 run.name,
                 release=True,
@@ -911,34 +911,31 @@ def _account_workers(run: Path, attempt: Attempt, stop: Event) -> bool:
         _check_stop(stop, _POLL)
 
 
-def _results_present(run: Path, agents: list[str], expected: int) -> bool:
-    root = run / "results" / run.name
-    trials: dict[str, list[Path]] = {}
-    for path in root.glob("*/trials/*"):
-        if path.is_dir():
-            trials.setdefault(path.parents[1].name, []).append(path)
-    if len(trials) != expected or sorted(trials) != agents:
+def _recover_success_workers(run: Path, attempt: Attempt) -> None:
+    """A success can drain a worker before the driver first sees its Slurm job ID."""
+    for worker, launches in results._incarnations(run / "results" / run.name / results.WORKERS).items():
+        if len(launches) == 1 and launches[0].exit == "drained" and launches[0].job_id:
+            launch = launches[0]
+            attempt.workers.setdefault(worker, launch.job_id)
+            attempt.agents = sorted(set(attempt.agents) | set(launch.agents))
+    _save(run, attempt)
+
+
+def _results_present(run: Path, agents: list[str], expected: int,
+                     success: dict[str, str] | None = None) -> bool:
+    trials = {name: own for name, own in results._trials(run, run / "results" / run.name).items() if own}
+    if not trials or trials.keys() - set(agents) or len(trials) > expected:
         return False
-
-    def trial_number(path: Path) -> int:
-        match = re.search(r"(?:^|-)t(\d+)$", path.name)
-        return int(match[1]) if match else 0
-
-    for paths in trials.values():
-        path = max(paths, key=trial_number) / "result.json"
-        try:
-            row = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return False
-        verifier = row.get("verifier_result") if isinstance(row, dict) else None
-        rewards = verifier.get("rewards") if isinstance(verifier, dict) else None
-        steps = (row.get("step_results") or []) if isinstance(row, dict) else []
-        if (not isinstance(rewards, dict) or not rewards or row.get("exception_info")
-                or not isinstance(steps, list)
-                or any(not isinstance(step, dict) or step.get("exception_info") for step in steps)
-                or any(type(v) not in (int, float) or not math.isfinite(v) for v in rewards.values())):
-            return False
-    return True
+    # Every started Trial must finish grading. A search can stop before its peers even
+    # start, but only a verified winning Trial justifies a short cohort.
+    if any(not own[-1].outcome.completed for own in trials.values()):
+        return False
+    if success is None:
+        return len(trials) == expected and trials.keys() == set(agents)
+    winner = next((trial for trial in trials.get(success["agent"], ())
+                   if trial.name == success["trial_id"] and trial.outcome.completed), None)
+    return winner is not None and (len(trials) == expected or
+                                   winner.reward is not None and winner.reward >= 1)
 
 
 def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None,
@@ -1028,7 +1025,11 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
             try:
                 status = _running_status(api, run, stop)
                 _remember(run, attempt, api)
-                finished = _finished(status, cell.agents)
+                success = status.get("success") if cell.spec.stop_on_success else None
+                if isinstance(success, dict) and all(isinstance(success.get(k), str) and success[k]
+                                                     for k in ("agent", "trial_id")):
+                    attempt.success = {k: success[k] for k in ("agent", "trial_id")}
+                finished = bool(success) or _finished(status, cell.agents)
                 if not finished and _stuck_after_loop(
                     status, cell.agents, time.time(), plan.config.stuck_timeout
                 ):
@@ -1044,7 +1045,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     attempt.failure = "run_timeout"
                 elif status.get("released") and not finished:
                     attempt.failure = "released_before_completion"
-                elif finished and any(
+                elif finished and not success and any(
                     agent.get("done_reason") == "errors"
                     for loop in api.loops(run.name) for agent in (loop.get("per_agent") or {}).values()
                 ):
@@ -1071,10 +1072,12 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         if attempt.failure == "controller_lost":
             _teardown_attempt_jobs(run, attempt, stop)
         else:
+            if attempt.success:
+                _recover_success_workers(run, attempt)
             clean = _account_workers(run, attempt, stop)
             if not attempt.failure and not clean:
                 attempt.failure = "worker_accounting_failed"
-            if not attempt.failure and not _results_present(run, attempt.agents, cell.agents):
+            if not attempt.failure and not _results_present(run, attempt.agents, cell.agents, attempt.success):
                 attempt.failure = "missing_or_failed_trials"
             if attempt.failure and attempt.selector_server_held:
                 _release_selector_server(run, attempt)

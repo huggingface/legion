@@ -866,7 +866,11 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     if not trial_results:  # nothing ran yet (preparing) or setup failed: an empty job
         rows.append({**base, "trial": None})
     selector_root = run.root if local_doc or not source.bucket and run else source.bucket
-    selector_path = safe_file(selector_root, latency.RECORD) if mode == "parallel" and selector_root else None
+    # A retained run may already contain a combined replay. Only a standalone
+    # controller record indicates selection when reading from the run directory.
+    combined = run is not None and selector_root == run.root and safe_file(run.root, "latency.json")
+    selector_path = (safe_file(selector_root, latency.RECORD)
+                     if mode == "parallel" and selector_root and not combined else None)
     selector_configured = bool(spec.get("selector") is not None or (run and run.selector_configured) or selector_path)
     selector_record = controller_record(selector_path, secrets)
     try:

@@ -68,6 +68,29 @@ def test_init_warns_of_links_that_point_outside_the_folder(tmp_path):
     assert (tmp_path / "run" / "experiment" / "prompts" / "shared.md").read_text() == "Shared.\n"
 
 
+def test_init_saves_templated_selector_inference_key(tmp_path, monkeypatch):
+    spec = {
+        "swarm": "parallel", "mode": "parallel", "compute": "slurm",
+        "bucket_id": "ns/sh", "inference": {"urls": ["http://worker.example/v1"]},
+        "selector": {"inference": {"urls": ["http://selector.example/v1"],
+                                  "api_key_env": "${SELECTOR_API_KEY_ENV:-}"}},
+        "types": {"agent": {**HB, "model": "m", "replicas": 2,
+                            "loop": {"prompt": "solve", "while": {"max_rounds": 1}}}},
+    }
+    source = _folder(tmp_path, spec)
+    secrets = tmp_path / "secrets.env"
+    secrets.write_text("SELECTOR_API_KEY_ENV=MODEL_ACCESS\nMODEL_ACCESS=selector-key-value\n")
+    secrets.chmod(0o600)
+    monkeypatch.delenv("SELECTOR_API_KEY_ENV", raising=False)
+    monkeypatch.delenv("MODEL_ACCESS", raising=False)
+    run = tmp_path / "run"
+    report = rundir.init(run, source, secrets_file=secrets, env={})
+    assert _by_name(report)["spec"].ok
+    assert read_env_file(run / "run.env")["MODEL_ACCESS"] == "selector-key-value"
+    assert "secret: selector.inference.api_key_env" in (run / "run.env").read_text()
+    assert all("MODEL_ACCESS: unused" not in note for note in report.notes)
+
+
 def test_init_creates_everything_then_changes_nothing(tmp_path):
     src, run = _folder(tmp_path), tmp_path / "runs" / "r1"
     rep = rundir.init(run, src, env={})

@@ -102,6 +102,12 @@ stores its choice and call usage before the sweep tears down the controller. Exp
 with the bucket and compare the resulting summaries using
 [`legion results`](results.md#single-mode-results).
 
+A sweep can use `stop_on_success: true` with a trusted `success_check`. The driver's
+completion check recognizes the controller's success release, then waits for workers to
+drain and Harbor to grade. A sweep with a full cohort uses the verifier results even if
+they disagree with the sidecar. If success ends the run before all agents start, the
+recorded winning Trial must verify a pass and every started Trial must grade cleanly.
+
 ## Trajectory selection
 
 Add an optional selector to the sweep YAML to select from completed single-agent cells while

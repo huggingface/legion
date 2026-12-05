@@ -132,8 +132,9 @@ def _stage_agent(store: BucketStore, prefix: str, home: Path, artifacts: list[st
     # Most Trials already carry ATIF and an answer. Fetch sessions only as a fallback.
     candidate, problem = selector.extract(home / trial, None, artifacts)
     if not candidate or not problem:
+        session_roots = (Path("sessions"), trial / "agent/pi/sessions")
         _download(store, [(remote, home / rel) for rel, remote in paths.items()
-                          if rel.parts and rel.parts[0] == "sessions" and rel.suffix == ".jsonl"])
+                          if rel.suffix == ".jsonl" and any(rel.is_relative_to(d) for d in session_roots)])
 
 
 class BucketSelection:
@@ -150,7 +151,7 @@ class BucketSelection:
         try:
             with lock, tempfile.TemporaryDirectory() as temp:
                 return self._run(spec, agents, Path(temp))
-        except (HfHubHTTPError, httpx2.HTTPError, OSError, ValueError) as exc:
+        except (HfHubHTTPError, httpx2.HTTPError, httpx2.StreamError, OSError, RuntimeError, ValueError) as exc:
             if isinstance(exc, SelectionError):
                 raise
             raise SelectionError(safe_error(exc, [self.env.get("HF_TOKEN", "")])) from None

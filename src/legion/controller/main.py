@@ -18,7 +18,7 @@ import os
 import signal
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from starlette.responses import PlainTextResponse
@@ -40,6 +40,8 @@ DEFAULT_STATUS_PORT = 7861
 STATUS_ROUTES = frozenset({"/", "/healthz"})
 GRACEFUL_SHUTDOWN = 5.0  # s for open requests (parked long-polls) once listeners are closed
 END_CHECK_S = 30.0  # s between checks for self-driven swarms that are over (LEGION_END_CHECK_S)
+SELECTION_ATTEMPTS = 4  # first call and up to three automatic retries per release
+SELECTION_BACKOFF_MAX = 300.0
 FINAL_PUSH_TIMEOUT = 30.0  # s; LEGION_FINAL_PUSH_TIMEOUT overrides
 
 
@@ -152,6 +154,82 @@ class Built:
 WORLD_FOLLOW_INTERVAL = 15.0  # s between reads of LEGION_WORLD_HOST_FILE
 
 
+@dataclass(frozen=True)
+class _SelectionRetry:
+    released_at: float
+    attempts: int
+    after: float | None  # None means blocked for this release.
+
+
+async def _release_when_over(store: Store, loops, jobs: JobsClient,
+                             finalize: Callable[[SwarmSpec], dict], interval: float) -> None:
+    """Release finished swarms and select once workers finish syncing."""
+    # The local lifecycle imports the controller app, so defer its shared release check.
+    from legion.controller import localrun
+
+    trackers: dict = {}
+    streak: Counter[str] = Counter()
+    selecting: dict[str, asyncio.Task] = {}
+    failures: dict[str, _SelectionRetry] = {}
+
+    async def select(spec: SwarmSpec, released_at: float, attempts: int) -> None:
+        permanent = False
+        try:
+            await asyncio.to_thread(finalize, spec)
+        except SelectionError as exc:
+            permanent = exc.status == 409
+            log.warning("%s: selection attempt %d failed: %s", spec.swarm, attempts, exc)
+        except Exception:
+            log.exception("%s: selection attempt %d failed", spec.swarm, attempts)
+        else:
+            failures.pop(spec.swarm, None)
+            return
+        after = None
+        if not permanent and attempts < SELECTION_ATTEMPTS:
+            after = time.monotonic() + min(SELECTION_BACKOFF_MAX, interval * 2 ** (attempts - 1))
+        failures[spec.swarm] = _SelectionRetry(released_at, attempts, after)
+
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await asyncio.to_thread(localrun.release_when_over, store, loops, jobs,
+                                        trackers, streak, time.time())
+            except Exception:
+                log.exception("end check failed")
+            try:
+                selecting = {swarm: task for swarm, task in selecting.items() if not task.done()}
+                swarms = store.list_swarms()
+                present = {sw["spec"].swarm for sw in swarms}
+                for swarm in failures.keys() - present:
+                    del failures[swarm]
+                for sw in swarms:
+                    spec = sw["spec"]
+                    name = spec.swarm
+                    release = store.swarm_flags(name).get("released") or {}
+                    released_at = release.get("since")
+                    retry = failures.get(name)
+                    if retry and retry.released_at != released_at:
+                        del failures[name]
+                        retry = None
+                    if (not spec.selector or release.get("reason") != "idle" or released_at is None
+                            or name in selecting
+                            or retry and (retry.after is None or time.monotonic() < retry.after)
+                            or (store.get_control(name, "selection") or {}).get("recorded")):
+                        continue
+                    try:
+                        drained_agents(store, spec)
+                    except SelectionError:
+                        continue  # A worker can still be draining.
+                    selecting[name] = asyncio.create_task(select(spec, released_at, retry.attempts + 1 if retry else 1))
+            except Exception:
+                log.exception("selection scheduling failed")
+    finally:
+        for task in selecting.values():
+            task.cancel()
+        await asyncio.gather(*selecting.values(), return_exceptions=True)
+
+
 def build(env: Mapping[str, str] = os.environ) -> Built:
     token = env.get("LEGION_TOKEN", "")
     if not token:
@@ -245,53 +323,6 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
     loops: list[asyncio.Task] = []  # cancelled by `halt` on shutdown, before the final push
     end_every = float(env.get("LEGION_END_CHECK_S", END_CHECK_S))  # 0: off (sweep attempts)
 
-    async def release_when_over() -> None:
-        """A self-driven run releases itself once it is over (docs/live.md "Lifecycle")."""
-        from legion.controller import localrun
-
-        trackers: dict = {}
-        streak: Counter[str] = Counter()
-        selecting: dict[str, asyncio.Task] = {}
-        failures: dict[str, str] = {}
-
-        async def select(spec: SwarmSpec) -> None:
-            try:
-                await asyncio.to_thread(app.state.finalize_selection, spec)
-            except SelectionError as exc:
-                if failures.get(spec.swarm) != str(exc):
-                    log.warning("%s: selection deferred: %s", spec.swarm, exc)
-                    failures[spec.swarm] = str(exc)
-            except Exception:
-                log.exception("%s: selection failed", spec.swarm)
-            else:
-                failures.pop(spec.swarm, None)
-
-        try:
-            while True:
-                await asyncio.sleep(end_every)
-                try:
-                    await asyncio.to_thread(localrun.release_when_over, store, app.state.loops, jobs,
-                                            trackers, streak, time.time())
-                except Exception:
-                    log.exception("end check failed")
-                selecting = {swarm: task for swarm, task in selecting.items() if not task.done()}
-                for sw in store.list_swarms():
-                    spec = sw["spec"]
-                    release = store.swarm_flags(spec.swarm).get("released") or {}
-                    saved = store.get_control(spec.swarm, "selection") or {}
-                    if (not spec.selector or release.get("reason") != "idle"
-                            or spec.swarm in selecting or saved.get("recorded")):
-                        continue
-                    try:
-                        drained_agents(store, spec)
-                    except SelectionError:
-                        continue
-                    selecting[spec.swarm] = asyncio.create_task(select(spec))
-        finally:
-            for task in selecting.values():
-                task.cancel()
-            await asyncio.gather(*selecting.values(), return_exceptions=True)
-
     async def background(notifier: Notifier) -> None:
         loops.append(asyncio.current_task())
         tasks = [asyncio.create_task(log_stats())]
@@ -302,7 +333,8 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
         if state is not None:
             tasks.append(asyncio.create_task(sync_state()))
         if end_every > 0:
-            tasks.append(asyncio.create_task(release_when_over()))
+            tasks.append(asyncio.create_task(_release_when_over(
+                store, app.state.loops, jobs, app.state.finalize_selection, end_every)))
         loops.extend(tasks)
         try:
             await run_reconciler(

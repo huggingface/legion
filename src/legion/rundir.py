@@ -1286,12 +1286,20 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     def key(ts) -> str | None:
         return (ts.inference or spec.inference).key_env
 
-    more = {s for ts in spec.types.values() for s in [*ts.secrets, key(ts)] if s} - set(read)
+    selection_inference = spec.selector.inference if spec.selector else None
+    selector_key = selection_inference.key_env if selection_inference else None
+    more = {s for ts in spec.types.values() for s in [*ts.secrets, key(ts)] if s}
+    if selector_key:
+        more.add(selector_key)
+    more.difference_update(read)
     if more:  # each under what names it in the compiled spec: its run.env comment says so
         compiled = {n: {"secrets": [s for s in ts.secrets if s in more],
                         "inference": {"api_key_env": key(ts)} if key(ts) in more else None}
                     for n, ts in spec.types.items()}
-        write_run_env(d / RUN_ENV, {"types": compiled}, str(experiment or exp),
+        compiled_secrets = {"types": compiled}
+        if selector_key in more:
+            compiled_secrets["selector"] = {"inference": {"api_key_env": selector_key}}
+        write_run_env(d / RUN_ENV, compiled_secrets, str(experiment or exp),
                       {k: v for k, v in fill.items() if k in more}, rep, note_unused=False)
         values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # for the checks below
     _note_unused(fill, [*read, *more], rep)

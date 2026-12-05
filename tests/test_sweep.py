@@ -18,7 +18,7 @@ from huggingface_hub.utils import httpx as hf_httpx
 from typer.testing import CliRunner
 
 import legion
-from legion import client, evidence, hub_retry, ops, results, rundir, sweep
+from legion import client, evidence, export, hub_retry, ops, results, rundir, sweep
 from legion.cli import app
 from legion.controller.preflight import PreflightReport
 from legion.harbor import sources
@@ -31,6 +31,7 @@ from legion.sweep import Attempt, make_plan
 
 from .conftest import HARBOR, make_spec
 from .harbor import fake_worker
+from .test_export import trial_result
 from .test_rundir import FakeBucket
 
 
@@ -315,6 +316,114 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     assert (r.run_id, r.attempt_id, r.attempt) == (row["run_id"], run.name, 0)
     assert row["run_id"] == f"sweep-test-{plan.cells[0].key}"
     assert [a["attempt_id"] for a in row["attempts"]] == [run.name]
+
+
+@pytest.mark.parametrize("mode,started,winner_reward,failed_trial,expected", [
+    ("team", 4, 1, False, 1.0),
+    ("team", 4, 0, False, 0.0),
+    ("team", 1, 1, False, 1.0),
+    ("team", 1, 0, False, None),
+    ("team", 4, 1, True, None),
+    ("serial", 1, 1, False, 1.0),
+])
+def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, started,
+                                                  winner_reward, failed_trial, expected):
+    """The CLI resumes an auto-released cell, waits for grades, and scores the maze outcome."""
+    source = Path(__file__).resolve().parents[1] / "experiments/s3-maze"
+    experiment = shutil.copytree(source, tmp_path / "experiment")
+    matrix = experiment / f"sweep-{mode}.yaml"
+    data = yaml.safe_load(matrix.read_text())
+    data["matrix"]["problem"] = {"maze-t01": {"task": {"selector": "maze-t01"}}}
+    matrix.write_text(yaml.safe_dump(data))
+    monkeypatch.setenv("SERVER_URL", "http://model.example/v1")
+    monkeypatch.setenv("BUCKET_ID", "ns/results")
+    monkeypatch.delenv("N", raising=False)
+    monkeypatch.setattr(ops, "_sleep", lambda _: None)
+    plan, run = _record(tmp_path / "runs", matrix, "running")
+    spec = plan.cells[0].spec
+    assert spec.stop_on_success and spec.success_check.service == "maze"
+    assert spec.loop.while_.max_rounds == 6
+    names = list(spec.agents.roster())
+    (run / "experiment").mkdir()
+    write_json(run / "experiment/spec.yaml", spec.model_dump(mode="json") | {"name": run.name})
+    (run / "hosts").mkdir()
+    (run / "hosts/controller.host").write_text("https://controller.example")
+    base = run / "results" / run.name
+    winner = names[0]
+    task_success = {"agent": winner, "trial_id": f"{run.name}-{winner}-t1", "verification": "pending"}
+    # An early solve may have drained before the first driver poll.
+    drained = started < len(names)
+    accounted = False
+    stopped = False
+    worker_reads = 0
+
+    def keep_results():
+        for index, agent in enumerate(names[:started]):
+            trial = base / agent / "trials" / f"{run.name}-{agent}-t1"
+            if failed_trial and index == 1:
+                trial_result(trial, trial.name, reward=None, error="AgentTimeoutError")
+            else:
+                trial_result(trial, trial.name, reward=winner_reward if index == 0 else 0)
+        record = base / results.WORKERS / "worker-1/incarnation.json"
+        record.parent.mkdir(parents=True)
+        write_json(record, {"worker": "worker-1", "job_id": "555", "exit": "drained", "agents": names})
+
+    if drained:
+        keep_results()
+
+    def http(request):
+        nonlocal drained, worker_reads
+        route = request.url.path
+        if route == "/healthz":
+            return httpx.Response(200, json={"ok": True, "process": 123})
+        if route == f"/swarms/{run.name}":
+            return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
+                "agents_total": len(names), "pending_prompts": 0, "success": task_success,
+                "released": {"reason": "task_success", "unsynced": {}},
+                "types": {"agent": {"loop": {"state": "done"}, "replicas": len(names),
+                                    "health": "ok", "agents_by_state": {"working": len(names)}}},
+            }})
+        if route == "/workers":
+            worker_reads += 1
+            if not drained and worker_reads == 3:
+                keep_results()
+                drained = True
+            return httpx.Response(200, json=[{"id": "worker-1", "crashes": 0, "agents": names,
+                                             "job_id": None if drained else "555"}])
+        if route == "/swarms":
+            return httpx.Response(200, json=[{"swarm": run.name, "released": True}])
+        if route == "/checkpoint":
+            assert drained
+            return httpx.Response(200, json={"files": 1})
+        pytest.fail(f"unexpected call after success release: {request.method} {route}")
+
+    def slurm(*argv):
+        nonlocal stopped, accounted
+        controller = ops._job_name("controller", run)
+        if argv[0] == "squeue":
+            return CompletedProcess(argv, 0, "RUNNING\n" if not stopped and controller in argv[argv.index("-n") + 1].split(",") else "", "")
+        if argv[0] == "scancel":
+            assert controller in argv and drained
+            stopped = True
+            return CompletedProcess(argv, 0, "", "")
+        assert argv[0] == "sacct" and stopped and "worker-1" in argv
+        accounted = True
+        return CompletedProcess(argv, 0, "worker-1|555|COMPLETED|0:0\n", "")
+
+    monkeypatch.setattr(client, "connect", lambda _: httpx.Client(
+        base_url="https://controller.example", transport=httpx.MockTransport(http)))
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(tmp_path / "runs")])
+    assert result.exit_code == int(expected is None), result.output
+    assert stopped and accounted
+    attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert attempt.success == {"agent": winner, "trial_id": task_success["trial_id"]}
+    assert attempt.failure == ("missing_or_failed_trials" if expected is None else None)
+    if expected is not None:
+        out = tmp_path / "export"
+        export.export(export.local_sources(tmp_path / "runs"), out, export.Secrets(shell=False))
+        doc = json.loads((out / "summary.json").read_text())
+        assert doc["arms"]["Team@4" if mode == "team" else "serial"]["accuracy"]["mean"] == expected
 
 
 def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,

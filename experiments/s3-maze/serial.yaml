@@ -1,4 +1,4 @@
-# One agent searches one maze with more time and model rounds.
+# One agent searches one maze with a longer time limit.
 name: s3-maze-serial
 mode: serial
 compute:
@@ -34,7 +34,7 @@ loop:
   while:
     until: 90m
     until_from: first_turn
-    max_rounds: 24
+    max_rounds: 6
 limits:
   run_timeout_seconds: 6000
   agent_max_turns: 150

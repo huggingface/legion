@@ -731,7 +731,7 @@ def stop(api: Client, swarm: str, *, types: list[str] | None = None,
                     done["selection"] = api.finalize_selection(swarm)
                 except ClientError as exc:
                     done["selection"] = {"error": exc.detail or str(exc)}
-            done["down"] = down(api, swarm)
+            done["down"] = down(api, swarm, released["spec"])
         except SpecError as e:
             raise SpecError(e.lines, done) from None
     return done

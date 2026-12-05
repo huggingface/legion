@@ -1,8 +1,11 @@
 """A parallel run keeps its candidate Trials and replays the controller after their join."""
 
+import asyncio
 import hashlib
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import pairwise
 from pathlib import Path
 from threading import Event, Thread
 
@@ -25,13 +28,15 @@ from legion import (
 )
 from legion.client import Client
 from legion.controller.api import create_app
+from legion.controller.main import SELECTION_ATTEMPTS, _release_when_over
 from legion.controller.reconcile import reconcile
+from legion.controller.selection import SelectionError
 from legion.harbor.spec import Spec, compile_spec
 from legion.models import Inference
 from legion.sweep import make_plan
 from tests.conftest import TOKEN
 from tests.test_export import trial_result, write
-from tests.worker_fakes import MemoryStore
+from tests.worker_fakes import MemoryStore, until
 
 TASK = {'repo': 'https://huggingface.co/datasets/ns/tasks', 'selector': 't'}
 BASE = {'name': 'parallel', 'mode': 'parallel', 'task': TASK, 'model': 'fake-model',
@@ -224,9 +229,9 @@ def remote_run(tmp_path, store, jobs, settings, clock):
     return setup
 
 
-def _release(app, store, name, *, finished=True):
+def _release(app, store, name, *, finished=True, reason='sweep'):
     store.put_loop(name, 'agent', {'state': 'done'} if finished else {'state': 'final'})
-    app.state.loops.pause(name, release=True, reason='sweep')
+    app.state.loops.pause(name, release=True, reason=reason)
     for worker in store.list_workers(name):
         store.update_worker(worker['id'], job_id=None, drained=1)
 
@@ -387,7 +392,9 @@ def test_single_mode_sweeps_share_the_same_tasks(monkeypatch, experiment, count)
         assert {cell.spec.model for cell in plan.cells} == {'Qwen/Qwen3.5-9B'}
         if experiment == 's3-maze':
             assert selected == {f'maze-t{i:02d}' for i in range(1, 33)}
-            assert all(not cell.spec.stop_on_success for cell in plan.cells)
+            assert all(cell.spec.stop_on_success == (mode != 'parallel') for cell in plan.cells)
+            assert all((cell.spec.success_check is not None) == (mode != 'parallel') for cell in plan.cells)
+            assert all(cell.spec.loop.while_.max_rounds == 6 for cell in plan.cells)
             assert all(cell.spec.compute.cpus == (3 if mode == 'serial' else 6) for cell in plan.cells)
         assert not tasks or selected == tasks
         tasks = selected
@@ -575,3 +582,93 @@ def test_sweep_drains_and_retries_failed_selection_without_pausing(drain_api, mo
     assert ended == [f'legion-ctl-{run.name}']
     assert selector_call.call_count == (0 if stuck else 1)
     assert attempt.failure == (None if stuck else 'selector_failed')
+
+
+async def test_automatic_selection_caps_retries_and_recovers_from_store_error(
+        remote_run, store, jobs, monkeypatch, caplog):
+    app, _, _, _, _ = remote_run('permanent')
+    retry_app, _, _, _, _ = remote_run('retryable')
+    _release(app, store, 'permanent', reason='idle')
+    _release(retry_app, store, 'retryable', reason='idle')
+    checks = 0
+    list_swarms = store.list_swarms
+
+    def flaky_list():
+        nonlocal checks
+        checks += 1
+        if checks == 2:  # The selection scan, after the first release check.
+            raise OSError('temporary SQLite failure')
+        return list_swarms()
+
+    monkeypatch.setattr(store, 'list_swarms', flaky_list)
+    calls = {'permanent': [], 'retryable': []}
+
+    def select(spec):
+        notes = calls[spec.swarm]
+        notes.append(time.monotonic())
+        code = 409 if spec.swarm == 'permanent' else 502
+        raise SelectionError('fake selection failure', code)
+
+    ticker = asyncio.create_task(_release_when_over(store, app.state.loops, jobs, select, .02))
+    try:
+        await until(lambda: len(calls['retryable']) == SELECTION_ATTEMPTS, timeout=5)
+        await asyncio.sleep(.1)
+        assert 'selection scheduling failed' in caplog.text
+        assert len(calls['permanent']) == 1
+        times = calls['retryable']
+        assert len(times) == SELECTION_ATTEMPTS
+        assert all(b - a >= .02 * 2 ** n for n, (a, b) in enumerate(pairwise(times)))
+
+        # One new release is eligible again, whether a swarm was resumed or removed.
+        app.state.loops.resume('permanent', release=True)
+        _release(app, store, 'permanent', reason='idle')
+        await until(lambda: len(calls['permanent']) == 2, timeout=5)
+        old_release = store.swarm_flags('retryable')['released']
+        store.delete_swarm('retryable')
+        old_checks = checks
+        await until(lambda: checks >= old_checks + 4, timeout=5)
+        new_app, _, _, _, _ = remote_run('retryable')
+        _release(new_app, store, 'retryable', reason='idle')
+        store.put_swarm_flags('retryable', {'released': old_release})
+        await until(lambda: len(calls['retryable']) > SELECTION_ATTEMPTS, timeout=5)
+    finally:
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
+
+
+def test_remote_selection_falls_back_to_latest_trials_nested_pi_session(remote_run, store, respx_mock):
+    app, spec, agents, bucket, _ = remote_run()
+    trial = f'{spec.swarm}/agent/{agents[0]}/harness/results/t2'
+    del bucket.files[f'{trial}/artifacts/app/answer.txt']
+    del bucket.files[f'{trial}/agent/trajectory.json']
+    bucket.files[f'{trial}/agent/pi/sessions/2026/session.jsonl'] = json.dumps({
+        'message': {'role': 'assistant', 'content': 'Recovered from the kept Pi session.'},
+    }).encode()
+    _release(app, store, spec.swarm)
+    route = respx_mock.post(REMOTE_URL + '/chat/completions').respond(200, json=_reply('1'))
+    with TestClient(app, headers={'Authorization': f'Bearer {TOKEN}'}) as client:
+        response = client.post(f'/swarms/{spec.swarm}/selection')
+        assert response.status_code == 200, response.text
+    assert 'Recovered from the kept Pi session.' in route.calls[0].request.content.decode()
+
+
+def test_reexport_worker_replay_does_not_infer_selector(tiny):
+    bundle = _run_local(tiny, 'http://unused.example/v1', selector_block='selector: null\n')
+    first, second = tiny.root / 'first', tiny.root / 'second'
+    tiny.legion('export', str(bundle), '--out', str(first))
+    (record,) = list(first.glob('*/latency.jsonl'))
+    for filename in ('latency.json', 'latency.jsonl'):
+        (bundle / filename).write_bytes(record.with_name(filename).read_bytes())
+    tiny.legion('export', str(bundle), '--out', str(second))
+    rows = evidence.load_paths([second])
+    assert all(r['latency_complete'] and not r['selector_configured'] for r in rows)
+    assert set(comparison.compare([second])['arms']) == {'S1', 'Pass@2'}
+
+
+def test_team_partial_cohort_cannot_publish_latency_from_a_stale_index():
+    row = {'job': 'partial', 'task': 'maze-t01', 'agent': 'a1', 'trial': 't1', 'reward': 1,
+           'mode': 'team', 'planned_agents': 4, 'stop_on_success': True, 'latency_complete': True,
+           'latency_s': 10, 'tokens': {'output': 100, 'total_input': 200}}
+    result = evidence.summarize([row])
+    assert result['per_task'][0]['arms']['Team@4'] == {
+        'accuracy': 1.0, 'latency_s': None, 'output_tokens': None, 'total_tokens': None}

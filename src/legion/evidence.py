@@ -221,7 +221,7 @@ def _mode_rows(run: results.RunResult, selector_artifacts: list[str] | None) -> 
                                           local_events=run.root / "events") or {}
                 if (record := export.safe_file(job, latency_module.RECORD)) is not None:
                     streams = latency_module.read_summaries(record)
-    trial_agents = {agent.name for agent in run.agents if agent.trials}
+    trial_agents = {agent.name for agent in run.agents if any(t.result_sha256 for t in agent.trials)}
     missing = run.planned_agents is not None and len(trial_agents) < run.planned_agents
     replay = latency_module.replay_evidence(
         meta, streams, trial_agents, selector_configured=configured,
@@ -444,11 +444,10 @@ def summarize(rows: list[dict], *, prefill_rate: float = latency_module.PREFILL_
             if mode == 'team' and first.get('stop_on_success'):
                 accuracy = 1.0 if any(r['reward'] >= 1 for r in scored) else 0.0 if complete else None
             tokens = first.get('tokens') or {}
-            output, inp = ((tokens.get('output'), tokens.get('total_input'))
-                           if accuracy is not None and len(task_names) == 1
-                           and (planned is None or len(group) == planned) else (None, None))
+            full_cohort = accuracy is not None and len(task_names) == 1 and (planned is None or len(group) == planned)
+            output, inp = (tokens.get('output'), tokens.get('total_input')) if full_cohort else (None, None)
             total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
-            seconds = first.get('latency_s') if accuracy is not None and first.get('latency_complete') and len(task_names) == 1 else None
+            seconds = first.get('latency_s') if full_cohort and first.get('latency_complete') else None
             tasks[arm, task].append(_metric(accuracy, seconds, output, total))
     aligned, arms = [], {}
     for (arm, task), records in sorted(tasks.items()):
