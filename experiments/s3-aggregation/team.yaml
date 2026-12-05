@@ -14,8 +14,7 @@ task:
     - ${TEAM:-agg-p01-n04}-s02
     - ${TEAM:-agg-p01-n04}-s03
     - ${TEAM:-agg-p01-n04}-s04
-  # Pin the merged Hub commit once the new team sizes and submission instructions land.
-  revision: d1389e4aabd3f27497ae485d36aef596f1060e00
+  revision: d8bd6e1a3033888a9a770f291372b668823f9022
 agents:
   count: 4                              # TEAM's size: one selector per agent
 resources:
@@ -40,8 +39,12 @@ loop:
     Otherwise, use any new team messages and submit once you have the full answer.
   every: 24h                                # After kickoff, board posts trigger follow-ups.
   on: [message_board.mention, message_board.thread, message_board.channel]
+  wake:
+    min_gap: 20s
+    max: null
   while:
     until: 15m
+    until_from: first_turn
     quiet: 45s
     agent_output_tokens: 8192
   final:
