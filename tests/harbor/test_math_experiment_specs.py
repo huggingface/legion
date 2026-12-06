@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[2] / "experiments"
 BENCHMARKS = {
     "imo-answerbench": "40d9d407c8b5e4b62c6b2047e21c807214f2a068",
     "imo-proofbench": "706935f0f3421427ede77f9bc47dc2d2b706f7de",
-    "smallmath": "57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc",
 }
 
 
@@ -54,7 +53,7 @@ def test_math_spec(name, revision, filename):
     assert spec.loop.wake.min_gap == "20s" and spec.loop.wake.max is None
     assert spec.loop.while_.until == "30m" and spec.loop.while_.max_rounds == 100
     expected_until_from = "first_turn" if filename == "team.yaml" else "launch"
-    budget_65k = filename == "hf-jobs-thinking.yaml" or (name == "smallmath" and filename == "team.yaml")
+    budget_65k = filename == "hf-jobs-thinking.yaml"
     expected_loop_tokens = expected_tokens = 65536 if budget_65k else 32768
     assert spec.inference.max_tokens == expected_tokens
     effort, template = {
@@ -131,7 +130,7 @@ def test_solo_math_spec(name, revision, filename):
     assert spec.team_file is None and "message_board" not in spec.resources
     assert spec.loop is None
     assert spec.environment.backend == ("podman" if filename == "solo.yaml" else "hf-sandbox")
-    expected_tokens = 65536 if name == "smallmath" and filename == "solo.yaml" else 32768
+    expected_tokens = 32768
     assert spec.inference.max_tokens == expected_tokens
     assert spec.inference.reasoning_effort == "off"
     compiled = compile_spec(spec, {"repo": "example", "selector": "example", "revision": revision})

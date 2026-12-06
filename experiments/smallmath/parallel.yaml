@@ -1,0 +1,35 @@
+name: parallel-4
+mode: parallel
+model: Qwen/Qwen3.5-9B
+naming: consecutive-id
+inference:
+  api_format: vllm_chat_completions
+  urls: ${SERVER_URL:-http://localhost:8000/v1}
+  api_key_env: ${INFERENCE_API_KEY_ENV:-}
+  reasoning_effort: 'off'
+task:
+  repo: HuggingFaceSwarms/SmallMath
+  selector: smallmath-${TASK_ID:-0015}
+  revision: 57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc
+agents:
+  count: ${N:-4}
+selector: {}  # rank the four kept solutions using the workers' inference settings
+environment:
+  backend: podman
+workers:
+  agents_per_worker: ${N:-4}
+  turn_timeout: 6m
+loop:
+  prompt: Solve the problem and write your final answer to /app/answer.txt.
+  every: turn_end
+  while:
+    until: 30m
+    until_from: first_turn
+    max_rounds: 1
+    agent_output_tokens: 32768
+  final:
+    agent_output_tokens: 2048
+    prompt: Review your solution and leave just your final answer in /app/answer.txt.
+limits:
+  run_timeout_seconds: 2400
+  agent_max_turns: 60

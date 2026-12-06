@@ -1,0 +1,1801 @@
+# SmallMath task selectors at the revision pinned by the experiment specs.
+"0015":
+  task:
+    selector: smallmath-0015
+"0030":
+  task:
+    selector: smallmath-0030
+"0032":
+  task:
+    selector: smallmath-0032
+"0036":
+  task:
+    selector: smallmath-0036
+"0037":
+  task:
+    selector: smallmath-0037
+"0039":
+  task:
+    selector: smallmath-0039
+"0047":
+  task:
+    selector: smallmath-0047
+"0048":
+  task:
+    selector: smallmath-0048
+"0050":
+  task:
+    selector: smallmath-0050
+"0053":
+  task:
+    selector: smallmath-0053
+"0056":
+  task:
+    selector: smallmath-0056
+"0057":
+  task:
+    selector: smallmath-0057
+"0061":
+  task:
+    selector: smallmath-0061
+"0063":
+  task:
+    selector: smallmath-0063
+"0064":
+  task:
+    selector: smallmath-0064
+"0104":
+  task:
+    selector: smallmath-0104
+"0121":
+  task:
+    selector: smallmath-0121
+"0124":
+  task:
+    selector: smallmath-0124
+"0142":
+  task:
+    selector: smallmath-0142
+"0154":
+  task:
+    selector: smallmath-0154
+"0158":
+  task:
+    selector: smallmath-0158
+"0163":
+  task:
+    selector: smallmath-0163
+"0165":
+  task:
+    selector: smallmath-0165
+"0166":
+  task:
+    selector: smallmath-0166
+"0179":
+  task:
+    selector: smallmath-0179
+"0181":
+  task:
+    selector: smallmath-0181
+"0182":
+  task:
+    selector: smallmath-0182
+"0183":
+  task:
+    selector: smallmath-0183
+"0185":
+  task:
+    selector: smallmath-0185
+"0186":
+  task:
+    selector: smallmath-0186
+"0187":
+  task:
+    selector: smallmath-0187
+"0189":
+  task:
+    selector: smallmath-0189
+"0190":
+  task:
+    selector: smallmath-0190
+"0195":
+  task:
+    selector: smallmath-0195
+"0196":
+  task:
+    selector: smallmath-0196
+"0197":
+  task:
+    selector: smallmath-0197
+"0198":
+  task:
+    selector: smallmath-0198
+"0200":
+  task:
+    selector: smallmath-0200
+"0202":
+  task:
+    selector: smallmath-0202
+"0206":
+  task:
+    selector: smallmath-0206
+"0233":
+  task:
+    selector: smallmath-0233
+"0235":
+  task:
+    selector: smallmath-0235
+"0251":
+  task:
+    selector: smallmath-0251
+"0258":
+  task:
+    selector: smallmath-0258
+"0287":
+  task:
+    selector: smallmath-0287
+"0299":
+  task:
+    selector: smallmath-0299
+"0309":
+  task:
+    selector: smallmath-0309
+"0311":
+  task:
+    selector: smallmath-0311
+"0316":
+  task:
+    selector: smallmath-0316
+"0318":
+  task:
+    selector: smallmath-0318
+"0325":
+  task:
+    selector: smallmath-0325
+"0327":
+  task:
+    selector: smallmath-0327
+"0330":
+  task:
+    selector: smallmath-0330
+"0353":
+  task:
+    selector: smallmath-0353
+"0359":
+  task:
+    selector: smallmath-0359
+"0365":
+  task:
+    selector: smallmath-0365
+"0383":
+  task:
+    selector: smallmath-0383
+"0428":
+  task:
+    selector: smallmath-0428
+"0473":
+  task:
+    selector: smallmath-0473
+"0477":
+  task:
+    selector: smallmath-0477
+"0483":
+  task:
+    selector: smallmath-0483
+"0490":
+  task:
+    selector: smallmath-0490
+"0496":
+  task:
+    selector: smallmath-0496
+"0499":
+  task:
+    selector: smallmath-0499
+"0514":
+  task:
+    selector: smallmath-0514
+"0521":
+  task:
+    selector: smallmath-0521
+"0525":
+  task:
+    selector: smallmath-0525
+"0528":
+  task:
+    selector: smallmath-0528
+"0538":
+  task:
+    selector: smallmath-0538
+"0544":
+  task:
+    selector: smallmath-0544
+"0548":
+  task:
+    selector: smallmath-0548
+"0549":
+  task:
+    selector: smallmath-0549
+"0560":
+  task:
+    selector: smallmath-0560
+"0567":
+  task:
+    selector: smallmath-0567
+"0601":
+  task:
+    selector: smallmath-0601
+"0638":
+  task:
+    selector: smallmath-0638
+"0644":
+  task:
+    selector: smallmath-0644
+"0681":
+  task:
+    selector: smallmath-0681
+"0688":
+  task:
+    selector: smallmath-0688
+"0705":
+  task:
+    selector: smallmath-0705
+"0706":
+  task:
+    selector: smallmath-0706
+"0708":
+  task:
+    selector: smallmath-0708
+"0713":
+  task:
+    selector: smallmath-0713
+"0719":
+  task:
+    selector: smallmath-0719
+"0730":
+  task:
+    selector: smallmath-0730
+"0735":
+  task:
+    selector: smallmath-0735
+"0788":
+  task:
+    selector: smallmath-0788
+"0790":
+  task:
+    selector: smallmath-0790
+"0797":
+  task:
+    selector: smallmath-0797
+"0799":
+  task:
+    selector: smallmath-0799
+"0803":
+  task:
+    selector: smallmath-0803
+"0806":
+  task:
+    selector: smallmath-0806
+"0811":
+  task:
+    selector: smallmath-0811
+"0825":
+  task:
+    selector: smallmath-0825
+"0826":
+  task:
+    selector: smallmath-0826
+"0829":
+  task:
+    selector: smallmath-0829
+"0843":
+  task:
+    selector: smallmath-0843
+"0853":
+  task:
+    selector: smallmath-0853
+"0858":
+  task:
+    selector: smallmath-0858
+"0859":
+  task:
+    selector: smallmath-0859
+"0862":
+  task:
+    selector: smallmath-0862
+"0863":
+  task:
+    selector: smallmath-0863
+"0864":
+  task:
+    selector: smallmath-0864
+"0874":
+  task:
+    selector: smallmath-0874
+"0880":
+  task:
+    selector: smallmath-0880
+"0890":
+  task:
+    selector: smallmath-0890
+"0900":
+  task:
+    selector: smallmath-0900
+"0920":
+  task:
+    selector: smallmath-0920
+"0921":
+  task:
+    selector: smallmath-0921
+"0925":
+  task:
+    selector: smallmath-0925
+"0927":
+  task:
+    selector: smallmath-0927
+"0930":
+  task:
+    selector: smallmath-0930
+"0932":
+  task:
+    selector: smallmath-0932
+"0934":
+  task:
+    selector: smallmath-0934
+"0939":
+  task:
+    selector: smallmath-0939
+"0952":
+  task:
+    selector: smallmath-0952
+"0954":
+  task:
+    selector: smallmath-0954
+"0955":
+  task:
+    selector: smallmath-0955
+"10036":
+  task:
+    selector: smallmath-10036
+"10068":
+  task:
+    selector: smallmath-10068
+"10170":
+  task:
+    selector: smallmath-10170
+"10178":
+  task:
+    selector: smallmath-10178
+"10194":
+  task:
+    selector: smallmath-10194
+"10213":
+  task:
+    selector: smallmath-10213
+"10360":
+  task:
+    selector: smallmath-10360
+"10406":
+  task:
+    selector: smallmath-10406
+"10559":
+  task:
+    selector: smallmath-10559
+"1057":
+  task:
+    selector: smallmath-1057
+"10577":
+  task:
+    selector: smallmath-10577
+"10605":
+  task:
+    selector: smallmath-10605
+"10639":
+  task:
+    selector: smallmath-10639
+"10659":
+  task:
+    selector: smallmath-10659
+"10664":
+  task:
+    selector: smallmath-10664
+"10671":
+  task:
+    selector: smallmath-10671
+"10679":
+  task:
+    selector: smallmath-10679
+"10683":
+  task:
+    selector: smallmath-10683
+"10684":
+  task:
+    selector: smallmath-10684
+"10694":
+  task:
+    selector: smallmath-10694
+"10699":
+  task:
+    selector: smallmath-10699
+"10702":
+  task:
+    selector: smallmath-10702
+"10712":
+  task:
+    selector: smallmath-10712
+"1072":
+  task:
+    selector: smallmath-1072
+"10727":
+  task:
+    selector: smallmath-10727
+"10755":
+  task:
+    selector: smallmath-10755
+"10776":
+  task:
+    selector: smallmath-10776
+"10785":
+  task:
+    selector: smallmath-10785
+"10828":
+  task:
+    selector: smallmath-10828
+"10836":
+  task:
+    selector: smallmath-10836
+"1086":
+  task:
+    selector: smallmath-1086
+"10865":
+  task:
+    selector: smallmath-10865
+"10871":
+  task:
+    selector: smallmath-10871
+"10879":
+  task:
+    selector: smallmath-10879
+"10913":
+  task:
+    selector: smallmath-10913
+"10925":
+  task:
+    selector: smallmath-10925
+"10995":
+  task:
+    selector: smallmath-10995
+"11012":
+  task:
+    selector: smallmath-11012
+"11017":
+  task:
+    selector: smallmath-11017
+"11100":
+  task:
+    selector: smallmath-11100
+"11107":
+  task:
+    selector: smallmath-11107
+"11129":
+  task:
+    selector: smallmath-11129
+"11164":
+  task:
+    selector: smallmath-11164
+"11165":
+  task:
+    selector: smallmath-11165
+"11168":
+  task:
+    selector: smallmath-11168
+"11179":
+  task:
+    selector: smallmath-11179
+"11247":
+  task:
+    selector: smallmath-11247
+"11268":
+  task:
+    selector: smallmath-11268
+"11340":
+  task:
+    selector: smallmath-11340
+"11357":
+  task:
+    selector: smallmath-11357
+"1136":
+  task:
+    selector: smallmath-1136
+"11408":
+  task:
+    selector: smallmath-11408
+"11507":
+  task:
+    selector: smallmath-11507
+"1154":
+  task:
+    selector: smallmath-1154
+"11563":
+  task:
+    selector: smallmath-11563
+"1157":
+  task:
+    selector: smallmath-1157
+"1159":
+  task:
+    selector: smallmath-1159
+"11606":
+  task:
+    selector: smallmath-11606
+"11625":
+  task:
+    selector: smallmath-11625
+"1163":
+  task:
+    selector: smallmath-1163
+"11648":
+  task:
+    selector: smallmath-11648
+"1169":
+  task:
+    selector: smallmath-1169
+"1171":
+  task:
+    selector: smallmath-1171
+"11712":
+  task:
+    selector: smallmath-11712
+"11729":
+  task:
+    selector: smallmath-11729
+"11730":
+  task:
+    selector: smallmath-11730
+"11731":
+  task:
+    selector: smallmath-11731
+"11733":
+  task:
+    selector: smallmath-11733
+"11739":
+  task:
+    selector: smallmath-11739
+"11740":
+  task:
+    selector: smallmath-11740
+"11741":
+  task:
+    selector: smallmath-11741
+"11742":
+  task:
+    selector: smallmath-11742
+"11757":
+  task:
+    selector: smallmath-11757
+"11761":
+  task:
+    selector: smallmath-11761
+"11762":
+  task:
+    selector: smallmath-11762
+"11763":
+  task:
+    selector: smallmath-11763
+"11772":
+  task:
+    selector: smallmath-11772
+"11777":
+  task:
+    selector: smallmath-11777
+"11783":
+  task:
+    selector: smallmath-11783
+"11786":
+  task:
+    selector: smallmath-11786
+"11788":
+  task:
+    selector: smallmath-11788
+"11792":
+  task:
+    selector: smallmath-11792
+"11794":
+  task:
+    selector: smallmath-11794
+"11795":
+  task:
+    selector: smallmath-11795
+"1190":
+  task:
+    selector: smallmath-1190
+"1202":
+  task:
+    selector: smallmath-1202
+"1209":
+  task:
+    selector: smallmath-1209
+"1220":
+  task:
+    selector: smallmath-1220
+"1225":
+  task:
+    selector: smallmath-1225
+"1454":
+  task:
+    selector: smallmath-1454
+"1520":
+  task:
+    selector: smallmath-1520
+"1531":
+  task:
+    selector: smallmath-1531
+"1535":
+  task:
+    selector: smallmath-1535
+"1583":
+  task:
+    selector: smallmath-1583
+"1599":
+  task:
+    selector: smallmath-1599
+"1612":
+  task:
+    selector: smallmath-1612
+"1613":
+  task:
+    selector: smallmath-1613
+"1615":
+  task:
+    selector: smallmath-1615
+"1619":
+  task:
+    selector: smallmath-1619
+"1620":
+  task:
+    selector: smallmath-1620
+"1636":
+  task:
+    selector: smallmath-1636
+"1642":
+  task:
+    selector: smallmath-1642
+"1648":
+  task:
+    selector: smallmath-1648
+"1655":
+  task:
+    selector: smallmath-1655
+"1658":
+  task:
+    selector: smallmath-1658
+"1661":
+  task:
+    selector: smallmath-1661
+"1667":
+  task:
+    selector: smallmath-1667
+"1688":
+  task:
+    selector: smallmath-1688
+"1694":
+  task:
+    selector: smallmath-1694
+"1696":
+  task:
+    selector: smallmath-1696
+"1697":
+  task:
+    selector: smallmath-1697
+"1701":
+  task:
+    selector: smallmath-1701
+"1705":
+  task:
+    selector: smallmath-1705
+"1708":
+  task:
+    selector: smallmath-1708
+"1731":
+  task:
+    selector: smallmath-1731
+"1734":
+  task:
+    selector: smallmath-1734
+"1756":
+  task:
+    selector: smallmath-1756
+"1841":
+  task:
+    selector: smallmath-1841
+"1873":
+  task:
+    selector: smallmath-1873
+"1875":
+  task:
+    selector: smallmath-1875
+"1919":
+  task:
+    selector: smallmath-1919
+"1920":
+  task:
+    selector: smallmath-1920
+"1929":
+  task:
+    selector: smallmath-1929
+"1949":
+  task:
+    selector: smallmath-1949
+"1966":
+  task:
+    selector: smallmath-1966
+"1986":
+  task:
+    selector: smallmath-1986
+"1988":
+  task:
+    selector: smallmath-1988
+"2036":
+  task:
+    selector: smallmath-2036
+"2119":
+  task:
+    selector: smallmath-2119
+"2125":
+  task:
+    selector: smallmath-2125
+"2131":
+  task:
+    selector: smallmath-2131
+"2134":
+  task:
+    selector: smallmath-2134
+"2138":
+  task:
+    selector: smallmath-2138
+"2141":
+  task:
+    selector: smallmath-2141
+"2154":
+  task:
+    selector: smallmath-2154
+"2160":
+  task:
+    selector: smallmath-2160
+"2161":
+  task:
+    selector: smallmath-2161
+"2165":
+  task:
+    selector: smallmath-2165
+"2171":
+  task:
+    selector: smallmath-2171
+"2178":
+  task:
+    selector: smallmath-2178
+"2180":
+  task:
+    selector: smallmath-2180
+"2186":
+  task:
+    selector: smallmath-2186
+"2246":
+  task:
+    selector: smallmath-2246
+"2292":
+  task:
+    selector: smallmath-2292
+"2302":
+  task:
+    selector: smallmath-2302
+"2315":
+  task:
+    selector: smallmath-2315
+"2403":
+  task:
+    selector: smallmath-2403
+"2409":
+  task:
+    selector: smallmath-2409
+"2412":
+  task:
+    selector: smallmath-2412
+"2420":
+  task:
+    selector: smallmath-2420
+"2451":
+  task:
+    selector: smallmath-2451
+"2453":
+  task:
+    selector: smallmath-2453
+"2455":
+  task:
+    selector: smallmath-2455
+"2460":
+  task:
+    selector: smallmath-2460
+"2496":
+  task:
+    selector: smallmath-2496
+"2500":
+  task:
+    selector: smallmath-2500
+"2520":
+  task:
+    selector: smallmath-2520
+"2521":
+  task:
+    selector: smallmath-2521
+"2523":
+  task:
+    selector: smallmath-2523
+"2534":
+  task:
+    selector: smallmath-2534
+"2540":
+  task:
+    selector: smallmath-2540
+"2545":
+  task:
+    selector: smallmath-2545
+"2546":
+  task:
+    selector: smallmath-2546
+"2627":
+  task:
+    selector: smallmath-2627
+"2640":
+  task:
+    selector: smallmath-2640
+"2646":
+  task:
+    selector: smallmath-2646
+"2651":
+  task:
+    selector: smallmath-2651
+"2720":
+  task:
+    selector: smallmath-2720
+"2723":
+  task:
+    selector: smallmath-2723
+"2759":
+  task:
+    selector: smallmath-2759
+"2816":
+  task:
+    selector: smallmath-2816
+"2831":
+  task:
+    selector: smallmath-2831
+"2852":
+  task:
+    selector: smallmath-2852
+"2857":
+  task:
+    selector: smallmath-2857
+"2862":
+  task:
+    selector: smallmath-2862
+"2863":
+  task:
+    selector: smallmath-2863
+"2870":
+  task:
+    selector: smallmath-2870
+"2872":
+  task:
+    selector: smallmath-2872
+"2873":
+  task:
+    selector: smallmath-2873
+"2879":
+  task:
+    selector: smallmath-2879
+"2886":
+  task:
+    selector: smallmath-2886
+"2890":
+  task:
+    selector: smallmath-2890
+"2895":
+  task:
+    selector: smallmath-2895
+"2896":
+  task:
+    selector: smallmath-2896
+"2901":
+  task:
+    selector: smallmath-2901
+"2904":
+  task:
+    selector: smallmath-2904
+"2912":
+  task:
+    selector: smallmath-2912
+"2913":
+  task:
+    selector: smallmath-2913
+"2916":
+  task:
+    selector: smallmath-2916
+"2923":
+  task:
+    selector: smallmath-2923
+"2924":
+  task:
+    selector: smallmath-2924
+"2925":
+  task:
+    selector: smallmath-2925
+"2927":
+  task:
+    selector: smallmath-2927
+"2930":
+  task:
+    selector: smallmath-2930
+"2933":
+  task:
+    selector: smallmath-2933
+"2935":
+  task:
+    selector: smallmath-2935
+"2939":
+  task:
+    selector: smallmath-2939
+"2944":
+  task:
+    selector: smallmath-2944
+"3047":
+  task:
+    selector: smallmath-3047
+"3091":
+  task:
+    selector: smallmath-3091
+"3118":
+  task:
+    selector: smallmath-3118
+"3239":
+  task:
+    selector: smallmath-3239
+"3297":
+  task:
+    selector: smallmath-3297
+"3301":
+  task:
+    selector: smallmath-3301
+"3337":
+  task:
+    selector: smallmath-3337
+"3341":
+  task:
+    selector: smallmath-3341
+"3345":
+  task:
+    selector: smallmath-3345
+"3358":
+  task:
+    selector: smallmath-3358
+"3360":
+  task:
+    selector: smallmath-3360
+"3364":
+  task:
+    selector: smallmath-3364
+"3384":
+  task:
+    selector: smallmath-3384
+"3409":
+  task:
+    selector: smallmath-3409
+"3415":
+  task:
+    selector: smallmath-3415
+"3421":
+  task:
+    selector: smallmath-3421
+"3428":
+  task:
+    selector: smallmath-3428
+"3462":
+  task:
+    selector: smallmath-3462
+"3508":
+  task:
+    selector: smallmath-3508
+"3521":
+  task:
+    selector: smallmath-3521
+"3524":
+  task:
+    selector: smallmath-3524
+"3548":
+  task:
+    selector: smallmath-3548
+"3596":
+  task:
+    selector: smallmath-3596
+"3599":
+  task:
+    selector: smallmath-3599
+"3603":
+  task:
+    selector: smallmath-3603
+"3618":
+  task:
+    selector: smallmath-3618
+"3621":
+  task:
+    selector: smallmath-3621
+"3663":
+  task:
+    selector: smallmath-3663
+"3692":
+  task:
+    selector: smallmath-3692
+"3750":
+  task:
+    selector: smallmath-3750
+"3768":
+  task:
+    selector: smallmath-3768
+"3786":
+  task:
+    selector: smallmath-3786
+"3789":
+  task:
+    selector: smallmath-3789
+"3801":
+  task:
+    selector: smallmath-3801
+"3811":
+  task:
+    selector: smallmath-3811
+"3815":
+  task:
+    selector: smallmath-3815
+"3823":
+  task:
+    selector: smallmath-3823
+"3827":
+  task:
+    selector: smallmath-3827
+"3858":
+  task:
+    selector: smallmath-3858
+"3859":
+  task:
+    selector: smallmath-3859
+"3881":
+  task:
+    selector: smallmath-3881
+"3889":
+  task:
+    selector: smallmath-3889
+"3955":
+  task:
+    selector: smallmath-3955
+"3978":
+  task:
+    selector: smallmath-3978
+"3982":
+  task:
+    selector: smallmath-3982
+"4007":
+  task:
+    selector: smallmath-4007
+"4011":
+  task:
+    selector: smallmath-4011
+"4034":
+  task:
+    selector: smallmath-4034
+"4066":
+  task:
+    selector: smallmath-4066
+"4142":
+  task:
+    selector: smallmath-4142
+"4144":
+  task:
+    selector: smallmath-4144
+"4201":
+  task:
+    selector: smallmath-4201
+"4206":
+  task:
+    selector: smallmath-4206
+"4217":
+  task:
+    selector: smallmath-4217
+"4220":
+  task:
+    selector: smallmath-4220
+"4227":
+  task:
+    selector: smallmath-4227
+"4228":
+  task:
+    selector: smallmath-4228
+"4230":
+  task:
+    selector: smallmath-4230
+"4260":
+  task:
+    selector: smallmath-4260
+"4272":
+  task:
+    selector: smallmath-4272
+"4273":
+  task:
+    selector: smallmath-4273
+"4300":
+  task:
+    selector: smallmath-4300
+"4305":
+  task:
+    selector: smallmath-4305
+"4311":
+  task:
+    selector: smallmath-4311
+"4328":
+  task:
+    selector: smallmath-4328
+"4366":
+  task:
+    selector: smallmath-4366
+"4368":
+  task:
+    selector: smallmath-4368
+"4374":
+  task:
+    selector: smallmath-4374
+"4386":
+  task:
+    selector: smallmath-4386
+"4398":
+  task:
+    selector: smallmath-4398
+"4405":
+  task:
+    selector: smallmath-4405
+"4406":
+  task:
+    selector: smallmath-4406
+"4409":
+  task:
+    selector: smallmath-4409
+"4412":
+  task:
+    selector: smallmath-4412
+"4432":
+  task:
+    selector: smallmath-4432
+"4442":
+  task:
+    selector: smallmath-4442
+"4476":
+  task:
+    selector: smallmath-4476
+"4516":
+  task:
+    selector: smallmath-4516
+"4538":
+  task:
+    selector: smallmath-4538
+"4607":
+  task:
+    selector: smallmath-4607
+"4618":
+  task:
+    selector: smallmath-4618
+"4665":
+  task:
+    selector: smallmath-4665
+"4673":
+  task:
+    selector: smallmath-4673
+"4715":
+  task:
+    selector: smallmath-4715
+"4737":
+  task:
+    selector: smallmath-4737
+"4749":
+  task:
+    selector: smallmath-4749
+"4763":
+  task:
+    selector: smallmath-4763
+"4766":
+  task:
+    selector: smallmath-4766
+"4769":
+  task:
+    selector: smallmath-4769
+"4770":
+  task:
+    selector: smallmath-4770
+"4778":
+  task:
+    selector: smallmath-4778
+"4788":
+  task:
+    selector: smallmath-4788
+"4795":
+  task:
+    selector: smallmath-4795
+"4796":
+  task:
+    selector: smallmath-4796
+"4807":
+  task:
+    selector: smallmath-4807
+"4820":
+  task:
+    selector: smallmath-4820
+"4825":
+  task:
+    selector: smallmath-4825
+"4881":
+  task:
+    selector: smallmath-4881
+"4946":
+  task:
+    selector: smallmath-4946
+"5055":
+  task:
+    selector: smallmath-5055
+"5075":
+  task:
+    selector: smallmath-5075
+"5085":
+  task:
+    selector: smallmath-5085
+"5098":
+  task:
+    selector: smallmath-5098
+"5103":
+  task:
+    selector: smallmath-5103
+"5116":
+  task:
+    selector: smallmath-5116
+"5137":
+  task:
+    selector: smallmath-5137
+"5175":
+  task:
+    selector: smallmath-5175
+"5204":
+  task:
+    selector: smallmath-5204
+"5212":
+  task:
+    selector: smallmath-5212
+"5216":
+  task:
+    selector: smallmath-5216
+"5235":
+  task:
+    selector: smallmath-5235
+"5286":
+  task:
+    selector: smallmath-5286
+"5289":
+  task:
+    selector: smallmath-5289
+"5336":
+  task:
+    selector: smallmath-5336
+"5343":
+  task:
+    selector: smallmath-5343
+"5382":
+  task:
+    selector: smallmath-5382
+"5395":
+  task:
+    selector: smallmath-5395
+"5400":
+  task:
+    selector: smallmath-5400
+"5453":
+  task:
+    selector: smallmath-5453
+"5514":
+  task:
+    selector: smallmath-5514
+"5588":
+  task:
+    selector: smallmath-5588
+"5618":
+  task:
+    selector: smallmath-5618
+"5645":
+  task:
+    selector: smallmath-5645
+"5682":
+  task:
+    selector: smallmath-5682
+"5687":
+  task:
+    selector: smallmath-5687
+"5707":
+  task:
+    selector: smallmath-5707
+"5794":
+  task:
+    selector: smallmath-5794
+"5883":
+  task:
+    selector: smallmath-5883
+"5891":
+  task:
+    selector: smallmath-5891
+"5908":
+  task:
+    selector: smallmath-5908
+"5912":
+  task:
+    selector: smallmath-5912
+"5916":
+  task:
+    selector: smallmath-5916
+"5928":
+  task:
+    selector: smallmath-5928
+"5931":
+  task:
+    selector: smallmath-5931
+"5934":
+  task:
+    selector: smallmath-5934
+"6013":
+  task:
+    selector: smallmath-6013
+"6018":
+  task:
+    selector: smallmath-6018
+"6020":
+  task:
+    selector: smallmath-6020
+"6042":
+  task:
+    selector: smallmath-6042
+"6048":
+  task:
+    selector: smallmath-6048
+"6052":
+  task:
+    selector: smallmath-6052
+"6056":
+  task:
+    selector: smallmath-6056
+"6109":
+  task:
+    selector: smallmath-6109
+"6158":
+  task:
+    selector: smallmath-6158
+"6172":
+  task:
+    selector: smallmath-6172
+"6175":
+  task:
+    selector: smallmath-6175
+"6217":
+  task:
+    selector: smallmath-6217
+"6242":
+  task:
+    selector: smallmath-6242
+"6295":
+  task:
+    selector: smallmath-6295
+"6343":
+  task:
+    selector: smallmath-6343
+"6359":
+  task:
+    selector: smallmath-6359
+"6422":
+  task:
+    selector: smallmath-6422
+"6456":
+  task:
+    selector: smallmath-6456
+"6459":
+  task:
+    selector: smallmath-6459
+"6484":
+  task:
+    selector: smallmath-6484
+"6488":
+  task:
+    selector: smallmath-6488
+"6494":
+  task:
+    selector: smallmath-6494
+"6496":
+  task:
+    selector: smallmath-6496
+"6563":
+  task:
+    selector: smallmath-6563
+"6600":
+  task:
+    selector: smallmath-6600
+"6604":
+  task:
+    selector: smallmath-6604
+"6605":
+  task:
+    selector: smallmath-6605
+"6606":
+  task:
+    selector: smallmath-6606
+"6608":
+  task:
+    selector: smallmath-6608
+"6632":
+  task:
+    selector: smallmath-6632
+"6753":
+  task:
+    selector: smallmath-6753
+"6786":
+  task:
+    selector: smallmath-6786
+"6796":
+  task:
+    selector: smallmath-6796
+"6803":
+  task:
+    selector: smallmath-6803
+"6883":
+  task:
+    selector: smallmath-6883
+"6890":
+  task:
+    selector: smallmath-6890
+"6915":
+  task:
+    selector: smallmath-6915
+"6944":
+  task:
+    selector: smallmath-6944
+"7085":
+  task:
+    selector: smallmath-7085
+"7337":
+  task:
+    selector: smallmath-7337
+"7537":
+  task:
+    selector: smallmath-7537
+"7543":
+  task:
+    selector: smallmath-7543
+"7593":
+  task:
+    selector: smallmath-7593
+"7600":
+  task:
+    selector: smallmath-7600
+"7620":
+  task:
+    selector: smallmath-7620
+"7625":
+  task:
+    selector: smallmath-7625
+"7646":
+  task:
+    selector: smallmath-7646
+"7656":
+  task:
+    selector: smallmath-7656
+"7662":
+  task:
+    selector: smallmath-7662
+"7691":
+  task:
+    selector: smallmath-7691
+"7729":
+  task:
+    selector: smallmath-7729
+"7751":
+  task:
+    selector: smallmath-7751
+"7769":
+  task:
+    selector: smallmath-7769
+"7795":
+  task:
+    selector: smallmath-7795
+"7797":
+  task:
+    selector: smallmath-7797
+"7860":
+  task:
+    selector: smallmath-7860
+"7865":
+  task:
+    selector: smallmath-7865
+"7881":
+  task:
+    selector: smallmath-7881
+"7884":
+  task:
+    selector: smallmath-7884
+"7888":
+  task:
+    selector: smallmath-7888
+"7900":
+  task:
+    selector: smallmath-7900
+"7909":
+  task:
+    selector: smallmath-7909
+"7970":
+  task:
+    selector: smallmath-7970
+"7974":
+  task:
+    selector: smallmath-7974
+"7979":
+  task:
+    selector: smallmath-7979
+"8001":
+  task:
+    selector: smallmath-8001
+"8004":
+  task:
+    selector: smallmath-8004
+"8011":
+  task:
+    selector: smallmath-8011
+"8016":
+  task:
+    selector: smallmath-8016
+"8022":
+  task:
+    selector: smallmath-8022
+"8035":
+  task:
+    selector: smallmath-8035
+"8053":
+  task:
+    selector: smallmath-8053
+"8054":
+  task:
+    selector: smallmath-8054
+"8059":
+  task:
+    selector: smallmath-8059
+"8062":
+  task:
+    selector: smallmath-8062
+"8079":
+  task:
+    selector: smallmath-8079
+"8111":
+  task:
+    selector: smallmath-8111
+"8112":
+  task:
+    selector: smallmath-8112
+"8117":
+  task:
+    selector: smallmath-8117
+"8119":
+  task:
+    selector: smallmath-8119
+"8120":
+  task:
+    selector: smallmath-8120
+"8318":
+  task:
+    selector: smallmath-8318
+"8320":
+  task:
+    selector: smallmath-8320
+"8323":
+  task:
+    selector: smallmath-8323
+"8331":
+  task:
+    selector: smallmath-8331
+"8362":
+  task:
+    selector: smallmath-8362
+"8437":
+  task:
+    selector: smallmath-8437
+"8440":
+  task:
+    selector: smallmath-8440
+"8460":
+  task:
+    selector: smallmath-8460
+"8569":
+  task:
+    selector: smallmath-8569
+"8591":
+  task:
+    selector: smallmath-8591
+"8604":
+  task:
+    selector: smallmath-8604
+"8623":
+  task:
+    selector: smallmath-8623
+"8624":
+  task:
+    selector: smallmath-8624
+"8685":
+  task:
+    selector: smallmath-8685
+"8689":
+  task:
+    selector: smallmath-8689
+"8690":
+  task:
+    selector: smallmath-8690
+"8696":
+  task:
+    selector: smallmath-8696
+"8706":
+  task:
+    selector: smallmath-8706
+"8718":
+  task:
+    selector: smallmath-8718
+"8786":
+  task:
+    selector: smallmath-8786
+"8833":
+  task:
+    selector: smallmath-8833
+"8986":
+  task:
+    selector: smallmath-8986
+"8988":
+  task:
+    selector: smallmath-8988
+"8999":
+  task:
+    selector: smallmath-8999
+"9007":
+  task:
+    selector: smallmath-9007
+"9009":
+  task:
+    selector: smallmath-9009
+"9012":
+  task:
+    selector: smallmath-9012
+"9014":
+  task:
+    selector: smallmath-9014
+"9015":
+  task:
+    selector: smallmath-9015
+"9037":
+  task:
+    selector: smallmath-9037
+"9050":
+  task:
+    selector: smallmath-9050
+"9062":
+  task:
+    selector: smallmath-9062
+"9063":
+  task:
+    selector: smallmath-9063
+"9088":
+  task:
+    selector: smallmath-9088
+"9092":
+  task:
+    selector: smallmath-9092
+"9105":
+  task:
+    selector: smallmath-9105
+"9141":
+  task:
+    selector: smallmath-9141
+"9178":
+  task:
+    selector: smallmath-9178
+"9191":
+  task:
+    selector: smallmath-9191
+"9239":
+  task:
+    selector: smallmath-9239
+"9243":
+  task:
+    selector: smallmath-9243
+"9247":
+  task:
+    selector: smallmath-9247
+"9369":
+  task:
+    selector: smallmath-9369
+"9373":
+  task:
+    selector: smallmath-9373
+"9393":
+  task:
+    selector: smallmath-9393
+"9426":
+  task:
+    selector: smallmath-9426
+"9446":
+  task:
+    selector: smallmath-9446
+"9447":
+  task:
+    selector: smallmath-9447
+"9468":
+  task:
+    selector: smallmath-9468
+"9502":
+  task:
+    selector: smallmath-9502
+"9562":
+  task:
+    selector: smallmath-9562
+"9591":
+  task:
+    selector: smallmath-9591
+"9621":
+  task:
+    selector: smallmath-9621
+"9677":
+  task:
+    selector: smallmath-9677
+"9703":
+  task:
+    selector: smallmath-9703
+"9734":
+  task:
+    selector: smallmath-9734
+"9745":
+  task:
+    selector: smallmath-9745
+"9816":
+  task:
+    selector: smallmath-9816
+"9895":
+  task:
+    selector: smallmath-9895
+"9914":
+  task:
+    selector: smallmath-9914
+"9918":
+  task:
+    selector: smallmath-9918
+"9923":
+  task:
+    selector: smallmath-9923
+"9931":
+  task:
+    selector: smallmath-9931
+"9967":
+  task:
+    selector: smallmath-9967
+"9977":
+  task:
+    selector: smallmath-9977
+"9979":
+  task:
+    selector: smallmath-9979
+"9985":
+  task:
+    selector: smallmath-9985
+"9993":
+  task:
+    selector: smallmath-9993

@@ -42,10 +42,10 @@ previously appeared: `RUN_NAME`, `MODEL`, `REASONING_EFFORT`, `TURN_TIMEOUT`,
 `CLAUDE_BACKEND`, `OPENAI_MODEL`, and `ANTHROPIC_MODEL`. Replace shell exports with
 the corresponding dotted spec flags, such as `--name`, `--model`,
 `--inference.reasoning_effort`, `--workers.turn_timeout`, `--task.selector`, or
-`--agents.count`. `N` remains supported by s3-maze to keep its team and worker size coupled.
+`--agents.count`. `N` remains supported by s3-maze and smallmath to keep their agent and worker sizes coupled.
 Other specs that still contain placeholders and existing `.env` profiles continue to work.
 
-The imo-answerbench, imo-proofbench and smallmath solo and team specs now default to
+The imo-answerbench and imo-proofbench solo and team specs default to
 `reasoning_effort: 'off'`; use `--inference.reasoning_effort on` or `xhigh` to enable
 thinking. Sweep roots hash their experiment folders; finish in-flight sweeps on their
 original checkout because a changed experiment folder cannot resume the same root.
