@@ -19,7 +19,7 @@ inference:
   api_key_env: HF_INFERENCE_TOKEN             # inference only: never the workers' HF_TOKEN
   reasoning_effort: medium
 task:
-  repo: https://huggingface.co/datasets/${ANTBENCH_TASK_REPO}   # task/ uploaded there (README.md)
+  repo: ${ANTBENCH_TASK_REPO}   # task/ uploaded there (README.md)
   selector: antbench-ant
   revision: '${ANTBENCH_TASK_REVISION}'       # that upload's commit SHA
 agents:

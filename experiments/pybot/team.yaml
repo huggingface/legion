@@ -22,7 +22,7 @@ inference:
   api_key_env: HF_INFERENCE_TOKEN             # inference only: never the workers' HF_TOKEN or one that can write PYBOT_REPO
   reasoning_effort: high
 task:
-  repo: https://huggingface.co/datasets/HuggingFaceSwarms/pybot   # tasks/pybot-agent
+  repo: HuggingFaceSwarms/pybot   # tasks/pybot-agent
   selector: pybot-agent
   revision: '429f866a6f310358120ca838a7f2066003cdb27e'   # the world job runs the same commit (README.md)
 team_file: prompts/system.md

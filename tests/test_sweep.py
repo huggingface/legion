@@ -99,6 +99,15 @@ def test_plan_resolves_variants_without_creating_run_directories(matrix, tmp_pat
     assert not root.exists()
 
 
+def test_repo_spellings_have_the_same_sweep_fingerprint(matrix):
+    url = "https://huggingface.co/datasets/example/tasks"
+    bare = make_plan(matrix, overrides={"task": {"repo": "example/tasks"}})
+    full = make_plan(matrix, overrides={"task": {"repo": url}})
+    assert bare.fingerprint == full.fingerprint
+    assert [cell.fingerprint for cell in bare.cells] == [cell.fingerprint for cell in full.cells]
+    assert all(cell.spec.task.repo == url for cell in bare.cells)
+
+
 def _token_summary(path, tasks, arms=('team-run',)):
     write_json(path, {'format': 'legion-summary/1',
                       'arms': {arm: {'kind': 'team'} for arm in arms},

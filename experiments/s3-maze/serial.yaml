@@ -14,7 +14,7 @@ inference:
   api_key_env: ${INFERENCE_API_KEY_ENV:-}
   reasoning_effort: 'off'
 task:
-  repo: https://huggingface.co/datasets/HuggingFaceSwarms/s3-maze
+  repo: HuggingFaceSwarms/s3-maze
   selector: maze-t01  # maze-t01 through maze-t32
   revision: 0dfa43b3a7e996f3abdf6fa9286d900dfd128998
 agents:

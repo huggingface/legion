@@ -34,7 +34,7 @@ model: moonshotai/Kimi-K2.5             # on the HF router (the default inferenc
 inference:
   api_key_env: HF_INFERENCE_TOKEN
 task:
-  repo: https://huggingface.co/datasets/harborframework/terminal-bench-2.1
+  repo: harborframework/terminal-bench-2.1
   dataset: terminal-bench-2.1@2.1.0
   selector: regex-log
   revision: 3e235dff6880252a587fa479c09bcb1e16edf2eb

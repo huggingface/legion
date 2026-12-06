@@ -4,12 +4,36 @@ import pytest
 import yaml
 from harbor.models.registry import DatasetMetadata
 from harbor.models.task.id import GitTaskId
+from harbor.registry.client.git_repo import resolve_repo_source
 from pydantic import ValidationError
 
 from legion.harbor.config import BUILTIN, Config, TaskSettings
-from legion.harbor.sources import resolve_task
+from legion.harbor.sources import hub_dataset, resolve_task
 
 EXAMPLES = Path(__file__).parent / "examples"
+
+
+@pytest.mark.parametrize("repo", ["org/tasks", "https://huggingface.co/datasets/org/tasks"])
+def test_task_repo_normalizes_for_harbor_and_sources(repo):
+    task = TaskSettings(repo=repo, selector="task")
+    url = "https://huggingface.co/datasets/org/tasks"
+    assert task.repo == url
+    assert task.model_dump()["repo"] == url
+    assert resolve_repo_source(task.repo) == resolve_repo_source(url)
+    assert hub_dataset(task.repo) == "org/tasks"
+
+
+@pytest.mark.parametrize("repo", [
+    "", " ", "org /repo", "/org/repo", "org/repo/", "../foo", "./foo",
+    "org/..", "org/.", "datasets/org/repo", "org/repo/extra", "org/repo?x=1",
+    "org/repo#x", "http://huggingface.co/datasets/org/repo",
+    "https://example.com/datasets/org/repo", "https://huggingface.co/datasets/org/repo?x=1",
+    "https://huggingface.co/datasets/org/repo#x", "https://huggingface.co/datasets/org/repo/extra",
+    "https://huggingface.co/datasets/../foo", "https://huggingface.co/datasets/org/repo\n",
+])
+def test_task_repo_rejects_invalid_values(repo):
+    with pytest.raises(ValidationError, match="task.repo must be"):
+        TaskSettings(repo=repo, selector="task")
 
 
 @pytest.mark.parametrize("dataset", ["unversioned", "name@@version"])

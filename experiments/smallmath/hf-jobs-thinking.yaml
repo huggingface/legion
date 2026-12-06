@@ -14,7 +14,7 @@ inference:
   max_tokens: 65536
   reasoning_effort: xhigh
 task:
-  repo: https://huggingface.co/datasets/HuggingFaceSwarms/SmallMath
+  repo: HuggingFaceSwarms/SmallMath
   selector: ${TASK_ID}
   revision: 57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc
 agents:

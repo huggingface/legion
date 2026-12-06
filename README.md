@@ -157,7 +157,7 @@ your spec:
 
 ```yaml
 task:
-  repo: https://huggingface.co/datasets/your-org/your-tasks
+  repo: your-org/your-tasks
   revision: <published-commit-sha>
   selector: my-task
 ```

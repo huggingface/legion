@@ -9,7 +9,7 @@ inference:
   api_key_env: ${INFERENCE_API_KEY_ENV:-}
   reasoning_effort: 'off'
 task:
-  repo: https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench
+  repo: HuggingFaceSwarms/aops-math-bench
   selector: math-${TASK_ID:-1e0f5b785c687e40}
   revision: f23430e30973caa81e9ade628136ee39c376da49   # agents' network blocked except the model server
 agents:

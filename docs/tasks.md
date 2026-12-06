@@ -180,13 +180,15 @@ Add this block to a working experiment spec:
 
 ```yaml
 task:
-  repo: https://huggingface.co/datasets/your-org/your-tasks
+  repo: your-org/your-tasks
   revision: <published-commit-sha>
   selector: my-task
 ```
 
-Without `dataset`, Harbor discovers tasks in the repository. For a Harbor registry,
-set `dataset: name@version`; registry entries may point to their own task commits.
+`task.repo` accepts a dataset ID (`owner/repo`) or the full
+`https://huggingface.co/datasets/owner/repo` URL. Legion stores both as the full URL
+for Harbor and saved run metadata. Without `dataset`, Harbor discovers tasks in the
+repository. For a Harbor registry, set `dataset: name@version`; registry entries may point to their own task commits.
 `selector` matches task names, by exact name or glob, and must select exactly one
 task: every agent runs it. Pin `revision` to a commit to make the selection reproducible.
 
@@ -202,7 +204,7 @@ naming: consecutive-id
 agents:
   count: 2
 task:
-  repo: https://huggingface.co/datasets/your-org/your-tasks
+  repo: your-org/your-tasks
   revision: <published-commit-sha>
   selector: [task-a, task-b]  # agent-001 runs task-a, agent-002 task-b
 ```
@@ -262,7 +264,7 @@ Name a verifier-only secret, such as a judge's `JUDGE_API_KEY`, in `task.secrets
 
 ```yaml
 task:
-  repo: https://huggingface.co/datasets/your-org/your-tasks
+  repo: your-org/your-tasks
   revision: <published-commit-sha>
   selector: my-task
   secrets: [JUDGE_API_KEY]  # read by the task's [verifier.env]

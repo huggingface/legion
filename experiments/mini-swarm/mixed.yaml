@@ -9,7 +9,7 @@ inference:
     provider: deepinfra
   api_key_env: HF_INFERENCE_TOKEN                   # inference only: never the workers' HF_TOKEN
 task:
-  repo: https://huggingface.co/datasets/HuggingFaceSwarms/mini-swarm
+  repo: HuggingFaceSwarms/mini-swarm
   selector: mini-swarm
   revision: d0e1fee0f1036a80d5400d67f7fad9143668ba94
 agents:

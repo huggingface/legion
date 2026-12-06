@@ -14,7 +14,7 @@ inference:
   max_tokens: 32768
   reasoning_effort: off
 task:
-  repo: https://huggingface.co/datasets/HuggingFaceSwarms/IMO-AnswerBench
+  repo: HuggingFaceSwarms/IMO-AnswerBench
   selector: ${TASK_ID}
   revision: 40d9d407c8b5e4b62c6b2047e21c807214f2a068
 agents:

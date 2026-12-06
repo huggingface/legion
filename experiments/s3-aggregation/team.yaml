@@ -8,7 +8,7 @@ inference:
     provider: deepinfra
   api_key_env: HF_INFERENCE_TOKEN             # inference only: never the workers' HF_TOKEN
 task:
-  repo: https://huggingface.co/datasets/HuggingFaceSwarms/s3-aggregation
+  repo: HuggingFaceSwarms/s3-aggregation
   selector:                                   # the team's N slots: agent-00K runs the K-th
     - ${TEAM:-agg-p01-n04}-s01
     - ${TEAM:-agg-p01-n04}-s02

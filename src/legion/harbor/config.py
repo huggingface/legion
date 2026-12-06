@@ -6,7 +6,6 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from huggingface_hub import get_token
 from pydantic import (
@@ -115,16 +114,14 @@ class TaskSettings(Settings):
     @field_validator("repo")
     @classmethod
     def hub_repository(cls, value):
-        url = urlsplit(value)
-        if (
-            url.scheme != "https"
-            or url.netloc != "huggingface.co"
-            or not re.fullmatch(r"/datasets/[\w.-]+/[\w.-]+", url.path)
-            or url.query
-            or url.fragment
-        ):
-            raise ValueError("task.repo must be an HF dataset repository URL")
-        return value
+        """Store either spelling as the dataset Git URL used by Harbor and saved specs."""
+        prefix = "https://huggingface.co/datasets/"
+        repo_id = value.removeprefix(prefix)
+        if (not re.fullmatch(r"[\w.-]+/[\w.-]+", repo_id)
+                or any(part in (".", "..") for part in repo_id.split("/"))):
+            raise ValueError("task.repo must be <owner>/<repo> or "
+                             "https://huggingface.co/datasets/<owner>/<repo>")
+        return prefix + repo_id
 
     @field_validator("dataset")
     @classmethod

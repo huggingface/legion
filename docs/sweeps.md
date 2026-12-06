@@ -150,3 +150,7 @@ Managed inference servers are kept until selection finishes, then cancelled befo
 controllers are shut down. A complete cache resumes offline; an incomplete managed-server cache
 starts a selector-only server and cancels it after selection. If cancellation cannot be confirmed,
 the sweep retains its controller and reports a cleanup error.
+
+A bare `task.repo` ID and its full dataset URL normalize to the same value in a
+validated spec. Sweep fingerprints also include the experiment folder contents, so
+editing a spec file to switch spelling changes the fingerprint and prevents resume.

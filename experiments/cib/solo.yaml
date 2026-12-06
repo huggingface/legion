@@ -16,7 +16,7 @@ inference:
   preflight: false  # only the Trial resolves model-compat: no controller check or probe
   reasoning_effort: ${EFFORT:-low}
 task:
-  repo: https://huggingface.co/datasets/HuggingFaceSwarms/collaborative-intelligence-benchmark
+  repo: HuggingFaceSwarms/collaborative-intelligence-benchmark
   revision: 070e8bf4264f0d88d88d0286e2772fb497f147ba
   selector: ci-sharing-h2-r-choosing-the-safe-field-station-solo-s0
 agents:
