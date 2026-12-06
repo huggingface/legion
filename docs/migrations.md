@@ -2,6 +2,21 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-06 · SmallMath three-arm evaluation
+
+[huggingface/legion#265](https://github.com/huggingface/legion/pull/265)
+
+SmallMath removes `solo.yaml` and the `hf-jobs-*.yaml` specs. Use `parallel.yaml`,
+`serial.yaml`, or `team.yaml` and their corresponding sweep files. The team spec
+now uses `Qwen/Qwen3.5-9B` rather than `Qwen/Qwen3.8-27B`. Set `SERVER_URL` to
+an OpenAI-compatible model endpoint and, for authentication, set
+`INFERENCE_API_KEY_ENV` to the name of the variable containing its key instead of
+relying on the former `HF_INFERENCE_TOKEN` default. `TASK_ID` is now the numeric
+suffix: for example, replace `TASK_ID=smallmath-0015` with `TASK_ID=0015`; the
+default is `0015`. Set `N` to change the agent and worker counts together in the
+parallel and team specs; both default to four. Finish in-flight sweeps on their
+original checkout because changing an experiment folder changes its resume fingerprint.
+
 ## 2026-12-06 · Task dataset IDs
 
 `task.repo` now requires a bare Hugging Face dataset ID (`owner/repo`). Replace full
@@ -42,10 +57,10 @@ previously appeared: `RUN_NAME`, `MODEL`, `REASONING_EFFORT`, `TURN_TIMEOUT`,
 `CLAUDE_BACKEND`, `OPENAI_MODEL`, and `ANTHROPIC_MODEL`. Replace shell exports with
 the corresponding dotted spec flags, such as `--name`, `--model`,
 `--inference.reasoning_effort`, `--workers.turn_timeout`, `--task.selector`, or
-`--agents.count`. `N` remains supported by s3-maze and smallmath to keep their agent and worker sizes coupled.
+`--agents.count`. `N` remains supported by s3-maze to keep its team and worker size coupled.
 Other specs that still contain placeholders and existing `.env` profiles continue to work.
 
-The imo-answerbench and imo-proofbench solo and team specs default to
+The imo-answerbench, imo-proofbench and smallmath solo and team specs now default to
 `reasoning_effort: 'off'`; use `--inference.reasoning_effort on` or `xhigh` to enable
 thinking. Sweep roots hash their experiment folders; finish in-flight sweeps on their
 original checkout because a changed experiment folder cannot resume the same root.

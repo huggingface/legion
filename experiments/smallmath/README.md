@@ -7,7 +7,7 @@ Adapted from [MathArena/smallmath](https://huggingface.co/datasets/MathArena/sma
 | Spec | Evaluation |
 | --- | --- |
 | [parallel.yaml](parallel.yaml) | Four independent agents and a selector: S1, Vote@4, Pass@4, Select@4 |
-| [serial.yaml](serial.yaml) | One agent with an extended output budget: Serial |
+| [serial.yaml](serial.yaml) | One agent with an extended output budget: `serial` |
 | [team.yaml](team.yaml) | Four agents sharing a local message board: Team@4 |
 
 All specs use Qwen/Qwen3.5-9B with thinking off and default to local compute with Podman. Start an OpenAI-compatible vLLM server with tool calling enabled, reachable from the controller and Trial containers. Set `HF_TOKEN` if required for dataset access. If inference requires authentication, set `INFERENCE_API_KEY_ENV` to the name of the variable holding the key. The pinned tasks use allowlist networking; use Podman or local Docker as described in the [local guide](../../docs/local.md).
@@ -39,4 +39,4 @@ uv run legion export runs/smallmath-serial --bucket "hf://buckets/$BUCKET_ID" --
 uv run legion results exports/parallel exports/serial exports/team --baseline S1
 ```
 
-S1 is single-agent accuracy; Vote@4 scores the majority answer, Pass@4 whether any independent Trial passes, and Select@4 the selector's chosen Trial. Team@4 reports mean collaborating Trial accuracy; Serial reports the single Trial. Results derive critical-path latency from recorded token usage and configured throughput rates: parallel metrics use the largest worker clock, with selector calls added for Select@4; team latency accounts for message dependencies. These are modeled latency estimates, not wall-clock measurements. See the [results guide](../../docs/results.md) for scoring, rate overrides and limitations.
+S1 is single-agent accuracy; Vote@4 scores the majority answer, Pass@4 whether any independent Trial passes, and Select@4 the selector's chosen Trial. Team@4 reports mean collaborating Trial accuracy; `serial` reports the single Trial. Results derive critical-path latency from recorded token usage and configured throughput rates: S1 uses the mean worker clock; Vote@4 and Pass@4 use the largest worker clock, and Select@4 adds selector time to the largest worker clock; team latency accounts for message dependencies. These are modeled latency estimates, not wall-clock measurements. See the [results guide](../../docs/results.md) for scoring, rate overrides and limitations.

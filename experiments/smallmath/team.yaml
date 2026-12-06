@@ -1,5 +1,5 @@
-# A team of 4 on one SmallMath problem, sharing a message board. What it needs and how to launch: README.md.
-name: team-4
+# A team on one SmallMath problem, sharing a message board. What it needs and how to launch: README.md.
+name: team-${N:-4}
 mode: team
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
