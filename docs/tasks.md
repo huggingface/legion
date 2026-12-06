@@ -84,7 +84,12 @@ git rev-parse HEAD
 Replace the paths, task and lowercase registry namespace and repository with your own.
 `hf auth login` saves a token; `HF_TOKEN` can supply it instead. OpenEnv uses that token
 for `cr.hf.co` authentication and can create the container repository. `--public` applies
-when creating a repository; check the visibility of an existing one. For a Docker Buildx
+when creating a repository; check the visibility of an existing one. Container publishing
+must be enabled for the namespace. OpenEnv requires a lowercase `--registry` reference.
+If auto-creation returns HTTP 403 for a mixed-case organization, pre-create the container
+repository using its canonical organization casing with
+`POST https://huggingface.co/api/containers/<Org>/<repo>`, then use the lowercase registry
+reference with OpenEnv. For a Docker Buildx
 build, install Docker with a running daemon and Buildx. Alternatively, `--builder kaniko
 --namespace your-org` runs builds that need `RUN` on HF Jobs and incurs job costs. It
 uses a private Hub bucket (`your-org/openenv-kaniko-builds` by default) for temporary
