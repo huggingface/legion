@@ -1,6 +1,8 @@
 # A team of 4 on one AoPS problem, sharing a message board. What it needs and how to launch: README.md.
 name: team-4
 mode: team
+compute:
+  kind: local
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:
@@ -13,7 +15,7 @@ task:
   selector: math-${TASK_ID:-1e0f5b785c687e40}
   revision: f23430e30973caa81e9ade628136ee39c376da49   # agents' network blocked except the model server
 agents:
-  count: 4
+  count: ${N:-4}
 team_file: team.md
 resources:
   message_board:
@@ -28,7 +30,7 @@ tools: [message_board.post, message_board.read, message_board.wait]
 environment:
   backend: podman
 workers:
-  agents_per_worker: 4
+  agents_per_worker: ${N:-4}
   turn_timeout: 6m
 loop:
   prompt: "Continue until /app/answer.txt holds your final answer, then stop."

@@ -26,41 +26,32 @@ uv run legion export .legion/parallel-4-YYYYMMDD-HHMMSS --out exports/parallel
 uv run legion results exports/parallel
 ```
 
+## Per-task token matching
+
 On the HF cluster, use a [Slurm profile](../../docs/slurm.md) with a worker partition and
 bucket. Export `VENV` for the Slurm scripts and `BUCKET_ID` for export. Use the same
-profile, endpoint and output root when resuming a sweep.
+profile, endpoint and output root when resuming a sweep. The parallel selector ranks the
+four solutions, giving S1, Vote@4, Pass@4 and Select@4 in the results. Export the team
+results before starting the serial sweep to match its output budget per problem. Without
+`--match-tokens`, serial uses its configured budget.
 
 ```sh
-for mode in parallel serial team; do
+for mode in team parallel serial; do
   uv run legion sweep "experiments/aops-math/sweep-$mode.yaml" --profile hfc-slurm --plan \
     --inference.urls "$SERVER_URL"
-  uv run legion sweep "experiments/aops-math/sweep-$mode.yaml" --profile hfc-slurm \
-    --inference.urls "$SERVER_URL" --secrets secrets.env --root "runs/aops-$mode"
-  uv run legion export "runs/aops-$mode" --bucket "hf://buckets/$BUCKET_ID" --out "exports/$mode"
 done
+uv run legion sweep experiments/aops-math/sweep-team.yaml --profile hfc-slurm \
+  --inference.urls "$SERVER_URL" --secrets secrets.env --root runs/aops-team
+uv run legion export runs/aops-team --bucket "hf://buckets/$BUCKET_ID" --out exports/team
+uv run legion sweep experiments/aops-math/sweep-parallel.yaml --profile hfc-slurm \
+  --inference.urls "$SERVER_URL" --secrets secrets.env --root runs/aops-parallel
+uv run legion export runs/aops-parallel --bucket "hf://buckets/$BUCKET_ID" --out exports/parallel
+uv run legion sweep experiments/aops-math/sweep-serial.yaml --profile hfc-slurm \
+  --inference.urls "$SERVER_URL" --secrets secrets.env --root runs/aops-serial \
+  --match-tokens exports/team
+uv run legion export runs/aops-serial --bucket "hf://buckets/$BUCKET_ID" --out exports/serial
 uv run legion results exports/parallel exports/serial exports/team --baseline S1
 ```
 
 See the [export guide](../../docs/export.md) for replay and the [results guide](../../docs/results.md)
 for scoring and rate overrides.
-
-## Per-task token matching
-
-To compare the team against a serial budget matched on each problem, run the parallel and
-team sweeps concurrently. Export the team results before starting the matched serial sweep.
-The serial spec uses its own configured budget when run without `--match-tokens`.
-
-```sh
-sweep_mode() {
-  mode=$1
-  shift
-  uv run legion sweep "experiments/aops-math/sweep-$mode.yaml" --profile hfc-slurm \
-    --inference.urls "$SERVER_URL" --secrets secrets.env --root "runs/aops-$mode" "$@"
-}
-sweep_mode parallel &
-parallel_pid=$!
-sweep_mode team
-uv run legion export runs/aops-team --bucket "hf://buckets/$BUCKET_ID" --out exports/team
-sweep_mode serial --match-tokens exports/team
-wait "$parallel_pid"
-```

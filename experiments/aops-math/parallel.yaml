@@ -1,5 +1,7 @@
 name: parallel-4
 mode: parallel
+compute:
+  kind: local
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:
@@ -12,12 +14,12 @@ task:
   selector: math-${TASK_ID:-1e0f5b785c687e40}
   revision: f23430e30973caa81e9ade628136ee39c376da49   # agents' network blocked except the model server
 agents:
-  count: 4
+  count: ${N:-4}
 selector: {}  # rank the four kept solutions using the workers' inference settings
 environment:
   backend: podman
 workers:
-  agents_per_worker: 4
+  agents_per_worker: ${N:-4}
   turn_timeout: 6m
 loop:
   prompt: Solve the problem and write your final answer to /app/answer.txt.

@@ -1,5 +1,7 @@
 name: serial
 mode: serial
+compute:
+  kind: local
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:

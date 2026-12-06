@@ -2003,14 +2003,15 @@ def test_yaml_profile_compute_shorthand_through_prepare(matrix, tmp_path, monkey
 def test_aops_profile_preserves_sweep_resources(tmp_path, monkeypatch, profile_compute):
     monkeypatch.setenv('SLURM_PARTITION', 'cpu')
     monkeypatch.setenv('BUCKET_ID', 'example/results')
-    monkeypatch.setenv('SOLO_SERVER_URL', 'http://model/v1')
+    monkeypatch.setenv('SERVER_URL', 'http://model/v1')
     source = Path(__file__).resolve().parents[1] / 'experiments/aops-math'
     experiment = tmp_path / 'aops'
     experiment.mkdir()
-    (experiment / 'solo-forced.yaml').write_text((source / 'solo-forced.yaml').read_text())
-    config = yaml.safe_load((source / 'sweep-solo-forced.yaml').read_text())
+    (experiment / 'serial.yaml').write_text((source / 'serial.yaml').read_text())
+    (experiment / 'numeric-tasks.yaml').write_text((source / 'numeric-tasks.yaml').read_text())
+    config = yaml.safe_load((source / 'sweep-serial.yaml').read_text())
     config['overrides']['compute']['time'] = '2:00:00'
-    path = experiment / 'sweep-solo-forced.yaml'
+    path = experiment / 'sweep-serial.yaml'
     path.write_text(yaml.safe_dump(config))
     profile = tmp_path / 'profile.yaml'
     profile.write_text(profile_compute + '\n')
@@ -2117,7 +2118,7 @@ def test_sweep_cli_override_parser_and_selector(matrix):
 
 
 def test_sweep_aops_overrides_unset_env_and_legacy_env_profile(tmp_path, monkeypatch):
-    path = Path(__file__).resolve().parents[1] / 'experiments/aops-math/sweep.yaml'
+    path = Path(__file__).resolve().parents[1] / 'experiments/aops-math/sweep-team.yaml'
     for key in ('VLLM_URL', 'BUCKET_ID', 'SLURM_PARTITION', 'SERVER_URL', 'TASK_ID'):
         monkeypatch.delenv(key, raising=False)
     profile = tmp_path / 'cluster.yaml'
@@ -2126,12 +2127,12 @@ def test_sweep_aops_overrides_unset_env_and_legacy_env_profile(tmp_path, monkeyp
     result = CliRunner().invoke(app, ['sweep', str(path), '--profile', str(profile), '--plan', '--json', *flags])
     assert result.exit_code == 0, result.output
     rows = json.loads(result.stdout)
-    assert len(rows) == 1000 and all(row['bucket_id'] == 'example/results' for row in rows)
+    assert len(rows) == 200 and all(row['bucket_id'] == 'example/results' for row in rows)
     assert all(row['inference']['urls'] == ['http://model.example/v1'] for row in rows)
     planned = make_plan(path, profile=profile, overrides={'inference': {'urls': ['http://model.example/v1']}})
     assert all(cell.spec.compute.partition == 'cpu' for cell in planned.cells)
     old_profile = tmp_path / 'cluster.env'
-    old_profile.write_text('SLURM_PARTITION=cpu\nBUCKET_ID=legacy/bucket\nVLLM_URL=http://legacy/v1\n')
+    old_profile.write_text('SLURM_PARTITION=cpu\nBUCKET_ID=legacy/bucket\nSERVER_URL=http://legacy/v1\n')
     legacy = CliRunner().invoke(app, ['sweep', str(path), '--profile', str(old_profile), '--plan'])
     assert legacy.exit_code == 0, legacy.output
     assert all(row['bucket_id'] == 'legacy/bucket' and row['inference']['urls'] == ['http://legacy/v1']

@@ -10,7 +10,6 @@ from legion.cli import app
 from legion.controller.hf_jobs_servers import vllm_command
 from legion.harbor.spec import Spec, compile_spec
 from legion.models import max_tokens_error, parse_duration
-from legion.sweep import make_plan
 from legion.worker.agents import VERIFY_WAIT
 
 ROOT = Path(__file__).resolve().parents[2] / "experiments"
@@ -204,79 +203,3 @@ def test_agent_output_tokens_override_and_no_custom_scorers(name):
     readme = (ROOT / name / "README.md").read_text(encoding="utf-8")
     assert "score.py" not in readme
     assert "math_eval_common.py" not in readme
-
-
-def test_aops_sweep_arms_inherit_final_budget(monkeypatch):
-    for name, value in {"TASK_ID": "example", "SERVER_URL": "https://example.com/v1",
-                        "VLLM_URL": "https://example.com/v1", "SLURM_PARTITION": "cpu",
-                        "BUCKET_ID": "example/results"}.items():
-        monkeypatch.setenv(name, value)
-    plan = make_plan(ROOT / "aops-math/sweep.yaml")
-    arms = {cell.labels["arm"] for cell in plan.cells}
-    assert {"team4", "solo-s1"} <= arms
-    assert all(cell.spec.loop.final.agent_output_tokens == 2048 for cell in plan.cells
-               if cell.labels["arm"] in {"team4", "solo-s1"})
-
-
-def test_aops_comparison_and_forced_sweeps(monkeypatch):
-    env = {"TEAM_MODEL": "team-model", "TEAM_SERVER_URL": "https://team.example/v1",
-           "SOLO_MODEL": "solo-model", "SOLO_SERVER_URL": "https://solo.example/v1",
-           "SLURM_PARTITION": "cpu", "BUCKET_ID": "example/results"}
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    for name in ("SOLO_FORCED_OUTPUT_BUDGET", "TASK_ID", "SERVER_URL", "CONTEXT_WINDOW"):
-        monkeypatch.delenv(name, raising=False)
-    path = ROOT / "aops-math"
-    forced_env = {**env, "TASK_ID": "example"}
-    forced = Spec.load(path / "solo-forced.yaml", env=forced_env)
-    assert forced.loop.every == "turn_end" and forced.loop.start_prompt
-    assert forced.loop.while_.quiet is None and forced.loop.while_.until == "90m"
-    assert forced.loop.while_.agent_output_tokens == 65536
-    assert forced.loop.final.agent_output_tokens == 2048
-    assert forced.limits.run_timeout_seconds == 6000
-    assert Spec.load(path / "solo-forced.yaml", env={**forced_env, "SOLO_FORCED_OUTPUT_BUDGET": "12345"}) \
-        .loop.while_.agent_output_tokens == 12345
-    swarm = compile_spec(forced, {"repo": "example", "selector": "example", "revision": forced.task.revision})
-    loop = swarm.types["agent"].loop
-    assert loop.every == "turn_end" and loop.start_prompt == forced.loop.start_prompt
-    assert loop.while_.quiet is None and loop.while_.until == "90m"
-    assert loop.while_.agent_output_tokens == 65536 and loop.final.agent_output_tokens == 2048
-    assert swarm.types["agent"].resolved_model.inference.thinking_template_kwargs() == {"enable_thinking": False}
-    comparison = make_plan(path / "sweep-comparison.yaml")
-    forced_plan = make_plan(path / "sweep-solo-forced.yaml")
-    arms = {"team4", *(f"solo-s{i}" for i in range(1, 17))}
-    problems = {c.labels["problem"] for c in comparison.cells}
-    assert len(problems) == 200 and len(comparison.cells) == 200 * 17
-    assert {c.labels["arm"] for c in comparison.cells} == arms
-    assert {c.labels["problem"] for c in forced_plan.cells} == problems
-    assert len(forced_plan.cells) == 200
-    for cell in comparison.cells:
-        spec = cell.spec
-        assert spec.task.revision == "f23430e30973caa81e9ade628136ee39c376da49"
-        assert spec.task.selector == f"math-{cell.labels['problem']}"
-        assert spec.inference.reasoning_effort == "off"
-        assert spec.loop.while_.until_from == "first_turn"
-        assert spec.loop.while_.agent_output_tokens == 32768
-        assert spec.loop.final.agent_output_tokens == 2048
-        if cell.labels["arm"] == "team4":
-            assert spec.model == "team-model" and spec.inference.urls == ["https://team.example/v1"]
-            assert spec.agents.count == 4
-        else:
-            assert spec.model == "solo-model" and spec.inference.urls == ["https://solo.example/v1"]
-            assert spec.agents.count == 1 and spec.team_file is None and not spec.tools
-            assert "message_board" not in spec.resources
-            assert spec.loop.on == [] and spec.loop.notices is False
-    for cell in forced_plan.cells:
-        spec = cell.spec
-        assert cell.labels["arm"] == "solo-forced"
-        assert spec.task.revision == forced.task.revision
-        assert spec.model == "solo-model" and spec.inference.reasoning_effort == "off"
-        assert spec.inference.urls == ["https://solo.example/v1"]
-        assert spec.loop.while_.until_from == "first_turn"
-        assert spec.loop.every == "turn_end" and spec.loop.start_prompt
-        assert spec.loop.while_.quiet is None and spec.loop.while_.until == "90m"
-        assert spec.loop.while_.agent_output_tokens == 65536
-        assert spec.loop.final.agent_output_tokens == 2048 and spec.limits.run_timeout_seconds == 6000
-    monkeypatch.setenv("SOLO_FORCED_OUTPUT_BUDGET", "12345")
-    assert all(c.spec.loop.while_.agent_output_tokens == 12345
-               for c in make_plan(path / "sweep-solo-forced.yaml").cells)
