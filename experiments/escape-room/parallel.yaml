@@ -13,7 +13,7 @@ inference:
   api_key_env: ${INFERENCE_API_KEY_ENV:-}
   reasoning_effort: 'off'
 task:
-  repo: https://huggingface.co/datasets/HuggingFaceSwarms/AgentEscapeBench
+  repo: HuggingFaceSwarms/AgentEscapeBench
   selector: agentescape-5-skeleton-191e5bfd
   revision: 144b647af561e28d681552cb04bc7b4a8dbeb1ce
 agents:
