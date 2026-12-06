@@ -116,20 +116,14 @@ class TaskSettings(Settings):
     @field_validator("repo")
     @classmethod
     def hub_repository(cls, value):
-        """Store either spelling as the dataset Git URL used by Harbor and saved specs."""
-        prefix = "https://huggingface.co/datasets/"
-        repo_id = value.removeprefix(prefix)
-        # Existing URL specs may have a Git suffix; sources resolves it to the same dataset.
-        if value.startswith(prefix):
-            repo_id = repo_id.removesuffix(".git")
+        """Store a namespaced Hub dataset ID; Harbor URLs are built when resolving tasks."""
         try:
-            if repo_id.count("/") != 1:
+            if value.count("/") != 1:
                 raise HFValidationError("A namespace is required")
-            validate_repo_id(repo_id)
+            validate_repo_id(value)
         except HFValidationError:
-            raise ValueError("task.repo must be <owner>/<repo> or "
-                             "https://huggingface.co/datasets/<owner>/<repo>") from None
-        return prefix + repo_id
+            raise ValueError("task.repo must be a Hugging Face dataset ID (<owner>/<repo>)") from None
+        return value
 
     @field_validator("dataset")
     @classmethod

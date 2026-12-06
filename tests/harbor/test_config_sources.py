@@ -4,7 +4,6 @@ import pytest
 import yaml
 from harbor.models.registry import DatasetMetadata
 from harbor.models.task.id import GitTaskId
-from harbor.registry.client.git_repo import resolve_repo_source
 from pydantic import ValidationError
 
 from legion.harbor.config import BUILTIN, Config, TaskSettings
@@ -13,27 +12,20 @@ from legion.harbor.sources import hub_dataset, resolve_task
 EXAMPLES = Path(__file__).parent / "examples"
 
 
-@pytest.mark.parametrize(("repo", "repo_id"), [
-    ("org/tasks", "org/tasks"),
-    ("https://huggingface.co/datasets/org/tasks", "org/tasks"),
-    ("https://huggingface.co/datasets/org/tasks.git", "org/tasks"),
-    ("HuggingFaceSwarms/s3-maze.v1_2", "HuggingFaceSwarms/s3-maze.v1_2"),
-    ("https://huggingface.co/datasets/HuggingFaceSwarms/s3-maze.v1_2",
-     "HuggingFaceSwarms/s3-maze.v1_2"),
-])
-def test_task_repo_normalizes_for_harbor_and_sources(repo, repo_id):
-    task = TaskSettings(repo=repo, selector="task")
+@pytest.mark.parametrize("repo_id", ["org/tasks", "HuggingFaceSwarms/s3-maze.v1_2"])
+def test_task_repo_stores_bare_dataset_id(repo_id):
+    task = TaskSettings(repo=repo_id, selector="task")
     url = f"https://huggingface.co/datasets/{repo_id}"
-    assert task.repo == url
-    assert task.model_dump()["repo"] == url
-    assert resolve_repo_source(task.repo) == resolve_repo_source(url)
-    assert hub_dataset(task.repo) == repo_id
+    assert task.repo == repo_id
+    assert task.model_dump()["repo"] == repo_id
+    assert hub_dataset(url) == repo_id
 
 
 @pytest.mark.parametrize("repo", [
     "", " ", "café/repo", "org/.git", ".org/repo", "org/-repo",
     "org/a..b", "org/a--b", "org/...", "org/repo.git", "org/" + "a" * 97,
-    "https://huggingface.co/datasets/org/.git", "org /repo", "/org/repo", "org/repo/", "../foo", "./foo",
+    "https://huggingface.co/datasets/org/tasks",
+    "https://huggingface.co/datasets/org/tasks.git", "https://huggingface.co/datasets/org/.git", "org /repo", "/org/repo", "org/repo/", "../foo", "./foo",
     "org/..", "org/.", "datasets/org/repo", "org/repo/extra", "org/repo?x=1",
     "org/repo#x", "http://huggingface.co/datasets/org/repo",
     "https://example.com/datasets/org/repo", "https://huggingface.co/datasets/org/repo?x=1",
@@ -110,7 +102,7 @@ async def test_selector_must_match_once(monkeypatch, count, dataset):
             name=name,
             task_ids=[
                 GitTaskId(
-                    git_url=task.repo,
+                    git_url=f"https://huggingface.co/datasets/{task.repo}",
                     git_commit_id="a" * 40,
                     path=Path(f"tasks/task{i}"),
                 )
@@ -133,7 +125,7 @@ async def test_a_list_selector_gives_each_agent_its_own_task_by_position(monkeyp
 
     async def metadata(self, name):
         return DatasetMetadata(name=name, task_ids=[
-            GitTaskId(git_url=task.repo, git_commit_id="a" * 40, path=Path(f"tasks/team-s{k}"))
+            GitTaskId(git_url=f"https://huggingface.co/datasets/{task.repo}", git_commit_id="a" * 40, path=Path(f"tasks/team-s{k}"))
             for k in (1, 2, 10)])
 
     monkeypatch.setattr(sources.GitRepoRegistryClient, "get_dataset_metadata", metadata)
@@ -169,7 +161,7 @@ async def test_sweep_dataset_discovery_is_shared_across_selectors(monkeypatch):
     async def metadata(self, name):
         calls.append(name)
         return DatasetMetadata(name="sample", version="1", task_ids=[
-            GitTaskId(git_url=task.repo, git_commit_id="a" * 40, path=Path(f"tasks/task{i}"))
+            GitTaskId(git_url=f"https://huggingface.co/datasets/{task.repo}", git_commit_id="a" * 40, path=Path(f"tasks/task{i}"))
             for i in (1, 2)])
 
     monkeypatch.setattr(sources.GitRepoRegistryClient, "get_dataset_metadata", metadata)
@@ -191,12 +183,13 @@ async def test_preserves_registry_and_separate_task_commit(monkeypatch):
     task = Config.load(EXAMPLES / "pi-hf.yaml").task
 
     async def metadata(self, name):
+        assert self._repo.git_url == f"https://huggingface.co/datasets/{task.repo}"
         assert name == task.dataset
         return DatasetMetadata(
             name=name,
             task_ids=[
                 GitTaskId(
-                    git_url=task.repo,
+                    git_url=f"https://huggingface.co/datasets/{task.repo}",
                     git_commit_id="b" * 40,
                     path=Path("tasks/regex-log"),
                 )
@@ -207,6 +200,7 @@ async def test_preserves_registry_and_separate_task_commit(monkeypatch):
     result = await resolve_task(task)
     assert result.registry_commit == task.revision
     assert result.task_id.git_commit_id == "b" * 40
+    assert result.task_id.git_url == f"https://huggingface.co/datasets/{task.repo}"
     assert result.manifest()["dataset"] == task.dataset
 
 
@@ -223,7 +217,7 @@ async def test_repository_discovery_preserves_identity_and_pinned_task(monkeypat
             version=task.revision[:12],
             task_ids=[
                 GitTaskId(
-                    git_url=task.repo,
+                    git_url=f"https://huggingface.co/datasets/{task.repo}",
                     git_commit_id=task.revision,
                     path=Path("tasks") / name,
                 )

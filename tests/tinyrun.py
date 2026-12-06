@@ -29,7 +29,7 @@ LOCAL = "{kind: local, worker_unknown_after: 10s, worker_dead_after: 11s, crash_
 SPEC = """\
 name: tiny
 model: fake-model
-task: {{repo: "https://huggingface.co/datasets/ns/tasks", selector: t}}
+task: {{repo: "ns/tasks", selector: t}}
 inference: {{api_key_env: FAKE_KEY}}
 environment: {{backend: {backend}}}
 pricing: [1000, 1000, 1000]

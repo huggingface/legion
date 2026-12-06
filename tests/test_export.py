@@ -775,7 +775,7 @@ def test_index_token_snapshots_across_trials_and_final(tmp_path, monkeypatch):
     write(run / 'experiment/spec.yaml', """name: r
 model: m
 task:
-  repo: https://huggingface.co/datasets/ns/t
+  repo: ns/t
   selector: y
 compute: slurm
 naming: words

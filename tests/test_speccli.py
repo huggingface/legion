@@ -362,7 +362,7 @@ inference:
   urls: [http://localhost:8000/v1]
   api_key_env: NEVER_SET_TEST_KEY
 task:
-  repo: https://huggingface.co/datasets/a/b
+  repo: a/b
   selector: x
 agents:
   count: 1

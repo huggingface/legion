@@ -23,7 +23,7 @@ EXAMPLES = Path(__file__).parent / "examples"
 async def test_embedded_experiment_rejects_role_vllm_reasoning():
     spec = Spec.model_validate({
         "model": "Qwen/Qwen3.8-27B",
-        "task": {"repo": "https://huggingface.co/datasets/org/tasks", "selector": "test"},
+        "task": {"repo": "org/tasks", "selector": "test"},
         "agents": {"roles": {"solver": {
             "inference": {"urls": ["http://model:8000/v1"], "api_format": "vllm_chat_completions",
                           "reasoning_effort": "off"},
@@ -43,7 +43,7 @@ def test_reasoning_effort_reaches_native_pi(monkeypatch, tmp_path, effort):
     monkeypatch.setenv("HF_TOKEN", "test-inference-secret")
     resolved = ResolvedTask(
         GitTaskId(
-            git_url=spec.task.repo,
+            git_url=f"https://huggingface.co/datasets/{spec.task.repo}",
             git_commit_id=spec.task.revision,
             path=Path("tasks") / spec.task.selector,
         ),
@@ -78,7 +78,7 @@ def test_api_format_reaches_native_pi(monkeypatch, tmp_path, api_format, url, pi
     monkeypatch.setenv("GATEWAY_KEY", "test-inference-secret")
     spec.check_model_connection(spec.api_key())  # the upstream launcher's check, on that API
     resolved = ResolvedTask(
-        GitTaskId(git_url=spec.task.repo, git_commit_id=spec.task.revision,
+        GitTaskId(git_url=f"https://huggingface.co/datasets/{spec.task.repo}", git_commit_id=spec.task.revision,
                   path=Path("tasks") / spec.task.selector),
         spec.task.revision,
         "test",
@@ -110,7 +110,7 @@ def test_keyless_endpoint_gets_a_placeholder_key_that_matches_no_ordinary_text(t
     assert key == NO_KEY and key.strip() and not is_bool_env_value(key)
     spec.check_model_connection(key)
     resolved = ResolvedTask(
-        GitTaskId(git_url=spec.task.repo, git_commit_id=spec.task.revision,
+        GitTaskId(git_url=f"https://huggingface.co/datasets/{spec.task.repo}", git_commit_id=spec.task.revision,
                   path=Path("tasks") / spec.task.selector),
         spec.task.revision,
         "test",
@@ -137,7 +137,7 @@ def prepared(monkeypatch, tmp_path, message_board_provider):
     async def resolve(settings):
         return ResolvedTask(
             GitTaskId(
-                git_url=settings.repo, git_commit_id="c" * 40, path=Path("tasks/test")
+                git_url=f"https://huggingface.co/datasets/{settings.repo}", git_commit_id="c" * 40, path=Path("tasks/test")
             ),
             "d" * 40,
             settings.dataset,
@@ -688,7 +688,7 @@ def test_podman_retains_images_shared_by_trials(prepared, tmp_path, backend, del
     prepared.environment.backend = backend
     task = ResolvedTask(
         GitTaskId(
-            git_url=prepared.task.repo, git_commit_id="c" * 40, path=Path("tasks/test")
+            git_url=f"https://huggingface.co/datasets/{prepared.task.repo}", git_commit_id="c" * 40, path=Path("tasks/test")
         ),
         "c" * 40,
         "test",
@@ -703,7 +703,7 @@ def test_hf_sandbox_outlives_the_run(tmp_path):
     spec = Config.load(EXAMPLES / "mini-swarm.yaml")
     task = ResolvedTask(
         GitTaskId(
-            git_url=spec.task.repo, git_commit_id="c" * 40, path=Path("tasks/test")
+            git_url=f"https://huggingface.co/datasets/{spec.task.repo}", git_commit_id="c" * 40, path=Path("tasks/test")
         ),
         "c" * 40,
         "test",

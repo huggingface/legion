@@ -110,7 +110,7 @@ async def test_shared_resource_across_workers_and_restart(tmp_path, monkeypatch,
     options = {"hf_repo": {"repo_id": "example/team", "token_env": "TEAM_REPO_TOKEN"}}
     spec = Spec.model_validate({
         "name": "team", "model": "test-model",
-        "task": {"repo": "https://huggingface.co/datasets/example/tasks", "selector": "task"},
+        "task": {"repo": "example/tasks", "selector": "task"},
         "agents": {"count": 2}, "resources": options,
     })
     assert resource_secrets(spec) == ["TEAM_REPO_TOKEN"]
@@ -201,7 +201,7 @@ def test_infrastructure_credentials_rejected(tmp_path, monkeypatch):
 
     spec = Spec.model_validate({
         'name': 'team', 'model': 'test-model',
-        'task': {'repo': 'https://huggingface.co/datasets/example/tasks', 'selector': 'task'},
+        'task': {'repo': 'example/tasks', 'selector': 'task'},
         'resources': {'hf_repo': {'repo_id': 'example/team', 'token_env': 'HF_TOKEN'}},
     })
     with pytest.raises(ValueError, match='separate repository-scoped token'):

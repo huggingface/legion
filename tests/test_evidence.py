@@ -659,7 +659,7 @@ def test_vote_is_invariant_to_selector_seed(tmp_path):
 compute: slurm
 bucket_id: example/sweep
 task:
-  repo: https://huggingface.co/datasets/example/tasks
+  repo: example/tasks
   selector: sample
   revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 model: test-model

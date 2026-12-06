@@ -138,7 +138,7 @@ def test_both_spec_forms_reject_malformed_namespace(namespace):
         spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B"}}, namespace=namespace)
     with pytest.raises(ValidationError, match="namespace must be"):
         Spec.model_validate({"name": "demo", "namespace": namespace, "model": "Qwen/Qwen3.8-27B",
-                             "task": {"repo": "https://huggingface.co/datasets/ns/tasks",
+                             "task": {"repo": "ns/tasks",
                                       "selector": "task"}})
 
 

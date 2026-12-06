@@ -2,6 +2,13 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-06 · Task dataset IDs
+
+`task.repo` now requires a bare Hugging Face dataset ID (`owner/repo`). Replace full
+`https://huggingface.co/datasets/owner/repo` URLs in specs with `owner/repo`, including
+stored specs you intend to load. Finish in-flight sweeps on their original checkout:
+changing the experiment folder or its spec changes the resume fingerprint.
+
 ## 2026-12-05 · Single-mode experiment specs
 
 The AoPS team spec moves from `experiments/aops-math/spec.yaml` to

@@ -36,7 +36,7 @@ SPEC = """
 name: crew
 model: moonshotai/Kimi-K2.5
 task:
-  repo: https://huggingface.co/datasets/harborframework/terminal-bench-2.1
+  repo: harborframework/terminal-bench-2.1
   selector: regex-log
   revision: main
 team_file: team.md
@@ -97,7 +97,7 @@ def test_reasoning_mode_yaml_entry_points(tmp_path, pins, syntax, mode):
     )
     harbor = tmp_path / "harbor.yaml"
     harbor.write_text("model: m\n"
-                      "task: {repo: https://huggingface.co/datasets/org/tasks, selector: regex-log}\n"
+                      "task: {repo: org/tasks, selector: regex-log}\n"
                       + block)
     swarm = tmp_path / "swarm.yaml"
     swarm.write_text("swarm: crew\ncompute: {kind: local}\n"

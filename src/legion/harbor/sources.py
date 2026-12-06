@@ -63,7 +63,7 @@ async def _dataset(settings: TaskSettings):
 
 async def _fetch_dataset(settings: TaskSettings):
     """(the pinned registry commit, the dataset, its tasks)."""
-    repo = resolve_repo_source(settings.repo)
+    repo = resolve_repo_source(f"https://huggingface.co/datasets/{settings.repo}")
     repo.ref = settings.revision
     repo.resolved_sha = (
         settings.revision

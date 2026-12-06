@@ -148,7 +148,7 @@ def test_redaction_ignores_ambient_nonsecrets_and_prefers_longest(monkeypatch):
     assert result.exit_code == 0, result.output
     data = json.loads(result.stdout)
     assert data['model'] == '[REDACTED]'
-    assert data['task']['repo'].startswith('https://huggingface.co/')
+    assert data['task']['repo'] == 'HuggingFaceSwarms/aops-math-bench'
     assert data['task']['revision'].isalnum()
 
 

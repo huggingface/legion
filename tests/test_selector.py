@@ -369,7 +369,7 @@ def test_slurm_selector_reads_substituted_staged_spec(tmp_path):
 compute: slurm
 bucket_id: example/sweep
 task:
-  repo: https://huggingface.co/datasets/example/tasks
+  repo: example/tasks
   selector: sample
   revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 model: ${SELECTOR_MODEL}
@@ -520,7 +520,7 @@ def test_results_redacts_selector_key_on_client_setup_failure(tmp_path, monkeypa
 compute: slurm
 bucket_id: example/sweep
 task:
-  repo: https://huggingface.co/datasets/example/tasks
+  repo: example/tasks
   selector: sample
   revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 model: test-model

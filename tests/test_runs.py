@@ -164,7 +164,7 @@ def test_results(tiny):
     assert (r.outcome, r.reasons) == (Outcome.WORKER_REPLACED,
                                       [f"{lone}: worker_replaced, worker {', '.join(held)}"]), r
     assert (r.planned_agents, r.stop_reason, r.limits["agent_max_turns"]) == (3, "interrupted", 30)
-    assert r.task == {"repo": "https://huggingface.co/datasets/ns/tasks", "selector": "t",
+    assert r.task == {"repo": "ns/tasks", "selector": "t",
                       "revision": "main"}
     for a in r.agents:
         assert a.reward == 0.0 and (a.name == lone or a.workers == [workers[a.name]]), a

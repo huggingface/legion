@@ -19,7 +19,7 @@ SPEC = """\
 name: r
 model: m
 task:
-  repo: https://huggingface.co/datasets/ns/t
+  repo: ns/t
   selector: x
 compute: slurm
 environment:

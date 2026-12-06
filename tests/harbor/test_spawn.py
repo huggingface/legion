@@ -106,7 +106,7 @@ async def test_a_bad_line_is_an_error_and_a_removed_agent_has_no_socket(proxied,
 SPEC = """
 name: crew
 model: m
-task: {repo: https://huggingface.co/datasets/x/y, selector: t, revision: main}
+task: {repo: x/y, selector: t, revision: main}
 resources_dir: RES
 resources: {spawn: {}}
 tools_dir: TOOLS
@@ -138,7 +138,7 @@ LOCAL = """
 name: crew
 model: moonshotai/Kimi-K2.5
 task:
-  repo: https://huggingface.co/datasets/harborframework/terminal-bench-2.1
+  repo: harborframework/terminal-bench-2.1
   selector: regex-log
   revision: main
 resources_dir: resources

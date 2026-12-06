@@ -38,7 +38,7 @@ from tests.conftest import TOKEN
 from tests.test_export import trial_result, write
 from tests.worker_fakes import MemoryStore, until
 
-TASK = {'repo': 'https://huggingface.co/datasets/ns/tasks', 'selector': 't'}
+TASK = {'repo': 'ns/tasks', 'selector': 't'}
 BASE = {'name': 'parallel', 'mode': 'parallel', 'task': TASK, 'model': 'fake-model',
         'agents': {'count': 2}, 'loop': {'prompt': 'Solve', 'while': {'until': '1m'}}}
 

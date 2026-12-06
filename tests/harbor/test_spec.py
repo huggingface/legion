@@ -35,7 +35,7 @@ LANES = """
 name: lanes
 model: ${MODEL:-Qwen/Qwen3.8-27B}
 task:
-  repo: https://huggingface.co/datasets/a/b
+  repo: a/b
   selector: lanes
 team_file: prompts/system.md
 resources:
@@ -243,7 +243,7 @@ inference:
   api_format: vllm_chat_completions
   reasoning_effort: low
 task:
-  repo: https://huggingface.co/datasets/org/tasks
+  repo: org/tasks
   selector: test
 agents:
   roles:
@@ -297,7 +297,7 @@ inference:
   max_working: 40
   reasoning_effort: high
   api_key_env: HF_INFERENCE_TOKEN
-task: {repo: https://huggingface.co/datasets/a/b, selector: lanes}
+task: {repo: a/b, selector: lanes}
 team_file: team.md
 resources: {message_board: {url: https://board.example, channels: [general]}}
 tools: [message_board.*]
@@ -379,7 +379,7 @@ def test_compile_gives_one_harbor_type_per_role(tmp_path):
     assert h.resources == {"message_board": {"url": "https://board.example", "channels": ["general"]}}
     assert h.config == {  # inference is the type's (resolved_model): `legion update` may move it
         "model": "Qwen/Qwen3.8-27B",
-        "task": {"repo": "https://huggingface.co/datasets/a/b",
+        "task": {"repo": "a/b",
                  "dataset": None, "selector": "lanes", "revision": "main"},
         "environment": {"backend": "hf-sandbox", "flavor": "cpu-basic"},
         "limits": {"agent_max_turns": 150, "agent_timeout_seconds": None, "trial_hours": 23},
@@ -673,7 +673,7 @@ def test_harbor_agents_get_legion_names_and_their_roles_reach_each_assign(
 
 CONSECUTIVE = """name: crew
 model: m
-task: {repo: https://huggingface.co/datasets/a/b, selector: lanes}
+task: {repo: a/b, selector: lanes}
 naming: consecutive-id
 agents:
   roles:
@@ -737,7 +737,7 @@ def test_one_task_per_agent_refuses_a_resize_in_a_run(tmp_path):
     def swarm(count):
         (tmp_path / "spec.yaml").write_text(
             "name: crew\nmodel: m\nnaming: consecutive-id\ntask:\n"
-            "  repo: https://huggingface.co/datasets/a/b\n  selector: [team-s01, team-s02]\n"
+            "  repo: a/b\n  selector: [team-s01, team-s02]\n"
             f"agents:\n  count: {count}\n")
         tasks = {f"agent-{k:03d}": {**TASK["task"], "path": f"tasks/team-s{k:02d}"}
                  for k in range(1, count + 1)}
