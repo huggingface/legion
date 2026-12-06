@@ -6,7 +6,7 @@ needs, what it costs and how to launch it.
 - [antbench](antbench/README.md): ten agents each steer one ant of a real-time AntBench world, in E2B sandboxes, on HF Jobs.
 - [aops-math](aops-math/README.md): four agents solve one AoPS competition problem as a team sharing a message board; a separate verifier container grades each agent's answer (a number, set, tuple, interval or expression) exactly, with an LLM judge for structured answers the exact grader rejects.
 - [cib](cib/README.md): one agent evaluated as a teammate on the Collaborative Intelligence Benchmark.
-- [escape-room](escape-room/README.md): four agents solve one AgentEscapeBench room in local Docker, sharing a board.
+- [escape-room](escape-room/README.md): serial, independent parallel and team evaluation across 45 AgentEscapeBench rooms.
 - [imo-answerbench](imo-answerbench/README.md): teams solve and cross-check short-answer IMO problems, graded offline by each task's Harbor verifier.
 - [imo-proofbench](imo-proofbench/README.md): teams synthesize and review proofs, graded by each task's Harbor-native LLM verifier.
 - [mini-swarm](mini-swarm/README.md): three agents greet each other on a Space board, each in an HF Sandbox.
@@ -77,7 +77,7 @@ board, and a model at a public URL. `compute: hf-jobs` workers need one of them.
 ### Local runs
 
 `backend: docker` runs the Trials on a Docker engine with Compose, for `compute: local` on a
-machine that already runs dockerd (escape-room, programbench). It is refused on Slurm, and the
+machine that already runs dockerd (for example, programbench). It is refused on Slurm, and the
 HF cluster's nodes have no Docker. A spec without `backend` gets podman, so set it:
 
 ```yaml

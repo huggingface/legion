@@ -1,0 +1,37 @@
+name: agentescape-parallel-4
+mode: parallel
+compute:
+  kind: local
+  cpus: 8
+  mem: 14G
+  time: '2:00:00'
+model: Qwen/Qwen3.5-9B
+naming: consecutive-id
+inference:
+  api_format: vllm_chat_completions
+  urls: ${SERVER_URL:-http://localhost:8000/v1}
+  api_key_env: ${INFERENCE_API_KEY_ENV:-}
+  reasoning_effort: 'off'
+task:
+  repo: https://huggingface.co/datasets/HuggingFaceSwarms/AgentEscapeBench
+  selector: agentescape-5-skeleton-191e5bfd
+  revision: 144b647af561e28d681552cb04bc7b4a8dbeb1ce
+agents:
+  count: ${N:-4}
+stop_on_success: false
+environment:
+  backend: podman
+workers:
+  agents_per_worker: ${N:-4}
+  turn_timeout: 15m
+loop:
+  prompt: Continue solving the escape room until you submit the correct victory string, then stop.
+  every: turn_end
+  while:
+    until: 30m
+    until_from: first_turn
+    max_rounds: 6
+    agent_output_tokens: 32768
+limits:
+  run_timeout_seconds: 2700
+  agent_max_turns: 150

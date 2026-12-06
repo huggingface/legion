@@ -319,15 +319,14 @@ def test_launch_reads_the_tasks_verifier_timeout(monkeypatch, pins):
 
 def test_the_escape_room_spec_compiles(monkeypatch, pins):
     swarm = experiment_spec(monkeypatch, pins, "escape-room/team.yaml",
-                            "eeccfb09a986db1670b56673b22ebea4d473d2a8")
-    assert (swarm.swarm, swarm.compute.kind, list(swarm.types)) == ("escape-room-1", "local", ["agent"])
+                            "144b647af561e28d681552cb04bc7b4a8dbeb1ce")
+    assert (swarm.swarm, swarm.compute.kind, list(swarm.types)) == ("agentescape-team-4", "local", ["agent"])
     ts = swarm.types["agent"]
-    assert (ts.replicas, ts.agents_per_worker) == (4, 4)  # one worker, one board
-    assert (ts.loop.prompt, ts.loop.while_.max_rounds) == ("Work on the task.", 1)  # one start
-    assert swarm.naming == "words" and ts.harbor.config["environment"]["backend"] == "docker"
-    assert ts.harbor.team.startswith("Solve the escape-room puzzle")
+    assert (ts.replicas, ts.agents_per_worker) == (4, 4)
+    assert ts.loop.while_.max_rounds == 6
+    assert swarm.naming == "consecutive-id" and ts.harbor.config["environment"]["backend"] == "podman"
+    assert ts.harbor.team.startswith("Your teammates are solving this same escape room")
     assert ts.harbor.config["tools"] == ["message_board.*"] and ts.secrets == []
-    assert ts.resolved_model.inference.key_env == "HF_INFERENCE_TOKEN"
 
 
 def test_serve_takes_the_run_dirs_environment(tmp_path, monkeypatch, pins):

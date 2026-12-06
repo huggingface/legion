@@ -1,35 +1,44 @@
 # escape-room
 
-Four agents each solve their own copy of one AgentEscapeBench room (difficulty 20,
-`agentescape-20-skeleton-0052d9e8`) and share findings on a local board. Each agent's room
-is three Docker containers (Pi environment, puzzle server, execution worker); a win needs a
-correct `escape submit-answer` within 500 puzzle actions. `prompts/team.md` tells the agents how
-to work with the board.
+Each Harbor Trial solves its own copy of an AgentEscapeBench room. All three specs use
+Qwen/Qwen3.5-9B and the same pinned dataset revision. The sweeps cover 45 held-out rooms.
 
-**Needs**
+| Spec | Evaluation |
+| --- | --- |
+| [parallel.yaml](parallel.yaml) | Four independent agents |
+| [serial.yaml](serial.yaml) | One agent with a longer time and token budget |
+| [team.yaml](team.yaml) | Four agents sharing discoveries on a message board |
 
-- Docker with Compose on the machine that runs legion (`compute: local`, `backend: docker`;
-  the rooms are multi-container, so HF Sandboxes cannot run them).
-- `HF_TOKEN` with read access to the private dataset
-  `HuggingFaceSwarms/AgentEscapeBench`. Git must be able to clone it, e.g.
-  `hf auth login --add-to-git-credential`.
-- A separate `HF_INFERENCE_TOKEN` with Inference Providers permission for your personal
-  billing account. It enters the agents' containers. The spec omits `namespace`, so router
-  requests use that key's default billing account without an org bill-to header.
+Escape is self-verifying: the parallel sweep runs all four agents to measure S1 (one
+agent) and Pass@4 (any agent). It does not need a trajectory selector. Team and serial
+runs stop when the puzzle service reports success, then drain and grade the Trials.
 
-**Cost**: inference only (the containers run locally). The model is Qwen3.8-27B on deepinfra
-($0.2 / $2.5 per 1M input / output tokens); each agent has 200 model turns and the task's
-20-minute agent timeout, so a run is roughly $2-6 at those caps, less when agents win early.
-legion shows $0 (no `pricing` in the spec).
+Use a vLLM server with tool calling at an address reachable from the controller and Trial
+containers. Set `SERVER_URL` to its API base URL. If authentication is needed, set
+`INFERENCE_API_KEY_ENV` to the name of the variable holding the key. For OpenAI Chat
+Completions, pass `--inference.api_format openai_chat_completions`.
 
-**Launch**
+For Slurm, use a [profile](../../docs/slurm.md) with a worker partition and a bucket.
+Export `VENV` and the profile's qualified `BUCKET_ID`. Rootless Podman on Slurm relies on
+`PODMAN_COMPOSE_DEFAULT_NET_BEHAVIOR_COMPAT=1` ([PR 261](https://github.com/huggingface/legion/pull/261)).
+Use the same profile, model endpoint and output roots when resuming a sweep.
 
 ```sh
-uv run legion launch experiments/escape-room/team.yaml   # the loop sends each agent one start prompt
-uv run legion status escape-room-1
+for mode in parallel serial team; do
+  uv run legion sweep "experiments/escape-room/sweep-$mode.yaml" --profile hfc-slurm --plan \
+    --inference.urls "$SERVER_URL"
+  uv run legion sweep "experiments/escape-room/sweep-$mode.yaml" --profile hfc-slurm \
+    --inference.urls "$SERVER_URL" --secrets secrets.env --root "runs/escape-$mode"
+  uv run legion export "runs/escape-$mode" --bucket "hf://buckets/$BUCKET_ID" --out "exports/escape-$mode"
+done
+uv run legion results exports/escape-parallel exports/escape-serial exports/escape-team --baseline S1
 ```
 
-The run ends on its own once every agent has finished its turn, and writes the bundle under
-`.legion/` (`uv run legion stop escape-room-1 --delete --yes` ends it early).
+For a token-matched serial sweep, pass `--match-tokens exports/escape-team` to the serial
+sweep; see the [sweep guide](../../docs/sweeps.md#match-serial-budgets-to-team-usage) for the
+matching rules and required exported results. For a local run on a machine with Docker
+and Compose, override the default Podman backend:
 
-Agents get legion's random names: the task and its grader do not depend on them.
+```sh
+uv run legion launch experiments/escape-room/team.yaml --environment.backend docker
+```

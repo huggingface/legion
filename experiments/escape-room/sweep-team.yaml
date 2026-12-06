@@ -1,0 +1,14 @@
+spec: team.yaml
+max_runs: 16
+max_agents: 64
+infrastructure_retries: 2
+run_timeout: 2h
+overrides:
+  compute:
+    kind: slurm
+    partition: ${SLURM_PARTITION:-}
+  bucket_id: ${BUCKET_ID:-}
+  inference:
+    context_window: 262144
+matrix:
+  room: escape-room-tasks.yaml
