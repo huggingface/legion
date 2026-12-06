@@ -49,6 +49,12 @@ verified. Check the attempt's Slurm state and logs before resuming, or use
 `legion sweep SWEEP_YAML --root DIR --abandon ATTEMPT_ID` to cancel an open
 attempt's Slurm jobs and mark it `abandoned` so a resume can retry it.
 
+A bare `task.repo` ID and its full dataset URL normalize to the same value in a
+validated spec. Resume fingerprints also include the experiment folder contents,
+the parsed sweep configuration, and the bytes of `--profile` when supplied. Editing
+a spec or sweep file in the experiment folder, or the profile file, changes the
+fingerprint and prevents resume, even when switching between equivalent repo spellings.
+
 Sweep controllers run with `CTL_NO_REQUEUE=1` (`sbatch --no-requeue`) so Slurm
 does not requeue a reclaimed controller as a zombie; set `CTL_PARTITION` in
 `cluster.env` to place controllers on a non-Spot partition. If a running or
@@ -150,7 +156,3 @@ Managed inference servers are kept until selection finishes, then cancelled befo
 controllers are shut down. A complete cache resumes offline; an incomplete managed-server cache
 starts a selector-only server and cancels it after selection. If cancellation cannot be confirmed,
 the sweep retains its controller and reports a cleanup error.
-
-A bare `task.repo` ID and its full dataset URL normalize to the same value in a
-validated spec. Sweep fingerprints also include the experiment folder contents, so
-editing a spec file to switch spelling changes the fingerprint and prevents resume.

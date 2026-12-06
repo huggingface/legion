@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from huggingface_hub import get_token
+from huggingface_hub.errors import HFValidationError
+from huggingface_hub.utils import validate_repo_id
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -117,10 +119,16 @@ class TaskSettings(Settings):
         """Store either spelling as the dataset Git URL used by Harbor and saved specs."""
         prefix = "https://huggingface.co/datasets/"
         repo_id = value.removeprefix(prefix)
-        if (not re.fullmatch(r"[\w.-]+/[\w.-]+", repo_id)
-                or any(part in (".", "..") for part in repo_id.split("/"))):
+        # Existing URL specs may have a Git suffix; sources resolves it to the same dataset.
+        if value.startswith(prefix):
+            repo_id = repo_id.removesuffix(".git")
+        try:
+            if repo_id.count("/") != 1:
+                raise HFValidationError("A namespace is required")
+            validate_repo_id(repo_id)
+        except HFValidationError:
             raise ValueError("task.repo must be <owner>/<repo> or "
-                             "https://huggingface.co/datasets/<owner>/<repo>")
+                             "https://huggingface.co/datasets/<owner>/<repo>") from None
         return prefix + repo_id
 
     @field_validator("dataset")

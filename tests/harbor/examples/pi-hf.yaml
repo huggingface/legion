@@ -1,7 +1,7 @@
 name: pi-hf-team
 model: moonshotai/Kimi-K2.5
 task:
-  repo: https://huggingface.co/datasets/harborframework/terminal-bench-2.1
+  repo: harborframework/terminal-bench-2.1
   dataset: terminal-bench-2.1@2.1.0
   selector: regex-log
   revision: 3e235dff6880252a587fa479c09bcb1e16edf2eb

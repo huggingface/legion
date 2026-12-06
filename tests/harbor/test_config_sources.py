@@ -13,18 +13,27 @@ from legion.harbor.sources import hub_dataset, resolve_task
 EXAMPLES = Path(__file__).parent / "examples"
 
 
-@pytest.mark.parametrize("repo", ["org/tasks", "https://huggingface.co/datasets/org/tasks"])
-def test_task_repo_normalizes_for_harbor_and_sources(repo):
+@pytest.mark.parametrize(("repo", "repo_id"), [
+    ("org/tasks", "org/tasks"),
+    ("https://huggingface.co/datasets/org/tasks", "org/tasks"),
+    ("https://huggingface.co/datasets/org/tasks.git", "org/tasks"),
+    ("HuggingFaceSwarms/s3-maze.v1_2", "HuggingFaceSwarms/s3-maze.v1_2"),
+    ("https://huggingface.co/datasets/HuggingFaceSwarms/s3-maze.v1_2",
+     "HuggingFaceSwarms/s3-maze.v1_2"),
+])
+def test_task_repo_normalizes_for_harbor_and_sources(repo, repo_id):
     task = TaskSettings(repo=repo, selector="task")
-    url = "https://huggingface.co/datasets/org/tasks"
+    url = f"https://huggingface.co/datasets/{repo_id}"
     assert task.repo == url
     assert task.model_dump()["repo"] == url
     assert resolve_repo_source(task.repo) == resolve_repo_source(url)
-    assert hub_dataset(task.repo) == "org/tasks"
+    assert hub_dataset(task.repo) == repo_id
 
 
 @pytest.mark.parametrize("repo", [
-    "", " ", "org /repo", "/org/repo", "org/repo/", "../foo", "./foo",
+    "", " ", "café/repo", "org/.git", ".org/repo", "org/-repo",
+    "org/a..b", "org/a--b", "org/...", "org/repo.git", "org/" + "a" * 97,
+    "https://huggingface.co/datasets/org/.git", "org /repo", "/org/repo", "org/repo/", "../foo", "./foo",
     "org/..", "org/.", "datasets/org/repo", "org/repo/extra", "org/repo?x=1",
     "org/repo#x", "http://huggingface.co/datasets/org/repo",
     "https://example.com/datasets/org/repo", "https://huggingface.co/datasets/org/repo?x=1",

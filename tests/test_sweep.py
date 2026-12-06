@@ -99,13 +99,25 @@ def test_plan_resolves_variants_without_creating_run_directories(matrix, tmp_pat
     assert not root.exists()
 
 
-def test_repo_spellings_have_the_same_sweep_fingerprint(matrix):
+def test_repo_override_spellings_have_the_same_sweep_fingerprint(matrix):
     url = "https://huggingface.co/datasets/example/tasks"
     bare = make_plan(matrix, overrides={"task": {"repo": "example/tasks"}})
     full = make_plan(matrix, overrides={"task": {"repo": url}})
-    assert bare.fingerprint == full.fingerprint
+    assert bare.fingerprint == full.fingerprint == make_plan(matrix).fingerprint
     assert [cell.fingerprint for cell in bare.cells] == [cell.fingerprint for cell in full.cells]
     assert all(cell.spec.task.repo == url for cell in bare.cells)
+
+
+def test_repo_id_in_spec_normalizes_but_edit_changes_sweep_fingerprint(matrix):
+    full = make_plan(matrix)
+    spec_path = matrix.parent / "spec.yaml"
+    spec_path.write_text(spec_path.read_text().replace(
+        "https://huggingface.co/datasets/example/tasks", "example/tasks"))
+    bare = make_plan(matrix)
+    assert all(cell.spec.task.repo == "https://huggingface.co/datasets/example/tasks"
+               for cell in bare.cells)
+    assert bare.fingerprint != full.fingerprint
+    assert all(a.fingerprint != b.fingerprint for a, b in zip(bare.cells, full.cells, strict=True))
 
 
 def _token_summary(path, tasks, arms=('team-run',)):

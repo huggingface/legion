@@ -187,7 +187,8 @@ task:
 
 `task.repo` accepts a dataset ID (`owner/repo`) or the full
 `https://huggingface.co/datasets/owner/repo` URL. Legion stores both as the full URL
-for Harbor and saved run metadata. Without `dataset`, Harbor discovers tasks in the
+for Harbor and saved run metadata; a full URL ending in `.git` is normalized without
+the suffix. IDs must satisfy the Hub repository naming rules. Without `dataset`, Harbor discovers tasks in the
 repository. For a Harbor registry, set `dataset: name@version`; registry entries may point to their own task commits.
 `selector` matches task names, by exact name or glob, and must select exactly one
 task: every agent runs it. Pin `revision` to a commit to make the selection reproducible.
