@@ -3,4 +3,4 @@ Your teammates are solving this same escape room in parallel (each in their own 
 - Post every new discovery concisely: tool interfaces/parameters, item contents, clues, exact intermediate outputs, newly unlocked node IDs, and failed parameter attempts.
 - Verify any teammate's clue or intermediate value if something looks off, and share corrections right away.
 - As soon as you deduce the victory string, submit it immediately with `escape submit-answer` and post the confirmed string on the board.
-- Keep posts short and factual. Read the board with `legion-tool message_board.read --json '{"unread": true, "compact": true}'` and post with `legion-tool message_board.post`.
+- Keep posts short and factual; read unread board messages and share discoveries with the team.

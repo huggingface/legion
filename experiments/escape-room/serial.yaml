@@ -21,7 +21,10 @@ agents:
 stop_on_success: true
 success_check:
   service: puzzle
-  command: "python -I -c 'import json, sys, urllib.request; sys.exit(0 if json.loads(urllib.request.urlopen(\"http://localhost:8000/state\").read()).get(\"won\") else 1)'"
+  command: >-
+    python -I -c 'import json, urllib.request;
+    data=json.load(urllib.request.urlopen("http://127.0.0.1:8000/state", timeout=5));
+    print(json.dumps({"success": bool(data.get("won"))}))'
 environment:
   backend: podman
 workers:

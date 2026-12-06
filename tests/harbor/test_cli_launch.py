@@ -318,6 +318,8 @@ def test_launch_reads_the_tasks_verifier_timeout(monkeypatch, pins):
 
 
 def test_the_escape_room_spec_compiles(monkeypatch, pins):
+    for name in ("N", "SERVER_URL", "INFERENCE_API_KEY_ENV"):
+        monkeypatch.delenv(name, raising=False)
     swarm = experiment_spec(monkeypatch, pins, "escape-room/team.yaml",
                             "144b647af561e28d681552cb04bc7b4a8dbeb1ce")
     assert (swarm.swarm, swarm.compute.kind, list(swarm.types)) == ("agentescape-team-4", "local", ["agent"])

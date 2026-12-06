@@ -19,8 +19,10 @@ containers. Set `SERVER_URL` to its API base URL. If authentication is needed, s
 Completions, pass `--inference.api_format openai_chat_completions`.
 
 For Slurm, use a [profile](../../docs/slurm.md) with a worker partition and a bucket.
-Export `VENV` and the profile's qualified `BUCKET_ID`. Rootless Podman on Slurm relies on
-`PODMAN_COMPOSE_DEFAULT_NET_BEHAVIOR_COMPAT=1` ([PR 261](https://github.com/huggingface/legion/pull/261)).
+Export `VENV` and the profile's qualified `BUCKET_ID`. Rootless Podman needs
+`PODMAN_COMPOSE_DEFAULT_NET_BEHAVIOR_COMPAT=1` for the puzzle service network. Set it in
+the environment used by local Podman and by Slurm's `worker.sbatch` and its
+`podman-compose` provider. Alternatively, use Docker for local runs as shown below.
 Use the same profile, model endpoint and output roots when resuming a sweep.
 
 ```sh
