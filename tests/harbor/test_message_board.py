@@ -147,6 +147,8 @@ async def test_instruction_examples_run_as_written(board, tmp_path):
     directory = extract_bundle(tmp_path, ["message_board.*"])
     manifest = json.loads((directory / "manifest.json").read_text())
     text = build_agent_instructions("agent-001", {"agent-001": None}, manifest)
+    assert "not native tool calls" in text
+    assert "bash commands" in text
     example = next(line for line in text.splitlines()
                    if "Example: `legion-tool message_board.post " in line)
     command = shlex.split(example.split("`")[1])

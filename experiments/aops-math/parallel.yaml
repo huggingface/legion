@@ -1,4 +1,4 @@
-name: parallel-4
+name: parallel-${N:-4}
 mode: parallel
 compute:
   kind: local
@@ -15,7 +15,7 @@ task:
   revision: f23430e30973caa81e9ade628136ee39c376da49   # agents' network blocked except the model server
 agents:
   count: ${N:-4}
-selector: {}  # rank the four kept solutions using the workers' inference settings
+selector: {}  # rank the kept solutions using the workers' inference settings
 environment:
   backend: podman
 workers:

@@ -68,7 +68,7 @@ uv run legion serve experiments/smallmath/hf-jobs-nothink.yaml --stop \
 
 ## Solo versus team evaluation
 
-`solo.yaml` is a single-kickoff, loop-less baseline: it waits for one explicit prompt, has `turn_timeout: 30m`, has no loop output-token budget or final reminder prompt, and does not self-terminate. Team runs (`team.yaml`) use a loop with a local board, wakes, `quiet: 90s`, `until: 30m` (`until_from: first_turn`), `agent_output_tokens`, and a final reminder. (For a matched-loop N=1 cell, use `team.yaml` with the `solo-s1` override pattern described above.)
+`solo.yaml` is a single-kickoff, loop-less baseline: it waits for one explicit prompt, has `turn_timeout: 30m`, has no loop output-token budget or final reminder prompt, and does not self-terminate. Team runs (`team.yaml`) use a loop with a local board, wakes, `quiet: 90s`, `until: 30m` (`until_from: first_turn`), `agent_output_tokens`, and a final reminder.
 
 For a local 4× solo vs. 4-agent team comparison on one task (each run writes its own bundle under `./.legion/`):
 

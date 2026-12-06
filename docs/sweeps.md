@@ -115,8 +115,8 @@ pass from the recorded winning Trial. Other Trial errors still fail the attempt.
 
 ### Match serial budgets to team usage
 
-Run the parallel and team sweeps concurrently and export the completed team sweep. Then
-pass the team export to the serial sweep. For the full commands, see the
+Run and export the team sweep, then run the parallel sweep and the serial sweep with the
+team export. The team and parallel sweeps can also run concurrently. For the full commands, see the
 [AoPS sweep example](../experiments/aops-math/README.md#per-task-token-matching).
 
 `--match-tokens PATH` accepts an export directory, `summary.json`, or `index.jsonl`.

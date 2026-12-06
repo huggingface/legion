@@ -2119,7 +2119,7 @@ def test_sweep_cli_override_parser_and_selector(matrix):
 
 def test_sweep_aops_overrides_unset_env_and_legacy_env_profile(tmp_path, monkeypatch):
     path = Path(__file__).resolve().parents[1] / 'experiments/aops-math/sweep-team.yaml'
-    for key in ('VLLM_URL', 'BUCKET_ID', 'SLURM_PARTITION', 'SERVER_URL', 'TASK_ID'):
+    for key in ('N', 'INFERENCE_API_KEY_ENV', 'BUCKET_ID', 'SLURM_PARTITION', 'SERVER_URL', 'TASK_ID'):
         monkeypatch.delenv(key, raising=False)
     profile = tmp_path / 'cluster.yaml'
     profile.write_text('compute:\n  partition: cpu\nbucket_id: example/results\n')
