@@ -181,6 +181,12 @@ while :; do sleep 0.05; done""", env_extra="LEGION_HARNESS=harbor\n")
     assert "forwarding to legion-worker" in out
 
 
+def test_vllm_default_walltime():
+    directives = (GENERIC / "serve-vllm.sbatch").read_text().splitlines()
+    assert [line for line in directives if line.startswith("#SBATCH --time=")] == [
+        "#SBATCH --time=24:00:00"]
+
+
 def test_vllm_rejects_occupied_port(tmp_path):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

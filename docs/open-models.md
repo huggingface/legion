@@ -234,7 +234,8 @@ run with a tool-call parser: keep `serve-vllm.sbatch`'s default parsers or set
 `VLLM_PARSER_ARGS` to your model's, never to empty.
 
 [`scripts/slurm/serve-vllm.sbatch`](../scripts/slurm/serve-vllm.sbatch) is one vLLM server on
-one GPU, in Pyxis (the Slurm recipe below uses it too). Its log, `vllm-<job id>.log`, lands in
+one GPU, in Pyxis (the Slurm recipe below uses it too). Its default walltime is 24 hours; pass
+`sbatch --time=...` to override it. Its log, `vllm-<job id>.log`, lands in
 the directory you ran `sbatch` from (`-o` moves it). Arguments after the model go to
 `vllm serve`, e.g. `--default-chat-template-kwargs '{"enable_thinking": false}'`; `PORT` and
 `IMAGE` (a vLLM `.sqsh`) come from the environment. The tool-call and reasoning parsers default

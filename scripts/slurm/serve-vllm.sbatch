@@ -19,7 +19,7 @@
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=96G
-#SBATCH --time=4:00:00
+#SBATCH --time=24:00:00
 #SBATCH --output=%x-%j.log
 set -uo pipefail
 MODEL=${1:-${MODEL:-Qwen/Qwen3.5-0.8B}}
