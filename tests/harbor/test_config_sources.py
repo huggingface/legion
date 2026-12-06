@@ -22,10 +22,11 @@ def test_task_repo_stores_bare_dataset_id(repo_id):
 
 
 @pytest.mark.parametrize("repo", [
-    "", " ", "café/repo", "org/.git", ".org/repo", "org/-repo",
+    "", " ", "tasks", "café/repo", "org/.git", ".org/repo", "org/-repo",
     "org/a..b", "org/a--b", "org/...", "org/repo.git", "org/" + "a" * 97,
     "https://huggingface.co/datasets/org/tasks",
-    "https://huggingface.co/datasets/org/tasks.git", "https://huggingface.co/datasets/org/.git", "org /repo", "/org/repo", "org/repo/", "../foo", "./foo",
+    "https://huggingface.co/datasets/org/tasks.git", "https://huggingface.co/datasets/org/.git",
+    "org /repo", "/org/repo", "org/repo/", "../foo", "./foo",
     "org/..", "org/.", "datasets/org/repo", "org/repo/extra", "org/repo?x=1",
     "org/repo#x", "http://huggingface.co/datasets/org/repo",
     "https://example.com/datasets/org/repo", "https://huggingface.co/datasets/org/repo?x=1",

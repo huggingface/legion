@@ -221,8 +221,7 @@ For a private dataset, the process resolving the task needs Git credentials with
 access, and both it (`legion launch` reads the task's `task.toml`) and the worker downloading
 the task need `HF_TOKEN` (or a saved `hf auth login`).
 Configure your existing HF login for Git, for example with
-`hf auth login --add-to-git-credential`. Do not put tokens in the URL or commit them in
-the spec.
+`hf auth login --add-to-git-credential`. Do not embed tokens in `task.repo` or commit them in the spec.
 
 ## Pass values to a task (`workers.env`)
 

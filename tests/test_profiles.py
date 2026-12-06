@@ -139,7 +139,7 @@ def test_named_profile_cli_and_environment_redaction(tmp_path, monkeypatch):
 
 
 def test_redaction_ignores_ambient_nonsecrets_and_prefers_longest(monkeypatch):
-    monkeypatch.setenv('SPACE_AUTHOR_NAME', 'huggingface')
+    monkeypatch.setenv('SPACE_AUTHOR_NAME', 'HuggingFaceSwarms')
     monkeypatch.setenv('PASS', '1')
     monkeypatch.setenv('SHORT_KEY', 'prefix123')
     monkeypatch.setenv('LONG_KEY', 'prefix123-long-secret')
