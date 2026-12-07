@@ -505,7 +505,7 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     assert (primary["reducer"], primary["value"]) == ("S1", 0.5)
     assert {m["reducer"] for m in metrics} == {"S1", "Pass@2", "Vote@2", "Parallel@2"}
     short = [{k: v for k, v in cohort[0].items() if k != "mode"}]  # 1 of 2 planned agents ran
-    meta = tracker.summary(short, short, [], {**config, "arms": []})["metadata"]
+    meta = tracker.summary(short, [], {**config, "arms": []})["metadata"]
     assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("error", 1, 0)
     race = [{**r, "stop_on_success": True} for r in cohort]
     assert tracker.scores(race)[0]["reducer"] == "Pass@2"

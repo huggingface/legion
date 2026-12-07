@@ -129,8 +129,8 @@ after the upload). Each run goes to one leaf:
   `primary_metric` is the accuracy entry `legion results` takes as its default baseline (the solo
   arm, S1, else the first). A sample is a task: `total_samples` is the primary arm's task count,
   `scored_samples` and `completed_samples` its scored tasks, and `status` is `success` when they
-  are equal, else `error`. `error_types` counts the rows' exception types; fields Legion does
-  not record (`retried_samples`, `temperature`, ...) are null.
+  are equal, else `error` (fewer scored than total). Fields Legion does not record
+  (`error_types`, `retried_samples`, `temperature`, ...) are null.
 - Only a sweep's selected attempts are tracked. A sweep with a cell not settled yet (`pending`,
   `preparing`, `running`, ...), a sweep attempt folder in such a phase, or a local run that has
   not ended is refused before anything is exported. A Slurm or bucket run has no end marker:

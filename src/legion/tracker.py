@@ -17,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
-from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -187,9 +186,9 @@ def scores(rows: list[dict]) -> tuple[dict | None, list[dict], int]:
             accuracy["arms"][head]["tasks"])
 
 
-def summary(rows: list[dict], scored: list[dict], times: list[tuple], config: dict) -> dict:
-    """The leaf's summary.json, in the eval tracker's schema: `rows` its index rows, `scored` the
-    same rows as `legion results` reads them."""
+def summary(scored: list[dict], times: list[tuple], config: dict) -> dict:
+    """The leaf's summary.json, in the eval tracker's schema: `scored` its index rows as
+    `legion results` reads them."""
     primary, metrics, total = scores(scored)
     done = primary["params"]["tasks"] if primary else 0
     starts = [start for start, _ in times]
@@ -210,8 +209,7 @@ def summary(rows: list[dict], scored: list[dict], times: list[tuple], config: di
         "total_samples": total, "scored_samples": done, "completed_samples": done,
         "model_length_samples": None, "model_length_fraction": None, "truncated_samples": None,
         "truncated_fraction": None, "stop_reasons": None,
-        "error_types": dict(Counter(r["exception_type"] for r in rows if r.get("exception_type"))),
-        "retried_samples": None,
+        "error_types": None, "retried_samples": None,
         **{k: config[k] for k in ("mode", "arms", "spec_digest", "agents", "agent_output_tokens",
                                   "loop_until", "loop_max_rounds", "tools", "message_board",
                                   "inference_endpoint")},
@@ -303,8 +301,7 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
                 "runs": group["runs"], "digest": group["digest"],
                 "legion": legion.__version__}, indent=2), keep)
             export.put(local / "summary.json", json.dumps(
-                summary(group["rows"], [r for r in scored if r["job"] in jobs], group["times"],
-                        group["config"])
+                summary([r for r in scored if r["job"] in jobs], group["times"], group["config"])
                 | {"legion": {"digest": group["digest"]}}, indent=2, default=str), keep)
             if dirty := [p.name for p in local.iterdir() if keep.scrubber.found(p)]:
                 raise ValueError(f"{leaf}: secrets remain in {dirty}, not tracked")
