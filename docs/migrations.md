@@ -32,6 +32,12 @@ default output budget and its `selector.artifact` files: a cache written earlier
 spec reports a configuration mismatch, so start a new cache or replay it offline with
 `--selector-cache` and the same `--selector-artifact` files.
 
+The selector no longer sends `temperature: 0`: the server's or provider's default sampling
+applies, as for the workers. Selector caches written before this change are refused ("made
+with temperature 0 by an earlier legion"); start a new one. A selector without `max_tokens`
+(its own `inference`, or an offline replay) now asks for up to 32,768 output tokens, at most
+half a known context window, instead of 2,048 or 4,096.
+
 ## 2026-12-06 · Task dataset IDs
 
 `task.repo` now requires a bare Hugging Face dataset ID (`owner/repo`). Replace full

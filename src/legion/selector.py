@@ -23,13 +23,17 @@ from huggingface_hub import get_token
 
 from legion import export, latency, stats
 from legion.harbor.results import safe_error
-from legion.models import Inference
+from legion.models import DEFAULT_PI_MAX_TOKENS, Inference
 from legion.selector_config import DEFAULT_SELECTOR_TIMEOUT
 
 MAX_TEXT = 64000
 MAX_OBSERVATION = 4000
 DRAWS = 4
-TEMPERATURE = 0
+# No temperature is sent: the server's generation config (or the provider's default) samples, as
+# it does for the workers, whose Pi requests omit it. Caches record it, so a cache made by an
+# earlier legion, which sent temperature 0, is refused rather than mixed with these choices.
+SAMPLING = 'server-default'
+_OLD_CACHE = 'made with temperature 0 by an earlier legion; start a new cache'
 _CONTEXT_LENGTH = re.compile(
     r'context_length_exceeded|max(?:imum)? context length|context window|max_model_len|'
     r'maximum model length|prompt is too long|reduce the length of the input prompt|'
@@ -262,6 +266,8 @@ def _read_cache(cache: Path | None) -> dict:
                 try:
                     record = json.loads(line)
                     if isinstance(record, dict) and record.get('format') == 'legion-selector/1':
+                        if record.get('sampling') != SAMPLING:
+                            raise ValueError(_OLD_CACHE)
                         model = record.get('model')
                         if not isinstance(model, str) or not model.strip() or not isinstance(record.get('inference'), dict):
                             raise ValueError('invalid metadata')
@@ -305,20 +311,25 @@ def cache_config(path: Path) -> tuple[str, Inference]:
             try:
                 entry = json.loads(line)
                 if isinstance(entry, dict) and entry.get('format') == 'legion-selector/1':
+                    if entry.get('sampling') != SAMPLING:
+                        raise ValueError(_OLD_CACHE)
                     if not isinstance(entry.get('model'), str) or not entry['model'].strip() or not isinstance(entry.get('inference'), dict):
                         raise ValueError('invalid selector metadata')
                     return entry['model'], Inference.model_validate(entry['inference'])
             except (ValueError, KeyError, TypeError) as exc:
-                raise ValueError(f'{path}:{number}: invalid selector metadata') from exc
+                raise ValueError(f'{path}:{number}: invalid selector metadata: {exc}') from exc
     raise ValueError(f'{path}: selector metadata missing; create a cache with a live selector first')
 
 
 
 def _max_output(inference: Inference) -> int:
+    """The first call's output cap: explicit `max_tokens`, else a worker's single-turn default
+    (DEFAULT_PI_MAX_TOKENS), at most half a known context window so the candidates fit."""
     if inference.max_tokens is not None:
         return inference.max_tokens
-    limit = 2048 if inference.reasoning_effort == 'off' else 4096
-    return min(limit, max(1, inference.context_window // 2)) if inference.context_window else limit
+    if inference.context_window:
+        return min(DEFAULT_PI_MAX_TOKENS, max(1, inference.context_window // 2))
+    return DEFAULT_PI_MAX_TOKENS
 
 
 def cache_inference(inference: Inference, model: str = '') -> dict:
@@ -337,13 +348,15 @@ def _ensure_metadata(cache: Path, model: str, inference: Inference) -> None:
         if line:
             try:
                 entry = json.loads(line)
+                if isinstance(entry, dict) and entry.get('format') == 'legion-selector/1' and entry.get('sampling') != SAMPLING:
+                    raise ValueError(_OLD_CACHE)
                 if (not isinstance(entry, dict) or entry.get('format') != 'legion-selector/1'
                         or (entry.get('model'), cache_inference(Inference.model_validate(entry.get('inference')), model)) != (model, cache_inference(inference, model))):
                     raise ValueError('selector configuration differs from cache')
             except (ValueError, TypeError) as exc:
-                raise ValueError(f'{cache}:1: invalid or mismatched selector metadata') from exc
+                raise ValueError(f'{cache}:1: invalid or mismatched selector metadata: {exc}') from exc
         else:
-            f.write(json.dumps({'format': 'legion-selector/1', 'model': model,
+            f.write(json.dumps({'format': 'legion-selector/1', 'model': model, 'sampling': SAMPLING,
                                 'inference': inference.model_dump(mode='json')}) + '\n')
             f.flush()
         fcntl.flock(f, fcntl.LOCK_UN)
@@ -482,7 +495,7 @@ def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, m
     correction = []
     for attempt in range(2):
         limit = min(max_output, 128) if attempt and inference.reasoning_effort == 'off' else max_output
-        payload = {'model': inference.request_model(model), 'temperature': TEMPERATURE, 'max_tokens': limit}
+        payload = {'model': inference.request_model(model), 'max_tokens': limit}  # no temperature (SAMPLING)
         if (kwargs := inference.thinking_template_kwargs()) is not None:
             payload['chat_template_kwargs'] = kwargs
         elif inference.reasoning_effort not in (None, 'off', 'on'):
@@ -611,11 +624,8 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         texts = [r['candidate'] for r in candidates]
                         messages = _messages(texts, budget_chars)
                         identity = {'version': 5, **cache_identity, 'messages': messages, 'task': task,
-                                    'size': n, 'draw': draw, 'seed': seed, 'temperature': TEMPERATURE}
+                                    'size': n, 'draw': draw, 'seed': seed, 'sampling': SAMPLING}
                         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-                        if offline and digest not in saved:  # existing caches retain their original selection evidence
-                            identity['version'] = 4
-                            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
                         offset = request_number
                         request_number += 1
                         def choose(digest=digest, texts=texts, offset=offset, n=n, task=task):
@@ -710,7 +720,7 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
         messages = _messages(cohort['candidates'], budget)
         keys.append(hashlib.sha256(json.dumps({
             'version': 1, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
-            'size': len(cohort['candidates']), 'temperature': TEMPERATURE}, sort_keys=True).encode()).hexdigest())
+            'size': len(cohort['candidates']), 'sampling': SAMPLING}, sort_keys=True).encode()).hexdigest())
     with (nullcontext(None) if offline else httpx.Client(timeout=timeout, headers=headers, limits=limits)) as client, \
             ThreadPoolExecutor(max_workers=workers) as executor:
         def choose(number: int, cohort: dict, digest: str) -> dict:

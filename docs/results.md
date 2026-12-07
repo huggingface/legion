@@ -201,9 +201,19 @@ back to the workers' model and inference.
 
 With `selector.enabled: true` and no `model` or `inference`, the first call uses the workers' explicit `inference.max_tokens` when
 set. The fallback is the loop's per-agent output budget or 32,768 tokens, capped at half the
-known context window. Selector requests use the worker turn timeout, with a minimum of 120
+known context window. A selector with its own `inference` but no `max_tokens`, and an offline
+`--select` replay whose inference sets none, get a worker's single-turn default the same way:
+32,768 tokens, at most half a known window, so a thinking model is not cut short and the
+candidates keep the other half. Selector requests use the worker turn timeout, with a minimum of 120
 seconds. If the first response needs correction, the selector asks for the choice alone and
-caps the second response at 128 tokens when thinking is disabled.
+caps the second response at 128 tokens when thinking is disabled; a thinking model keeps its
+full budget.
+
+Selector requests send no `temperature`, as the workers' Pi requests do not: the server's
+generation config (vLLM's `generation_config.json` or `--override-generation-config`) or the
+provider's default samples, as for the agents. A selector cache records this; a cache written
+by an earlier legion, which sent `temperature: 0`, is refused with an error that says so, live
+or offline, so its choices are never mixed with these. Start a new cache.
 The selector reads agent messages, tool names, bounded arguments, and bounded tool observations
 from ATIF trajectories or Pi sessions. It budgets up to two characters per available context
 token, with a 64,000-character starting budget when the window is unknown. If the provider

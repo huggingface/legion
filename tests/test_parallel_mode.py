@@ -32,7 +32,7 @@ from legion.controller.main import SELECTION_ATTEMPTS, _release_when_over
 from legion.controller.reconcile import reconcile
 from legion.controller.selection import SelectionError
 from legion.harbor.spec import Spec, compile_spec
-from legion.models import Inference
+from legion.models import DEFAULT_PI_MAX_TOKENS, Inference
 from legion.sweep import make_plan
 from tests.conftest import TOKEN
 from tests.test_export import trial_result, write
@@ -642,13 +642,15 @@ def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, mo
     assert latency.selector_call_latency(usage, 100, 10) == 1.8
 
 
-@pytest.mark.parametrize('worker_cap,selector_block,expected', [
-    (None, {'enabled': True}, 2048),
-    (8192, {'enabled': True}, 8192),
-    (8192, {'enabled': True, 'inference': {'urls': [REMOTE_URL]}}, None),
-    (8192, {'enabled': True, 'inference': {'urls': [REMOTE_URL], 'max_tokens': 512}}, 512),
+@pytest.mark.parametrize('worker_cap,selector_block,expected,sent', [
+    (None, {'enabled': True}, 2048, 2048),
+    (8192, {'enabled': True}, 8192, 8192),
+    # Its own inference without max_tokens: a worker's single-turn default, at most half its window.
+    (8192, {'enabled': True, 'inference': {'urls': [REMOTE_URL]}}, None, DEFAULT_PI_MAX_TOKENS),
+    (8192, {'enabled': True, 'inference': {'urls': [REMOTE_URL], 'context_window': 16384}}, None, 8192),
+    (8192, {'enabled': True, 'inference': {'urls': [REMOTE_URL], 'max_tokens': 512}}, 512, 512),
 ])
-def test_selector_budget_prefers_explicit_caps(worker_cap, selector_block, expected):
+def test_selector_budget_prefers_explicit_caps(worker_cap, selector_block, expected, sent):
     spec = compile_spec(Spec.model_validate({
         **BASE, 'selector': selector_block, 'workers': {'turn_timeout': '30s'},
         'loop': {'prompt': 'Solve', 'while': {'until': '1m', 'agent_output_tokens': 2048}},
@@ -656,6 +658,7 @@ def test_selector_budget_prefers_explicit_caps(worker_cap, selector_block, expec
     }), TASK)
     _, inference, timeout = selector_config.for_run(spec)
     assert inference.max_tokens == expected
+    assert selector._max_output(inference) == sent  # what the first call asks for
     assert timeout == 120
 
 

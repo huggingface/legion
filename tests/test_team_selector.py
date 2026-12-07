@@ -161,7 +161,7 @@ def test_remote_team_selects_after_final_round_and_reports_the_selected_arm(
     chosen = _first(agents, name)
     assert response.json() == {'recorded': True, 'selected': {'agent': chosen, 'trial': 't1'}}
     request = json.loads(route.calls[0].request.content)
-    assert request['max_tokens'] == 4096
+    assert request['max_tokens'] == 4096 and 'temperature' not in request  # the server's own sampling
     prompt = request['messages'][1]['content']
     assert prompt.startswith('Problem:\nProblem') and prompt.count('Candidate ') == 2
     # The same evidence as a parallel candidate: the agent's own board calls and its answer.
@@ -246,7 +246,7 @@ def test_offline_replay_selects_within_exported_teams_and_replays_the_cache(tmp_
     live = comparison.compare([out], select=[2], selector_spec=_selector_spec(tmp_path), selector_cache=cache)
     assert route.call_count == 1
     request = json.loads(route.calls[0].request.content)
-    assert request['max_tokens'] == 4096  # the spec's selector, resolved as the controller does
+    assert request['max_tokens'] == 4096 and 'temperature' not in request  # resolved as the controller does
     prompt = request['messages'][1]['content']
     assert prompt.count('Candidate ') == 2 and 'Tool call message_board.post' in prompt
     chosen = _first(['a1', 'a2'], 'team')
