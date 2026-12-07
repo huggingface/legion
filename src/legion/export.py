@@ -63,7 +63,7 @@ from huggingface_hub import BucketFolder, HfApi
 from legion import latency, results, token_accounting
 from legion.buckets import bucket_url, resolve_bucket_id
 from legion.harbor.config import HARNESSES
-from legion.models import selector_enabled
+from legion.models import load_spec_yaml, selector_enabled
 from legion.redact import (
     MIN_SECRET,
     Scrubber,
@@ -385,7 +385,7 @@ def run_bucket(run_dir: Path) -> tuple[str, str]:
         return bucket_id, ""
     spec = safe_file(run_dir, "experiment/spec.yaml")
     try:
-        data = yaml.safe_load(spec.read_text()) if spec is not None else None
+        data = load_spec_yaml(spec.read_text()) if spec is not None else None
         namespace = substitute(data.get("namespace") or "", env) if isinstance(data, dict) else ""
     except (OSError, ValueError, yaml.YAMLError):  # an unset ${VAR}: HF_TOKEN's account then
         namespace = ""

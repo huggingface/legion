@@ -1130,7 +1130,7 @@ def test_slurm_runs_read_their_bucket_from_run_env_then_cluster_env(sweep, tmp_p
     with (c1 / "run.env").open("a") as f:
         f.write("BUCKET_ID=run  # bare\n")
     spec = c1 / "experiment/spec.yaml"
-    spec.write_text(spec.read_text() + "namespace: org\n")
+    spec.write_text(spec.read_text() + "namespace: on\n")  # a string, not YAML 1.1's true
     write(c2 / "cluster.env", "export BUCKET_ID=cluster\n")  # no spec: the account's
     fetched, clients, accounts = {}, [], []
 
@@ -1155,9 +1155,9 @@ def test_slurm_runs_read_their_bucket_from_run_env_then_cluster_env(sweep, tmp_p
     monkeypatch.setattr(export, "Bucket", Bucket)
     res = CliRunner().invoke(cli.app, ["export", str(sweep), "--output_dir", str(tmp_path / "out")])
     assert res.exit_code == 0, res.output
-    assert fetched == {"sweep-abc-c1-r0": "hf://buckets/org/run",
+    assert fetched == {"sweep-abc-c1-r0": "hf://buckets/on/run",
                        "sweep-abc-c2-r0": "hf://buckets/me/cluster"}  # c3 names none
-    assert sorted(clients) == ["hf://buckets/me/cluster", "hf://buckets/org/run"]
+    assert sorted(clients) == ["hf://buckets/me/cluster", "hf://buckets/on/run"]
     assert accounts == ["me"]
     assert "3 runs" in res.output
 
