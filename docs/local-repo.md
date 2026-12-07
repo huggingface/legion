@@ -56,7 +56,8 @@ The worker's own hooks enforce these rules. Nothing pushed can change them.
   every file, uncompressed. A push over it is refused with the total, so remove generated files
   (`node_modules/`, `.venv/`, build output) from those commits.
 - A push to `main` is refused if its files would make `program.tar` larger than `export_max`
-  (see Export), so the team always has a program that can be exported.
+  (see Export), so the team always has a program that can be exported. A seed over that limit
+  fails the run's start.
 - A push that would make more than 1000 branches is refused.
 - `upload_max` (default 20 MiB) caps one request's body.
 - The gateway ends every call after 2 minutes. What a killed push leaves behind (its temporary

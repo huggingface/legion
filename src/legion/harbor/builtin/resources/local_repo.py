@@ -335,6 +335,11 @@ class Resource:
         if usage["total"] > self.options.quota:
             raise ValueError(f"The repository holds {usage['total']} bytes, over "
                              f"local_repo.quota {self.options.quota}")
+        program = tar_bound(self.repository, "refs/heads/main")  # as pre-receive counts it
+        if program > self.options.export_max:  # every publish would be refused
+            raise ValueError(f"main's program.tar would be {program} bytes, over "
+                             f"local_repo.export_max {self.options.export_max}: raise export_max "
+                             "or prepare a smaller seed")
         self.metadata.update(reused_repository=reused, initial_commit=recorded)
 
     def bind(self, name):

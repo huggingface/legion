@@ -227,21 +227,25 @@ async def test_program_tar_is_main_whatever_its_gitattributes(tmp_path, team):
     assert local_repo.tar_bound(resource.repository, "main") == written  # what pre-receive uses
 
 
-async def test_a_program_above_export_max_is_reported_not_archived(tmp_path, team):
-    """The limit is on the tar itself: 100 empty files hold no content but 60 kB of headers.
-    A push cannot make main so large, and a push cannot make too many branches."""
+async def test_main_stays_under_export_max_and_branches_under_the_cap(tmp_path, team):
+    """The limit is on the tar itself: empty files hold no content but 512 bytes of header
+    each. A push cannot take main over it, and a push cannot pass the branch cap."""
     resource, url, _, seed_commit, as_agent = await team(
-        {f"empty-{i}.txt": "" for i in range(100)}, export_max=1024)
+        {f"empty-{i}.txt": "" for i in range(100)}, export_max=61_440)  # the seed's tar: 61440
     clone = tmp_path / "clone"
     await as_agent("agent-001", "clone", "-q", url, str(clone))
-    git_out("-C", str(clone), "commit", "-q", "--allow-empty", "-m", "more")
+    for i in range(20):
+        (clone / f"more-{i}.txt").write_text("")
+    git_out("-C", str(clone), "add", "-A")
+    git_out("-C", str(clone), "commit", "-q", "-m", "more")
     refused = await as_agent("agent-001", "-C", str(clone), "push", "origin", "HEAD:main",
                              check=False)
-    assert refused.returncode and "over the export limit of 1024" in refused.stderr
+    assert refused.returncode and "over the export limit of 61440" in refused.stderr
     await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:side")
     many = [f"HEAD:refs/heads/b{i}" for i in range(local_repo.BRANCHES)]
     refused = await as_agent("agent-001", "-C", str(clone), "push", "origin", *many, check=False)
     assert refused.returncode and "more than 1000 branches" in refused.stderr
+    resource.options.export_max = 1024  # the export's own cap, behind start and pre-receive
     files = await resource.export(tmp_path / "export")
     assert "program" not in files and not (tmp_path / "export/program.tar").exists()
     commit = json.loads((tmp_path / "export/commit.json").read_text())
@@ -373,3 +377,9 @@ async def test_options_and_reused_state_are_checked(tmp_path, team):
         with pytest.raises(ValueError, match=error):
             await again.start()
         await again.stop()
+    small = local_repo.Resource({**options, "seed_repository": str(other), "export_max": 1024,
+                                 "seed_commit": other_commit}, state_dir=tmp_path / "small",
+                                agents=[], secrets=[])
+    with pytest.raises(ValueError, match="10240 bytes, over local_repo.export_max 1024"):
+        await small.start()  # every publish would be refused
+    await small.stop()
