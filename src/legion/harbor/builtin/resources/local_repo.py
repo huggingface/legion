@@ -152,7 +152,10 @@ def _alive(pid):
         return False
     except PermissionError:
         pass
-    return True
+    try:  # an unreaped receive-pack (the worker may be PID 1, which reaps nothing) is dead
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return True
 
 
 def _usage(state):

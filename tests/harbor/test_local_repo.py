@@ -328,6 +328,16 @@ async def test_the_quota_counts_history_and_many_small_blobs(tmp_path, team):
     assert sorted(r.returncode == 0 for r in racing) == [False, True]
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_an_unreaped_push_holds_no_reservation():
+    """A receive-pack killed under a worker that reaps nothing (PID 1) stays a zombie."""
+    child = subprocess.Popen(["true"])
+    while Path(f"/proc/{child.pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z":
+        time.sleep(0.01)
+    assert not local_repo._alive(child.pid) and local_repo._alive(os.getpid())
+    child.wait()
+
+
 async def test_an_old_host_git_is_refused(tmp_path, monkeypatch):
     fake = tmp_path / "bin"
     fake.mkdir()
