@@ -99,10 +99,10 @@ be private (checked before and after the upload). Each run goes to one leaf:
 
 ```
 <model org>/<model name>/main/<benchmark>/<mode>/<timestamp>/
-  <job>/...        the exported job, as above
+  summary.json     metadata, primary_metric and metrics; written last
   index.jsonl      the leaf's rows of index.jsonl
   manifest.json    the compiled spec, its spec_digest, and the runs (job, attempt, status)
-  summary.json     metadata, primary_metric and metrics; written last
+  runs/<job>/...   the exported job, as above; `legion results <leaf>` reads it there
 ```
 
 - **Path parts** come from the run's compiled spec: the controller's checkpoint for a bucket run

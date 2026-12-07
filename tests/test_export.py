@@ -368,7 +368,7 @@ def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
     """Seeds and problems share a leaf, another config gets its own, a run without a spec is
     skipped; summary.json goes last; tracking again is a no-op; a leaf without summary.json is
     uploaded again; other runs' leaf is refused."""
-    from legion import comparison, tracker
+    from legion import comparison, evidence, tracker
     from tests.worker_fakes import MemoryStore
 
     store, urls = MemoryStore(), []
@@ -393,8 +393,9 @@ def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
     assert urls == [tracker.DEFAULT] and "not tracked: sweep-abc-c4-r0 (no spec)" in res.output
     leaf = "org/m/main/bench/serial/2001-09-09T01:46:4"  # each arm's newest start
     seeds, other = leaf + "2.000", leaf + "3.000"  # solo-s1 (p2 started last), short
-    assert {k.rsplit("/", 1)[-1] for k in store.files if k.startswith(seeds + "/")} >= {
-        "summary.json", "manifest.json", "index.jsonl", "spec.yaml", "result.json"}
+    layout = {k.removeprefix(seeds + "/") for k in store.files if k.startswith(seeds + "/")}
+    assert {k.split("/")[0] for k in layout} == {"summary.json", "manifest.json", "index.jsonl", "runs"}
+    assert {"runs/solo-s1__p1__sweep-abc-c0-r0/spec.yaml", "runs/solo-s1__p1__sweep-abc-c0-r0/result.json"} <= layout
     batches = [b for b in store.uploads if b[0].startswith(seeds)]
     assert batches[-1] == [f"{seeds}/summary.json"] and len(batches) == 2  # last: complete
     summary = json.loads(store.files[f"{seeds}/summary.json"])
@@ -419,6 +420,11 @@ def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
             (arm, m, a[arm][m]["mean"], a[arm][m]["ci95"], a[arm][m]["tasks"])
             for m, a in scores.items()]
     assert scores["accuracy"]["solo-s1"]["accuracy"]["mean"] == 1.0
+    for key in layout:  # legion results on the downloaded leaf reads its runs/
+        write(tmp_path / "leaf" / key, store.files[f"{seeds}/{key}"].decode())
+    assert legion(tmp_path / "leaf") == {m: {"solo-s1": a["solo-s1"]} for m, a in scores.items()}
+    job = "solo-s1__p1__sweep-abc-c0-r0"  # where its latency evidence is looked up
+    assert evidence.job_dir(tmp_path / "leaf", job) == tmp_path / "leaf" / "runs" / job
     res = CliRunner().invoke(cli.app, ["export", str(root / "c0/sweep-abc-c0-r0"), "--out",
                                        str(tmp_path / "single"), "--track"])  # no arm
     ((_, one),) = legion(tmp_path / "single")["accuracy"].items()

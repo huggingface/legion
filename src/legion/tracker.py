@@ -5,8 +5,9 @@
 
 One leaf per Legion arm (a sweep's `arm` axis) and config: the runs whose compiled specs match
 once the run name, the task selector and the endpoint URLs are left out (an arm's problems share a
-leaf). Its metrics are copied from what `legion results` computes. A leaf holds the runs' exported jobs, their index.jsonl rows, manifest.json (the
-compiled spec) and summary.json, uploaded last: a leaf without it is incomplete. A leaf is never
+leaf). Its metrics are copied from what `legion results` computes. A leaf holds the runs' exported
+jobs under runs/, their index.jsonl rows, manifest.json (the compiled spec) and summary.json,
+uploaded last: a leaf without it is incomplete. A leaf is never
 overwritten: its timestamp is its newest run's start, so the same runs make the same leaf (tracked
 again, it is skipped) and a retried or new run makes a new one.
 """
@@ -323,7 +324,7 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
                 | {"legion": {"digest": group["digest"]}}, indent=2, default=str), keep)
             if dirty := [p.name for p in local.iterdir() if keep.scrubber.found(p)]:
                 raise ValueError(f"{leaf}: secrets remain in {dirty}, not tracked")
-            files = [(p, f"{leaf}/{job}/{p.relative_to(out / job).as_posix()}")
+            files = [(p, f"{leaf}/runs/{job}/{p.relative_to(out / job).as_posix()}")
                      for _, job in group["sources"]
                      for p in sorted((out / job).rglob("*")) if p.is_file()]
             store.upload(files + [(local / f, f"{leaf}/{f}") for f in ("index.jsonl",
