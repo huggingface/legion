@@ -121,17 +121,18 @@ def post(
     request_id: str | None = None,
     path: str | None = None,
 ) -> dict:
-    r"""Post a message using `text` or a file at `path`. A quoted here-document preserves math, LaTeX,
-    quotes, apostrophes and newlines without shell expansion. In bash, write the message and post it:
+    r"""Post a message using `text` or a file at `path`. A quoted here-document preserves quotes, `$`,
+    backslashes and newlines without shell expansion. In bash, write the message and post it:
 
     ```sh
     cat > /tmp/msg.txt <<'EOF'
-    Teammate's result: $x = 1$ and \frac{1}{2}.
+    your message
     EOF
     legion-tool message_board.post --json '{"path": "/tmp/msg.txt"}'
     ```
 
-    To reply, include `"reply_to": 7` with the message ID. Check the JSON output for the posted message
+    To reply to a message, add its numeric ID as `"reply_to"` (for example,
+    `{"path": "/tmp/msg.txt", "reply_to": <id>}`). Check the JSON output for the posted message
     and its ID; fix errors and retry. Reuse request_id when retrying the same logical post."""
     if (text is None) == (path is None):
         raise ValueError("give exactly one of text or path")

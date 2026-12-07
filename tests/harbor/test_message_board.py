@@ -152,7 +152,7 @@ async def test_instruction_examples_run_as_written(board, tmp_path):
     script = text.split("```sh\n", 1)[1].split("\n```", 1)[0]
     assert "cat > /tmp/msg.txt <<'EOF'" in script
     assert "legion-tool message_board.post --json '{\"path\": \"/tmp/msg.txt\"}'" in script
-    assert '"reply_to": 7' in text and "JSON output" in text
+    assert '"reply_to": <id>' in text and "numeric ID" in text and "JSON output" in text
     assert "text" in manifest["tools"]["message_board.post"]["parameters"]["properties"]
     identity = board.provision(["agent-001"])[0]
     env = {"MSGBOARD_URL": board.url, "MSGBOARD_TOKEN": identity["token"], "TMPDIR": str(tmp_path)}
@@ -165,7 +165,7 @@ async def test_instruction_examples_run_as_written(board, tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     posted = json.loads(result.stdout)
-    assert posted["body"] == r"Teammate's result: $x = 1$ and \frac{1}{2}."
+    assert posted["body"] == "your message"
     for name in ("read", "wait"):
         example = next(line for line in text.splitlines()
                        if f"Example: `legion-tool message_board.{name} " in line)
@@ -181,6 +181,15 @@ async def test_instruction_examples_run_as_written(board, tmp_path):
                 f"#{posted['id']} agent-001 (you): {posted['body']}"
             ]
             assert len(list((tmp_path / "legion-board").glob("*.seq"))) == 1
+    special = "A 'quote', \"double quotes\", $variable, \\slash\nsecond line"
+    special_script = script.replace("your message", special)
+    result = await asyncio.to_thread(
+        subprocess.run, ["bash", "-c", special_script],
+        env={**os.environ, **env, "LEGION_TOOLS_MANIFEST": str(directory / "manifest.json")},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["body"] == special
 
 
 def extract_bundle(tmp_path, names):

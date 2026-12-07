@@ -2,21 +2,6 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
-## 2026-12-06 · SmallMath three-arm evaluation
-
-[huggingface/legion#265](https://github.com/huggingface/legion/pull/265)
-
-SmallMath removes `solo.yaml` and the `hf-jobs-*.yaml` specs. Use `parallel.yaml`,
-`serial.yaml`, or `team.yaml` and their corresponding sweep files. The team spec
-now uses `Qwen/Qwen3.5-9B` rather than `Qwen/Qwen3.8-27B`. Set `SERVER_URL` to
-an OpenAI-compatible model endpoint and, for authentication, set
-`INFERENCE_API_KEY_ENV` to the name of the variable containing its key instead of
-relying on the former `HF_INFERENCE_TOKEN` default. `TASK_ID` is now the numeric
-suffix: for example, replace `TASK_ID=smallmath-0015` with `TASK_ID=0015`; the
-default is `0015`. Set `N` to change the agent and worker counts together in the
-parallel and team specs; both default to four. Finish in-flight sweeps on their
-original checkout because changing an experiment folder changes its resume fingerprint.
-
 ## 2026-12-06 · Task dataset IDs
 
 `task.repo` now requires a bare Hugging Face dataset ID (`owner/repo`). Replace full
