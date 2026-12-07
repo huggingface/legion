@@ -371,20 +371,38 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
     """One leaf per arm: an arm's problems share it, each seed arm gets its own, a run without a
     spec is skipped; summary.json goes last; tracking again is a no-op; a leaf without
     summary.json is uploaded again; other runs' leaf is refused; an arm that needs two paths or
-    has an untracked run is refused, and a run without a Trial joins its arm."""
+    has an untracked run is refused, and a run without a Trial joins its arm. The bucket is
+    --hub-bucket-id's (NS/NAME, or NAME under HF_TOKEN's account), else <whoami>/legion-evals,
+    created private; a public one, or --hub-bucket-id without --push-to-hub, is refused before
+    the export."""
     from legion import comparison, tracker
+    from legion.worker.sync import parse_bucket
     from tests.worker_fakes import MemoryStore
 
-    store, urls = MemoryStore(), []
-    store.public = False
+    stores: dict[str, MemoryStore] = {}  # the Hub's buckets, faked
+    visibility: dict[str, bool] = {}  # bucket -> private
+
+    class Api:
+        def __init__(self, token=None):
+            pass
+
+        def whoami(self):
+            return {"name": "me"}
+
+        def create_bucket(self, bucket_id, private=None, exist_ok=False):
+            assert private is True and exist_ok
+            visibility.setdefault(bucket_id, private)  # an existing bucket stays as it is
+
+        def bucket_info(self, bucket_id):
+            return type("Info", (), {"private": visibility[bucket_id]})()
 
     def bucket(url, token=None):
-        urls.append(url)
-        store.bucket_id = url
-        store.api = type("Api", (), {"bucket_info": lambda _, b: type(
-            "Info", (), {"private": not store.public})()})()
-        return store
+        bucket_id = parse_bucket(url)[0]
+        found = stores.setdefault(bucket_id, MemoryStore())
+        found.bucket_id, found.api = bucket_id, Api()
+        return found
 
+    monkeypatch.setattr(tracker, "HfApi", Api)
     monkeypatch.setattr(tracker, "HubBucketStore", bucket)
     root = tracked_sweep(tmp_path / "sweep")
 
@@ -394,7 +412,8 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
 
     res = track("--push-to-hub")
     assert res.exit_code == 0, res.output
-    assert urls == [tracker.DEFAULT] and "not tracked: sweep-abc-c4-r0 (no spec)" in res.output
+    assert visibility == {"me/legion-evals": True} and "not tracked: sweep-abc-c4-r0 (no spec)" in res.output
+    store = stores["me/legion-evals"]
     leaf = "org/m/main/bench/serial/2001-09-09T01:46:4"  # each arm's newest start
     seeds, other = leaf + "2.000", leaf + "3.000"  # solo-s1 (p2 started last), short
     layout = {k.removeprefix(seeds + "/") for k in store.files if k.startswith(seeds + "/")}
@@ -407,6 +426,7 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
     assert (meta["model_id"], meta["mode"], meta["arms"]) == ("org/m", "serial", ["solo-s1"])
     assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("success", 1, 1)
     assert meta["started_at"].startswith("2001-09-09T01:46:40")
+    assert meta["revision"] is None and meta["context_length"] is None  # no spec names them
 
     def legion(path):  # legion results --json, by accuracy and by reward
         return {m: json.loads(json.dumps(comparison.compare([path], metric=m)["arms"]))
@@ -444,19 +464,34 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
     assert manifest["specs"][meta["spec_digest"]]["types"]
     assert len((store.files[f"{seeds}/index.jsonl"]).splitlines()) == 2
 
-    res = track("--hub_bucket", "hf://buckets/me/evals", out="again")
+    res = track("--push_to_hub", "--hub-bucket-id", "me/legion-evals", out="again")
     assert res.exit_code == 0 and res.output.count("already tracked") == 3, res.output
-    assert urls[-1] == "hf://buckets/me/evals" and len(store.uploads) == 8  # nothing new
+    assert len(store.uploads) == 8  # nothing new
+    for flags, bucket_id in ((["--hub_bucket_id", "evals"], "me/evals"),
+                             (["--hub-bucket-id", "org/evals"], "org/evals")):
+        res = track("--push-to-hub", *flags, out=bucket_id)
+        assert res.exit_code == 0 and f"tracked: hf://buckets/{bucket_id}/{seeds}" in res.output
+        assert visibility[bucket_id] and f"{seeds}/summary.json" in stores[bucket_id].files
+    for flags, message in ((["--hub_bucket_id", "evals"], "--hub_bucket_id requires --push_to_hub"),
+                           (["--push-to-hub", "--hub-bucket-id", "hf://buckets/org/evals"],
+                            "give the bucket as NS/NAME or NAME"),
+                           (["--push-to-hub", "--hub-bucket-id", "org/evals/prefix"],
+                            "without hf://buckets/ or a prefix")):
+        res = track(*flags, out="refused")
+        assert res.exit_code == 1 and message in res.output, res.output
+        assert not (tmp_path / "refused").exists()  # before the export
     del store.files[f"{other}/summary.json"]  # an upload that stopped before its end
     res = track("--push-to-hub", out="retry")
-    assert res.exit_code == 0 and f"tracked: {tracker.DEFAULT}/{other}" in res.output
+    assert res.exit_code == 0 and f"tracked: hf://buckets/me/legion-evals/{other}" in res.output
     store.files[f"{seeds}/summary.json"] = json.dumps({"legion": {"digest": "other"}}).encode()
     res = track("--push-to-hub", out="taken")
     assert res.exit_code == 1 and "not overwritten" in res.output
-    store.public = True
-    res = track("--push-to-hub", out="public")
-    assert res.exit_code == 1 and "public" in res.output
-    store.public, store.files = False, {}
+    visibility["me/legion-evals"] = visibility["org/public"] = False  # public: kept so
+    for flags in ([], ["--hub-bucket-id", "org/public"]):
+        res = track("--push-to-hub", *flags, out="public")
+        assert res.exit_code == 1 and "is public" in res.output
+        assert not (tmp_path / "public").exists() and visibility["org/public"] is False
+    visibility["me/legion-evals"], store.files = True, {}
     loop = "loop:\n  every: turn_end\n  prompt: go\n  while:\n    until: 10m\n"
     budgets = tracked_sweep(tmp_path / "budgets", [  # as --match-tokens sets them: one arm
         (None, p, loop + f"    agent_output_tokens: {n}\n", 1.0) for p, n in (("p1", 10), ("p2", 20))])
@@ -485,6 +520,12 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
     assert "arm solo-s1 (its run" in res.output and not any(k.startswith(seeds) for k in store.files)
     assert "(broken spec" in res.output and "arm short (its run" in res.output
     assert res.exit_code == 0 and f"{leaf}1.000/summary.json" in store.files  # solo-s2 still is
+    unscored = tracked_sweep(tmp_path / "unscored", [(None, "p1", "", None)])  # no verifier result
+    store.files = {}
+    res = CliRunner().invoke(cli.app, ["export", str(unscored), "--out", str(tmp_path / "u"),
+                                       "--push-to-hub"])
+    assert res.exit_code == 0 and "not tracked: arm serial (0 scored tasks of 1)" in res.output
+    assert not store.files  # an empty leaf is never uploaded
 
 
 def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_path):
@@ -494,7 +535,6 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     import yaml
 
     from legion import tracker
-    from legion.buckets import validate_track_url
     from legion.harbor.spec import Spec, compile_spec
     from tests.test_results import local_bundle
 
@@ -546,6 +586,11 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     _, parts, config = describe(dataset="aime@1")  # the benchmark is the dataset's, not the repo's
     assert parts[3] == "aime" and config["dataset_config"] == "aime@1"
     assert describe("inference:\n  hf_router: {}\n")[2]["inference_endpoint"] == {}
+    asked, _, config = describe("inference:\n  context_window: 8192\n")  # the spec's window
+    (name, agent), = asked["types"].items()
+    served = {**agent, "resolved_model": {**agent["resolved_model"], "context_window": 32768}}
+    assert (config["context_length"], tracker.describe({**asked, "types": {name: served}}, 1)[1][
+        "context_length"]) == (8192, 32768)  # the served one, once the controller pins it
     budgets = "agents:\n  roles:\n    a: {count: 1, inference: {max_tokens: 10}}\n    b: {count: 1}\n"
     assert describe(budgets, mode="team")[2]["max_tokens"] is None  # the roles disagree
     cohort = [{"job": "j", "agent": agent, "trial": "t1", "task": "x", "mode": "parallel",
@@ -567,9 +612,10 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     assert tracker.scores(race, "Pass@2")[0]["reducer"] == "Pass@2"
     with pytest.raises(ValueError, match="task repo"):
         tracker.describe({"mode": "serial", "types": {"a": {"model": "o/m", "replicas": 1}}}, 1)
-    for bad in ("hf://buckets/a/../b", "hf://buckets/a", "s3://a/b"):
-        with pytest.raises(ValueError, match="hf://buckets"):
-            validate_track_url(bad)
+    for bad in ("", "hf://buckets/a/b", "a/b/c", "a/..", "s3://a/b"):
+        with pytest.raises(ValueError, match="NS/NAME or NAME"):
+            tracker.check_bucket_id(bad)
+    assert [tracker.check_bucket_id(b) for b in ("evals", "org/evals")] == ["evals", "org/evals"]
 
 
 def test_a_run_dir_with_a_linked_file_is_refused(sweep, tmp_path):

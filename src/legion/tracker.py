@@ -21,13 +21,16 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
+from huggingface_hub import HfApi
+
 import legion
 from legion import evidence, export, results
+from legion.buckets import bucket_url, resolve_bucket_id, validate_bucket_id
 from legion.specrender import read_env_file
 from legion.worker.sync import HubBucketStore
 
-DEFAULT = "hf://buckets/HuggingFaceSwarms/swarm-evals"
-REVISION = "main"  # a spec names no model revision
+DEFAULT = "legion-evals"  # the bucket's name under HF_TOKEN's account, without --hub-bucket-id
+REVISION = "main"  # the path's revision: a spec names no model revision (metadata: null)
 UNSETTLED = export.UNSETTLED | {"pending"}  # a sweep cell's status before it has an outcome
 
 
@@ -114,7 +117,9 @@ def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
                 inference.get("hf_jobs") and inference.get("api_format") == "openai_chat_completions")
             else inference.get("api_format"),
             "reasoning_effort": inference.get("reasoning_effort"),
-            "context_length": inference.get("context_window"),
+            # the window the servers serve, as the controller pins it, else the spec's
+            "context_length": (t.get("resolved_model") or {}).get("context_window")
+            or inference.get("context_window"),
             "max_tokens": inference.get("max_tokens"),
             "agent_output_tokens": loop_while.get("agent_output_tokens"),
             "loop_until": loop_while.get("until"),
@@ -232,7 +237,7 @@ def summary(scored: list[dict], times: list[tuple], config: dict, head: str) -> 
     ends = [datetime.fromisoformat(end) for _, end in times if end]
     ends = [end for end in ends if end.timestamp()]  # the epoch: an export's "not known"
     metadata = {
-        "model_id": config["model_id"], "revision": REVISION, "backend": config["backend"],
+        "model_id": config["model_id"], "revision": None, "backend": config["backend"],
         "reasoning_effort": config["reasoning_effort"], "temperature": None, "top_p": None,
         "top_k": None, "context_length": config["context_length"],
         "max_tokens": config["max_tokens"], "prompt_config": None,
@@ -338,46 +343,72 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
     return found
 
 
+def check_bucket_id(bucket_id: str) -> str:
+    """--hub-bucket-id as a spec's `bucket_id` takes it: `NS/NAME`, or a bare `NAME` under
+    HF_TOKEN's account; no hf://buckets/ URL and no prefix inside the bucket."""
+    message = (f"--hub-bucket-id {bucket_id!r}: give the bucket as NS/NAME or NAME, "
+               "without hf://buckets/ or a prefix")
+    try:
+        if bucket_id:  # validate_bucket_id lets a spec's empty one mean "no bucket"
+            return validate_bucket_id(bucket_id)
+    except ValueError:
+        pass
+    raise ValueError(message)
+
+
 def _private(store: HubBucketStore) -> None:
     if not store.api.bucket_info(store.bucket_id).private:
         raise ValueError(f"{store.bucket_id} is public: track only to a private bucket")
 
 
+def bucket(bucket_id: str | None = None, token: str | None = None) -> HubBucketStore:
+    """The tracker's bucket: `bucket_id` (NS/NAME, or NAME under HF_TOKEN's account), else
+    <whoami>/legion-evals. It is created private when missing; a public one is refused."""
+    qualified = resolve_bucket_id(check_bucket_id(bucket_id or DEFAULT), "", HfApi(token=token))
+    store = HubBucketStore(bucket_url(qualified), token)
+    store.api.create_bucket(qualified, private=True, exist_ok=True)  # an existing one: as it is
+    _private(store)
+    return store
+
+
 def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: export.Secrets,
-          url: str | None = None) -> Iterator[str]:
-    """Upload each leaf of the exported runs in `out` (export() wrote it, `rows` its index), its
-    summary.json last; a leaf already tracked is skipped, one taken by other runs refused.
-    `url` (else DEFAULT) is the bucket, which must be private. Yields a line per leaf as it goes,
-    so the lines before a failure are still shown."""
+          store: HubBucketStore) -> Iterator[str]:
+    """Upload each leaf of the exported runs in `out` (export() wrote it, `rows` its index) to
+    `store` (bucket() made it), its summary.json last; a leaf already tracked is skipped, one
+    taken by other runs refused, one with no scored task skipped. Yields a line per leaf as it
+    goes, so the lines before a failure are still shown."""
     skipped: list[str] = []
     scored = evidence.load_paths([out])  # as `legion results` reads an export
     found = leaves(sources, out, rows, scored, skipped)
     yield from skipped
     keep = secrets.with_values({v for g in found.values() for s, _ in g["sources"]
                                 for v in export.run_secrets(s, secrets).values})
-    bucket = url or DEFAULT
-    store = HubBucketStore(bucket)
-    _private(store)
+    url = f"hf://buckets/{store.bucket_id}"
+    _private(store)  # made public since bucket() checked it
     with tempfile.TemporaryDirectory() as tmp:
         for n, (leaf, group) in enumerate(found.items()):
             local = Path(tmp) / str(n)
+            jobs = {job for _, job in group["sources"]}
+            doc = summary([r for r in scored if r["job"] in jobs], group["times"], group["config"],
+                          group["head"])
+            if not (done := doc["metadata"]["scored_samples"]):  # an empty leaf: nothing to compare
+                yield (f"not tracked: arm {', '.join(group['config']['arms'])} ({done} scored "
+                       f"tasks of {doc['metadata']['total_samples']})")
+                continue
             if store.first(f"{leaf}/summary.json") is not None:
                 store.download([(f"{leaf}/summary.json", local / "old.json")])
                 old = json.loads((local / "old.json").read_text()).get("legion") or {}
                 if old.get("digest") != group["digest"]:
                     raise ValueError(f"{leaf}: tracked already with other runs, not overwritten")
-                yield f"already tracked: {bucket}/{leaf}"
+                yield f"already tracked: {url}/{leaf}"
                 continue
-            jobs = {job for _, job in group["sources"]}
             export.put(local / "index.jsonl", "".join(json.dumps(r, default=str) + "\n"
                                                       for r in group["rows"]), keep)
             export.put(local / "manifest.json", json.dumps({
                 "specs": group["specs"], "runs": group["runs"], "digest": group["digest"],
                 "legion": legion.__version__}, indent=2), keep)
             export.put(local / "summary.json", json.dumps(
-                summary([r for r in scored if r["job"] in jobs], group["times"], group["config"],
-                        group["head"])
-                | {"legion": {"digest": group["digest"]}}, indent=2, default=str), keep)
+                doc | {"legion": {"digest": group["digest"]}}, indent=2, default=str), keep)
             if dirty := [p.name for p in local.iterdir() if keep.scrubber.found(p)]:
                 raise ValueError(f"{leaf}: secrets remain in {dirty}, not tracked")
             files = [(p, f"{leaf}/runs/{job}/{p.relative_to(out / job).as_posix()}")
@@ -386,5 +417,5 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
             store.upload(files + [(local / f, f"{leaf}/{f}") for f in ("index.jsonl",
                                                                          "manifest.json")])
             store.upload([(local / "summary.json", f"{leaf}/summary.json")])  # complete
-            yield f"tracked: {bucket}/{leaf}"
+            yield f"tracked: {url}/{leaf}"
     _private(store)  # made public meanwhile

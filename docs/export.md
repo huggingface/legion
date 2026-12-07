@@ -87,12 +87,15 @@ for comparing models, benchmarks and modes:
 ```sh
 legion export runs/aops-sweep --out runs-view --push-to-hub
 legion export "hf://buckets/my-org/my-run-bucket/team-*" --out runs-view \
-  --hub-bucket hf://buckets/my-org/my-evals
+  --push-to-hub --hub-bucket-id my-org/my-evals
 ```
 
-The bucket is `--hub-bucket`'s (or `--hub_bucket`'s: `hf://buckets/NS/NAME[/prefix]`, checked
-before the export), else `hf://buckets/HuggingFaceSwarms/swarm-evals`. It must exist and be
-private (checked before and after the upload). Each run goes to one leaf:
+The bucket is `--hub-bucket-id`'s (or `--hub_bucket_id`'s), given as a spec's `bucket_id`:
+`NS/NAME`, or a bare `NAME` in HF_TOKEN's account. Without it, the bucket is `legion-evals` in
+HF_TOKEN's account. A missing bucket is created private, and a public one is refused, checked
+before the export and again after the upload. `--hub-bucket-id` needs `--push-to-hub`. An
+`hf://buckets/` URL or a prefix inside the bucket is refused, since leaves always start at the
+bucket's root. Each run goes to one leaf:
 
 ```
 <model org>/<model name>/main/<benchmark>/<mode>/<timestamp>/
@@ -115,7 +118,7 @@ private (checked before and after the upload). Each run goes to one leaf:
 - **Path parts** come from the runs' compiled specs: the controller's checkpoint for a bucket
   run (HF Jobs), `run.json` for a local run, and a Slurm run's `experiment/spec.yaml` compiled
   offline (manifest.json says which). The model is the types' (`mixed/<hash>` when they differ),
-  the revision is `main`, the benchmark is the task's `dataset` name when it has one (also in
+  the revision is `main` (a spec names no model revision), the benchmark is the task's `dataset` name when it has one (also in
   `dataset_config`), else the task repo's name, and the mode is the spec's `mode:` with its
   planned agents k (as the index rows give them): `serial`, `parallel@k` or `team@k`
   (`team@dynamic` when spawned agents leave k unknown). A run without `mode:` is not tracked.
@@ -138,7 +141,8 @@ private (checked before and after the upload). Each run goes to one leaf:
   are only extra entries; a leaf without that arm isn't tracked. A sample is a task:
   `total_samples` is the primary arm's task count, `scored_samples` and
   `completed_samples` its scored tasks, and `status` is `success` when they are equal, else
-  `error` (fewer scored than total).
+  `error` (fewer scored than total). A leaf with no scored task is not uploaded
+  ("not tracked: arm NAME (0 scored tasks of N)").
 - **Metadata**: the leaf's arms and the settings that tell configs apart (agents, output
   budget, reasoning effort, loop limits, tools, board, `stop_on_success`, endpoint), each null
   when the leaf's runs, or a run's roles, disagree (a token-matched sweep's budgets), and so is
@@ -146,6 +150,10 @@ private (checked before and after the upload). Each run goes to one leaf:
   name, task selector, endpoint URLs and board Space. Fields Legion does not record
   (`error_types`, `retried_samples`, `temperature`, ...) are null. manifest.json's specs are
   copies with the runs' secrets redacted, so a digest may not reproduce from them.
+  `revision` is null. `context_length` is the window the model is served with, as the
+  controller pins it (`resolved_model.context_window`, e.g. vLLM's `max_model_len`), else the
+  spec's `inference.context_window`. A Slurm run's spec is compiled offline, so it has only the
+  latter.
 - Only a sweep's selected attempts are tracked. A sweep with a cell not settled yet (`pending`,
   `preparing`, `running`, ...), a sweep attempt folder in such a phase, or a local run that has
   not ended is refused before anything is exported. A Slurm or bucket run has no end marker:

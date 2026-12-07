@@ -19,16 +19,6 @@ def validate_bucket_id(value: str) -> str:
 BucketId = Annotated[str, AfterValidator(validate_bucket_id)]
 
 
-def validate_track_url(value: str) -> str:
-    """A bucket URL with an optional path inside it, `hf://buckets/<namespace>/<name>[/<prefix>]`,
-    without a `.` or `..` segment."""
-    parts = value.removeprefix("hf://buckets/").strip("/").split("/")
-    if not value.startswith("hf://buckets/") or len(parts) < 2 or any(
-            not re.fullmatch(r"[\w.-]+", p, flags=re.ASCII) or p in (".", "..") for p in parts):
-        raise ValueError(f"{value}: give the bucket as hf://buckets/NAMESPACE/NAME[/PREFIX]")
-    return value
-
-
 def resolve_bucket_id(bucket_id: str, namespace: str, api: Any) -> str:
     """Qualify a bare name using the explicit namespace, else HF_TOKEN's account."""
     validate_bucket_id(bucket_id)
