@@ -78,7 +78,7 @@ run_worker() {
 podman_cleanup() {
   local p=$PODMAN_LOCAL/bin/podman  # by path: a plain `podman` here would be the user's storage
   [ -z "${HEALTH_PID:-}" ] || kill "$HEALTH_PID" 2>/dev/null
-  env "${unset_args[@]}" rm -f -- "$PODMAN_LOCAL/auth.json" "$PODMAN_LOCAL/hf-token"
+  rm -f -- "$PODMAN_LOCAL/auth.json" "$PODMAN_LOCAL/hf-token"
   [ -x "$p" ] || return 0
   env "${unset_args[@]}" timeout 10 "$p" stop --all --time 5 >/dev/null 2>&1
   env "${unset_args[@]}" timeout 10 "$p" rm --all --force >/dev/null 2>&1
@@ -161,6 +161,7 @@ if [ "${LEGION_HARNESS:-}" = harbor ]; then
       < "$PODMAN_LOCAL/hf-token" || die "cannot set up cr.hf.co credentials"
     [ ! -f "$PODMAN_LOCAL/auth.json" ] || export REGISTRY_AUTH_FILE=$PODMAN_LOCAL/auth.json
   fi
+  # Load any readable inherited runtime credentials before switching Podman to this job's runtime.
   export XDG_RUNTIME_DIR=$PODMAN_LOCAL/runtime
   # Explicit engine flags work on the cluster's Podman 4.9 and avoid user storage.
   cat > "$PODMAN_LOCAL/bin/podman" <<EOF

@@ -155,8 +155,11 @@ at the private tag or digest, or use it in a Dockerfile `FROM` instruction.
 Export an `HF_TOKEN` with read access to the container repository before a local
 Docker or Podman launch. For Slurm Podman, set the worker's `HF_TOKEN` in the
 [cluster secrets file](slurm.md#cluster-profile). Legion gives the host container
-client temporary registry credentials for the task and separate verifier. Local
-runs can also use an existing engine login.
+client temporary registry credentials for the task and separate verifier. A non-blank
+`HF_TOKEN` takes precedence over an existing `cr.hf.co` login. Local runs without a
+token leave registry authentication to the Compose provider. Legion keeps the worker's
+`HF_TOKEN` out of the task's Compose environment, where `${HF_TOKEN}` is empty
+unless set explicitly via `[environment.env]`.
 
 ## Grade in the verifier
 

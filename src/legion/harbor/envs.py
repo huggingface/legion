@@ -48,26 +48,6 @@ _PROBE_LOCK = threading.Lock()
 _EGRESS_OK: set[type] = set()
 
 
-def _prepare_registry_auth(token, runtime, environ):
-    # Keep credentials outside the run and build context even if TMPDIR is in either.
-    tmp = "/tmp" if os.name != "nt" else None
-    directory = tempfile.TemporaryDirectory(prefix="legion-registry-", dir=tmp)
-    try:
-        overrides = compose_auth(Path(directory.name), token, environ,
-                                 podman=runtime.engine[0] == "podman",
-                                 compose_v2=runtime.compose[-1:] != ("--in-pod=false",))
-    except BaseException:
-        directory.cleanup()
-        raise
-    return directory, overrides
-
-
-def _discard_registry_auth(preparation):
-    if not preparation.cancelled() and preparation.exception() is None:
-        directory, _ = preparation.result()
-        directory.cleanup()
-
-
 class _EnvOffArgv:
     """Harbor's `compose exec -e NAME=value` (the agent's env: the inference key, resource
     tokens) puts the value in an argv every user of the node reads (`ps`). For the agent's env
@@ -107,15 +87,10 @@ class _EnvOffArgv:
             _EXEC_ENV.reset(token)
 
     async def _with_registry_auth(self, token, command, *args, **kwargs):
-        prepare = asyncio.create_task(asyncio.to_thread(
-            _prepare_registry_auth, token, type(self).runtime(), os.environ.copy()))
-        try:
-            directory, overrides = await asyncio.shield(prepare)
-        except asyncio.CancelledError:
-            # The auth thread may still be writing. It owns the directory until it returns.
-            prepare.add_done_callback(_discard_registry_auth)
-            raise
-        with directory:
+        # Keep credentials outside the run and build context even if TMPDIR is in either.
+        with tempfile.TemporaryDirectory(prefix="legion-registry-", dir="/tmp") as directory:
+            podman_cli = type(self).runtime().compose[-1:] == ("--in-pod=false",)
+            overrides = compose_auth(Path(directory), token, os.environ, podman=podman_cli)
             scrubber = Scrubber.of([token, basic_auth(token)])
 
             def redact(text):
