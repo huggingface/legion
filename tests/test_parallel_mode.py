@@ -157,7 +157,7 @@ def test_controller_selects_after_local_trials_and_results_rerates(tiny, selecti
 
 
     out = tiny.root / 'parallel'
-    tiny.legion('export', str(bundle), '--out', str(out), '--prefill-rate', '100', '--decode-rate', '10')
+    tiny.legion('export', str(bundle), '--output_dir', str(out))
     (replay,) = list(out.glob('*/latency.jsonl'))
     streams = latency.read_summaries(replay)
     assert len(streams) == 3
@@ -503,7 +503,7 @@ def test_local_selector_degradation_preserves_workers(tiny, selection_endpoint, 
     complete = case == 'no-choice'
     assert all(r['latency_complete'] == complete for r in evidence.load_paths([bundle]))
     out = tiny.root / 'export'
-    tiny.legion('export', str(bundle), '--out', str(out))
+    tiny.legion('export', str(bundle), '--output_dir', str(out))
     rows = evidence.load_paths([out])
     assert all(r['selector_configured'] and r['worker_latency_complete'] for r in rows)
     assert all(r['latency_complete'] == complete and (r['new_prefill'] is not None) == complete for r in rows)
@@ -788,11 +788,11 @@ def test_remote_selection_falls_back_to_latest_trials_nested_pi_session(remote_r
 def test_reexport_worker_replay_does_not_infer_selector(tiny):
     bundle = _run_local(tiny, 'http://unused.example/v1', selector_block='selector: null\n')
     first, second = tiny.root / 'first', tiny.root / 'second'
-    tiny.legion('export', str(bundle), '--out', str(first))
+    tiny.legion('export', str(bundle), '--output_dir', str(first))
     (record,) = list(first.glob('*/latency.jsonl'))
     for filename in ('latency.json', 'latency.jsonl'):
         (bundle / filename).write_bytes(record.with_name(filename).read_bytes())
-    tiny.legion('export', str(bundle), '--out', str(second))
+    tiny.legion('export', str(bundle), '--output_dir', str(second))
     rows = evidence.load_paths([second])
     assert all(r['latency_complete'] and not r['selector_configured'] for r in rows)
     assert set(comparison.compare([second])['arms']) == {'S1', 'Pass@2'}

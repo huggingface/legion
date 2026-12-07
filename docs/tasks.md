@@ -502,7 +502,7 @@ export LEGION_RUN_DIR="$PWD/runs/maze-t01-team"
 uv run legion launch "$LEGION_RUN_DIR/experiment"
 uv run legion status maze-t01-team
 uv run legion stop maze-t01-team --release
-uv run legion export "hf://buckets/$BUCKET_ID/maze-t01-team" --out exports/maze-team
+uv run legion export "hf://buckets/$BUCKET_ID/maze-t01-team" --output_dir exports/maze-team
 uv run legion results exports/maze-team
 ```
 

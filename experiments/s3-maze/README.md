@@ -32,7 +32,7 @@ for mode in parallel serial team; do
     --inference.urls "$SERVER_URL"
   uv run legion sweep "experiments/s3-maze/sweep-$mode.yaml" --profile hfc-slurm \
     --inference.urls "$SERVER_URL" --secrets secrets.env --root "runs/maze-$mode"
-  uv run legion export "runs/maze-$mode" --bucket "hf://buckets/$BUCKET_ID" --out "exports/maze-$mode"
+  uv run legion export "runs/maze-$mode" --output_dir "exports/maze-$mode"
 done
 uv run legion results exports/maze-parallel exports/maze-serial exports/maze-team --baseline S1
 ```

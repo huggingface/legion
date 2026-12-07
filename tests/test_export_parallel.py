@@ -90,8 +90,8 @@ def test_duplicate_names_and_cli_worker_validation(tmp_path):
     with pytest.raises(ValueError, match='two runs make the same job'):
         export.export(sources, tmp_path / 'out', export.Secrets(shell=False))
     assert not (tmp_path / 'out').exists()
-    result = CliRunner().invoke(cli.app, ['export', 'missing', '--out', str(tmp_path / 'out'),
-                                          '--workers', '0'])
+    result = CliRunner().invoke(cli.app, ['export', 'missing', '--output_dir', str(tmp_path / 'out'),
+                                          '--num_proc', '0'])
     assert result.exit_code != 0 and '0' in result.output
 
 
@@ -140,7 +140,7 @@ def test_cli_scrubs_before_truncation_on_parallel_fetch_failure(tmp_path, monkey
     token = 'hf_' + 'a' * 34
     sweep = tmp_path / 'sweep'
     for name in ('first', 'second'):
-        (sweep / name).mkdir(parents=True)
+        write(sweep / name / 'run.env', 'BUCKET_ID=ns/b\n')
     attempts = [{'run': name, 'attempt_id': name} for name in ('first', 'second')]
     write(sweep / 'rows.jsonl', json.dumps({'attempts': attempts}) + '\n')
     barrier = threading.Barrier(2, timeout=10)
@@ -148,7 +148,7 @@ def test_cli_scrubs_before_truncation_on_parallel_fetch_failure(tmp_path, monkey
     class Bucket:
         prefix = ''
 
-        def __init__(self, url):
+        def __init__(self, url, token=None):
             pass
 
         def fetch(self, name, cache, *, threads=None):
@@ -159,8 +159,8 @@ def test_cli_scrubs_before_truncation_on_parallel_fetch_failure(tmp_path, monkey
 
     monkeypatch.setattr(export, 'Bucket', Bucket)
     out = tmp_path / 'out'
-    result = CliRunner().invoke(cli.app, ['export', str(sweep), '--out', str(out), '--bucket',
-                                          'hf://buckets/ns/b', '--workers', '2'])
+    result = CliRunner().invoke(cli.app, ['export', str(sweep), '--output_dir', str(out),
+                                          '--num_proc', '2'])
     assert result.exit_code != 0 and token not in result.output
     assert 'hf_' not in result.output and '[redacted]' in result.output
     assert not (out / 'index.jsonl').exists()
@@ -177,8 +177,8 @@ def test_cli_redacts_parallel_failure(tmp_path):
     attempts = [{'run': 'good', 'attempt_id': 'first'},
                 {'run': token, 'attempt_id': 'second'}]
     write(sweep / 'rows.jsonl', json.dumps({'attempts': attempts}) + '\n')
-    result = CliRunner().invoke(cli.app, ['export', str(sweep), '--out', str(tmp_path / 'out'),
-                                          '--workers', '2'])
+    result = CliRunner().invoke(cli.app, ['export', str(sweep), '--output_dir', str(tmp_path / 'out'),
+                                          '--num_proc', '2'])
     assert result.exit_code != 0 and token not in result.output
     assert '[redacted]' in result.output and 'symlink' in result.output
     assert not (tmp_path / 'out/index.jsonl').exists()
@@ -208,7 +208,7 @@ def test_cli_fetches_multiple_local_runs_concurrently(tmp_path, monkeypatch):
     attempts = []
     buckets = {}
     for name in ('first', 'second'):
-        (sweep / name).mkdir()
+        write(sweep / name / 'run.env', 'BUCKET_ID=ns/b\n')  # no --bucket: each run names it
         attempts.append({'run': name, 'attempt_id': name})
         bucket = tmp_path / 'buckets' / name
         trial = bucket / 'agent/agent-001/harness/results' / f'{name}-agent-001-t1'
@@ -219,12 +219,13 @@ def test_cli_fetches_multiple_local_runs_concurrently(tmp_path, monkeypatch):
     barrier = threading.Barrier(2, timeout=10)
     second_finished = threading.Event()
     seen = []
+    clients = []
 
     class Bucket:
         prefix = ''
 
-        def __init__(self, url):
-            pass
+        def __init__(self, url, token=None):
+            clients.append(url)
 
         def fetch(self, name, cache, *, threads=None):
             assert threads == 1
@@ -240,9 +241,10 @@ def test_cli_fetches_multiple_local_runs_concurrently(tmp_path, monkeypatch):
 
     monkeypatch.setattr(export, 'Bucket', Bucket)
     out = tmp_path / 'out'
-    result = CliRunner().invoke(cli.app, ['export', str(sweep), '--out', str(out), '--bucket',
-                                          'hf://buckets/ns/b', '--workers', '2'])
+    result = CliRunner().invoke(cli.app, ['export', str(sweep), '--output_dir', str(out),
+                                          '--num_proc', '2'])
     assert result.exit_code == 0, result.output
+    assert clients == ['hf://buckets/ns/b']  # one client for the sweep's bucket
     assert [name for name, _ in seen] == ['second', 'first']
     assert len({cache for _, cache in seen}) == 2
     assert [json.loads(line)['run'] for line in (out / 'index.jsonl').read_text().splitlines()] == [

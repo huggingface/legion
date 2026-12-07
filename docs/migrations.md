@@ -2,6 +2,28 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-07 · `legion export` options
+
+`legion export` now takes five options ([export](export.md)):
+
+```sh
+legion export RUN... --output_dir PATH [--push_to_hub] [--hub_bucket_id NS/NAME] \
+  [--secrets FILE] [--num_proc N]
+```
+
+- `--out` is now `--output_dir` (or `--output-dir`), and `--workers` is now `--num_proc` (or
+  `--num-proc`). The old names are refused.
+- `--bucket` and `--profile` are removed. A Slurm run directory, sweep attempt or sweep root
+  reads each run's bucket side from the `BUCKET_ID` its `run.env`, else its `cluster.env`,
+  sets. Drop `--bucket "hf://buckets/$BUCKET_ID"` from export commands; a run without
+  `BUCKET_ID` is exported offline.
+- `--prefill-rate` and `--decode-rate` are removed from `legion export`: latency is always
+  derived at 15,000 / 50 tokens per second. Re-rate with `legion results --prefill-rate
+  --decode-rate`, which is unchanged.
+- `--push ORG/NAME` (dataset upload), `legion.export.push` and the run viewer Space
+  (`scripts/viewer-space/`, `LEGION_VIEWER_DATASETS`) are removed. Track runs with
+  `--push_to_hub`, or view an export locally with `harbor view`.
+
 ## 2026-12-07 · `selector.enabled` and team selection
 
 A Harbor spec's `selector:` block now requires `enabled`. Replace `selector: {}` with

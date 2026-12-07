@@ -6,7 +6,6 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from legion import export
 from legion.cli import app
 from legion.profiles import profile_path
 from tests.test_rundir import _folder
@@ -115,18 +114,6 @@ def test_profile_secrets_are_redacted_in_init_dry_run(tmp_path):
     assert 'private-value' not in result.output and '[REDACTED]' in result.output
 
 
-def test_export_uses_profile_bucket(tmp_path, monkeypatch):
-    profile = tmp_path / 'profile.yaml'
-    profile.write_text('bucket_id: example/results\n')
-
-    def bucket(url):
-        raise ValueError('selected bucket: ' + url)
-
-    monkeypatch.setattr(export, 'Bucket', bucket)
-    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
-    assert result.exit_code != 0 and 'selected bucket: hf://buckets/example/results' in result.output
-
-
 def test_named_profile_cli_and_environment_redaction(tmp_path, monkeypatch):
     directory = tmp_path / 'config/legion/profiles'
     directory.mkdir(parents=True)
@@ -200,61 +187,6 @@ def test_empty_xdg_config_falls_back_home(tmp_path, monkeypatch):
     assert profile_path('hfc') == path
 
 
-def test_export_qualifies_profile_bucket(tmp_path, monkeypatch):
-    profile = tmp_path / 'profile.yaml'
-    profile.write_text('namespace: my-org\nbucket_id: my-bucket\n')
-    def bucket(url):
-        raise ValueError('selected bucket: ' + url)
-    monkeypatch.setattr(export, 'Bucket', bucket)
-    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
-    assert result.exit_code != 0 and 'hf://buckets/my-org/my-bucket' in result.output
-
-
-def test_export_qualifies_profile_bucket_with_current_account(tmp_path, monkeypatch):
-    profile = tmp_path / 'profile.yaml'
-    profile.write_text('bucket_id: my-bucket\n')
-    class OfflineHub:
-        def whoami(self):
-            return {'name': 'my-account'}
-    monkeypatch.setattr('legion.rundir.hub_api', lambda token: OfflineHub())
-    def bucket(url):
-        raise ValueError('selected bucket: ' + url)
-    monkeypatch.setattr(export, 'Bucket', bucket)
-    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
-    assert result.exit_code != 0 and 'hf://buckets/my-account/my-bucket' in result.output
-
-
-def test_export_qualifies_env_profile_bucket_with_current_account(tmp_path, monkeypatch):
-    profile = tmp_path / 'cluster.env'
-    profile.write_text('BUCKET_ID=my-bucket\n')
-    class OfflineHub:
-        def whoami(self):
-            return {'name': 'my-account'}
-    monkeypatch.setattr('legion.rundir.hub_api', lambda token: OfflineHub())
-    def bucket(url):
-        raise ValueError('selected bucket: ' + url)
-    monkeypatch.setattr(export, 'Bucket', bucket)
-    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
-    assert result.exit_code != 0 and 'hf://buckets/my-account/my-bucket' in result.output
-
-
-@pytest.mark.parametrize('bucket', [None, '', 'example/results'])
-def test_export_ignores_unused_namespace_placeholder(tmp_path, monkeypatch, bucket):
-    profile = tmp_path / 'profile.yaml'
-    value = '' if bucket is None else f'bucket_id: "{bucket}"\n'
-    profile.write_text(value + 'namespace: ${MISSING_NAMESPACE}\n')
-    monkeypatch.delenv('MISSING_NAMESPACE', raising=False)
-    selected = []
-    class OfflineBucket:
-        def __init__(self, url):
-            selected.append(url)
-            raise ValueError('selected bucket')
-    monkeypatch.setattr(export, 'Bucket', OfflineBucket)
-    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'), '--profile', str(profile)])
-    assert 'MISSING_NAMESPACE' not in result.output
-    assert selected == (['hf://buckets/example/results'] if bucket else [])
-
-
 def test_init_does_not_persist_check_spec_refusal(tmp_path):
     source = _folder(tmp_path)
     run = tmp_path / 'run'
@@ -263,15 +195,3 @@ def test_init_does_not_persist_check_spec_refusal(tmp_path):
                                  '--types.researcher.loop.on', 'world.changed'])
     assert result.exit_code != 0 and 'refused:' in result.output
     assert (run / 'experiment/spec.yaml').read_text() == (source / 'spec.yaml').read_text()
-
-
-def test_export_scrubs_profile_errors_with_secrets_and_parallel_option(tmp_path):
-    secret = 'private-profile-path-value'
-    secrets = tmp_path / 'secrets.env'
-    secrets.write_text(f'CUSTOM_SECRET={secret}\n')
-    secrets.chmod(0o600)
-    missing = tmp_path / f'{secret}.yaml'
-    result = RUNNER.invoke(app, ['export', str(tmp_path), '--out', str(tmp_path / 'out'),
-                                 '--profile', str(missing), '--secrets', str(secrets), '--workers', '3'])
-    assert result.exit_code != 0 and 'no such file' in result.output
-    assert secret not in result.output

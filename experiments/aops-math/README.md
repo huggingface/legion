@@ -22,14 +22,15 @@ Run a single parallel task and export its finished local bundle.
 ```sh
 export SERVER_URL=http://model-host:8000/v1
 uv run legion launch experiments/aops-math/parallel.yaml --task.selector math-1e0f5b785c687e40
-uv run legion export .legion/parallel-4-YYYYMMDD-HHMMSS --out exports/parallel
+uv run legion export .legion/parallel-4-YYYYMMDD-HHMMSS --output_dir exports/parallel
 uv run legion results exports/parallel
 ```
 
 ## Per-task token matching
 
 On the HF cluster, use a [Slurm profile](../../docs/slurm.md) with a worker partition and
-bucket. Export `VENV` for the Slurm scripts and `BUCKET_ID` for export. Use the same
+bucket. Export `VENV` for the Slurm scripts and `BUCKET_ID` for the sweeps' `bucket_id`
+(each run's `run.env` keeps it, so `legion export` reads the bucket from there). Use the same
 profile, endpoint and output root when resuming a sweep. The parallel selector ranks the
 four solutions, giving S1, Vote@4, Pass@4 and Select@4 in the results. After the team's
 final round, the team selector reads each agent's latest Trial the same way and picks one,
@@ -45,14 +46,14 @@ for mode in team parallel serial; do
 done
 uv run legion sweep experiments/aops-math/sweep-team.yaml --profile hfc-slurm \
   --inference.urls "$SERVER_URL" --secrets secrets.env --root runs/aops-team
-uv run legion export runs/aops-team --bucket "hf://buckets/$BUCKET_ID" --out exports/team
+uv run legion export runs/aops-team --output_dir exports/team
 uv run legion sweep experiments/aops-math/sweep-parallel.yaml --profile hfc-slurm \
   --inference.urls "$SERVER_URL" --secrets secrets.env --root runs/aops-parallel
-uv run legion export runs/aops-parallel --bucket "hf://buckets/$BUCKET_ID" --out exports/parallel
+uv run legion export runs/aops-parallel --output_dir exports/parallel
 uv run legion sweep experiments/aops-math/sweep-serial.yaml --profile hfc-slurm \
   --inference.urls "$SERVER_URL" --secrets secrets.env --root runs/aops-serial \
   --match-tokens exports/team
-uv run legion export runs/aops-serial --bucket "hf://buckets/$BUCKET_ID" --out exports/serial
+uv run legion export runs/aops-serial --output_dir exports/serial
 uv run legion results exports/parallel exports/serial exports/team --baseline S1
 ```
 

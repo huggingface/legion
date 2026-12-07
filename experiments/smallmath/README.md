@@ -15,7 +15,7 @@ All specs use Qwen/Qwen3.5-9B with thinking off and default to local compute wit
 ```sh
 export SERVER_URL=http://model-host:8000/v1
 uv run legion launch experiments/smallmath/parallel.yaml --task.selector smallmath-0015
-uv run legion export .legion/parallel-4-YYYYMMDD-HHMMSS --out exports/parallel
+uv run legion export .legion/parallel-4-YYYYMMDD-HHMMSS --output_dir exports/parallel
 uv run legion results exports/parallel
 ```
 
@@ -31,11 +31,11 @@ sweep_mode() {
 sweep_mode parallel &
 parallel_pid=$!
 sweep_mode team
-uv run legion export runs/smallmath-team --bucket "hf://buckets/$BUCKET_ID" --out exports/team
+uv run legion export runs/smallmath-team --output_dir exports/team
 sweep_mode serial --match-tokens exports/team
 wait "$parallel_pid"
-uv run legion export runs/smallmath-parallel --bucket "hf://buckets/$BUCKET_ID" --out exports/parallel
-uv run legion export runs/smallmath-serial --bucket "hf://buckets/$BUCKET_ID" --out exports/serial
+uv run legion export runs/smallmath-parallel --output_dir exports/parallel
+uv run legion export runs/smallmath-serial --output_dir exports/serial
 uv run legion results exports/parallel exports/serial exports/team --baseline S1
 ```
 

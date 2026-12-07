@@ -13,9 +13,11 @@ One Harbor job per run (a sweep attempt), one Harbor trial folder per agent Tria
 
 A run is read from its bucket folder (`hf://buckets/<ns>/<name>/<swarm>`, a glob allowed in
 <swarm>), a local copy of one, a Slurm run directory or sweep attempt (legion.results), or a sweep
-root (its rows.jsonl names every attempt and its axes). With `bucket=`, a local run also gets its
-bucket side (sessions, trajectories, board). A Trial kept before workers kept Harbor's files in the
-bucket gets a TrialResult built from its summary and its trajectory converted from the Pi
+root (its rows.jsonl names every attempt and its axes). A Slurm run or sweep attempt whose run.env
+or cluster.env sets BUCKET_ID (run.env wins, as in legion.rundir) also gets its bucket side
+(sessions, trajectories, board) from that bucket (`fetch_bucket_sides`); one without BUCKET_ID,
+and a local `.legion/` bundle, is read offline. A Trial kept before workers kept Harbor's files in
+the bucket gets a TrialResult built from its summary and its trajectory converted from the Pi
 sessions with Harbor's own converter.
 
 Secrets: every file is written through one Secrets (legion.redact's Scrubber), which replaces
@@ -25,8 +27,7 @@ also right after a JSON escape. Known values: every value of each `--secrets` fi
 name; the exporting shell's secrets; and per run, the run dir's run.env, cluster.env and board.env
 values under secret-looking names or names its spec gives secrets. Nothing is read through a
 symlink or from outside the run. Each job is built in a staging folder, checked for anything the
-scrub would replace, and only then moved into `out`. `push()` uploads to a private dataset and
-refuses a public one.
+scrub would replace, and only then moved into `out`.
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub import BucketFolder, HfApi
 
 from legion import latency, results, token_accounting
+from legion.buckets import bucket_url, resolve_bucket_id
 from legion.harbor.config import HARNESSES
 from legion.models import selector_enabled
 from legion.redact import (
@@ -73,6 +75,7 @@ from legion.redact import (
     secret_forms,
 )
 from legion.registry import load
+from legion.specrender import substitute
 from legion.worker.harbor import redact_env, secret_values
 from legion.worker.sync import HubBucketStore, download_resilient, parse_bucket
 
@@ -100,7 +103,6 @@ UNSETTLED = {"pending", "preparing", "launching", "running", "draining"}  # legi
 MARKDOWN = re.compile(r"([\\`*_\[\]<>#|~$])")  # escaped in board posts, shown as written
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # one path segment: a run, job or trial name
 UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
-REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")  # ORG/NAME
 TRIAL = re.compile(r"(?:(.*)-)?t([0-9]+)")
 ENV_FILES = ("run.env", "cluster.env", "board.env")
 SECRET_NAME = re.compile(r"invite", re.IGNORECASE)  # secret names is_sensitive_env_key misses
@@ -157,6 +159,8 @@ class Source:
     axes: dict[str, str] = field(default_factory=dict)  # a sweep cell's (arm, problem, ...)
     selected: bool | None = None  # the sweep's selected attempt for its cell
     status: str | None = None  # the sweep's for this attempt (completed, running, preparing, ...)
+    bucket_id: str = ""  # a Slurm run's BUCKET_ID ([namespace/]name): its bucket side is there
+    namespace: str = ""  # its spec's namespace, which qualifies a bare bucket_id
 
 
 class Secrets:
@@ -365,6 +369,57 @@ def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = Fals
     return parallel_map(lambda name: bucket.fetch(name, cache, threads=threads), names, workers)
 
 
+def run_bucket(run_dir: Path) -> tuple[str, str]:
+    """A Slurm run's (BUCKET_ID, spec namespace): BUCKET_ID from its run.env, else its cluster.env
+    (run.env wins, as in legion.rundir), and the namespace its experiment/spec.yaml gives with
+    those values, which qualifies a bare name. ("", "") for a local `.legion/` bundle or a run
+    without BUCKET_ID. Nothing is read through a link."""
+    if safe_file(run_dir, "run.json") is not None and results._bundle(run_dir):
+        return "", ""
+    env: dict[str, str] = {}
+    for name in ("cluster.env", "run.env"):  # later wins
+        if (path := safe_file(run_dir, name)) is not None:
+            env |= parse_env(path, strict=False)
+    bucket_id = env.get("BUCKET_ID", "")
+    if not bucket_id or "/" in bucket_id:
+        return bucket_id, ""
+    spec = safe_file(run_dir, "experiment/spec.yaml")
+    try:
+        data = yaml.safe_load(spec.read_text()) if spec is not None else None
+        namespace = substitute(data.get("namespace") or "", env) if isinstance(data, dict) else ""
+    except (OSError, ValueError, yaml.YAMLError):  # an unset ${VAR}: HF_TOKEN's account then
+        namespace = ""
+    return bucket_id, namespace if isinstance(namespace, str) else ""
+
+
+def fetch_bucket_sides(sources: Sequence[Source], cache: Path, token: str | None = None, *,
+                       workers: int = 16) -> None:
+    """Give every source with a `bucket_id` its bucket side (sessions, trajectories, board) and
+    compiled spec, downloaded under `cache`: one client per distinct bucket, at most `workers`
+    runs at a time. A bare bucket_id is qualified by the run's namespace, else by HF_TOKEN's
+    account. Sources without one are left as they are (offline)."""
+    validate_workers(workers)
+    wanted = [s for s in sources if s.bucket_id]
+    qualified: dict[tuple[str, str], str] = {}
+    buckets: dict[str, Bucket] = {}
+    for source in wanted:
+        key = (source.bucket_id, source.namespace)
+        if key not in qualified:
+            try:
+                qualified[key] = resolve_bucket_id(*key, HfApi(token=token))
+            except ValueError as e:
+                raise ValueError(f"{source.name}: BUCKET_ID {source.bucket_id!r}: {e}") from None
+        if qualified[key] not in buckets:
+            buckets[qualified[key]] = Bucket(bucket_url(qualified[key]), token)
+    threads = 1 if workers > 1 and len(wanted) > 1 else None
+    fetched = parallel_map(
+        lambda item: buckets[qualified[item[1].bucket_id, item[1].namespace]].fetch(
+            item[1].name, cache / str(item[0]), threads=threads),
+        list(enumerate(wanted)), workers)
+    for source, side in zip(wanted, fetched, strict=True):
+        source.bucket, source.spec = side.bucket, side.spec
+
+
 def local_sources(path: Path) -> list[Source]:
     """A sweep root (rows.jsonl), a Slurm run or sweep attempt dir, or a run's bucket folder."""
     if path.is_symlink():
@@ -385,10 +440,12 @@ def local_sources(path: Path) -> list[Source]:
                     log.warning("%s: attempt %s is not a folder inside the sweep root",
                                 rows, attempt.get("run"))
                     continue
+                bucket_id, namespace = run_bucket(run)
                 out.append(Source(check_name(attempt["attempt_id"]), run_dir=run,
                                   axes={str(k): str(v) for k, v in (row.get("axes") or {}).items()},
                                   selected=attempt["run"] == row.get("selected_attempt"),
-                                  status=attempt.get("status")))
+                                  status=attempt.get("status"), bucket_id=bucket_id,
+                                  namespace=namespace))
         return out
     local_doc = path / "run.json"
     if local_doc.is_file() or local_doc.is_symlink():
@@ -400,8 +457,10 @@ def local_sources(path: Path) -> list[Source]:
         check_run_dir(path)
         receipt = load_json(safe_file(path, results.RECEIPT))
         status = receipt.get("phase") if isinstance(receipt, dict) else None
+        bucket_id, namespace = run_bucket(path)
         return [Source(check_name(results.load(path).swarm), run_dir=path,
-                       status=status if isinstance(status, str) else None)]
+                       status=status if isinstance(status, str) else None,
+                       bucket_id=bucket_id, namespace=namespace)]
     if subdirs(path) and (any(safe_dir(path, f"{t.name}/{a.name}/harness") for t in subdirs(path)
                               for a in subdirs(t)) or safe_dir(path, "_workers")):
         return [Source(check_name(path.name), bucket=path)]
@@ -1053,25 +1112,3 @@ def export(sources: list[Source], out: Path, secrets: Secrets, *, workers: int =
         summary_path.unlink(missing_ok=True)
         raise
     return rows
-
-
-def push(out: Path, repo: str, token: str | None = None) -> str:
-    """Upload `out` to the dataset `repo` (ORG/NAME), created private, replacing the jobs it
-    held; an existing public repo is refused, before and after the upload. Links in `out` are
-    refused."""
-    if not REPO.fullmatch(repo):
-        raise ValueError(f"{repo}: give the dataset as ORG/NAME")
-    if out.is_symlink() or not out.is_dir():
-        raise ValueError(f"{out}: not a folder, not uploaded")
-    if any(p.is_symlink() for p in out.rglob("*")):
-        raise ValueError(f"{out}: holds a symlink, not uploaded")
-    api = HfApi(token=token)
-    repo = api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True).repo_id
-    if not api.repo_info(repo, repo_type="dataset").private:
-        raise ValueError(f"{repo} is public: export only to a private dataset")
-    # the folder replaces the dataset's jobs: a job left from an earlier export would still show
-    api.upload_folder(repo_id=repo, repo_type="dataset", folder_path=out,
-                      commit_message="legion export", delete_patterns=["*/**"])
-    if not api.repo_info(repo, repo_type="dataset").private:  # made public meanwhile
-        raise ValueError(f"{repo} turned public during the upload: make it private now")
-    return f"https://huggingface.co/datasets/{repo}"

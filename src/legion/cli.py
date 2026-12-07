@@ -24,7 +24,6 @@ from typer.core import TyperCommand, TyperGroup
 
 from legion import ops, results, rundir
 from legion import status as legion_status
-from legion.buckets import resolve_bucket_id
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error
 from legion.harbor.spec import Spec
@@ -34,7 +33,7 @@ from legion.profiles import is_sensitive_env_key, is_yaml, overlay, profile_path
 from legion.redact import MIN_SECRET
 from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import _members, describe, parse, resolve, validation_lines
-from legion.specrender import at_ref, read_env_file, render, substitute
+from legion.specrender import at_ref, read_env_file, render
 from legion.world.__main__ import world_app
 
 
@@ -547,103 +546,66 @@ def export_(
     runs: Annotated[list[str], typer.Argument(
         metavar="RUN...", help="A run's bucket folder (hf://buckets/NS/NAME/SWARM; a glob in "
                                "SWARM, or none for every run), a local copy of one, a Slurm run "
-                               "directory or sweep attempt, or a sweep root (rows.jsonl).")],
-    out: Annotated[Path, typer.Option("--out", help="The Harbor jobs folder to write.")],
-    bucket: str | None = typer.Option(
-        None, "--bucket", metavar="hf://buckets/NS/NAME",
-        help="Local runs: also read each run's bucket folder (sessions, trajectories, board)."),
+                               "directory or sweep attempt, or a sweep root (rows.jsonl). A Slurm "
+                               "run's bucket side is read from the BUCKET_ID its run.env or "
+                               "cluster.env sets.")],
+    output_dir: Annotated[Path, typer.Option(
+        "--output_dir", "--output-dir", help="The Harbor jobs folder to write.")],
+    push_to_hub: bool = typer.Option(
+        False, "--push_to_hub", "--push-to-hub",
+        help="Also upload the runs, one leaf per arm, to a private eval bucket laid out by model, "
+             "benchmark and mode: --hub_bucket_id, else <you>/legion-evals (created private)."),
+    hub_bucket_id: str | None = typer.Option(
+        None, "--hub_bucket_id", "--hub-bucket-id", metavar="[NS/]NAME",
+        help="With --push_to_hub: the bucket, NS/NAME or NAME under HF_TOKEN's account (created "
+             "private; a public one is refused)."),
     secrets: Annotated[list[Path] | None, typer.Option(
         "--secrets", metavar="FILE", help="An env file whose values must not be exported, "
                                           "whatever their names (a run's run.env is read on "
                                           "its own, for its secret-named values). "
                                           "Repeatable.")] = None,
-    workers: int = typer.Option(16, "--workers", min=1, help="Maximum concurrent runs."),
-    prefill_rate: float = typer.Option(15000.0, "--prefill-rate", help="Prefill tokens per second."),
-    decode_rate: float = typer.Option(50.0, "--decode-rate", help="Decode tokens per second."),
-    profile: str = typer.Option(None, "--profile", help="Cluster profile supplying bucket_id."),
-    push_to: str | None = typer.Option(
-        None, "--push", metavar="ORG/NAME",
-        help="Upload the folder to this dataset, created private; a public one is refused."),
-    track: bool = typer.Option(
-        False, "--push-to-hub", "--push_to_hub",
-        help="Also upload the runs, one leaf per arm, to a private eval bucket laid out by model, "
-             "benchmark and mode: --hub-bucket-id, else <you>/legion-evals (created private)."),
-    track_to: str | None = typer.Option(
-        None, "--hub-bucket-id", "--hub_bucket_id", metavar="[NS/]NAME",
-        help="With --push-to-hub: the bucket, NS/NAME or NAME under HF_TOKEN's account (created "
-             "private; a public one is refused)."),
+    num_proc: int = typer.Option(16, "--num_proc", "--num-proc", min=1,
+                                 help="Maximum concurrent runs."),
 ) -> None:
     """Write finished runs as a Harbor jobs folder that `harbor view` shows (docs/export.md):
     one job per run, one trial per agent Trial with its result, ATIF trajectory, verifier files
     and artifacts, Legion's prompts, events and board under artifacts/legion/, each run's
-    derived latency (latency.json), and index.jsonl.
-    Secret values and token shapes are replaced in every file. Offline unless it reads a
-    bucket or pushes."""
+    derived latency (latency.json, at the default replay rates), and index.jsonl.
+    Secret values and token shapes are replaced in every file. Offline unless a run names a
+    bucket (hf://, or BUCKET_ID in a Slurm run's run.env or cluster.env) or --push_to_hub."""
     from legion import export  # Harbor's models and converter: only this command needs them
 
     values: set[str] = set()
     keep: export.Secrets | None = None
     try:
-        export.latency.validate_rates(prefill_rate, decode_rate)
         for path in secrets or []:  # fails closed: a missing or unreadable file stops here
             values |= export.Secrets.read(path, every_value=True)
         keep = export.Secrets(values)
         store = None
-        if track_to is not None and not track:
+        if hub_bucket_id is not None and not push_to_hub:
             raise ValueError("--hub_bucket_id requires --push_to_hub")
-        if track:  # before any download: a bad or public bucket, a run not finished yet
-            from legion import tracker  # Harbor and the Hub: only --push-to-hub needs them
+        if push_to_hub:  # before any download: a bad or public bucket, a run not finished yet
+            from legion import tracker  # Harbor and the Hub: only --push_to_hub needs them
             tracker.check_settled(runs)
-            store = tracker.bucket(track_to)  # resolved, created private if missing, checked
-        selected = profile_path(profile)
-        if selected and not bucket:
-            if is_yaml(selected):
-                try:
-                    config = yaml_profile(selected, Spec)
-                except ValueError as first:
-                    try:
-                        config = yaml_profile(selected, SwarmSpec)
-                    except ValueError:
-                        raise first from None
-                bucket_id = substitute(config.get("bucket_id"), dict(os.environ))
-            else:
-                bucket_id = read_env_file(selected).get("BUCKET_ID")
-            if isinstance(bucket_id, str) and bucket_id and "/" not in bucket_id:
-                namespace = substitute(config.get("namespace"), dict(os.environ)) if is_yaml(selected) else None
-                bucket_id = resolve_bucket_id(bucket_id, namespace or "", rundir.hub_api(None))
-            if bucket_id:
-                if not isinstance(bucket_id, str):
-                    raise ValueError("profile bucket_id must be a string")
-                bucket = bucket_id if bucket_id.startswith("hf://") else f"hf://buckets/{bucket_id}"
+            store = tracker.bucket(hub_bucket_id)  # resolved, created private if missing, checked
         sources: list[export.Source] = []
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
-            side = export.Bucket(bucket) if bucket else None  # one client for every run
-            if side is not None and side.prefix:  # runs sit at a bucket's top (bucket_id)
-                raise ValueError("--bucket takes a bucket, hf://buckets/NS/NAME, no path")
+            local: list[export.Source] = []
             for n, run in enumerate(runs):
                 if run.startswith("hf://"):
-                    sources += export.fetch(run, cache / str(n), workers=workers)
-                    continue
-                local = export.local_sources(Path(run))
-                if side is not None:
-                    threads = 1 if workers > 1 and len(local) > 1 else None
-                    fetched_runs = export.parallel_map(
-                        lambda item, run_cache=cache / str(n), download_threads=threads:
-                            side.fetch(item[1].name, run_cache / str(item[0]),
-                                       threads=download_threads),
-                        list(enumerate(local)), workers)
-                    for source, fetched in zip(local, fetched_runs, strict=True):
-                        source.bucket, source.spec = fetched.bucket, fetched.spec
-                sources += local
-            rows = export.export(sources, out, keep, workers=workers, prefill_rate=prefill_rate, decode_rate=decode_rate)
+                    sources += export.fetch(run, cache / str(n), workers=num_proc)
+                else:
+                    found = export.local_sources(Path(run))
+                    local += found
+                    sources += found
+            export.fetch_bucket_sides(local, cache / "sides", workers=num_proc)
+            rows = export.export(sources, output_dir, keep, workers=num_proc)
         trials = sum(r['trial'] is not None for r in rows)
-        typer.echo(f"{len(sources)} runs, {trials} trials -> {out}")
+        typer.echo(f"{len(sources)} runs, {trials} trials -> {output_dir}")
         if store is not None:
-            for line in tracker.track(sources, out, rows, keep, store):
+            for line in tracker.track(sources, output_dir, rows, keep, store):
                 typer.echo(line)
-        if push_to:
-            typer.echo(export.push(out, push_to))
     except (OSError, ValueError, yaml.YAMLError, httpx.HTTPError) as e:
         message = (keep or export.Secrets(values)).clean(safe_error(e, values, limit=None).encode())
         _fail([message.decode(errors="replace")[:2000]])

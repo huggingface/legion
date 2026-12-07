@@ -89,9 +89,9 @@ Declare `mode: parallel`, `mode: serial`, or `mode: team` in a Harbor spec. Expo
 finished runs or sweep roots, then pass their export directories to `legion results`.
 
 ```sh
-legion export runs/aops-parallel --bucket "hf://buckets/$BUCKET_ID" --out exports/parallel
-legion export runs/aops-serial --bucket "hf://buckets/$BUCKET_ID" --out exports/serial
-legion export runs/aops-team --bucket "hf://buckets/$BUCKET_ID" --out exports/team
+legion export runs/aops-parallel --output_dir exports/parallel
+legion export runs/aops-serial --output_dir exports/serial
+legion export runs/aops-team --output_dir exports/team
 legion results exports/parallel exports/serial exports/team --baseline S1
 ```
 

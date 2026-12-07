@@ -28,7 +28,7 @@ for mode in parallel serial team; do
     --inference.urls "$SERVER_URL"
   uv run legion sweep "experiments/escape-room/sweep-$mode.yaml" --profile hfc-slurm \
     --inference.urls "$SERVER_URL" --secrets secrets.env --root "runs/escape-$mode"
-  uv run legion export "runs/escape-$mode" --bucket "hf://buckets/$BUCKET_ID" --out "exports/escape-$mode"
+  uv run legion export "runs/escape-$mode" --output_dir "exports/escape-$mode"
 done
 uv run legion results exports/escape-parallel exports/escape-serial exports/escape-team --baseline S1
 ```

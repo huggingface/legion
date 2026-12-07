@@ -1,8 +1,6 @@
 import pytest
-from typer.testing import CliRunner
 
 from legion import latency
-from legion.cli import app
 
 
 def test_straggler_and_selector_call_latency():
@@ -163,9 +161,3 @@ def test_summary_validation_rejects_malformed_and_unrelated_agents():
     with pytest.raises(ValueError):
         latency.straggler([1], True)
     assert latency.straggler([1.0] * 2000, 1000) == pytest.approx(1)
-
-
-def test_export_cli_rejects_bad_rates_before_reading_inputs(tmp_path):
-    result = CliRunner().invoke(app, ['export', 'missing-run', '--out', str(tmp_path / 'out'), '--prefill-rate', 'inf'])
-    assert result.exit_code != 0
-    assert 'rates must be finite and positive' in result.output

@@ -1,15 +1,12 @@
 """`legion export`: runs as a Harbor jobs folder that Harbor 0.25.0's viewer loads, with no secret
-in any form, nothing read through a symlink, and unfinished attempts shown as such; and the run
-viewer Space's read-only boundary over that folder."""
+in any form, nothing read through a symlink, and unfinished attempts shown as such."""
 
-import importlib.util
 import json
 import re
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
-import huggingface_hub
 import pytest
 from fastapi.testclient import TestClient
 from harbor.models.job.result import JobResult
@@ -27,7 +24,6 @@ HUB_TOKEN = "hf_" + "a" * 34  # a token shape no file names as a secret
 PAT = "github_pat_" + "A" * 22 + "_" + "b" * 59  # another, inside escaped JSON
 KNOWN = "known-secret-value-1234"  # a --secrets value, under a name that does not look secret
 INVITE = "invite-code-AbC123xyz"  # a run.env value under BOARD_INVITE
-VIEWER = Path(__file__).parents[1] / "scripts" / "viewer-space" / "app.py"
 
 
 def write(path: Path, text: str) -> None:
@@ -141,7 +137,7 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     secrets = tmp_path / "secrets.env"
     secrets.write_text(f"BOARD_INVITE={KNOWN}  # the board's\n")
     out = tmp_path / "out"
-    res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out),
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(out),
                                        "--secrets", str(secrets)])
     assert res.exit_code == 0, res.output
     assert "1 runs, 2 trials" in res.output
@@ -180,7 +176,7 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
 
 def test_secrets_must_exist(run, tmp_path):
     """A --secrets file that is not there stops the export: nothing is written unredacted."""
-    res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(tmp_path / "out"),
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(tmp_path / "out"),
                                        "--secrets", str(tmp_path / "missing.env")])
     assert res.exit_code == 1 and not (tmp_path / "out").exists()
 
@@ -225,7 +221,7 @@ def sweep(tmp_path) -> Path:
 
 def test_a_sweep_root_exports_every_attempt_and_harbor_view_loads_it(sweep, tmp_path):
     out = tmp_path / "out"
-    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--out", str(out)])
+    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--output_dir", str(out)])
     assert res.exit_code == 0, res.output
     jobs = sorted(p.name for p in out.iterdir() if p.is_dir())
     assert jobs == ["solo__p1__sweep-abc-c2-r0", "solo__p2__sweep-abc-c3-r0",
@@ -239,7 +235,7 @@ def test_a_sweep_root_exports_every_attempt_and_harbor_view_loads_it(sweep, tmp_
                                             .read_text()).stats
     assert (stopped.n_running_trials, stopped.n_errored_trials) == (1, 0)  # not an error
     scan(out)
-    # Harbor 0.25.0's own viewer loads the folder, as the Space serves it
+    # Harbor 0.25.0's own viewer (`harbor view`) loads the folder
     client = TestClient(create_app(out, mode="jobs"))
     listed = client.get("/api/jobs?page_size=100").json()
     assert sorted(j["name"] for j in listed["items"]) == jobs
@@ -255,84 +251,6 @@ def test_a_sweep_root_exports_every_attempt_and_harbor_view_loads_it(sweep, tmp_
     rollouts = client.get("/api/jobs/team-4__p1__sweep-abc-c1-r0/trials", params={
         "agent": agent, "model": model, "source": dataset}).json()
     assert [t["name"] for t in rollouts["items"]] == ["r-agent-001-t1"]
-    viewer_space(out, tmp_path)
-
-
-def viewer_space(out: Path, tmp_path: Path) -> None:
-    """The Space's app over the folder and an empty one: read-only, cookie switching, pages."""
-    spec = importlib.util.spec_from_file_location("legion_viewer_app", VIEWER)
-    app = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(app)
-    second = tmp_path / "second"
-    second.mkdir()
-    viewer = app.Viewer([create_app(out, mode="jobs", static_dir=app.STATIC),
-                         create_app(second, mode="jobs", static_dir=app.STATIC)],
-                        datasets=["org/runs-a", "org/runs-b"])
-    client = TestClient(viewer, base_url="https://space.example")
-    assert client.get("/api/jobs").json()["total"] == 3
-    for method, path in [("POST", "/api/run"), ("DELETE", "/api/jobs/x"), ("POST", "/_legion/use/1"),
-                         ("GET", "/api/jobs/x/upload"), ("GET", "/api/run/options"),
-                         ("GET", "/docs"), ("GET", "/openapi.json"), ("GET", "/api/auth/status"),
-                         ("POST", "/api/jobs/x/trials/y/summarize")]:
-        assert client.request(method, path).status_code == 403, (method, path)
-    page = client.get("/jobs/qwen3.5")  # a client route with a dot still gets the selector
-    assert page.status_code == 200 and b"_legion/use" in page.content
-    moved = client.get("/_legion/use/1/", follow_redirects=False)
-    assert moved.status_code == 303
-    cookie = moved.headers["set-cookie"]
-    assert "legion_dataset=1" in cookie and "SameSite=None" in cookie and "HttpOnly" in cookie
-    client.cookies.set("legion_dataset", "1")
-    assert client.get("/api/jobs").json()["total"] == 0  # the second dataset
-    client.cookies.clear()  # a malformed sibling cookie and an unknown dataset: the first one
-    res = client.get("/api/jobs", headers={"cookie": "foo/bar=1; legion_dataset=9"})
-    assert res.status_code == 200 and res.json()["total"] == 3
-
-
-def test_the_space_without_a_token_only_says_how_to_set_it(monkeypatch):
-    spec = importlib.util.spec_from_file_location("legion_viewer_app", VIEWER)
-    app = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(app)
-    monkeypatch.setattr(app, "DATASETS", ["org/runs"])
-    monkeypatch.delenv("HF_TOKEN", raising=False)
-    page, _, _ = app.load()
-    res = TestClient(page).get("/api/jobs")
-    assert res.status_code == 503 and b"read-only" in res.content
-    with TestClient(page) as client:  # its lifespan too
-        assert client.get("/").status_code == 503
-    monkeypatch.setattr(app, "DATASETS", [])  # none yet, or all retired: a page, not an error
-    page, _, _ = app.load()
-    res = TestClient(page).get("/")
-    assert res.status_code == 200 and b"No runs to show yet" in res.content
-    for value in ("", "soon", "inf", "nan", "1e300"):
-        assert app.refresh_seconds(value) == 600.0, value
-
-
-def test_push_creates_a_private_dataset_and_refuses_a_public_one(monkeypatch, tmp_path):
-    """The Hub is faked: a repo that already exists public stays untouched."""
-    calls = []
-
-    class Api:
-        def __init__(self, token=None):
-            pass
-
-        def create_repo(self, repo, **kw):
-            calls.append(("create", repo, kw["private"]))
-            return huggingface_hub.RepoUrl(f"https://huggingface.co/datasets/{repo}")
-
-        def repo_info(self, repo, **kw):
-            return type("Info", (), {"private": repo.endswith("private")})()
-
-        def upload_folder(self, **kw):
-            calls.append(("upload", kw["repo_id"]))
-
-    monkeypatch.setattr(export, "HfApi", Api)
-    assert export.push(tmp_path, "org/runs-private").endswith("/datasets/org/runs-private")
-    with pytest.raises(ValueError, match="public"):
-        export.push(tmp_path, "org/runs-public")
-    with pytest.raises(ValueError, match="ORG/NAME"):
-        export.push(tmp_path, "runs")
-    assert calls == [("create", "org/runs-private", True), ("upload", "org/runs-private"),
-                     ("create", "org/runs-public", True)]
 
 
 SPEC = ("name: {name}\nmodel: org/m\nagents:\n  count: 1\n{extra}task:\n"
@@ -424,7 +342,7 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     root = tracked_sweep(tmp_path / "sweep")
 
     def track(*flags, out="out"):
-        return CliRunner().invoke(cli.app, ["export", str(root), "--out", str(tmp_path / out),
+        return CliRunner().invoke(cli.app, ["export", str(root), "--output_dir", str(tmp_path / out),
                                             *flags])
 
     res = track("--push-to-hub")
@@ -475,7 +393,7 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     for key in layout:  # legion results on the downloaded leaf reads its runs/
         write(tmp_path / "leaf" / key, store.files[f"{seeds}/{key}"].decode())
     assert legion(tmp_path / "leaf") == {m: {"solo-s1": a["solo-s1"]} for m, a in scores.items()}
-    res = CliRunner().invoke(cli.app, ["export", str(root / "c0/sweep-abc-c0-r0"), "--out",
+    res = CliRunner().invoke(cli.app, ["export", str(root / "c0/sweep-abc-c0-r0"), "--output_dir",
                                        str(tmp_path / "single"), "--push_to_hub"])  # no arm
     ((_, one),) = legion(tmp_path / "single")["accuracy"].items()
     assert res.exit_code == 0 and copied(at(0))[0] == (
@@ -518,7 +436,7 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     loop = "loop:\n  every: turn_end\n  prompt: go\n  while:\n    until: 10m\n"
     budgets = tracked_sweep(tmp_path / "budgets", [  # as --match-tokens sets them: one arm
         (None, p, loop + f"    agent_output_tokens: {n}\n", 1.0) for p, n in (("p1", 10), ("p2", 20))])
-    res = CliRunner().invoke(cli.app, ["export", str(budgets), "--out", str(tmp_path / "b"),
+    res = CliRunner().invoke(cli.app, ["export", str(budgets), "--output_dir", str(tmp_path / "b"),
                                        "--push-to-hub"])
     assert res.exit_code == 0 and res.output.count("tracked:") == 1, res.output
     assert "arm serial pools runs whose agent_output_tokens, spec_digest differ" in res.output
@@ -527,12 +445,12 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     spec = budgets / "c1/sweep-abc-c1-r0/experiment/spec.yaml"
     spec.write_text(spec.read_text().replace("org/bench", "org/other"))
     store.files = {}
-    res = CliRunner().invoke(cli.app, ["export", str(budgets), "--out", str(tmp_path / "b2"),
+    res = CliRunner().invoke(cli.app, ["export", str(budgets), "--output_dir", str(tmp_path / "b2"),
                                        "--push-to-hub"])
     assert res.exit_code == 0 and "arm serial spans" in res.output and not store.files
     spec.write_text(spec.read_text().replace("org/other", "org/bench"))
     shutil.rmtree(budgets / "c0/sweep-abc-c0-r0/results")  # no Trial: it joins its arm's leaf
-    res = CliRunner().invoke(cli.app, ["export", str(budgets), "--out", str(tmp_path / "b3"),
+    res = CliRunner().invoke(cli.app, ["export", str(budgets), "--output_dir", str(tmp_path / "b3"),
                                        "--push-to-hub"])
     assert len(json.loads(store.files[at(1) + "/manifest.json"])["runs"]) == 2, res.output
     spec = root / "c2/sweep-abc-c2-r0/experiment/spec.yaml"  # solo-s1's p2, without mode:
@@ -545,53 +463,26 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     assert res.exit_code == 0 and at(1)  # solo-s2 still is
     unscored = tracked_sweep(tmp_path / "unscored", [(None, "p1", "", None)])  # no verifier result
     store.files = {}
-    res = CliRunner().invoke(cli.app, ["export", str(unscored), "--out", str(tmp_path / "u"),
+    res = CliRunner().invoke(cli.app, ["export", str(unscored), "--output_dir", str(tmp_path / "u"),
                                        "--push-to-hub"])
     assert res.exit_code == 0 and "not tracked: arm serial (0 scored tasks of 1)" in res.output
     assert not store.files  # an empty leaf is never uploaded
 
 
-def tracked_local_run(root: Path) -> Path:
-    """A finished local serial run of one agent with its Pi sessions, so its export derives
-    latency at the rates it is given."""
-    import yaml
-
-    from legion.harbor.spec import Spec, compile_spec
-
-    spec = Spec.model_validate(yaml.safe_load(SPEC.format(name="r", extra="mode: serial\n",
-                                                          problem="p1")))
-    compiled = compile_spec(spec, spec.task.model_dump(mode="json")).model_dump(
-        mode="json", by_alias=True, exclude_none=True)
-    bundle = root / ".legion" / "r-20261127-100000"
-    write(bundle / "run.json", json.dumps({
-        "swarm": "r", "started_at": "2026-11-27T10:00:00+00:00",
-        "ended_at": "2026-11-27T11:00:00+00:00", "spec": compiled,
-        "agents": [{"name": "a", "type": min(compiled["types"]), "worker": "w0"}],
-        "workers": [{"id": "w0", "crashes": 0}]}))
-    trial_result(bundle / "agents/_harbor/a/trials/r-a-t1", "r-a-t1")
-    write(bundle / "agents/_harbor/a/pi/sessions/s.jsonl", pi_session("safe"))
-    return bundle
-
-
-@pytest.mark.parametrize("other", ["runs", "rates"])
-def test_track_never_mixes_two_exports_in_one_leaf(tmp_path, hub, other):
+def test_track_never_mixes_two_exports_in_one_leaf(tmp_path, hub):
     """Bucket writes are not transactional. Two exports whose newest run starts at the same time
-    but that upload other files (other runs, or the same run at another decode rate),
-    interleaved as A's payload, B's payload and summary, then A's summary, make two leaves, each
+    but that upload other files (other runs), interleaved as A's payload, B's payload and summary, then A's summary, make two leaves, each
     of whose summary, manifest, rows and latency agree."""
     from tests.worker_fakes import MemoryStore
 
     stores, _ = hub
-    if other == "runs":  # B: p2 alone, A's newest run
-        root = tracked_sweep(tmp_path / "sweep", [(None, "p1", "", 1.0), (None, "p2", "", 0.0)])
-        a, b = [str(root)], [str(root / "c1/sweep-abc-c1-r0")]
-    else:
-        root = tracked_local_run(tmp_path / "local")
-        a, b = [str(root)], [str(root), "--decode-rate", "20"]
+    # B: p2 alone, A's newest run
+    root = tracked_sweep(tmp_path / "sweep", [(None, "p1", "", 1.0), (None, "p2", "", 0.0)])
+    a, b = [str(root)], [str(root / "c1/sweep-abc-c1-r0")]
     nested = []
 
     def export_(args, out):
-        return CliRunner().invoke(cli.app, ["export", *args, "--out", str(tmp_path / out),
+        return CliRunner().invoke(cli.app, ["export", *args, "--output_dir", str(tmp_path / out),
                                             "--push-to-hub"])
 
     class Interleaved(MemoryStore):
@@ -612,14 +503,8 @@ def test_track_never_mixes_two_exports_in_one_leaf(tmp_path, hub, other):
         rows = [json.loads(r) for r in store.files[f"{leaf}/index.jsonl"].splitlines()]
         assert summary["legion"]["digest"] == manifest["digest"] and leaf.endswith(manifest["digest"][:8])
         assert {r["job"] for r in rows} == {r[0] for r in manifest["runs"]}
-        if other == "runs":
-            found.append(len(manifest["runs"]))
-            continue
-        ((job, *_),) = manifest["runs"]
-        rate = json.loads(store.files[f"{leaf}/runs/{job}/latency.json"])["decode_rate"]
-        assert summary["metadata"]["rates"]["decode_rate"] == rate  # its own export's
-        found.append(rate)
-    assert sorted(found) == ([1, 2] if other == "runs" else [20, 50])
+        found.append(len(manifest["runs"]))
+    assert sorted(found) == [1, 2]
 
 
 def test_track_a_spawned_team_by_the_team_it_ran(tmp_path, hub):
@@ -632,7 +517,7 @@ def test_track_a_spawned_team_by_the_team_it_ran(tmp_path, hub):
         "agents:\n  count: 1\n", "agents:\n  roles:\n    lead:\n      count: 1\n    helper:\n"
         "      count: 0\n      workers:\n        max_extra: 1\nspawn:\n  lead:\n"
         "    types: [helper]\n    max: 1\n"))
-    res = CliRunner().invoke(cli.app, ["export", str(root), "--out", str(tmp_path / "out"),
+    res = CliRunner().invoke(cli.app, ["export", str(root), "--output_dir", str(tmp_path / "out"),
                                        "--push-to-hub"])
     assert res.exit_code == 0 and res.output.count("tracked:") == 1, res.output
     (leaf,) = tracked_leaves(stores["me/legion-evals"])
@@ -657,7 +542,7 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     write(unended / "run.json", json.dumps({**doc, "ended_at": None}))
     for path, message in ((sweep, "finish the sweep"), (running, "not settled"),
                           (unended, "has not ended")):
-        res = CliRunner().invoke(cli.app, ["export", str(path), "--out", str(tmp_path / "out"),
+        res = CliRunner().invoke(cli.app, ["export", str(path), "--output_dir", str(tmp_path / "out"),
                                            "--push-to-hub"])
         assert res.exit_code == 1 and message in res.output
         assert not (tmp_path / "out").exists()
@@ -740,7 +625,7 @@ def test_a_run_dir_with_a_linked_file_is_refused(sweep, tmp_path):
     receipt.unlink()
     write(tmp_path / "elsewhere.json", json.dumps({"phase": "preparing", "note": "outside"}))
     receipt.symlink_to(tmp_path / "elsewhere.json")
-    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--out", str(tmp_path / "out")])
+    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--output_dir", str(tmp_path / "out")])
     assert res.exit_code == 1 and "a symlink" in res.output
 
 
@@ -769,12 +654,12 @@ def test_env_files_take_export_with_any_whitespace(tmp_path):
 def test_symlinked_roots_and_run_files_are_refused(sweep, tmp_path):
     linked = tmp_path / "linked-sweep"
     linked.symlink_to(sweep)
-    res = CliRunner().invoke(cli.app, ["export", str(linked), "--out", str(tmp_path / "a")])
+    res = CliRunner().invoke(cli.app, ["export", str(linked), "--output_dir", str(tmp_path / "a")])
     assert res.exit_code == 1 and "a symlink" in res.output
     run = sweep / "c1" / "sweep-abc-c1-r0"
     write(tmp_path / "elsewhere.json", "{}")
     (run / "run.json").symlink_to(tmp_path / "elsewhere.json")  # what a local run reads first
-    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--out", str(tmp_path / "b")])
+    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--output_dir", str(tmp_path / "b")])
     assert res.exit_code == 1 and "run.json" in res.output
 
 
@@ -789,7 +674,7 @@ def test_stats_of_unsettled_and_empty_runs(sweep, tmp_path):
     rows[-1]["attempts"][0]["status"] = "setup_failed"
     (sweep / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     out = tmp_path / "out"
-    assert CliRunner().invoke(cli.app, ["export", str(sweep), "--out", str(out)]).exit_code == 0
+    assert CliRunner().invoke(cli.app, ["export", str(sweep), "--output_dir", str(out)]).exit_code == 0
     running = JobResult.model_validate_json((out / "solo__p1__sweep-abc-c2-r0/result.json")
                                             .read_text())
     (evals,) = running.stats.evals.values()
@@ -804,7 +689,7 @@ def test_a_board_too_large_to_scrub_is_left_out(run, tmp_path, monkeypatch):
     board = run / "_workers/w0/resources/message_board/board.jsonl"
     monkeypatch.setenv("LEGION_REDACT_MAX_BYTES", str(board.stat().st_size - 1))
     out = tmp_path / "out"
-    res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out)])
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(out)])
     assert res.exit_code == 0, res.output
     assert not list(out.rglob("board.md")) and not list(out.rglob("board.jsonl"))
     scan(out)
@@ -1107,7 +992,7 @@ def test_an_unreadable_session_or_board_never_stops_the_export(run, tmp_path, mo
     with (run / "_workers/w0/resources/message_board/board.jsonl").open("a") as f:
         f.write("{\n")
     out = tmp_path / "out"
-    res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out)])
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(out)])
     assert res.exit_code == 0, res.output
     derived = json.loads((out / RUN / "latency.json").read_text())
     assert derived["latency_s"] == 3.101 and derived["skipped"] == {
@@ -1116,7 +1001,7 @@ def test_an_unreadable_session_or_board_never_stops_the_export(run, tmp_path, mo
     def broken(*args):
         raise OSError("disk gone")
     monkeypatch.setattr(latency, "derive", broken)  # any other failure: no latency, still a job
-    res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(tmp_path / "o3")])
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(tmp_path / "o3")])
     assert res.exit_code == 0, res.output
     assert json.loads((tmp_path / "o3" / RUN / "latency.json").read_text()) == {
         "latency_s": None, "error": "OSError: disk gone"}
@@ -1166,7 +1051,7 @@ def test_the_workers_record_matches_reading_the_sessions_and_export_prefers_it(r
     record[1:] = [{"type": "call", "ts": T0, "new": 0, "out": 500}]  # 10 s: not the sessions'
     write(home / latency.RECORD, latency.dumps(record))
     out = tmp_path / "out"
-    assert CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out)]).exit_code == 0
+    assert CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(out)]).exit_code == 0
     assert json.loads((out / RUN / "latency.json").read_text())["agents"]["agent-001"] == 10.0
 
 
@@ -1201,17 +1086,17 @@ agents:
             'total_tokens': {'m': usage}, 'reason': 'final'}}]
     write(home / 'sessions/agent-001.jsonl', ''.join(json.dumps(e) + '\n' for e in events))
 
-    # Fake only the remote bucket; exercise the actual CLI --bucket merging path.
+    # Fake only the remote bucket; the run's run.env names it, so the CLI reads its bucket side.
+    write(run / 'run.env', 'BUCKET_ID=ns/test\n')
     class Bucket:
         prefix = ''
-        def __init__(self, url):
-            pass
+        def __init__(self, url, token=None):
+            assert url == 'hf://buckets/ns/test'
         def fetch(self, name, cache, *, threads=None):
             return export.Source(name, bucket=bucket)
     monkeypatch.setattr(export, 'Bucket', Bucket)
     out = tmp_path / 'exported'
-    res = CliRunner().invoke(cli.app, ['export', str(run), '--bucket',
-                                       'hf://buckets/ns/test', '--out', str(out)])
+    res = CliRunner().invoke(cli.app, ['export', str(run), '--output_dir', str(out)])
     assert res.exit_code == 0, res.output
     rows = [json.loads(x) for x in (out / 'index.jsonl').read_text().splitlines()]
     assert len(rows) == 2
@@ -1222,8 +1107,7 @@ agents:
     # Without events, fallback includes the bucket-only second Trial.
     (home / 'sessions/agent-001.jsonl').unlink()
     fallback = tmp_path / 'fallback'
-    res = CliRunner().invoke(cli.app, ['export', str(run), '--bucket',
-                                       'hf://buckets/ns/test', '--out', str(fallback)])
+    res = CliRunner().invoke(cli.app, ['export', str(run), '--output_dir', str(fallback)])
     assert res.exit_code == 0, res.output
     row = json.loads((fallback / 'index.jsonl').read_text().splitlines()[0])
     assert row['agent_tokens']['output'] == 5 and row['tokens']['output'] == 5
@@ -1232,10 +1116,66 @@ agents:
     spec = (run / 'experiment/spec.yaml').read_text().replace('count: 1', 'count: 2')
     write(run / 'experiment/spec.yaml', spec)
     missing = tmp_path / 'missing'
-    res = CliRunner().invoke(cli.app, ['export', str(run), '--bucket',
-                                       'hf://buckets/ns/test', '--out', str(missing)])
+    res = CliRunner().invoke(cli.app, ['export', str(run), '--output_dir', str(missing)])
     assert res.exit_code == 0, res.output
     assert json.loads((missing / 'index.jsonl').read_text().splitlines()[0])['tokens'] is None
+
+
+def test_slurm_runs_read_their_bucket_from_run_env_then_cluster_env(sweep, tmp_path, monkeypatch):
+    """No bucket flag: each attempt's BUCKET_ID comes from its run.env, else its cluster.env
+    (run.env wins), a bare name qualified by the spec's namespace, else HF_TOKEN's account; an
+    attempt without one is exported offline. One client per bucket."""
+    c1, c2 = sweep / "c1/sweep-abc-c1-r0", sweep / "c2/sweep-abc-c2-r0"
+    write(c1 / "cluster.env", "BUCKET_ID=ns/cluster\n")
+    with (c1 / "run.env").open("a") as f:
+        f.write("BUCKET_ID=run  # bare\n")
+    spec = c1 / "experiment/spec.yaml"
+    spec.write_text(spec.read_text() + "namespace: org\n")
+    write(c2 / "cluster.env", "export BUCKET_ID=cluster\n")  # no spec: the account's
+    fetched, clients, accounts = {}, [], []
+
+    class Hub:  # the Hub, faked: who HF_TOKEN is
+        def __init__(self, token=None):
+            pass
+
+        def whoami(self):
+            accounts.append("me")
+            return {"name": "me"}
+
+    class Bucket:
+        def __init__(self, url, token=None):
+            self.url = url
+            clients.append(url)
+
+        def fetch(self, name, cache, *, threads=None):
+            fetched[name] = self.url
+            return export.Source(name)
+
+    monkeypatch.setattr(export, "HfApi", Hub)
+    monkeypatch.setattr(export, "Bucket", Bucket)
+    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--output_dir", str(tmp_path / "out")])
+    assert res.exit_code == 0, res.output
+    assert fetched == {"sweep-abc-c1-r0": "hf://buckets/org/run",
+                       "sweep-abc-c2-r0": "hf://buckets/me/cluster"}  # c3 names none
+    assert sorted(clients) == ["hf://buckets/me/cluster", "hf://buckets/org/run"]
+    assert accounts == ["me"]
+    assert "3 runs" in res.output
+
+
+def test_local_runs_without_a_bucket_id_stay_offline(sweep, tmp_path, monkeypatch):
+    """A local bundle and a Slurm run without BUCKET_ID never reach the Hub."""
+    from tests.test_results import local_bundle
+
+    def offline(*args, **kwargs):
+        raise AssertionError("reached the Hub")
+
+    monkeypatch.setattr(export, "HfApi", offline)
+    monkeypatch.setattr(export, "Bucket", offline)
+    bundle = local_bundle(tmp_path / "local", [(1, ["a", "b"], "drained")], workers={"w0": 0})
+    res = CliRunner().invoke(cli.app, ["export", str(bundle), str(sweep),
+                                       "--output_dir", str(tmp_path / "out")])
+    assert res.exit_code == 0, res.output
+    assert "4 runs" in res.output
 
 
 def test_export_rejects_symlinked_events_directory(sweep, tmp_path):
@@ -1243,5 +1183,5 @@ def test_export_rejects_symlinked_events_directory(sweep, tmp_path):
     outside = tmp_path / 'outside-events'
     outside.mkdir()
     (run / 'events').symlink_to(outside, target_is_directory=True)
-    res = CliRunner().invoke(cli.app, ['export', str(run), '--out', str(tmp_path / 'out')])
+    res = CliRunner().invoke(cli.app, ['export', str(run), '--output_dir', str(tmp_path / 'out')])
     assert res.exit_code != 0 and 'symlink' in res.output
