@@ -686,7 +686,7 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     parallel = ("mode: parallel\nagents:\n  count: 3\nloop:\n  every: turn_end\n  prompt: go\n"
                 "  while:\n    until: 10m\n")
     assert describe(parallel, mode=None)[1][-1] == "parallel@3"
-    judges = [describe(parallel + f"selector:\n  model: {m}\n", mode=None)[2]["spec_digest"]
+    judges = [describe(parallel + f"selector:\n  enabled: true\n  model: {m}\n", mode=None)[2]["spec_digest"]
               for m in "ab"]
     assert judges[0] != judges[1]  # the run's selector is config, unlike the task's
     roles = "agents:\n  roles:\n    a: {count: 2, model: o/m}\n    b: {count: 2, model: o/n}\n"
