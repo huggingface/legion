@@ -1,16 +1,17 @@
 """`legion export --push-to-hub`: the exported runs uploaded to a bucket laid out for comparing evals
 (docs/export.md "Track evals"):
 
-    <model org>/<model name>/<revision>/<benchmark>/<mode>/<timestamp>_<runs digest>/
+    <model org>/<model name>/<revision>/<benchmark>/<mode>/<timestamp>_<digest>/
 
 One leaf per arm that `legion results` prints for the export (a parallel run's S1, Pass@k, ...
 share one), its mode the runs' own `mode:`. Its metrics are copied from what `legion results`
 computes. A leaf holds the runs' exported jobs under runs/, their index.jsonl rows,
 manifest.json (the compiled specs) and summary.json, uploaded last: a leaf without it is
 incomplete. A leaf is never
-overwritten: its last part is its newest run's start and a digest of its runs, so the same runs
-make the same leaf (tracked again, it is skipped), a retried or new run makes a new one, and two
-sets of runs never share one, even exported at once (bucket writes are not transactional).
+overwritten: its last part is its newest run's start and a digest of the files it holds, so the
+same export of the same runs makes the same leaf (tracked again, it is skipped), a retried or new
+run makes a new one, and two exports that differ in anything they upload (their runs, rates,
+redactions) never share one, even run at once (bucket writes are not transactional).
 """
 
 from __future__ import annotations
@@ -265,12 +266,30 @@ def summary(scored: list[dict], times: list[tuple], config: dict, head: str) -> 
     return {"metadata": metadata, "primary_metric": primary, "metrics": metrics}
 
 
+def _payload(files: list[tuple[Path, str]]) -> str:
+    """A digest of the files a leaf uploads, each by its path in the leaf."""
+    digest = hashlib.sha256()
+    for local, remote in sorted(files, key=lambda f: f[1]):
+        with local.open("rb") as f:
+            digest.update(f"{remote}\0{hashlib.file_digest(f, 'sha256').hexdigest()}\n".encode())
+    return digest.hexdigest()
+
+
+def _bodies(local: Path, manifest: dict, doc: dict, keep: export.Secrets,
+            digest: str | None = None) -> None:
+    """A leaf's manifest.json and summary.json, cleaned, with its digest when known."""
+    export.put(local / "manifest.json", json.dumps(
+        manifest | ({"digest": digest} if digest else {}), indent=2), keep)
+    export.put(local / "summary.json", json.dumps(
+        doc | ({"legion": {"digest": digest}} if digest else {}), indent=2, default=str), keep)
+
+
 def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: list[dict],
-           skipped: list[str]) -> dict[str, dict]:
-    """Leaf path -> the leaf's sources, rows, times, specs and config: one per arm `legion results`
-    prints for the export (`scored`: its rows as results reads them), runs whose rows make
-    several arms (a parallel run's S1, Pass@k, ...) joining them into one leaf. A sweep's attempts
-    that are not their cell's selected one are left out. A run without a spec, `mode:` or task
+           skipped: list[str]) -> list[dict]:
+    """Each leaf's path (but the digest track() adds), sources, rows, times, specs and config:
+    one per arm `legion results` prints for the export (`scored`: its rows as results reads
+    them), runs whose rows make several arms (a parallel run's S1, Pass@k, ...) joining them
+    into one leaf. A sweep's attempts that are not their cell's selected one are left out. A run without a spec, `mode:` or task
     repo is added to `skipped`, and so is its arm, or an arm whose runs need two paths."""
     by_job: dict[str, list[dict]] = {}
     for row in rows:
@@ -310,7 +329,7 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
             fit[0][1].append(job)
         else:
             skipped.append(f"not tracked: {runs[job][0].name} (no scored rows)")
-    found: dict[str, dict] = {}
+    found: list[dict] = []
     for names, jobs in sorted(arms, key=lambda a: sorted(a[0])):
         label = ", ".join(sorted(names))
         if missing := [j for j in jobs if j not in runs]:
@@ -329,21 +348,20 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
                            f"for {path[-1]})")
             continue
         jobs.sort()
-        digest = _digest([[j, runs[j][0].name, runs[j][0].status] for j in jobs])  # the runs only
-        key = "/".join((*path, f"{_stamp(max(starts))}_{digest[:8]}"))  # its newest run's start
         configs = [runs[j][4] for j in jobs]
         config = _agree(configs)  # a field the runs disagree on is null
         if pooled := sorted(k for k, v in config.items()
                             if v is None and any(c[k] is not None for c in configs)):
             skipped.append(f"note: arm {label} pools runs whose {', '.join(pooled)} differ (null)")
-        found[key] = {
-            "head": head, "sources": [(runs[j][0], j) for j in jobs], "config": config | {"arms": sorted(names)},
+        found.append({
+            "prefix": "/".join((*path, _stamp(max(starts)))), "head": head,
+            "sources": [(runs[j][0], j) for j in jobs], "config": config | {"arms": sorted(names)},
             "rows": [r for j in jobs for r in by_job.get(j, [])],
             "times": [(runs[j][5], (export.load_json(out / j / "result.json") or {}).get(
                 "finished_at")) for j in jobs],
             "specs": {runs[j][4]["spec_digest"]: runs[j][1] for j in jobs},
             "runs": [[j, runs[j][0].name, runs[j][0].status, runs[j][4]["spec_digest"],
-                      runs[j][2]] for j in jobs], "digest": digest}
+                      runs[j][2]] for j in jobs]})
     return found
 
 
@@ -379,18 +397,18 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
           store: HubBucketStore) -> Iterator[str]:
     """Upload each leaf of the exported runs in `out` (export() wrote it, `rows` its index) to
     `store` (bucket() made it), its summary.json last; a leaf already tracked is skipped, one
-    taken by other runs refused, one with no scored task skipped. Yields a line per leaf as it
-    goes, so the lines before a failure are still shown."""
+    whose digest names other files refused, one with no scored task skipped. Yields a line per
+    leaf as it goes, so the lines before a failure are still shown."""
     skipped: list[str] = []
     scored = evidence.load_paths([out])  # as `legion results` reads an export
     found = leaves(sources, out, rows, scored, skipped)
     yield from skipped
-    keep = secrets.with_values({v for g in found.values() for s, _ in g["sources"]
+    keep = secrets.with_values({v for g in found for s, _ in g["sources"]
                                 for v in export.run_secrets(s, secrets).values})
     url = f"hf://buckets/{store.bucket_id}"
     _private(store)  # made public since bucket() checked it
     with tempfile.TemporaryDirectory() as tmp:
-        for n, (leaf, group) in enumerate(found.items()):
+        for n, group in enumerate(found):
             local = Path(tmp) / str(n)
             jobs = {job for _, job in group["sources"]}
             doc = summary([r for r in scored if r["job"] in jobs], group["times"], group["config"],
@@ -399,27 +417,28 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
                 yield (f"not tracked: arm {', '.join(group['config']['arms'])} ({done} scored "
                        f"tasks of {doc['metadata']['total_samples']})")
                 continue
+            manifest = {"specs": group["specs"], "runs": group["runs"], "legion": legion.__version__}
+            export.put(local / "index.jsonl", "".join(json.dumps(r, default=str) + "\n"
+                                                      for r in group["rows"]), keep)
+            files = [(p, f"runs/{job}/{p.relative_to(out / job).as_posix()}")
+                     for _, job in group["sources"]
+                     for p in sorted((out / job).rglob("*")) if p.is_file()]
+            _bodies(local, manifest, doc, keep)  # first without the digest, which covers them
+            digest = _payload(files + [(local / f, f) for f in (
+                "index.jsonl", "manifest.json", "summary.json")])  # as cleaned
+            _bodies(local, manifest, doc, keep, digest)
+            leaf = f"{group['prefix']}_{digest[:8]}"
             if store.first(f"{leaf}/summary.json") is not None:
                 store.download([(f"{leaf}/summary.json", local / "old.json")])
                 old = json.loads((local / "old.json").read_text()).get("legion") or {}
-                if old.get("digest") != group["digest"]:
-                    raise ValueError(f"{leaf}: tracked already with other runs, not overwritten")
+                if old.get("digest") != digest:
+                    raise ValueError(f"{leaf}: tracked already with other files, not overwritten")
                 yield f"already tracked: {url}/{leaf}"
                 continue
-            export.put(local / "index.jsonl", "".join(json.dumps(r, default=str) + "\n"
-                                                      for r in group["rows"]), keep)
-            export.put(local / "manifest.json", json.dumps({
-                "specs": group["specs"], "runs": group["runs"], "digest": group["digest"],
-                "legion": legion.__version__}, indent=2), keep)
-            export.put(local / "summary.json", json.dumps(
-                doc | {"legion": {"digest": group["digest"]}}, indent=2, default=str), keep)
             if dirty := [p.name for p in local.iterdir() if keep.scrubber.found(p)]:
                 raise ValueError(f"{leaf}: secrets remain in {dirty}, not tracked")
-            files = [(p, f"{leaf}/runs/{job}/{p.relative_to(out / job).as_posix()}")
-                     for _, job in group["sources"]
-                     for p in sorted((out / job).rglob("*")) if p.is_file()]
-            store.upload(files + [(local / f, f"{leaf}/{f}") for f in ("index.jsonl",
-                                                                         "manifest.json")])
+            store.upload([(p, f"{leaf}/{r}") for p, r in files] + [
+                (local / f, f"{leaf}/{f}") for f in ("index.jsonl", "manifest.json")])
             store.upload([(local / "summary.json", f"{leaf}/summary.json")])  # complete
             yield f"tracked: {url}/{leaf}"
     _private(store)  # made public meanwhile

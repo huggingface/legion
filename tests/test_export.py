@@ -551,40 +551,75 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     assert not store.files  # an empty leaf is never uploaded
 
 
-def test_track_never_mixes_two_exports_of_other_runs(tmp_path, hub):
-    """Bucket writes are not transactional. Two exports of other runs whose newest run starts at
-    the same time, interleaved as A's payload, B's payload and summary, then A's summary, make
-    two leaves, each of whose summary, manifest and rows name the same runs."""
+def tracked_local_run(root: Path) -> Path:
+    """A finished local serial run of one agent with its Pi sessions, so its export derives
+    latency at the rates it is given."""
+    import yaml
+
+    from legion.harbor.spec import Spec, compile_spec
+
+    spec = Spec.model_validate(yaml.safe_load(SPEC.format(name="r", extra="mode: serial\n",
+                                                          problem="p1")))
+    compiled = compile_spec(spec, spec.task.model_dump(mode="json")).model_dump(
+        mode="json", by_alias=True, exclude_none=True)
+    bundle = root / ".legion" / "r-20261127-100000"
+    write(bundle / "run.json", json.dumps({
+        "swarm": "r", "started_at": "2026-11-27T10:00:00+00:00",
+        "ended_at": "2026-11-27T11:00:00+00:00", "spec": compiled,
+        "agents": [{"name": "a", "type": min(compiled["types"]), "worker": "w0"}],
+        "workers": [{"id": "w0", "crashes": 0}]}))
+    trial_result(bundle / "agents/_harbor/a/trials/r-a-t1", "r-a-t1")
+    write(bundle / "agents/_harbor/a/pi/sessions/s.jsonl", pi_session("safe"))
+    return bundle
+
+
+@pytest.mark.parametrize("other", ["runs", "rates"])
+def test_track_never_mixes_two_exports_in_one_leaf(tmp_path, hub, other):
+    """Bucket writes are not transactional. Two exports whose newest run starts at the same time
+    but that upload other files (other runs, or the same run at another decode rate),
+    interleaved as A's payload, B's payload and summary, then A's summary, make two leaves, each
+    of whose summary, manifest, rows and latency agree."""
     from tests.worker_fakes import MemoryStore
 
     stores, _ = hub
-    root = tracked_sweep(tmp_path / "sweep", [(None, "p1", "", 1.0), (None, "p2", "", 0.0)])
+    if other == "runs":  # B: p2 alone, A's newest run
+        root = tracked_sweep(tmp_path / "sweep", [(None, "p1", "", 1.0), (None, "p2", "", 0.0)])
+        a, b = [str(root)], [str(root / "c1/sweep-abc-c1-r0")]
+    else:
+        root = tracked_local_run(tmp_path / "local")
+        a, b = [str(root)], [str(root), "--decode-rate", "20"]
     nested = []
 
-    def export_(path, out):
-        return CliRunner().invoke(cli.app, ["export", str(path), "--out", str(tmp_path / out),
+    def export_(args, out):
+        return CliRunner().invoke(cli.app, ["export", *args, "--out", str(tmp_path / out),
                                             "--push-to-hub"])
 
     class Interleaved(MemoryStore):
         def upload(self, files):
             super().upload(files)
             if len(self.uploads) == 1:  # A's payload is up, its summary not yet: B runs now
-                nested.append(export_(root / "c1/sweep-abc-c1-r0", "b"))  # p2 alone: A's newest
+                nested.append(export_(b, "b"))
 
     store = stores["me/legion-evals"] = Interleaved()
-    res = export_(root, "a")
+    res = export_(a, "a")
     assert res.exit_code == 0 and nested[0].exit_code == 0, res.output + nested[0].output
     leaves = tracked_leaves(store)
     assert len(leaves) == 2 and len({k.rsplit("_", 1)[0] for k in leaves}) == 1  # one start
     assert [len(store.uploads[n]) for n in (2, 3)] == [1, 1]  # B's summary, then A's
-    runs = []
+    found = []
     for leaf in leaves:
         summary, manifest = (json.loads(store.files[f"{leaf}/{f}.json"]) for f in ("summary", "manifest"))
         rows = [json.loads(r) for r in store.files[f"{leaf}/index.jsonl"].splitlines()]
         assert summary["legion"]["digest"] == manifest["digest"] and leaf.endswith(manifest["digest"][:8])
         assert {r["job"] for r in rows} == {r[0] for r in manifest["runs"]}
-        runs.append(len(manifest["runs"]))
-    assert sorted(runs) == [1, 2]  # B's p2, A's p1 and p2
+        if other == "runs":
+            found.append(len(manifest["runs"]))
+            continue
+        ((job, *_),) = manifest["runs"]
+        rate = json.loads(store.files[f"{leaf}/runs/{job}/latency.json"])["decode_rate"]
+        assert summary["metadata"]["rates"]["decode_rate"] == rate  # its own export's
+        found.append(rate)
+    assert sorted(found) == ([1, 2] if other == "runs" else [20, 50])
 
 
 def test_track_a_spawned_team_by_the_team_it_ran(tmp_path, hub):

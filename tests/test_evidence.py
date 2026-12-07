@@ -372,6 +372,20 @@ def test_index_without_summary_preserves_recorded_rates_and_rejects_invalid_meta
         comparison.compare([out])
 
 
+def test_a_tracked_leaf_with_a_job_named_result_json_reads_it_under_runs(tmp_path):
+    """A leaf's runs/result.json/ is a job folder, not the result file of a job named `runs`."""
+    bucket = tmp_path / 'bucket'
+    trial_result(bucket / 'agent/a/harness/results/t1', 't1')
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+    out = tmp_path / 'out'
+    export.export([export.Source('result.json', bucket=bucket)], out, export.Secrets(shell=False),
+                  prefill_rate=120, decode_rate=10)
+    (out / 'summary.json').unlink()
+    (out / 'runs').mkdir()
+    (out / 'result.json').rename(out / 'runs/result.json')  # a tracked leaf's layout
+    assert comparison.compare([out], decode_rate=20)['rates'] == {'prefill_rate': 120, 'decode_rate': 20}
+
+
 def test_an_export_with_a_job_named_runs_reads_each_job_beside_its_index(tmp_path):
     """A job named `runs` whose Trial is named like another job (runs/t1 beside t1/): t1's
     latency records are its own folder's, not that Trial's."""
