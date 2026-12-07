@@ -454,7 +454,9 @@ top-level `selector` ranks finished candidates using Chat Completions. Set
 `selector: {}` to inherit the worker model and inference, or set `selector.model` and
 `selector.inference` to override them. The selector can read candidate files kept by Harbor
 via `selector.artifact`, for example `[/app/proof.md]`. It can also use kept trajectories
-and answers. The chosen Trial keeps its own verifier grade.
+and answers. The chosen Trial keeps its own verifier grade. A `mode: team` spec with fixed
+roles can set the same `selector`: it chooses among the team's agents after the final round
+([team selection](results.md#team-selection)).
 
 A parallel search can use `stop_on_success: true` with a trusted sidecar check instead.
 The controller stops the run on the first reported success and Harbor verifies the

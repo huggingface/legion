@@ -2,6 +2,16 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-07 · Team selection
+
+`selector:` is now accepted on `mode: team` specs with fixed roles
+([team selection](results.md#team-selection)). The SmallMath and AoPS `team.yaml` specs set
+`selector: {}`; a Slurm launch of either needs `bucket_id`, as their sweeps already set.
+`legion.selector_config.for_parallel_run` is renamed `for_run`. `legion results
+--selector-spec` now resolves a spec's `selector:` block as the controller does, including its
+default output budget: a cache written earlier from such a spec reports a configuration
+mismatch, so start a new cache or replay it offline with `--selector-cache` alone.
+
 ## 2026-12-06 · Task dataset IDs
 
 `task.repo` now requires a bare Hugging Face dataset ID (`owner/repo`). Replace full

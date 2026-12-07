@@ -8,7 +8,7 @@ Adapted from [MathArena/smallmath](https://huggingface.co/datasets/MathArena/sma
 | --- | --- |
 | [parallel.yaml](parallel.yaml) | Four independent agents and a selector: S1, Vote@4, Pass@4, Select@4 |
 | [serial.yaml](serial.yaml) | One agent with an extended output budget: `serial` |
-| [team.yaml](team.yaml) | Four agents sharing a local message board: Team@4 |
+| [team.yaml](team.yaml) | Four agents sharing a local message board and a selector: Team@4, Select(Team@4) |
 
 All specs use Qwen/Qwen3.5-9B with thinking off and default to local compute with Podman. Start an OpenAI-compatible vLLM server with tool calling enabled, reachable from the controller and Trial containers. Set `HF_TOKEN` if required for dataset access. If inference requires authentication, set `INFERENCE_API_KEY_ENV` to the name of the variable holding the key. The pinned tasks use allowlist networking; use Podman or local Docker as described in the [local guide](../../docs/local.md).
 
@@ -39,4 +39,13 @@ uv run legion export runs/smallmath-serial --bucket "hf://buckets/$BUCKET_ID" --
 uv run legion results exports/parallel exports/serial exports/team --baseline S1
 ```
 
-S1 is single-agent accuracy; Vote@4 scores the majority answer, Pass@4 whether any independent Trial passes, and Select@4 the selector's chosen Trial. Team@4 reports mean collaborating Trial accuracy; `serial` reports the single Trial. Results derive critical-path latency from recorded token usage and configured throughput rates: S1 uses the mean worker clock; Vote@4 and Pass@4 use the largest worker clock, and Select@4 adds selector time to the largest worker clock; team latency accounts for message dependencies. These are modeled latency estimates, not wall-clock measurements. See the [results guide](../../docs/results.md) for scoring, rate overrides and limitations.
+S1 is single-agent accuracy; Vote@4 scores the majority answer, Pass@4 whether any independent Trial passes, and Select@4 the selector's chosen Trial. Team@4 reports mean collaborating Trial accuracy, and Select(Team@4) the Trial the selector chose among the four agents after the team's final round; `serial` reports the single Trial. Results derive critical-path latency from recorded token usage and configured throughput rates: S1 uses the mean worker clock; Vote@4 and Pass@4 use the largest worker clock, and Select@4 adds selector time to the largest worker clock; team latency accounts for message dependencies, and Select(Team@4) adds selector time to it. Select@4 and Select(Team@4) count the selector's tokens with the agents'. These are modeled latency estimates, not wall-clock measurements. See the [results guide](../../docs/results.md) for scoring, rate overrides and limitations.
+
+A team export without a controller selection can be scored offline. `--select 4` replays one selector call per four-agent team with the settings in `team.yaml`'s `selector:` block and caches each choice; rerun with only `--selector-cache` to replay the cache without calling the model.
+
+```sh
+uv run legion results exports/parallel exports/serial exports/team --baseline S1 \
+  --select 4 --selector-spec experiments/smallmath/team.yaml --selector-cache exports/team-selector.jsonl
+uv run legion results exports/parallel exports/serial exports/team --baseline S1 \
+  --select 4 --selector-cache exports/team-selector.jsonl
+```

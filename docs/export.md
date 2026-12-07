@@ -114,8 +114,8 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    child). Replay joins the sender's post result by message ID and falls back to the board's
    `created_at` for uncaptured posts. New wake prompts record the delivered IDs. Older
    prompts resolve each of their notice lines against the board.
-5. **Latency.** The run's is the largest clock over its agents. For a parallel run with a
-   selector, the controller adds a `_selector` stream. Its `after` field names the workers
+5. **Latency.** The run's is the largest clock over its agents. For a parallel run or a team
+   with a selector, the controller adds a `_selector` stream. Its `after` field names the workers
    whose completed clocks it joins. Its calls add prefill and output time to the largest
    worker clock. Rule 1 charges the first prompt in full and the growth of the retry prompt.
    A shorter retry prompt is charged in full. Provider cache counts are recorded for reference.
@@ -123,7 +123,7 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    is disabled. Both calls contribute to the same replay stream.
    The controller writes this stream to the run's `latency.jsonl` in the local bundle or
    bucket. Export combines it with the worker streams and preserves the selected Trial ID.
-   Missing selector usage leaves Select@k latency unscored while worker metrics can still replay.
+   Missing selector usage leaves Select@k and Select(Team@k) latency unscored while worker metrics can still replay.
    Selector prompts can include ATIF tool calls and bounded tool observations alongside agent
    messages. The context window sets the candidate text budget when it is known.
 
