@@ -20,6 +20,7 @@ from pydantic import (
     AfterValidator,
     BaseModel,
     Field,
+    StrictBool,
     field_validator,
     model_serializer,
     model_validator,
@@ -1304,10 +1305,14 @@ EvalMode = Literal["parallel", "serial", "team"]
 
 
 class RunSelector(BaseModel):
-    """A controller-side choice among the finished Trials of a parallel run or a team."""
+    """A controller-side choice among the finished Trials of a parallel run or a team. A Harbor
+    spec must say `enabled: true` (`harbor.spec.Spec`); `enabled: false` turns the block off
+    (`selector_switch`), so a validated selector is always on. A compiled spec stored before
+    `enabled` existed has none: it was on."""
 
     model_config = {"extra": "forbid"}
 
+    enabled: StrictBool = True
     model: str | None = None
     inference: Inference | None = None
     artifact: list[str] = Field(default_factory=list)
@@ -1332,6 +1337,26 @@ class RunSelector(BaseModel):
             raise ValueError("selector.inference: use existing endpoints or inherit the workers' hf_jobs")
         if block.api_format not in ("openai_chat_completions", "vllm_chat_completions"):
             raise ValueError("selector requires Chat Completions inference")
+
+
+def selector_switch(value: Any, *, required: bool = False) -> Any:
+    """A `selector:` block before validation: None (no selection) when it says `enabled: false`,
+    whatever else it sets, so a disabled selector meets none of a selector's constraints.
+    `required`: the block must say `enabled` (a Harbor spec's)."""
+    if isinstance(value, RunSelector):
+        return value if value.enabled else None
+    if isinstance(value, dict):
+        if required and "enabled" not in value:
+            raise ValueError("selector.enabled is required: set `enabled: true` to select a Trial, "
+                             "or `enabled: false` (or leave `selector:` out) to run without selection")
+        if value.get("enabled") is False:
+            return None
+    return value
+
+
+def selector_enabled(block: Any) -> bool:
+    """Whether a spec's raw `selector:` block (a stored or exported spec's) selects."""
+    return selector_switch(block) is not None
 
 
 class SwarmSpec(BaseModel):
@@ -1371,6 +1396,11 @@ class SwarmSpec(BaseModel):
         verify wait (`HarborSpec.verify_wait`) plus STOP_SLACK_S."""
         return max((ts.harbor.verify_wait for ts in self.types.values() if ts.harbor),
                    default=VERIFY_WAIT) + STOP_SLACK_S
+
+    @field_validator("selector", mode="before")
+    @classmethod
+    def _selector_switch(cls, value: Any) -> Any:
+        return selector_switch(value)
 
     @field_validator("tools_version")
     @classmethod

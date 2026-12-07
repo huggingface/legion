@@ -19,6 +19,7 @@ agents:
   count: 4
 team_file: team.md
 selector:  # after the final round, choose one agent's Trial by its graded proof
+  enabled: true
   artifact: [/app/proof.md]
 resources:
   message_board:

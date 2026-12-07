@@ -13,7 +13,8 @@ task:
   revision: 57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc
 agents:
   count: ${N:-4}
-selector: {}  # rank the kept solutions using the workers' inference settings
+selector:  # rank the kept solutions using the workers' inference settings
+  enabled: true
 environment:
   backend: podman
 workers:

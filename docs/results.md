@@ -119,7 +119,8 @@ flags replay the recorded calls, including those from the selector.
 
 ### Team selection
 
-A `mode: team` spec can set `selector:` with the same fields and defaults as a parallel spec.
+A `mode: team` spec can set `selector:` with the same fields and defaults as a parallel spec
+([enabling a selector](#enabling-a-selector)).
 It requires fixed roles with at least two agents in total, a loop, no spawn, one
 `task.selector` shared by every agent (candidates must answer the same problem; a compiled
 spec whose roles pin different tasks is refused) and
@@ -150,8 +151,8 @@ to `Team@k`, which keeps the team's mean Trial accuracy. Following Avalon-M1 App
 With `--metric reward`, Team@k reports the team's mean reward and its own critical path, and
 there is no selected arm.
 
-Team runs without a controller selection, such as exports of runs launched without
-`selector:`, can be scored offline. `--select K` makes one selector call for each complete
+Team runs without a controller selection, such as exports of runs launched without an
+enabled `selector:`, can be scored offline. `--select K` makes one selector call for each complete
 K-agent team, over the same candidates in the same order, and caches it by prompt in
 `--selector-cache`. Teams whose prompts are identical share one call and its choice, so a
 cache-only replay reports what the live replay did. With `--selector-spec`, the spec's
@@ -177,7 +178,25 @@ latency over the same paired latency-complete tasks. The 95% interval resamples 
 JSON also reports the median of defined per-task ratios. Zero-latency tasks stay in the
 paired count. A zero denominator leaves its ratio undefined.
 
-With `selector: {}`, the first call uses the workers' explicit `inference.max_tokens` when
+#### Enabling a selector
+
+A spec's `selector:` block must set `enabled`:
+
+```yaml
+selector:
+  enabled: true                # choose one Trial after the run
+  artifact: [/app/proof.md]    # optional: the candidate file to read
+```
+
+`selector: {}` is refused with an error that asks for `selector.enabled`. With
+`enabled: false` the block is ignored, whatever else it sets, so the run has no selector and
+none of its requirements (two agents, one shared task, no `stop_on_success`, a remote run's
+`bucket_id`). A launch can therefore turn one off without editing the spec:
+`legion launch experiments/imo-proofbench/team.yaml --selector.enabled false --agents.count 1`.
+`--selector-spec` resolves an enabled block as the controller does; a spec without one falls
+back to the workers' model and inference.
+
+With `selector.enabled: true` and no `model` or `inference`, the first call uses the workers' explicit `inference.max_tokens` when
 set. The fallback is the loop's per-agent output budget or 32,768 tokens, capped at half the
 known context window. Selector requests use the worker turn timeout, with a minimum of 120
 seconds. If the first response needs correction, the selector asks for the choice alone and

@@ -48,7 +48,14 @@ from pydantic import ValidationError
 from legion.buckets import bucket_url, resolve_bucket_id
 from legion.hub_retry import HubCooldown, HubStopped, retry, retry_delay, transient
 from legion.hub_retry import _chain as _causes
-from legion.models import CommsSpec, SwarmSpec, board_url_default, load_spec_yaml, max_workers
+from legion.models import (
+    CommsSpec,
+    SwarmSpec,
+    board_url_default,
+    load_spec_yaml,
+    max_workers,
+    selector_enabled,
+)
 from legion.profiles import overlay
 from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import Spec, resolve, validation_lines
@@ -232,7 +239,7 @@ def secret_names(data: Any) -> list[tuple[Any, str]]:
     named.append(((data.get("comms") or {}).get("invite_env"), "comms.invite_env"))
     # the inference keys (a swarm's or a Harbor run's block, a type's or a role's own), and a
     # Harbor spec's resources' tokens
-    selector = data.get("selector")
+    selector = data.get("selector") if selector_enabled(data.get("selector")) else None
     blocks = [("inference", data.get("inference")),
               ("selector.inference", selector.get("inference") if isinstance(selector, dict) else None)] + [
         (f"{where}.{n}.inference", x.get("inference"))

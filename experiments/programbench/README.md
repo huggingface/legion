@@ -37,7 +37,7 @@ its previous source and PRs.
 
 ## Results
 
-The spec is `mode: team` with `selector: {}`: once the round ends and the worker has synced,
+The spec is `mode: team` with `selector.enabled: true`: once the round ends and the worker has synced,
 the controller asks the workers' model to choose one agent's Trial, read from its trajectory
 and final answer. `legion results` reports Team@2 (mean Trial accuracy over the two agents'
 own submissions) and Select(Team@2) (the chosen Trial's grade). Select(Team@2) latency adds the

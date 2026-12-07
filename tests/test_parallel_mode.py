@@ -43,7 +43,7 @@ BASE = {'name': 'parallel', 'mode': 'parallel', 'task': TASK, 'model': 'fake-mod
         'agents': {'count': 2}, 'loop': {'prompt': 'Solve', 'while': {'until': '1m'}}}
 
 
-@pytest.mark.parametrize('selector', [None, {}, {'artifact': ['/app/answer.txt']}])
+@pytest.mark.parametrize('selector', [None, {'enabled': True}, {'enabled': True, 'artifact': ['/app/answer.txt']}])
 def test_parallel_schema(selector):
     spec = Spec.model_validate({**BASE, 'selector': selector})
     compiled = compile_spec(spec, TASK)
@@ -60,15 +60,15 @@ def test_parallel_schema(selector):
     ({'mode': 'serial'}, 'serial mode requires one'),
     ({'team_file': 'team.md'}, 'no team_file'),
     ({'task': {**TASK, 'selector': ['a', 'b']}}, 'one task.selector'),
-    ({'selector': {}, 'compute': 'slurm'}, 'requires bucket_id'),
-    ({'selector': {}, 'harness': 'codex'}, 'Chat Completions'),
+    ({'selector': {'enabled': True}, 'compute': 'slurm'}, 'requires bucket_id'),
+    ({'selector': {'enabled': True}, 'harness': 'codex'}, 'Chat Completions'),
     ({'resources': {'message_board': {'channels': ['general']}}}, 'no shared resources'),
-    ({'mode': None, 'selector': {}}, 'selector requires parallel or team'),
-    ({'selector': {'artifact': ['../file']}}, 'inside the Trial'),
-    ({'selector': {'inference': {'urls': ['http://localhost'], 'api_format': 'openai_responses'}}},
+    ({'mode': None, 'selector': {'enabled': True}}, 'selector requires parallel or team'),
+    ({'selector': {'enabled': True, 'artifact': ['../file']}}, 'inside the Trial'),
+    ({'selector': {'enabled': True, 'inference': {'urls': ['http://localhost'], 'api_format': 'openai_responses'}}},
      'Chat Completions'),
     ({'stop_on_success': True, 'success_check': {'service': 'maze', 'command': 'check'},
-      'selector': {}}, 'stop_on_success disabled'),
+      'selector': {'enabled': True}}, 'stop_on_success disabled'),
 ])
 def test_parallel_schema_rejects_incompatible_fields(fields, error):
     with pytest.raises(ValueError, match=error):
@@ -112,6 +112,7 @@ def _reply(choice, *, prompt=80, cached=30):
 
 def _run_local(tiny, url, *, selector_block=None):
     selector_block = selector_block or f'''selector:
+  enabled: true
   model: chooser
   inference:
     urls: [{url}]
@@ -206,7 +207,7 @@ def remote_run(tmp_path, store, jobs, settings, clock):
         spec = compile_spec(Spec.model_validate({
             **BASE, 'name': name, 'compute': {'kind': 'slurm', 'partition': 'cpu'},
             'bucket_id': 'ns/results',
-            'selector': {} if inherit else {'inference': {'urls': [REMOTE_URL], 'api_key_env': selector_key}},
+            'selector': {'enabled': True} if inherit else {'enabled': True, 'inference': {'urls': [REMOTE_URL], 'api_key_env': selector_key}},
             'inference': {'urls': [REMOTE_URL if inherit else 'http://workers.example/v1'],
                           'reasoning_effort': 'off', 'context_window': 262144},
             'workers': {'turn_timeout': '6m'},
@@ -531,7 +532,7 @@ def test_local_selector_degradation_preserves_workers(tiny, selection_endpoint, 
 @pytest.mark.parametrize('record', ['missing', 'empty', 'invalid-json', 'multiple', 'no-calls'])
 def test_bad_or_missing_selector_stream_retains_worker_evidence(tmp_path, record):
     source = _bucket_run(tmp_path / 'parallel', 'parallel', [10, 20])
-    source.spec['selector'] = {}
+    source.spec['selector'] = {'enabled': True}
     path = source.bucket / latency.RECORD
     header = {'format': latency.FORMAT, 'agent': latency.SELECTOR, 'after': ['a1', 'a2'],
               'sources': 0, 'skipped': 0, 'selected': None}
@@ -613,7 +614,7 @@ def test_named_team_and_derived_serial_arms(tmp_path):
 
 def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, monkeypatch, respx_mock):
     worker = {'urls': ['http://worker.example/v1'], 'context_window': 16000}
-    spec = compile_spec(Spec.model_validate({**BASE, 'selector': {}, 'inference': worker}), TASK)
+    spec = compile_spec(Spec.model_validate({**BASE, 'selector': {'enabled': True}, 'inference': worker}), TASK)
     spec.types['agent'].resolved_model.context_window = 32000
     model, block, timeout = selector_config.for_run(spec)
     assert model == BASE['model'] and block.urls == worker['urls'] and block.context_window == 32000
@@ -622,11 +623,11 @@ def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, mo
     _, block, _ = selector_config.for_run(spec)
     assert block.context_window == 16000 and block.max_tokens == 8000
     assert ('CUSTOM_SELECTOR_KEY', 'selector.inference.api_key_env') in rundir.secret_names({
-        'selector': {'inference': {'api_key_env': 'CUSTOM_SELECTOR_KEY'}}})
+        'selector': {'enabled': True, 'inference': {'api_key_env': 'CUSTOM_SELECTOR_KEY'}}})
     with pytest.raises(ValueError, match='selector.inference.urls'):
         compile_spec(Spec.model_validate({**BASE, 'compute': 'slurm', 'bucket_id': 'ns/results',
                                          'inference': worker,
-                                         'selector': {'inference': {'urls': ['http://127.0.0.1/v1']}}}), TASK)
+                                         'selector': {'enabled': True, 'inference': {'urls': ['http://127.0.0.1/v1']}}}), TASK)
 
     inference = Inference()
     monkeypatch.setattr(selector, 'get_token', lambda: 'saved-login-token')
@@ -642,10 +643,10 @@ def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, mo
 
 
 @pytest.mark.parametrize('worker_cap,selector_block,expected', [
-    (None, {}, 2048),
-    (8192, {}, 8192),
-    (8192, {'inference': {'urls': [REMOTE_URL]}}, None),
-    (8192, {'inference': {'urls': [REMOTE_URL], 'max_tokens': 512}}, 512),
+    (None, {'enabled': True}, 2048),
+    (8192, {'enabled': True}, 8192),
+    (8192, {'enabled': True, 'inference': {'urls': [REMOTE_URL]}}, None),
+    (8192, {'enabled': True, 'inference': {'urls': [REMOTE_URL], 'max_tokens': 512}}, 512),
 ])
 def test_selector_budget_prefers_explicit_caps(worker_cap, selector_block, expected):
     spec = compile_spec(Spec.model_validate({
@@ -664,7 +665,7 @@ def drain_api(tmp_path, monkeypatch, respx_mock):
     origin = 'http://controller.example'
     write(run / 'hosts/controller.host', origin)
     spec = compile_spec(Spec.model_validate({
-        **BASE, 'compute': 'slurm', 'bucket_id': 'ns/results', 'selector': {},
+        **BASE, 'compute': 'slurm', 'bucket_id': 'ns/results', 'selector': {'enabled': True},
         'inference': {'urls': ['http://workers.example/v1']},
         'workers': {'turn_timeout': '20m'},
     }), TASK)

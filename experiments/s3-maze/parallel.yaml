@@ -20,7 +20,8 @@ task:
 agents:
   count: ${N:-4}
 stop_on_success: false
-selector: {}
+selector:
+  enabled: true
 environment:
   backend: podman
 workers:

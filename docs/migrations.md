@@ -2,21 +2,33 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
-## 2026-12-07 · Team selection
+## 2026-12-07 · `selector.enabled` and team selection
+
+A Harbor spec's `selector:` block now requires `enabled`. Replace `selector: {}` with
+
+```yaml
+selector:
+  enabled: true
+```
+
+and add `enabled: true` to a block that sets `model`, `inference` or `artifact`; `selector: {}`
+is refused with an error naming `selector.enabled`. `enabled: false` turns the block off,
+whatever else it sets (`legion launch SPEC --selector.enabled false`). A compiled spec stored
+before this change has no `enabled` and keeps selecting. Every `experiments/` spec with a
+selector now says `enabled: true`.
 
 `selector:` is now accepted on `mode: team` specs with fixed roles
-([team selection](results.md#team-selection)). The SmallMath and AoPS `team.yaml` specs set
-`selector: {}`; a Slurm launch of either needs `bucket_id`, as their sweeps already set. The
-IMO-AnswerBench and IMO-ProofBench team specs (`team.yaml`, `hf-jobs-nothink.yaml`,
-`hf-jobs-thinking.yaml`) now declare `mode: team` and a selector (ProofBench's reads
-`/app/proof.md`), so `legion results` reports their runs as Team@4 and Select(Team@4); a
-remote launch of one needs `bucket_id`, or drop `selector:` to run without selection.
-`experiments/programbench/team.yaml` likewise declares `mode: team` and `selector: {}`, and is
-reported as Team@2 and Select(Team@2).
-`legion.selector_config.for_parallel_run` is renamed `for_run`. `legion results
+([team selection](results.md#team-selection)). The SmallMath, AoPS, IMO-AnswerBench,
+IMO-ProofBench and ProgramBench team specs enable one; the IMO specs (`team.yaml`,
+`hf-jobs-nothink.yaml`, `hf-jobs-thinking.yaml`) and ProgramBench's now also declare
+`mode: team`, so `legion results` reports their runs as Team@k and Select(Team@k).
+ProofBench's selector reads `/app/proof.md`. A remote launch of any of them needs `bucket_id`,
+as the SmallMath and AoPS sweeps already set, or `--selector.enabled false` to run without
+selection. `legion.selector_config.for_parallel_run` is renamed `for_run`. `legion results
 --selector-spec` now resolves a spec's `selector:` block as the controller does, including its
-default output budget and its `selector.artifact` files: a cache written earlier from such a spec reports a configuration
-mismatch, so start a new cache or replay it offline with `--selector-cache` alone.
+default output budget and its `selector.artifact` files: a cache written earlier from such a
+spec reports a configuration mismatch, so start a new cache or replay it offline with
+`--selector-cache` and the same `--selector-artifact` files.
 
 ## 2026-12-06 · Task dataset IDs
 

@@ -16,7 +16,7 @@ from legion import cli, comparison, evidence, export, latency, selector_config
 from legion.controller.api import create_app
 from legion.controller.reconcile import reconcile
 from legion.harbor.spec import Spec, compile_spec
-from legion.models import SwarmSpec
+from legion.models import SwarmSpec, selector_enabled
 from tests.conftest import TOKEN
 from tests.test_export import trial_result, write
 from tests.test_parallel_mode import REMOTE_URL, _bucket_run, _release, _reply, selection_endpoint  # noqa: F401
@@ -37,7 +37,7 @@ def _first(names: list[str], run: str) -> str:
 
 
 def test_team_selector_schema_and_inherited_request():
-    spec = Spec.model_validate({**TEAM, 'selector': {}, 'inference': {'urls': [REMOTE_URL], 'context_window': 6000},
+    spec = Spec.model_validate({**TEAM, 'selector': {'enabled': True}, 'inference': {'urls': [REMOTE_URL], 'context_window': 6000},
                                 'workers': {'turn_timeout': '6m'}})
     swarm = compile_spec(spec, TASK)
     assert swarm.mode == 'team' and swarm.selector == spec.selector
@@ -47,7 +47,7 @@ def test_team_selector_schema_and_inherited_request():
     assert (model, inference.urls, inference.max_tokens, timeout) == ('fake-model', [REMOTE_URL], 3000, 360)
 
     roles = {'a': {'count': 1}, 'b': {'count': 1, 'model': 'other'}}
-    override = {'model': 'judge', 'inference': {'urls': ['http://judge.example/v1']}}
+    override = {'enabled': True, 'model': 'judge', 'inference': {'urls': ['http://judge.example/v1']}}
     swarm = compile_spec(Spec.model_validate({**TEAM, 'agents': {'roles': roles}, 'selector': override}), TASK)
     assert sorted(swarm.types) == ['a', 'b']
     assert selector_config.for_run(swarm)[:2] == ('judge', swarm.selector.inference)
@@ -66,8 +66,40 @@ def test_team_selector_schema_and_inherited_request():
 ])
 def test_team_selector_schema_rejects_incompatible_fields(fields, error):
     with pytest.raises(ValueError, match=error):
-        Spec.model_validate({**TEAM, 'selector': {}, **fields})
+        Spec.model_validate({**TEAM, 'selector': {'enabled': True}, **fields})
 
+
+
+def test_selector_enabled_is_required_and_false_turns_the_block_off(tmp_path):
+    with pytest.raises(ValueError, match='selector.enabled is required'):
+        Spec.model_validate({**TEAM, 'selector': {}})
+    with pytest.raises(ValueError, match='valid boolean'):
+        Spec.model_validate({**TEAM, 'selector': {'enabled': 'yes'}})
+    on = compile_spec(Spec.model_validate({**TEAM, 'selector': {'enabled': True}}), TASK)
+    assert on.selector.enabled and SwarmSpec.model_validate(on.model_dump(mode='json')).selector == on.selector
+    stored = {**on.model_dump(mode='json'), 'selector': {}}  # compiled before `enabled` existed: on
+    assert SwarmSpec.model_validate(stored).selector == on.selector
+
+    # Off, the block's other fields are ignored, and so are a selector's requirements.
+    off = {'enabled': False, 'model': 'judge', 'artifact': ['/app/proof.md']}
+    lone = Spec.model_validate({**TEAM, 'agents': {'count': 1}, 'stop_on_success': True,
+                                'success_check': {'service': 'maze', 'command': 'check'}, 'selector': off})
+    assert lone.selector is None and compile_spec(lone, TASK).selector is None
+    assert SwarmSpec.model_validate({**stored, 'selector': off}).selector is None
+    assert not selector_enabled(off) and selector_enabled({})  # a stored or exported spec's raw block
+    disabled = _selector_spec(tmp_path, selector='\n  enabled: false\n  artifact: [/app/proof.md]')
+    assert selector_config.artifacts_from_spec(disabled) == []
+    (tmp_path / 'without').mkdir()
+    without = _selector_spec(tmp_path / 'without', selector='null')  # the workers' request, as with no block
+    assert selector_config.request_from_spec(disabled) == selector_config.request_from_spec(without)
+
+    # A launch turns an enabled selector off from the command line, for a single agent.
+    enabled = _selector_spec(tmp_path, selector='\n  enabled: true\n  artifact: [/app/proof.md]')
+    result = CliRunner().invoke(cli.app, ['launch', str(enabled), '--dry-run', '--json',
+                                          '--selector.enabled', 'false', '--agents.count', '1'])
+    assert result.exit_code == 0, result.output
+    launched = json.loads(result.stdout)
+    assert launched['selector'] is None and launched['agents']['count'] == 1
 
 def _trajectory(i: int) -> str:
     """An agent that posted to the board before answering."""
@@ -104,7 +136,7 @@ def test_remote_team_selects_after_final_round_and_reports_the_selected_arm(
     app = create_app(store, TOKEN, buckets=lambda _: bucket, loop_interval=0, servers_interval=0)
     spec = compile_spec(Spec.model_validate({
         **TEAM, 'name': name, 'compute': {'kind': 'slurm', 'partition': 'cpu'}, 'bucket_id': 'ns/results',
-        'selector': {}, 'inference': {'urls': [REMOTE_URL], 'context_window': 262144},
+        'selector': {'enabled': True}, 'inference': {'urls': [REMOTE_URL], 'context_window': 262144},
         'workers': {'turn_timeout': '6m'}}), TASK)
     store.put_swarm(spec, clock().timestamp())
     reconcile(store, jobs, clock(), settings)
@@ -176,7 +208,7 @@ def test_remote_team_selects_after_final_round_and_reports_the_selected_arm(
     assert set(named) == {'mine', 'mine Select(Team@2)'}
 
 
-def _selector_spec(tmp_path: Path, *, mode: str = 'team', selector: str = '{}') -> Path:
+def _selector_spec(tmp_path: Path, *, mode: str = 'team', selector: str = '{enabled: true}') -> Path:
     path = tmp_path / f'{mode}.yaml'
     board = 'resources:\n  message_board:\n    channels: [general]\n' if mode == 'team' else ''
     path.write_text(f'''name: {mode}
@@ -271,6 +303,7 @@ def test_local_team_run_selects_after_its_last_round(tiny, selection_endpoint): 
 mode: team
 naming: consecutive-id
 selector:
+  enabled: true
   model: chooser
   inference:
     urls: [{url}]
@@ -306,7 +339,7 @@ def test_selector_spec_resolves_a_team_selector_as_the_controller_does(tmp_path)
 
     # A compiled spec's own selector wins over its workers' inference, even across models.
     roles = {'a': {'count': 1}, 'b': {'count': 1, 'model': 'other'}}
-    judge = {'model': 'judge', 'inference': {'urls': ['http://judge.example/v1'], 'max_tokens': 37}}
+    judge = {'enabled': True, 'model': 'judge', 'inference': {'urls': ['http://judge.example/v1'], 'max_tokens': 37}}
     compiled = compile_spec(Spec.model_validate({**TEAM, 'agents': {'roles': roles}, 'selector': judge}), TASK)
     path = tmp_path / 'compiled.yaml'
     path.write_text(yaml.safe_dump(compiled.model_dump(mode='json')))
@@ -315,14 +348,14 @@ def test_selector_spec_resolves_a_team_selector_as_the_controller_does(tmp_path)
 
 
 def test_compiled_team_selector_requires_one_shared_task():
-    data = compile_spec(Spec.model_validate({**TEAM, 'selector': {}}), TASK).model_dump(mode='json')
+    data = compile_spec(Spec.model_validate({**TEAM, 'selector': {'enabled': True}}), TASK).model_dump(mode='json')
     data['types']['agent']['harbor']['config']['task']['selector'] = ['a', 'b']
     with pytest.raises(ValueError, match='one task.selector'):
         SwarmSpec.model_validate(data)
 
 
 def test_compiled_team_selector_requires_every_role_to_pin_the_same_task():
-    team = {**TEAM, 'agents': {'roles': {'solver': {'count': 1}, 'checker': {'count': 1}}}, 'selector': {}}
+    team = {**TEAM, 'agents': {'roles': {'solver': {'count': 1}, 'checker': {'count': 1}}}, 'selector': {'enabled': True}}
     data = compile_spec(Spec.model_validate(team), TASK).model_dump(mode='json')
 
     def pin(role, task, selector):
@@ -348,7 +381,7 @@ def test_a_dormant_role_does_not_hold_back_team_selection(tmp_path, store, jobs,
     app = create_app(store, TOKEN, buckets=lambda _: bucket, loop_interval=0, servers_interval=0)
     spec = compile_spec(Spec.model_validate({
         **TEAM, 'name': name, 'agents': {'roles': {'solver': {'count': 2}, 'reserve': {'count': 0}}},
-        'compute': {'kind': 'slurm', 'partition': 'cpu'}, 'bucket_id': 'ns/results', 'selector': {},
+        'compute': {'kind': 'slurm', 'partition': 'cpu'}, 'bucket_id': 'ns/results', 'selector': {'enabled': True},
         'inference': {'urls': [REMOTE_URL]},
         'loop': {'prompt': 'Solve', 'while': {'until': '1m', 'until_from': 'first_turn'}}}), TASK)
     assert spec.types['reserve'].replicas == 0
@@ -403,7 +436,7 @@ def test_offline_replay_reads_the_spec_artifacts_unless_the_flag_overrides_them(
     out = tmp_path / 'export'
     export.export([source], out, export.Secrets(shell=False))
     route = respx_mock.post(REMOTE_URL + '/chat/completions').respond(200, json=_reply('<choice>1</choice>'))
-    spec = _selector_spec(tmp_path, selector='\n  artifact: [/app/proof.md]')
+    spec = _selector_spec(tmp_path, selector='\n  enabled: true\n  artifact: [/app/proof.md]')
     comparison.compare([out], select=[2], selector_spec=spec, selector_cache=tmp_path / 'cache.jsonl')
     prompt = json.loads(route.calls[-1].request.content)['messages'][1]['content']
     assert 'Proof by agent 1' in prompt and 'Proof by agent 2' in prompt

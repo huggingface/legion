@@ -47,6 +47,7 @@ from legion.models import (
     loopback_url,
     max_workers,
     parse_duration,
+    selector_switch,
 )
 from legion.world.protocol import ADMIN_TOKEN_ENV
 
@@ -199,6 +200,12 @@ class Spec(Config):
     @classmethod
     def _compute_short(cls, value):
         return {"kind": value} if isinstance(value, str) else value
+
+    @field_validator("selector", mode="before")
+    @classmethod
+    def _selector_switch(cls, value):
+        """`selector.enabled` is required; `enabled: false` is no selector at all."""
+        return selector_switch(value, required=True)
 
     def roles(self):
         """Role name -> Role; `agents.count` is one role, `agent`, whose agents have no role."""
