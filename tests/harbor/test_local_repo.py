@@ -107,7 +107,7 @@ async def workspace_tool(bundle, env, name, ok=True, **args):
 
 async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, team):
     source = {"app.py": "def run(): return 0\n", "data.txt": "a\n"}
-    resource, url, tokens, seed_commit, as_agent = await team(source)
+    resource, url, tokens, seed_commit, as_agent = await team(source, quota=100_000)
     portable = portable_tools(tmp_path)
     path = f"{old_git(tmp_path)}:{os.environ['PATH']}"  # the token must not need Git 2.31
     envs, folders = {}, {}
@@ -173,6 +173,16 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
     final = await workspace_tool(portable, eb, "publish")
     assert final["ok"]
 
+    # Over the quota: publishing again cannot help, and the hint's undo keeps the files.
+    (a / "big.bin").write_text("x" * 150_000)
+    await workspace_tool(portable, ea, "commit", files=["big.bin"], message="Big")
+    over = await workspace_tool(portable, ea, "publish")
+    assert not over["ok"] and "over its quota" in over["detail"]
+    undo = over["next"].split(": ", 1)[1].split(". Then", 1)[0]
+    assert undo.endswith("reset refs/remotes/team/main")
+    await asyncio.to_thread(subprocess.run, undo, shell=True, cwd=a, env=ea, check=True)
+    assert (a / "big.bin").is_file() and (await workspace_tool(portable, ea, "publish"))["ok"]
+
     # Shell Git with a valid token still meets the server's policy: no rewrite, tag or delete.
     clone = tmp_path / "clone"
     await as_agent("agent-001", "clone", "-q", url, str(clone))
@@ -196,7 +206,7 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
     assert metadata["main"] == final["head"]
     pushes = [(p["agent"], p["accepted"]) for p in metadata["pushes"]]
     assert pushes == [("agent-001", True), ("agent-002", False), ("agent-002", True),
-                      ("agent-001", True), ("agent-002", True),
+                      ("agent-001", True), ("agent-002", True), ("agent-001", False),
                       ("agent-001", False), ("agent-001", False), ("agent-001", False)]
     assert metadata["pushes"][0]["changed"]["refs/heads/main"][0] == seed_commit
 

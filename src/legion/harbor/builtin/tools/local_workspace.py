@@ -20,6 +20,7 @@ from pathlib import Path
 REQUIRES = ["local_repo", "gateway"]
 REMOTE = "team"
 LIMIT = 24000
+UNTRACKED = "untracked working tree files"  # Git's merge refusal (LC_ALL=C)
 
 
 def _workspace():
@@ -163,8 +164,11 @@ def sync() -> dict:
     merged = _git("-c", "core.editor=true", "merge", "--no-edit", f"refs/remotes/{REMOTE}/main",
                   check=False)
     if merged.returncode:
-        return {"ok": False, "stage": "merge", "detail": (merged.stdout + merged.stderr)[-4000:],
-                "next": "Resolve the conflicts by editing, test and commit them, then sync again."}
+        detail = (merged.stdout + merged.stderr)[-4000:]
+        hint = ("Commit or move aside the untracked files the detail lists, then sync again."
+                if UNTRACKED in detail else
+                "Resolve the conflicts by editing, test and commit them, then sync again.")
+        return {"ok": False, "stage": "merge", "detail": detail, "next": hint}
     return {"ok": True, "head": _out("rev-parse", "HEAD")}
 
 
@@ -172,7 +176,7 @@ def publish() -> dict:
     """Merge the team's latest main, then push your commits to the team's main (never forced).
 
     The team's final main is the submitted program. A refused push means a teammate published
-    first: publish again to merge their work.
+    first (publish again to merge their work) or a limit refused it (the result says what to do).
     """
     result = sync()
     if not result["ok"]:
@@ -184,9 +188,16 @@ def publish() -> dict:
                 "next": "Resolve the marked regions, test and commit before publishing."}
     pushed = _git("push", REMOTE, "HEAD:refs/heads/main", check=False)
     if pushed.returncode:
-        return {"ok": False, "stage": "push", "detail": (pushed.stdout + pushed.stderr)[-4000:],
-                "next": "A teammate may have published first, or the push was refused (see "
-                        "detail). Publish again to merge their work."}
+        detail = (pushed.stdout + pushed.stderr)[-4000:]
+        if "local_repo policy" in detail or "HTTP 413" in detail:  # a hook's limit, upload_max
+            undo = _shell().replace("<command>", f"reset refs/remotes/{REMOTE}/main")
+            hint = ("A limit refused these commits (see detail), so publishing them again fails "
+                    f"the same way. Undo your unpublished commits, keeping your files: {undo}. "
+                    "Then commit only the files the program needs (no large or generated "
+                    "files) and publish again.")
+        else:
+            hint = "A teammate may have published first (see detail): publish again."
+        return {"ok": False, "stage": "push", "detail": detail, "next": hint}
     return {"ok": True, "head": _out("rev-parse", "HEAD")}
 
 
