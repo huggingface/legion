@@ -1,15 +1,16 @@
 """`legion export --push-to-hub`: the exported runs uploaded to a bucket laid out for comparing evals
 (docs/export.md "Track evals"):
 
-    <model org>/<model name>/<revision>/<benchmark>/<mode>/<timestamp>/
+    <model org>/<model name>/<revision>/<benchmark>/<mode>/<timestamp>_<runs digest>/
 
 One leaf per arm that `legion results` prints for the export (a parallel run's S1, Pass@k, ...
 share one), its mode the runs' own `mode:`. Its metrics are copied from what `legion results`
 computes. A leaf holds the runs' exported jobs under runs/, their index.jsonl rows,
 manifest.json (the compiled specs) and summary.json, uploaded last: a leaf without it is
 incomplete. A leaf is never
-overwritten: its timestamp is its newest run's start, so the same runs make the same leaf (tracked
-again, it is skipped) and a retried or new run makes a new one.
+overwritten: its last part is its newest run's start and a digest of its runs, so the same runs
+make the same leaf (tracked again, it is skipped), a retried or new run makes a new one, and two
+sets of runs never share one, even exported at once (bucket writes are not transactional).
 """
 
 from __future__ import annotations
@@ -187,12 +188,16 @@ def check_settled(paths: list[str]) -> None:
         # shortcut: a Slurm or bucket run has no end marker to check; track it after `legion stop`
 
 
-def primary_arm(mode: str, label: str | None) -> str | None:
+def primary_arm(mode: str, label: str | None, names: set[str] = frozenset()) -> str | None:
     """The arm whose accuracy is a leaf's primary metric, by its mode: `serial`, `Pass@k` for
     parallel@k (every parallel run has it, races included), `Team@k`; None for another mode.
     `label`: the runs' sweep arm, which results puts before a parallel run's arms and in place
-    of any other run's."""
+    of any other run's. `names`: the leaf's arms, as results names them; a spawned team's
+    (team@dynamic) is the one Team@k of the agents it saw, None when there are several."""
     base, _, k = mode.partition("@")
+    if base == "team" and k == "dynamic" and not label:
+        teams = [n for n in names if n.startswith("Team@")]
+        return teams[0] if len(teams) == 1 else None
     name = {"serial": "serial", "parallel": f"Pass@{k}", "team": f"Team@{k}"}.get(base)
     if not (name and label):
         return name
@@ -318,28 +323,27 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
         if not (starts := [runs[j][5] for j in jobs if runs[j][5]]):
             skipped.append(f"not tracked: arm {label} (no start time)")
             continue
-        head = primary_arm((path := paths.pop())[-1], runs[jobs[0]][0].axes.get("arm"))
+        head = primary_arm((path := paths.pop())[-1], runs[jobs[0]][0].axes.get("arm"), names)
         if head not in names:
-            skipped.append(f"not tracked: arm {label} (no primary arm {head} for {path[-1]})")
+            skipped.append(f"not tracked: arm {label} (no primary arm {head + ' ' if head else ''}"
+                           f"for {path[-1]})")
             continue
-        key = "/".join((*path, _stamp(max(starts))))  # its newest run's start
-        if key in found:
-            raise ValueError(f"{key}: two arms start in the same millisecond, not tracked")
         jobs.sort()
+        digest = _digest([[j, runs[j][0].name, runs[j][0].status] for j in jobs])  # the runs only
+        key = "/".join((*path, f"{_stamp(max(starts))}_{digest[:8]}"))  # its newest run's start
         configs = [runs[j][4] for j in jobs]
         config = _agree(configs)  # a field the runs disagree on is null
         if pooled := sorted(k for k, v in config.items()
                             if v is None and any(c[k] is not None for c in configs)):
             skipped.append(f"note: arm {label} pools runs whose {', '.join(pooled)} differ (null)")
-        group = found[key] = {
+        found[key] = {
             "head": head, "sources": [(runs[j][0], j) for j in jobs], "config": config | {"arms": sorted(names)},
             "rows": [r for j in jobs for r in by_job.get(j, [])],
             "times": [(runs[j][5], (export.load_json(out / j / "result.json") or {}).get(
                 "finished_at")) for j in jobs],
             "specs": {runs[j][4]["spec_digest"]: runs[j][1] for j in jobs},
             "runs": [[j, runs[j][0].name, runs[j][0].status, runs[j][4]["spec_digest"],
-                      runs[j][2]] for j in jobs]}
-        group["digest"] = _digest([r[:3] for r in group["runs"]])  # the runs, not their specs
+                      runs[j][2]] for j in jobs], "digest": digest}
     return found
 
 

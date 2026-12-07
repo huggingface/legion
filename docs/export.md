@@ -98,7 +98,7 @@ before the export and again after the upload. `--hub-bucket-id` needs `--push-to
 bucket's root. Each run goes to one leaf:
 
 ```
-<model org>/<model name>/main/<benchmark>/<mode>/<timestamp>/
+<model org>/<model name>/main/<benchmark>/<mode>/<timestamp>_<runs digest>/
   summary.json     metadata, primary_metric and metrics; written last
   index.jsonl      the leaf's rows of index.jsonl
   manifest.json    the runs (job, attempt, status, spec_digest, spec source) and their compiled
@@ -122,22 +122,27 @@ bucket's root. Each run goes to one leaf:
   `dataset_config`), else the task repo's name, and the mode is the spec's `mode:` with its
   planned agents k (as the index rows give them): `serial`, `parallel@k` or `team@k`
   (`team@dynamic` when spawned agents leave k unknown). A run without `mode:` is not tracked.
-- **Timestamp**: the start of the leaf's newest run (a sweep attempt's start, else its job's),
-  UTC to the millisecond; a run with no known start is still in the leaf. The same runs always
-  make the same leaf, so tracking again skips a leaf whose `summary.json` is there ("already
-  tracked") and uploads again one without it (an upload that stopped; retried with fewer runs,
-  it keeps the dropped runs' folders under runs/, which its `index.jsonl` leaves out). A leaf
-  another set of runs already holds is refused, never overwritten. A retried cell or a new run
-  starts later and makes a new leaf beside the old one.
+- **Leaf name**: the start of the leaf's newest run (a sweep attempt's start, else its
+  job's), UTC to the millisecond, then the first 8 hex digits of a digest of its runs (job,
+  attempt, status), e.g. `2026-12-01T09:30:00.000_1a2b3c4d`. A run with no known start is
+  still in the leaf. The same runs always make the same leaf, so tracking again skips a leaf
+  whose `summary.json` is there ("already tracked") and uploads again one without it (an upload
+  that stopped). Other runs make another leaf, even with the same newest start: bucket writes
+  are not transactional, so two exports never write to one leaf. A leaf is never overwritten,
+  and a retried cell or a new run makes a new leaf beside the old one.
 - **Score**: copied from what `legion results` computes on the export
-  ([single-mode results](results.md#single-mode-results)), never computed here. Each of the
-  leaf's arms gets an entry by accuracy (`name: accuracy`) and by reward (`name: reward`),
-  `value` its mean and `params` its `ci95` and `tasks`, and the derived latency
-  (`name: latency_s`: mean, with its median, ci95 and tasks) and token means (`output_tokens`,
-  `total_tokens`); `reducer` is the arm's name and metadata `rates` the token rates the latency
-  uses. `primary_metric` is the accuracy entry of the arm the leaf's mode names: `serial`,
-  `Pass@k` for `parallel@k` (every parallel run has it, races included), `Team@k`; in a sweep,
-  as `legion results` names the arm's runs (`ARM Pass@k`, else `ARM`). The leaf's other arms
+  ([single-mode results](results.md#single-mode-results)), never computed here. Each arm
+  `legion results` prints by accuracy gets an entry (`name: accuracy`), and each arm it prints
+  by reward gets one too (`name: reward`). Both entries have `value` (the mean) and `params`
+  (its `ci95` and `tasks`). The two sets of arms are the same except in a parallel leaf: there
+  the accuracy arms are `S1`, `Pass@k`, `Vote@k` (and `Select@k` with a selector), and the one
+  reward arm is `Parallel@k` (in a sweep, `ARM S1`, ... and `ARM`). Each accuracy arm also gets the derived latency (`name: latency_s`: mean, with
+  its median, ci95 and tasks) and token means (`output_tokens`, `total_tokens`). `reducer` is
+  the arm's name, and metadata `rates` holds the token rates the latency uses.
+  `primary_metric` is the accuracy entry of the arm the leaf's mode names: `serial`,
+  `Pass@k` for `parallel@k` (every parallel run has it, races included), `Team@k`. For
+  `team@dynamic` it is the `Team@k` of the agents the team ran. In a sweep it is the arm as
+  `legion results` names the arm's runs (`ARM Pass@k`, else `ARM`). The leaf's other arms
   are only extra entries; a leaf without that arm isn't tracked. A sample is a task:
   `total_samples` is the primary arm's task count, `scored_samples` and
   `completed_samples` its scored tasks, and `status` is `success` when they are equal, else

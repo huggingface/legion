@@ -372,6 +372,22 @@ def test_index_without_summary_preserves_recorded_rates_and_rejects_invalid_meta
         comparison.compare([out])
 
 
+def test_an_export_with_a_job_named_runs_reads_each_job_beside_its_index(tmp_path):
+    """A job named `runs` whose Trial is named like another job (runs/t1 beside t1/): t1's
+    latency records are its own folder's, not that Trial's."""
+    sources = []
+    for job, trial in (('runs', 't1'), ('t1', 't2')):
+        bucket = tmp_path / job / 'bucket'
+        trial_result(bucket / 'agent/a/harness/results' / trial, trial)
+        write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+        sources.append(export.Source(job, bucket=bucket))
+    out = tmp_path / 'out'
+    export.export(sources, out, export.Secrets(shell=False), prefill_rate=120, decode_rate=10)
+    (out / 'summary.json').unlink()
+    assert (out / 'runs/t1').is_dir() and (out / 't1/latency.json').is_file()
+    assert comparison.compare([out], decode_rate=20)['rates'] == {'prefill_rate': 120, 'decode_rate': 20}
+
+
 @pytest.mark.parametrize('mode', [None, 'parallel'])
 def test_raw_replay_checks_rates_and_ignores_symlinked_metadata(tmp_path, mode):
     bundle = make_two_agent_bundle(tmp_path, answers=False)

@@ -4,6 +4,7 @@ viewer Space's read-only boundary over that folder."""
 
 import importlib.util
 import json
+import re
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -367,20 +368,16 @@ def tracked_sweep(root: Path, cells: list[tuple] | None = None) -> Path:
     return root
 
 
-def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
-    """One leaf per arm: an arm's problems share it, each seed arm gets its own, a run without a
-    spec is skipped; summary.json goes last; tracking again is a no-op; a leaf without
-    summary.json is uploaded again; other runs' leaf is refused; an arm that needs two paths or
-    has an untracked run is refused, and a run without a Trial joins its arm. The bucket is
-    --hub-bucket-id's (NS/NAME, or NAME under HF_TOKEN's account), else <whoami>/legion-evals,
-    created private; a public one, or --hub-bucket-id without --push-to-hub, is refused before
-    the export."""
-    from legion import comparison, tracker
+@pytest.fixture
+def hub(monkeypatch):
+    """The Hub's buckets, faked for legion.tracker: bucket -> its MemoryStore (seed one to
+    replace it), and bucket -> private. HF_TOKEN's account is `me`."""
+    from legion import tracker
     from legion.worker.sync import parse_bucket
     from tests.worker_fakes import MemoryStore
 
-    stores: dict[str, MemoryStore] = {}  # the Hub's buckets, faked
-    visibility: dict[str, bool] = {}  # bucket -> private
+    stores: dict[str, MemoryStore] = {}
+    visibility: dict[str, bool] = {}
 
     class Api:
         def __init__(self, token=None):
@@ -404,6 +401,26 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tracker, "HfApi", Api)
     monkeypatch.setattr(tracker, "HubBucketStore", bucket)
+    return stores, visibility
+
+
+def tracked_leaves(store) -> list[str]:
+    """The leaves in `store`: <model org>/<model name>/main/<benchmark>/<mode>/<stamp>_<digest>."""
+    return sorted({m[0] for k in store.files
+                   if (m := re.match(r"(?:[^/]+/){5}[^/]+_[0-9a-f]{8}(?=/summary\.json$)", k))})
+
+
+def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
+    """One leaf per arm: an arm's problems share it, each seed arm gets its own, a run without a
+    spec is skipped; summary.json goes last; tracking again is a no-op; a leaf without
+    summary.json is uploaded again; other runs' leaf is refused; an arm that needs two paths or
+    has an untracked run is refused, and a run without a Trial joins its arm. The bucket is
+    --hub-bucket-id's (NS/NAME, or NAME under HF_TOKEN's account), else <whoami>/legion-evals,
+    created private; a public one, or --hub-bucket-id without --push-to-hub, is refused before
+    the export."""
+    from legion import comparison
+
+    stores, visibility = hub
     root = tracked_sweep(tmp_path / "sweep")
 
     def track(*flags, out="out"):
@@ -415,13 +432,19 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
     assert visibility == {"me/legion-evals": True} and "not tracked: sweep-abc-c4-r0 (no spec)" in res.output
     store = stores["me/legion-evals"]
     leaf = "org/m/main/bench/serial/2001-09-09T01:46:4"  # each arm's newest start
-    seeds, other = leaf + "2.000", leaf + "3.000"  # solo-s1 (p2 started last), short
+
+    def at(stamp):  # the one leaf of that start: its runs' digest follows
+        (found,) = [k for k in tracked_leaves(store) if k.startswith(f"{leaf}{stamp}.000_")]
+        return found
+
+    seeds, other = at(2), at(3)  # solo-s1 (p2 started last), short
     layout = {k.removeprefix(seeds + "/") for k in store.files if k.startswith(seeds + "/")}
     assert {k.split("/")[0] for k in layout} == {"summary.json", "manifest.json", "index.jsonl", "runs"}
     assert "runs/solo-s1__p1__sweep-abc-c0-r0/result.json" in layout
     batches = [b for b in store.uploads if b[0].startswith(seeds)]
     assert batches[-1] == [f"{seeds}/summary.json"] and len(batches) == 2  # last: complete
     summary = json.loads(store.files[f"{seeds}/summary.json"])
+    assert seeds.endswith("_" + summary["legion"]["digest"][:8])  # its runs'
     meta = summary["metadata"]
     assert (meta["model_id"], meta["mode"], meta["arms"]) == ("org/m", "serial", ["solo-s1"])
     assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("success", 1, 1)
@@ -440,7 +463,7 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
 
     scores = legion(tmp_path / "out")
     for stamp, arm in (("1", "solo-s2"), ("2", "solo-s1"), ("3", "short")):  # two seeds: two leaves
-        assert copied(leaf + stamp + ".000") == [
+        assert copied(at(stamp)) == [
             (arm, m, a[arm][m]["mean"], a[arm][m]["ci95"], a[arm][m]["tasks"])
             for m, a in scores.items()]
     assert scores["accuracy"]["solo-s1"]["accuracy"]["mean"] == 1.0
@@ -455,7 +478,7 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
     res = CliRunner().invoke(cli.app, ["export", str(root / "c0/sweep-abc-c0-r0"), "--out",
                                        str(tmp_path / "single"), "--push_to_hub"])  # no arm
     ((_, one),) = legion(tmp_path / "single")["accuracy"].items()
-    assert res.exit_code == 0 and copied(leaf + "0.000")[0] == (
+    assert res.exit_code == 0 and copied(at(0))[0] == (
         "serial", "accuracy", one["accuracy"]["mean"], one["accuracy"]["ci95"], 1)
     other_meta = json.loads(store.files[f"{other}/summary.json"])["metadata"]
     assert other_meta["arms"] == ["short"] and other_meta["spec_digest"] != meta["spec_digest"]
@@ -499,7 +522,7 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
                                        "--push-to-hub"])
     assert res.exit_code == 0 and res.output.count("tracked:") == 1, res.output
     assert "arm serial pools runs whose agent_output_tokens, spec_digest differ" in res.output
-    meta = json.loads(store.files[leaf + "1.000/summary.json"])["metadata"]
+    meta = json.loads(store.files[at(1) + "/summary.json"])["metadata"]
     assert meta["arms"] == ["serial"] and meta["agent_output_tokens"] is meta["spec_digest"] is None
     spec = budgets / "c1/sweep-abc-c1-r0/experiment/spec.yaml"
     spec.write_text(spec.read_text().replace("org/bench", "org/other"))
@@ -511,7 +534,7 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
     shutil.rmtree(budgets / "c0/sweep-abc-c0-r0/results")  # no Trial: it joins its arm's leaf
     res = CliRunner().invoke(cli.app, ["export", str(budgets), "--out", str(tmp_path / "b3"),
                                        "--push-to-hub"])
-    assert len(json.loads(store.files[leaf + "1.000/manifest.json"])["runs"]) == 2, res.output
+    assert len(json.loads(store.files[at(1) + "/manifest.json"])["runs"]) == 2, res.output
     spec = root / "c2/sweep-abc-c2-r0/experiment/spec.yaml"  # solo-s1's p2, without mode:
     spec.write_text(spec.read_text().replace("mode: serial\n", ""))
     (root / "c3/sweep-abc-c3-r0/experiment/spec.yaml").write_text("mode: [")  # a failed attempt's
@@ -519,13 +542,68 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
     res = track("--push-to-hub", out="no-mode")
     assert "arm solo-s1 (its run" in res.output and not any(k.startswith(seeds) for k in store.files)
     assert "(broken spec" in res.output and "arm short (its run" in res.output
-    assert res.exit_code == 0 and f"{leaf}1.000/summary.json" in store.files  # solo-s2 still is
+    assert res.exit_code == 0 and at(1)  # solo-s2 still is
     unscored = tracked_sweep(tmp_path / "unscored", [(None, "p1", "", None)])  # no verifier result
     store.files = {}
     res = CliRunner().invoke(cli.app, ["export", str(unscored), "--out", str(tmp_path / "u"),
                                        "--push-to-hub"])
     assert res.exit_code == 0 and "not tracked: arm serial (0 scored tasks of 1)" in res.output
     assert not store.files  # an empty leaf is never uploaded
+
+
+def test_track_never_mixes_two_exports_of_other_runs(tmp_path, hub):
+    """Bucket writes are not transactional. Two exports of other runs whose newest run starts at
+    the same time, interleaved as A's payload, B's payload and summary, then A's summary, make
+    two leaves, each of whose summary, manifest and rows name the same runs."""
+    from tests.worker_fakes import MemoryStore
+
+    stores, _ = hub
+    root = tracked_sweep(tmp_path / "sweep", [(None, "p1", "", 1.0), (None, "p2", "", 0.0)])
+    nested = []
+
+    def export_(path, out):
+        return CliRunner().invoke(cli.app, ["export", str(path), "--out", str(tmp_path / out),
+                                            "--push-to-hub"])
+
+    class Interleaved(MemoryStore):
+        def upload(self, files):
+            super().upload(files)
+            if len(self.uploads) == 1:  # A's payload is up, its summary not yet: B runs now
+                nested.append(export_(root / "c1/sweep-abc-c1-r0", "b"))  # p2 alone: A's newest
+
+    store = stores["me/legion-evals"] = Interleaved()
+    res = export_(root, "a")
+    assert res.exit_code == 0 and nested[0].exit_code == 0, res.output + nested[0].output
+    leaves = tracked_leaves(store)
+    assert len(leaves) == 2 and len({k.rsplit("_", 1)[0] for k in leaves}) == 1  # one start
+    assert [len(store.uploads[n]) for n in (2, 3)] == [1, 1]  # B's summary, then A's
+    runs = []
+    for leaf in leaves:
+        summary, manifest = (json.loads(store.files[f"{leaf}/{f}.json"]) for f in ("summary", "manifest"))
+        rows = [json.loads(r) for r in store.files[f"{leaf}/index.jsonl"].splitlines()]
+        assert summary["legion"]["digest"] == manifest["digest"] and leaf.endswith(manifest["digest"][:8])
+        assert {r["job"] for r in rows} == {r[0] for r in manifest["runs"]}
+        runs.append(len(manifest["runs"]))
+    assert sorted(runs) == [1, 2]  # B's p2, A's p1 and p2
+
+
+def test_track_a_spawned_team_by_the_team_it_ran(tmp_path, hub):
+    """A spawned team plans no k: its leaf is team@dynamic, and its primary metric is the Team@k
+    `legion results` scores for the agents it ran."""
+    stores, _ = hub
+    root = tracked_sweep(tmp_path / "sweep", [(None, "p1", "", 1.0)])
+    spec = root / "c0/sweep-abc-c0-r0/experiment/spec.yaml"
+    spec.write_text(spec.read_text().replace("mode: serial", "mode: team").replace(
+        "agents:\n  count: 1\n", "agents:\n  roles:\n    lead:\n      count: 1\n    helper:\n"
+        "      count: 0\n      workers:\n        max_extra: 1\nspawn:\n  lead:\n"
+        "    types: [helper]\n    max: 1\n"))
+    res = CliRunner().invoke(cli.app, ["export", str(root), "--out", str(tmp_path / "out"),
+                                       "--push-to-hub"])
+    assert res.exit_code == 0 and res.output.count("tracked:") == 1, res.output
+    (leaf,) = tracked_leaves(stores["me/legion-evals"])
+    summary = json.loads(stores["me/legion-evals"].files[f"{leaf}/summary.json"])
+    assert leaf.split("/")[4] == "team@dynamic" and summary["metadata"]["agents"] is None
+    assert (summary["primary_metric"]["reducer"], summary["primary_metric"]["value"]) == ("Team@1", 1.0)
 
 
 def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_path):
@@ -601,6 +679,8 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     assert tracker.primary_arm("parallel@2", "x") == "x Pass@2"  # sweep arms, as results names them
     assert tracker.primary_arm("team@2", "x") == tracker.primary_arm("serial", "x") == "x"
     assert tracker.primary_arm("swarm@2", None) is None  # no fallback for another mode
+    assert [tracker.primary_arm("team@dynamic", None, names) for names in (
+        {"Team@2"}, {"Team@2", "Team@3"}, set())] == ["Team@2", None, None]  # the one it ran
     primary, metrics, *_ = tracker.scores(cohort, "Pass@2")
     assert (primary["reducer"], primary["value"]) == ("Pass@2", 1.0)
     assert {m["reducer"] for m in metrics} == {"S1", "Pass@2", "Vote@2", "Parallel@2"}
