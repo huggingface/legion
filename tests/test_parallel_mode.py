@@ -63,7 +63,7 @@ def test_parallel_schema(selector):
     ({'selector': {}, 'compute': 'slurm'}, 'requires bucket_id'),
     ({'selector': {}, 'harness': 'codex'}, 'Chat Completions'),
     ({'resources': {'message_board': {'channels': ['general']}}}, 'no shared resources'),
-    ({'mode': 'team', 'selector': {}}, 'selector requires parallel'),
+    ({'mode': None, 'selector': {}}, 'selector requires parallel or team'),
     ({'selector': {'artifact': ['../file']}}, 'inside the Trial'),
     ({'selector': {'inference': {'urls': ['http://localhost'], 'api_format': 'openai_responses'}}},
      'Chat Completions'),
@@ -446,14 +446,16 @@ def test_single_mode_experiment_specs(experiment, filenames):
         assert swarm.inference.urls == ['http://model.example/v1']
         assert swarm.mode == spec.mode
         if spec.mode == 'parallel':
-            _, inference, timeout = selector_config.for_parallel_run(swarm)
+            _, inference, timeout = selector_config.for_run(swarm)
             assert inference.max_tokens == 32768
             assert timeout == (360 if experiment == 'aops-math' else 1200)
     assert not specs[0].resources and specs[2].resources['message_board']
     assert specs[1].agents.count == 1
     assert specs[0].selector is not None and specs[0].selector.inference is None
     assert not specs[0].stop_on_success and specs[0].success_check is None
-    assert all(s.selector is None for s in specs[1:])
+    assert specs[1].selector is None
+    # AoPS teams select after their final round; s3-maze teams race to the first exit instead.
+    assert (specs[2].selector == specs[0].selector) == (experiment == 'aops-math')
 
 
 @pytest.mark.parametrize('experiment,count', [('aops-math', 200), ('s3-maze', 32)])
@@ -469,7 +471,8 @@ def test_single_mode_sweeps_share_the_same_tasks(monkeypatch, experiment, count)
         selected = {cell.spec.task.selector for cell in plan.cells}
         assert len(selected) == len(plan.cells) == count
         assert {cell.spec.model for cell in plan.cells} == {'Qwen/Qwen3.5-9B'}
-        assert all((cell.spec.selector is not None) == (mode == 'parallel') for cell in plan.cells)
+        selects = mode == 'parallel' or mode == 'team' and experiment == 'aops-math'
+        assert all((cell.spec.selector is not None) == selects for cell in plan.cells)
         assert all(cell.spec.inference.context_window == 262144 for cell in plan.cells)
         if experiment == 's3-maze':
             assert selected == {f'maze-t{i:02d}' for i in range(1, 33)}
@@ -612,11 +615,11 @@ def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, mo
     worker = {'urls': ['http://worker.example/v1'], 'context_window': 16000}
     spec = compile_spec(Spec.model_validate({**BASE, 'selector': {}, 'inference': worker}), TASK)
     spec.types['agent'].resolved_model.context_window = 32000
-    model, block, timeout = selector_config.for_parallel_run(spec)
+    model, block, timeout = selector_config.for_run(spec)
     assert model == BASE['model'] and block.urls == worker['urls'] and block.context_window == 32000
     assert block.max_tokens == 16000 and timeout == 1800
     spec.selector.model = 'other'
-    _, block, _ = selector_config.for_parallel_run(spec)
+    _, block, _ = selector_config.for_run(spec)
     assert block.context_window == 16000 and block.max_tokens == 8000
     assert ('CUSTOM_SELECTOR_KEY', 'selector.inference.api_key_env') in rundir.secret_names({
         'selector': {'inference': {'api_key_env': 'CUSTOM_SELECTOR_KEY'}}})
@@ -650,7 +653,7 @@ def test_selector_budget_prefers_explicit_caps(worker_cap, selector_block, expec
         'loop': {'prompt': 'Solve', 'while': {'until': '1m', 'agent_output_tokens': 2048}},
         'inference': {'urls': [REMOTE_URL], 'max_tokens': worker_cap},
     }), TASK)
-    _, inference, timeout = selector_config.for_parallel_run(spec)
+    _, inference, timeout = selector_config.for_run(spec)
     assert inference.max_tokens == expected
     assert timeout == 120
 

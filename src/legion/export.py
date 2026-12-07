@@ -874,8 +874,11 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     # A retained run may already contain a combined replay. Only a standalone
     # controller record indicates selection when reading from the run directory.
     combined = run is not None and selector_root == run.root and safe_file(run.root, "latency.json")
+    # A team's controller record is read only when it was configured to select.
+    selects = mode == "parallel" or mode == "team" and (spec.get("selector") is not None
+                                                         or bool(run and run.selector_configured))
     selector_path = (safe_file(selector_root, latency.RECORD)
-                     if mode == "parallel" and selector_root and not combined else None)
+                     if selects and selector_root and not combined else None)
     selector_configured = bool(spec.get("selector") is not None or (run and run.selector_configured) or selector_path)
     selector_record = controller_record(selector_path, secrets)
     try:

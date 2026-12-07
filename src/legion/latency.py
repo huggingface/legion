@@ -882,7 +882,9 @@ def validate_summary(meta: dict, lines: list[dict], agents: set[str], *,
         return False, None
     headers = [line for line in lines if line.get('format') == FORMAT]
     selectors = [h for h in headers if h.get('agent') == SELECTOR]
-    if selectors and (len(selectors) != 1 or meta.get('independent') is not True
+    # A selector follows a parallel cohort's join or a team's last step (board-linked clocks).
+    if selectors and (len(selectors) != 1
+                      or (meta.get('independent') is not True and meta.get('board') is not True)
                       or selectors[0].get('after') != sorted(agents)):
         return False, None
     names = [h.get('agent') for h in headers if h.get('agent') != SELECTOR]

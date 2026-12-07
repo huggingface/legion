@@ -676,3 +676,65 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
     return {'model': model, 'draws': draws, 'sizes': by_size,
             'tokens_by_size': {n: _telemetry(records) for n, records in sorted(calls_by_size.items())},
             'per_task': task_results}
+
+
+def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: Inference | None = None,
+                   cache: Path | None = None, offline: bool = False, env=None,
+                   timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> list[dict]:
+    """One choice per fixed cohort, such as a team's agents, as the controller makes it once
+    the run has ended. Each cohort is {'task', 'name', 'candidates': [(text, problem)]}, its
+    candidates in prompt order. Returns {'index': zero-based or None, 'usage'} per cohort.
+    Choices are cached by their prompt, so a cache replays them offline."""
+    if offline:
+        if cache is None:
+            raise ValueError('offline selection requires --selector-cache')
+        model, inference = cache_config(cache)
+    if not isinstance(model, str) or not model.strip() or inference is None:
+        raise ValueError('selector model and inference are required')
+    model = model.strip()
+    for cohort in cohorts:
+        if len(cohort['candidates']) < 2 or any(not _text(text) for text, _ in cohort['candidates']):
+            raise ValueError(f"{cohort['task']}: selection requires at least two candidates with text")
+    endpoints, key = _endpoint(model, inference, offline=offline, env=env)
+    budget = _prompt_budget(inference)
+    identity = {'model': model, 'inference': cache_inference(inference, model)}
+    if cache and not offline:
+        _ensure_metadata(cache, model, inference)
+    saved = _read_cache(cache)
+    lock = Lock()
+    headers = {'Authorization': f'Bearer {key}'} if key else {}
+    workers = min(32, inference.max_working or max(4, 8 * len(endpoints)))
+    limits = httpx.Limits(max_connections=max(100, workers), max_keepalive_connections=workers)
+    with (nullcontext(None) if offline else httpx.Client(timeout=timeout, headers=headers, limits=limits)) as client, \
+            ThreadPoolExecutor(max_workers=workers) as executor:
+        def choose(number: int, cohort: dict) -> dict:
+            size = len(cohort['candidates'])
+            messages = _messages(cohort['candidates'], budget)
+            digest = hashlib.sha256(json.dumps({
+                'version': 1, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
+                'size': size, 'temperature': TEMPERATURE}, sort_keys=True).encode()).hexdigest()
+            with lock:
+                result = saved.get(digest)
+            if result is not None and result['size'] != size:
+                raise ValueError(f'{cache}: cached selector size does not match the cohort')
+            if result is None:
+                if offline:
+                    raise ValueError(f"{cache}: missing selection for {cohort['task']} ({cohort['name']}); "
+                                     'run selection live to fill the cache')
+                usage = []
+                index = _choose(client, endpoints, number, key, model, inference, cohort['candidates'],
+                                budget, usage)
+                result = {'index': index, 'size': size, 'usage': usage}
+                with lock:
+                    saved[digest] = result
+                    if cache:
+                        _write_cache(cache, {'key': digest, 'value': result})
+            index = result['index']
+            return {'index': index - 1 if index is not None else None, 'usage': result['usage']}
+
+        futures = [executor.submit(choose, number, cohort) for number, cohort in enumerate(cohorts)]
+        try:
+            return [future.result() for future in futures]
+        except BaseException:
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise

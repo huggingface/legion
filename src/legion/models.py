@@ -1295,7 +1295,7 @@ EvalMode = Literal["parallel", "serial", "team"]
 
 
 class RunSelector(BaseModel):
-    """A controller-side choice among the finished Trials of a parallel run."""
+    """A controller-side choice among the finished Trials of a parallel run or a team."""
 
     model_config = {"extra": "forbid"}
 
@@ -1399,12 +1399,21 @@ class SwarmSpec(BaseModel):
                                       or any(t.replicas_ramp for t in self.types.values())):
             raise ValueError("serial mode requires one fixed agent")
         if self.selector is not None:
-            if self.mode != "parallel" or self.stop_on_success:
-                raise ValueError("selector requires parallel mode with stop_on_success disabled")
-            ts = next(iter(self.types.values()))
-            self.selector.check_inference(ts.resolved_model.inference)
+            if self.mode not in ("parallel", "team") or self.stop_on_success:
+                raise ValueError("selector requires parallel or team mode with stop_on_success disabled")
+            if self.mode == "team" and (
+                    self.spawn or sum(ts.replicas for ts in self.types.values()) < 2
+                    or any(ts.replicas_ramp or not ts.loop or not ts.harbor for ts in self.types.values())):
+                raise ValueError("a team selector requires fixed Harbor roles with at least two agents, "
+                                 "a loop, and no spawn")
+            workers = [(ts.resolved_model.model_id, ts.resolved_model.inference) for ts in self.types.values()]
+            if any(w != workers[0] for w in workers[1:]) and (
+                    self.selector.model is None or self.selector.inference is None):
+                raise ValueError("roles use different models: set selector.model and selector.inference")
+            for _, inference in workers:
+                self.selector.check_inference(inference)
             if self.compute.kind != "local" and not self.bucket_id:
-                raise ValueError("a remote parallel selector requires bucket_id")
+                raise ValueError(f"a remote {self.mode} selector requires bucket_id")
         for type_name, ts in self.types.items():
             cap = ts.loop.while_.agent_usd if ts.loop else None
             if isinstance(cap, dict) and agent_cap(ts) is None:

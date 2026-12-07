@@ -275,7 +275,7 @@ class Client:
                           json=spec.model_dump(mode="json"), timeout=300)
 
     def finalize_selection(self, swarm: str, *, turn_timeout: str | None = None) -> dict:
-        """Record the choice for a fully drained remote parallel run."""
+        """Record the choice for a fully drained remote parallel run or team."""
         # Two choice calls may each take three request attempts, with time for backoff and sync.
         timeout = 6 * selector_timeout(turn_timeout) + 300
         return self._call("POST", f"/swarms/{swarm}/selection", timeout=timeout, retry_handled_502=False)

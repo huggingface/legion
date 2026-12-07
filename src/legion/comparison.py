@@ -26,6 +26,11 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
     group_by = group_by.removeprefix('axes.')
     if selector_options and not select:
         raise ValueError('selector options require --select')
+    if select and any(type(k) is not int or k < 1 for k in select):
+        raise ValueError('vote and selection sizes must be positive integers')
+    if select and selector_cache is None and selector_spec is None:
+        raise ValueError('--select requires --selector-cache or --selector-spec')
+    team_options = _team_selector(selector_cache, selector_spec) if select else {}
     if selector_draws is not None and (type(selector_draws) is not int or selector_draws < 1):
         raise ValueError('selector draws must be a positive integer')
     if vote and len(set(vote)) != len(vote):
@@ -53,10 +58,13 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         matches_metric = doc is not None and doc.get('metric', 'accuracy') == metric
         if has_summary and not matches_metric and not (summary_path.parent / 'index.jsonl').is_file():
             raise ValueError(f'{summary_path}: --metric {metric} requires the accompanying index.jsonl')
-        if matches_metric and group_by == 'arm' and prefill_rate is None and decode_rate is None:
+        # Rows with candidate evidence. `--select` replays a selection for each team without one.
+        candidates = evidence.load_paths([path], selector_artifacts=selector_artifacts or []) if select else None
+        teams = candidates if candidates and any(r.get('mode') == 'team' for r in candidates) else None
+        if teams is None and matches_metric and group_by == 'arm' and prefill_rate is None and decode_rate is None:
             data = doc
         else:
-            rows = evidence.load_paths([path])
+            rows = teams if teams is not None else evidence.load_paths([path])
             if group_by != 'arm' and not any(group_by in (row.get('axes') or {}) for row in rows):
                 raise ValueError(f'{path}: no {group_by!r} axis in export')
             if group_by != 'arm':
@@ -67,6 +75,10 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
             dr = decode_rate if decode_rate is not None else existing['decode_rate']
             if prefill_rate is not None or decode_rate is not None:
                 rows = evidence.rerate(rows, prefill_rate=pr, decode_rate=dr)
+            if teams is not None:
+                rows, selected = evidence.select_teams(rows, select, prefill_rate=pr, decode_rate=dr, **team_options)
+                if selected:
+                    derived_kinds.add('select')
             data = evidence.summarize(rows, metric=metric, prefill_rate=pr, decode_rate=dr)
         if rates is not None and rates != data['rates']:
             raise ValueError('exports have different rates; provide --prefill-rate and --decode-rate')
@@ -76,8 +88,9 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         if label is not None and len(groups) != 1:
             raise ValueError(f'{path}: a named arm must contain exactly one arm')
         if vote or select:
-            records = evidence.load_paths([path], selector_artifacts=(selector_artifacts or []) if select else None)
-            records = [r for r in records if r.get('mode') != 'parallel']
+            records = candidates if candidates is not None else evidence.load_paths([path])
+            # Parallel cohorts and teams are scored above; the pools here are solo runs.
+            records = [r for r in records if r.get('mode') not in ('parallel', 'team')]
             if prefill_rate is not None or decode_rate is not None:
                 records = evidence.rerate(records, prefill_rate=data['rates']['prefill_rate'], decode_rate=data['rates']['decode_rate'])
             if group_by != 'arm':
@@ -102,7 +115,7 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
             for old, row in task['arms'].items():
                 target[names[old]] = row
     if (vote and 'vote' not in derived_kinds) or (select and 'select' not in derived_kinds):
-        raise ValueError('no eligible solo runs for the requested vote or selection sizes')
+        raise ValueError('no eligible solo runs or teams for the requested vote or selection sizes')
     if not all_arms:
         raise ValueError('no scored task evidence in exports')
     if baseline is None:
@@ -128,6 +141,16 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
     return {'format': 'legion-summary/1', 'rates': rates, 'baseline': baseline, 'arms': all_arms,
             'pairwise': pairs, 'per_task': [{'task': task, 'arms': value} for task, value in sorted(tasks.items())],
             **({'metric': metric} if metric == 'reward' else {})}
+
+
+def _team_selector(cache: Path | None, spec: Path | None) -> dict:
+    """Options for `legion.selector.select_cohorts`: the cache's settings offline, else the
+    spec's, resolved as the controller resolves its `selector:` block."""
+    options = {'cache': cache, 'offline': spec is None}
+    if spec is not None:
+        from legion.selector_config import request_from_spec  # Only live selection reads a spec.
+        options['model'], options['inference'], options['timeout'] = request_from_spec(spec)
+    return options
 
 
 def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: list[int],

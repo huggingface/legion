@@ -219,6 +219,7 @@ def test_dry_run_role_spec_round_trips(tmp_path):
                                           'environment': {'backend': 'podman'}}}}
     data.pop('harness', None)
     data.pop('environment', None)
+    data.pop('selector', None)  # a one-agent team has nothing to select among
     path = tmp_path / 'spec.yaml'
     path.write_text(yaml.safe_dump(data))
     result = RUNNER.invoke(app, ['launch', str(path), '--dry-run', '--json'])
