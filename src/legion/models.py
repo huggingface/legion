@@ -1406,6 +1406,9 @@ class SwarmSpec(BaseModel):
                     or any(ts.replicas_ramp or not ts.loop or not ts.harbor for ts in self.types.values())):
                 raise ValueError("a team selector requires fixed Harbor roles with at least two agents, "
                                  "a loop, and no spawn")
+            if any(ts.harbor.task.get("tasks") or isinstance((ts.harbor.config.get("task") or {}).get("selector"), list)
+                   for ts in self.types.values()):  # candidates must answer the same problem
+                raise ValueError("a selector requires one task.selector shared by every agent")
             workers = [(ts.resolved_model.model_id, ts.resolved_model.inference) for ts in self.types.values()]
             if any(w != workers[0] for w in workers[1:]) and (
                     self.selector.model is None or self.selector.inference is None):

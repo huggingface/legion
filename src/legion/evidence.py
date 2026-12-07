@@ -684,7 +684,7 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
             total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
             # A team with a selector: `latency_s` ends with the selector's calls, so the team's
             # own critical path is its latest agent clock (each includes its message dependencies).
-            selected_team = mode == 'team' and metric == 'accuracy' and not race and _selects(first)
+            selected_team = mode == 'team' and not race and _selects(first)
             seconds = None
             if winners:
                 seconds = _winning_clock(winners)
@@ -694,7 +694,7 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
                 elif first.get('latency_complete'):
                     seconds = first.get('latency_s')
             tasks[arm, task].append(_metric(score, seconds, output, total, metric=metric))
-            if selected_team:
+            if selected_team and metric == 'accuracy':
                 name = f'{label} Select(Team@{k})' if label and label != mode else f'Select(Team@{k})'
                 tasks[name, task].append(_selected(first, scored, complete=complete, full_cohort=full_cohort,
                                                    output=output, total=total))

@@ -292,6 +292,8 @@ class Spec(Config):
                     or any(r.ramp or loops.get(name) is None for name, r in roles.items())):
                 raise ValueError("a team selector requires fixed roles with at least two agents, "
                                  "a loop, and no spawn")
+            if isinstance(self.task.selector, list):  # candidates must answer the same problem
+                raise ValueError("a selector requires one task.selector shared by every agent")
             workers = [(role.model or self.model, role.inference or self.inference) for role in roles.values()]
             if any(w != workers[0] for w in workers[1:]) and (
                     self.selector.model is None or self.selector.inference is None):

@@ -39,13 +39,15 @@ def drained_agents(store: Store, spec: SwarmSpec) -> dict[str, str]:
     """The full cohort once its loops have ended (a team's final round included) and the final
     sync has settled."""
     swarm = spec.swarm
-    loops = store.get_loops(swarm)
+    agents = {a["name"]: a["type"] for a in store.list_agents(swarm)}
+    # A dormant type (no replicas, no agents) has no rounds to run, as in localrun.loops_settled.
+    dormant = {name for name, ts in spec.types.items() if ts.replicas == 0 and name not in agents.values()}
+    loops = {name: state for name, state in store.get_loops(swarm).items() if name not in dormant}
     if (not store.swarm_flags(swarm).get("released")
             or any(w["job_id"] for w in store.list_workers(swarm))
             or not loops or any(state["state"] != "done" for state in loops.values())
             or store.get_control(swarm, "unsynced")):
         raise SelectionError("selection requires finished loops and synced, drained workers", 409)
-    agents = {a["name"]: a["type"] for a in store.list_agents(swarm)}
     if len(agents) != planned_agents(spec):
         raise SelectionError(f"selection requires every {spec.mode} agent", 409)
     return agents

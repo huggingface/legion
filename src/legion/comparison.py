@@ -31,6 +31,10 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
     if select and selector_cache is None and selector_spec is None:
         raise ValueError('--select requires --selector-cache or --selector-spec')
     team_options = _team_selector(selector_cache, selector_spec) if select else {}
+    if select and selector_artifacts is None and selector_spec is not None:
+        # The spec's `selector.artifact`, as the controller reads candidates; the flag overrides it.
+        from legion.selector_config import artifacts_from_spec
+        selector_artifacts = artifacts_from_spec(selector_spec)
     if selector_draws is not None and (type(selector_draws) is not int or selector_draws < 1):
         raise ValueError('selector draws must be a positive integer')
     if vote and len(set(vote)) != len(vote):

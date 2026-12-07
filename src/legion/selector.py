@@ -705,16 +705,17 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
     headers = {'Authorization': f'Bearer {key}'} if key else {}
     workers = min(32, inference.max_working or max(4, 8 * len(endpoints)))
     limits = httpx.Limits(max_connections=max(100, workers), max_keepalive_connections=workers)
+    keys = []
+    for cohort in cohorts:
+        messages = _messages(cohort['candidates'], budget)
+        keys.append(hashlib.sha256(json.dumps({
+            'version': 1, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
+            'size': len(cohort['candidates']), 'temperature': TEMPERATURE}, sort_keys=True).encode()).hexdigest())
     with (nullcontext(None) if offline else httpx.Client(timeout=timeout, headers=headers, limits=limits)) as client, \
             ThreadPoolExecutor(max_workers=workers) as executor:
-        def choose(number: int, cohort: dict) -> dict:
+        def choose(number: int, cohort: dict, digest: str) -> dict:
             size = len(cohort['candidates'])
-            messages = _messages(cohort['candidates'], budget)
-            digest = hashlib.sha256(json.dumps({
-                'version': 1, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
-                'size': size, 'temperature': TEMPERATURE}, sort_keys=True).encode()).hexdigest()
-            with lock:
-                result = saved.get(digest)
+            result = saved.get(digest)
             if result is not None and result['size'] != size:
                 raise ValueError(f'{cache}: cached selector size does not match the cohort')
             if result is None:
@@ -726,15 +727,19 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
                                 budget, usage)
                 result = {'index': index, 'size': size, 'usage': usage}
                 with lock:
-                    saved[digest] = result
                     if cache:
                         _write_cache(cache, {'key': digest, 'value': result})
-            index = result['index']
-            return {'index': index - 1 if index is not None else None, 'usage': result['usage']}
+            return result
 
-        futures = [executor.submit(choose, number, cohort) for number, cohort in enumerate(cohorts)]
+        # One call per prompt: cohorts with the same prompt share its choice and usage, live as in
+        # a replay of the cache, which keeps one record per prompt.
+        futures = {}
+        for number, (cohort, digest) in enumerate(zip(cohorts, keys, strict=True)):
+            if digest not in futures:
+                futures[digest] = executor.submit(choose, number, cohort, digest)
         try:
-            return [future.result() for future in futures]
+            results = [futures[digest].result() for digest in keys]
         except BaseException:
             executor.shutdown(wait=True, cancel_futures=True)
             raise
+    return [{'index': r['index'] - 1 if r['index'] is not None else None, 'usage': r['usage']} for r in results]

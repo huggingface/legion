@@ -121,6 +121,19 @@ def from_spec(path) -> tuple[str, Inference]:
     return model, inference
 
 
+def artifacts_from_spec(path) -> list[str]:
+    """The candidate files the spec's `selector.artifact` names ([] without a selector)."""
+    from legion.harbor.spec import Spec
+    from legion.specrender import render
+
+    try:
+        data = render(path)
+    except yaml.YAMLError:
+        raise ValueError(f'{path}: invalid YAML') from None
+    spec = Spec.model_validate(data) if isinstance(data, dict) and 'task' in data else SwarmSpec.model_validate(data)
+    return list(spec.selector.artifact) if spec.selector is not None else []
+
+
 def request_from_spec(path) -> tuple[str, Inference, float]:
     """Read spec settings with Legion substitution without pinning or fetching tasks."""
     from legion.harbor.spec import Spec
@@ -148,6 +161,8 @@ def request_from_spec(path) -> tuple[str, Inference, float]:
                 loop.while_.agent_output_tokens for loop in spec.type_loops().values() if loop])
         return model, inference, timeout
     spec = SwarmSpec.model_validate(data)
+    if spec.selector is not None:  # a compiled spec's selector, as its controller resolves it
+        return for_run(spec)
     value = from_types(spec.model_dump(mode='json'))
     if value is None:
         raise ValueError('selector spec must resolve one model and inference block')
