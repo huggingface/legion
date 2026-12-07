@@ -155,7 +155,7 @@ async def test_instruction_examples_run_as_written(board, tmp_path):
     assert '"reply_to": 7' in text and "JSON output" in text
     assert "text" in manifest["tools"]["message_board.post"]["parameters"]["properties"]
     identity = board.provision(["agent-001"])[0]
-    env = {"MSGBOARD_URL": board.url, "MSGBOARD_TOKEN": identity["token"]}
+    env = {"MSGBOARD_URL": board.url, "MSGBOARD_TOKEN": identity["token"], "TMPDIR": str(tmp_path)}
     command = f"{shlex.quote(sys.executable)} -S {shlex.quote(str(directory / 'bin/legion-tool'))}"
     script = script.replace("/tmp/msg.txt", str(tmp_path / "msg.txt")).replace("legion-tool", command)
     result = await asyncio.to_thread(
@@ -164,7 +164,8 @@ async def test_instruction_examples_run_as_written(board, tmp_path):
         capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert json.loads(result.stdout)["body"] == r"Teammate's result: $x = 1$ and \frac{1}{2}."
+    posted = json.loads(result.stdout)
+    assert posted["body"] == r"Teammate's result: $x = 1$ and \frac{1}{2}."
     for name in ("read", "wait"):
         example = next(line for line in text.splitlines()
                        if f"Example: `legion-tool message_board.{name} " in line)
@@ -175,6 +176,11 @@ async def test_instruction_examples_run_as_written(board, tmp_path):
             args["timeout"] = 0
         result = invoke_bundle(directory, f"message_board.{name}", args, env)
         assert result.returncode == 0, result.stdout + result.stderr
+        if name == "read":
+            assert json.loads(result.stdout)["messages"] == [
+                f"#{posted['id']} agent-001 (you): {posted['body']}"
+            ]
+            assert len(list((tmp_path / "legion-board").glob("*.seq"))) == 1
 
 
 def extract_bundle(tmp_path, names):

@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def _client(max_retries=10):
 # read/wait with unread=True keep, per channel, the last message the agent was shown: one container per
 # agent, and each tool call is its own process, so the place lives in a file. It lives in the container's
 # /tmp, outside the saved session: a new Trial or worker starts again from the channel's first message.
-UNREAD_DIR = Path("/tmp/legion-board")
+UNREAD_DIR = Path(tempfile.gettempdir()) / "legion-board"
 
 
 @contextmanager
