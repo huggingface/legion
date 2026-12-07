@@ -560,7 +560,7 @@ def _slurm(root: Path) -> RunResult:
                 env |= read_env_file(root / name)
         # a sweep attempt whose setup failed before staging its experiment has only its receipt
         if (root / "experiment").is_dir() or not (root / RECEIPT).is_file():
-            spec = Spec.load(root / "experiment" / "spec.yaml", env)
+            spec = Spec.load(root / "experiment" / "spec.yaml", env, saved=True)
     except ValidationError as e:  # where and which check: its message may quote the input,
         err = e.errors(include_url=False, include_input=False)[0]  # a resolved secret
         reasons.append((Outcome.UNKNOWN, f"spec: {'.'.join(map(str, err['loc']))}: {err['type']}"))

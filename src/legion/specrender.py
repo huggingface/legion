@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from legion.models import _SpecLoader, board_url_default, load_spec_yaml
+from legion.models import _SpecLoader, board_url_default, load_spec_yaml, selector_off
 from legion.profiles import overlay
 from legion.world.protocol import WORLD_HOST_VAR
 
@@ -97,7 +97,7 @@ def substitute(data: Any, env: dict[str, str],
             return [walk(x, path) for x in v]
         return v
 
-    result = walk(data, "")
+    result = walk(selector_off(data, lambda v: substitute(v, env)), "")  # a disabled selector's variables aren't needed
     if missing:
         raise ValueError("unset variables without a default: " + ", ".join(sorted(missing))
                          + " (set them in an --env file or the environment)")

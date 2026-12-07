@@ -10,6 +10,7 @@ import hashlib
 import ipaddress
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Any, Literal, NamedTuple
@@ -1352,6 +1353,25 @@ def selector_switch(value: Any, *, required: bool = False) -> Any:
         if value.get("enabled") is False:
             return None
     return value
+
+
+def selector_off(data: Any, resolve: Callable[[Any], Any]) -> Any:
+    """A spec mapping before its placeholders are filled: a `selector:` block whose `enabled`
+    is false (after `resolve` fills that one value, `${SELECT:-false}`) is cut to
+    `{enabled: false}`, so a disabled selector needs none of its own variables. Overrides are
+    applied first, so `--selector.enabled false` counts too."""
+    if not isinstance(data, dict) or not isinstance(block := data.get("selector"), dict) or "enabled" not in block:
+        return data
+    return {**data, "selector": {"enabled": False}} if resolve(block["enabled"]) is False else data
+
+
+def saved_selector(data: Any) -> Any:
+    """A retained run's spec as it ran: a `selector:` block saved before `enabled` existed
+    selected, so it reads as `enabled: true`. For readers of finished runs only: a launch
+    still requires `enabled`."""
+    if isinstance(data, dict) and isinstance(block := data.get("selector"), dict) and "enabled" not in block:
+        return {**data, "selector": {"enabled": True, **block}}
+    return data
 
 
 def selector_enabled(block: Any) -> bool:

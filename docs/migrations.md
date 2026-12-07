@@ -14,7 +14,9 @@ selector:
 and add `enabled: true` to a block that sets `model`, `inference` or `artifact`; `selector: {}`
 is refused with an error naming `selector.enabled`. `enabled: false` turns the block off,
 whatever else it sets (`legion launch SPEC --selector.enabled false`). A compiled spec stored
-before this change has no `enabled` and keeps selecting. Every `experiments/` spec with a
+before this change has no `enabled` and keeps selecting, and `legion results` reads a retained
+run dir whose `experiment/spec.yaml` says `selector: {}` the same way; relaunching one needs
+the edit. Every `experiments/` spec with a
 selector now says `enabled: true`.
 
 `selector:` is now accepted on `mode: team` specs with fixed roles

@@ -12,14 +12,17 @@ import yaml
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from legion import cli, comparison, evidence, export, latency, selector_config
+from legion import cli, comparison, evidence, export, latency, results, selector_config
 from legion.controller.api import create_app
 from legion.controller.reconcile import reconcile
 from legion.harbor.spec import Spec, compile_spec
 from legion.models import SwarmSpec, selector_enabled
+from legion.specrender import render
 from tests.conftest import TOKEN
 from tests.test_export import trial_result, write
 from tests.test_parallel_mode import REMOTE_URL, _bucket_run, _release, _reply, selection_endpoint  # noqa: F401
+from tests.test_results import SPEC as RESULTS_SPEC
+from tests.test_results import slurm_run
 from tests.worker_fakes import MemoryStore
 
 TASK = {'repo': 'ns/tasks', 'selector': 't'}
@@ -472,3 +475,36 @@ def test_a_pool_keeps_every_row_of_the_jobs_it_takes(tmp_path):
     export.export([legacy, _bucket_run(tmp_path / 'solo', None, [10])], out, export.Secrets(shell=False))
     with pytest.raises(ValueError, match='multiple tasks'):  # not a solo run of math/one in a Vote@2 pool
         comparison.compare([out], vote=[2])
+
+
+def test_a_disabled_selector_needs_none_of_its_variables(tmp_path, monkeypatch):
+    monkeypatch.delenv('JUDGE_URL', raising=False)
+    monkeypatch.delenv('SELECT', raising=False)
+    path = _selector_spec(tmp_path, selector='\n  enabled: true\n  model: judge\n  inference:\n    urls: ["${JUDGE_URL}"]')
+    with pytest.raises(ValueError, match='JUDGE_URL'):
+        render(path)
+    assert render(path, overrides={'selector': {'enabled': False}})['selector'] == {'enabled': False}
+    result = CliRunner().invoke(cli.app, ['launch', str(path), '--dry-run', '--json',
+                                          '--selector.enabled', 'false', '--agents.count', '1'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)['selector'] is None
+    template = path.read_text()
+    path.write_text(template.replace('enabled: true', 'enabled: ${SELECT:-false}'))  # off by default
+    assert Spec.load(path).selector is None
+    monkeypatch.setenv('JUDGE_URL', 'http://judge.example/v1')
+    path.write_text(template.replace('enabled: true', 'enabled: "false"'))  # a string, not a bool
+    with pytest.raises(ValueError, match='valid boolean'):
+        Spec.load(path)
+
+
+def test_a_retained_run_saved_before_selector_enabled_still_reads_as_selecting(tmp_path):
+    run = slurm_run(tmp_path / 'run')
+    spec = run / 'experiment' / 'spec.yaml'
+    spec.write_text(RESULTS_SPEC + 'bucket_id: ns/results\nmode: parallel\nselector: {}\n'
+                    'loop:\n  prompt: Solve\n  while:\n    until: 1m\n')
+    with pytest.raises(ValueError, match='selector.enabled is required'):
+        Spec.load(spec)  # a launch still needs it
+    loaded = results.load(run)
+    assert (loaded.mode, loaded.selector_configured, loaded.task['repo']) == ('parallel', True, 'ns/t')
+    assert not any(reason.startswith('spec:') for reason in loaded.reasons), loaded.reasons
+    assert selector_config.from_run(loaded, 'agent-001')[0] == 'm'

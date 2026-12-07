@@ -100,13 +100,13 @@ def from_run(run, agent: str) -> tuple[str, Inference] | None:
         return None
     # Read settings without fetching a task or following spec-referenced prompt paths.
     from legion.harbor.spec import Spec, substitute
-    from legion.models import load_spec_yaml
+    from legion.models import load_spec_yaml, saved_selector
     env = dict(os.environ)
     try:
         for name in ('cluster.env', 'run.env'):
             if path := safe_file(run.root, name):
                 env.update(parse_env(path, strict=False))
-        spec = Spec.model_validate(substitute(load_spec_yaml(spec_file.read_text()), env))
+        spec = Spec.model_validate(saved_selector(substitute(load_spec_yaml(spec_file.read_text()), env)))
     except (OSError, ValueError, yaml.YAMLError):
         return None
     roles = list(spec.roles().values())

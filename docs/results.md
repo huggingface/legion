@@ -193,6 +193,9 @@ selector:
 none of its requirements (two agents, one shared task, no `stop_on_success`, a remote run's
 `bucket_id`). A launch can therefore turn one off without editing the spec:
 `legion launch experiments/imo-proofbench/team.yaml --selector.enabled false --agents.count 1`.
+A disabled block's `${VAR}` placeholders are not filled, so it needs none of them; `enabled`
+itself may be one (`enabled: ${SELECT:-false}`). `legion results` reads a retained run whose
+saved spec predates `enabled` (`selector: {}`) as it ran, with its selector on.
 `--selector-spec` resolves an enabled block as the controller does; a spec without one falls
 back to the workers' model and inference.
 

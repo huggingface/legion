@@ -33,7 +33,14 @@ from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
 from legion.hub_retry import HubCooldown, HubStopped, _chain, retry_at, retry_delay, transient
-from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
+from legion.models import (
+    DRAIN_HEADROOM_S,
+    INFRA_STOP_REASONS,
+    Inference,
+    SwarmSpec,
+    load_spec_yaml,
+    saved_selector,
+)
 from legion.profiles import is_sensitive_env_key, is_yaml, overlay, profile_path, yaml_profile
 from legion.redact import MIN_SECRET
 from legion.secrets_file import SecretsFileError, read_file
@@ -1652,7 +1659,7 @@ def _stop_managed_direct(run: Path, attempt: Attempt) -> None:
     path = export.safe_file(run, 'experiment/spec.yaml')
     if path is None:
         raise ValueError(f'{run}: cannot reconcile managed servers without the staged spec')
-    original = Spec.model_validate(substitute(_yaml(path), env))
+    original = Spec.model_validate(saved_selector(substitute(_yaml(path), env)))  # a retained run's
     types = {}
     for name, role in original.roles().items():
         block = role.inference or original.inference

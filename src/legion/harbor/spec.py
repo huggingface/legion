@@ -47,6 +47,8 @@ from legion.models import (
     loopback_url,
     max_workers,
     parse_duration,
+    saved_selector,
+    selector_off,
     selector_switch,
 )
 from legion.world.protocol import ADMIN_TOKEN_ENV
@@ -426,14 +428,15 @@ class Spec(Config):
         return self
 
     @classmethod
-    def load(cls, path: Path, env=None, *, data=None):
-        """`env` fills `${VAR}` (default: the process environment)."""
+    def load(cls, path: Path, env=None, *, data=None, saved: bool = False):
+        """`env` fills `${VAR}` (default: the process environment). `saved`: a retained run's
+        spec, whose `selector:` block may predate `selector.enabled` (`saved_selector`)."""
         path = Path(path).resolve()
         here = path.parent
         # YAML 1.2 booleans, as legion's specs: `on:` stays a key
         if data is None:
             data = substitute(load_spec_yaml(path.read_text()), os.environ if env is None else env)
-        spec = cls.model_validate(data)
+        spec = cls.model_validate(saved_selector(data) if saved else data)
         # as the upstream Config.load: a path set in the YAML is relative to it
         for field in ("output_dir", "tools_dir", "resources_dir"):
             value = getattr(spec, field)
@@ -755,7 +758,7 @@ def substitute(data, env):
                 return typed
         return out
 
-    result = walk(data)
+    result = walk(selector_off(data, lambda v: substitute(v, env)))  # a disabled selector's variables aren't needed
     if missing:
         raise ValueError("unset variables without a default: " + ", ".join(sorted(missing)))
     return result
