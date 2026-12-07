@@ -229,7 +229,7 @@ async def test_program_tar_is_main_whatever_its_gitattributes(tmp_path, team):
 
 async def test_a_program_above_export_max_is_reported_not_archived(tmp_path, team):
     """The limit is on the tar itself: 100 empty files hold no content but 60 kB of headers.
-    A push cannot make main so large."""
+    A push cannot make main so large, and a push cannot make too many branches."""
     resource, url, _, seed_commit, as_agent = await team(
         {f"empty-{i}.txt": "" for i in range(100)}, export_max=1024)
     clone = tmp_path / "clone"
@@ -239,6 +239,9 @@ async def test_a_program_above_export_max_is_reported_not_archived(tmp_path, tea
                              check=False)
     assert refused.returncode and "over the export limit of 1024" in refused.stderr
     await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:side")
+    many = [f"HEAD:refs/heads/b{i}" for i in range(local_repo.BRANCHES)]
+    refused = await as_agent("agent-001", "-C", str(clone), "push", "origin", *many, check=False)
+    assert refused.returncode and "more than 1000 branches" in refused.stderr
     files = await resource.export(tmp_path / "export")
     assert "program" not in files and not (tmp_path / "export/program.tar").exists()
     commit = json.loads((tmp_path / "export/commit.json").read_text())

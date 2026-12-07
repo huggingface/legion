@@ -17,9 +17,9 @@ as `REMOTE_USER`. The host hooks live in a temporary directory no Trial mounts:
   than `quota` bytes (every version of every file, uncompressed). It checks under a lock,
   recounting whenever the refs changed since the last count, and reserves what it admits until
   post-receive, so concurrent pushes cannot overshoot together. It refuses a `main` whose
-  program.tar would pass `export_max` (an upper bound from `ls-tree`, exact for plain files). It
-  also removes what pushes killed mid-way left: quarantine directories and branch ref locks older
-  than 3 minutes.
+  program.tar would pass `export_max` (an upper bound from `ls-tree`, exact for plain files), and
+  a push that would make more than BRANCHES branches. It also removes what pushes killed mid-way
+  left: quarantine directories and branch ref locks older than 3 minutes.
 - post-receive logs one JSON line per push: the agent (`REMOTE_USER`) and the refs it changed.
   Refused pushes are logged by pre-receive. Ref updates are compare-and-swap, so of two racing
   pushes from the same base only the first lands; the other is refused by Git after the hooks
@@ -59,6 +59,7 @@ RESERVE_S = GIT_TIMEOUT + 60  # an admitted push's reservation outlives its rece
 STALE_S = 180  # a killed push's leftovers: the gateway ends every call at GIT_TIMEOUT
 GIT_MIN = (2, 39, 1)
 MIB = 1 << 20
+BRANCHES = 1000  # refs/heads/* the repository may hold
 # Each hook runs this module (host-only, as is the hooks directory) with the state and limits.
 HOOK = "#!/bin/sh\nexec {python} -I {module} {hook} {state} {quota} {export_max}\n"
 # git archive applies these from the tree's .gitattributes; info/attributes overrides them all
@@ -224,6 +225,10 @@ def hook(name, state, quota, export_max):
                 denied.append(f"{ref}: its files would make a program.tar of {tar} bytes, over "
                               f"the export limit of {export_max}, so main could not be "
                               "submitted: remove large or generated files and push again")
+        created = sum(map(_zero, (old for old, _, _ in updates)))
+        if created and len(refs(repository)) + created > BRANCHES:
+            denied.append(f"the repository would hold more than {BRANCHES} branches: push to "
+                          "existing branches instead")
         if not denied:
             extra = size(repository, *(new for _, new, _ in updates), "--not", "--all", env=env)
             total = usage["total"] + sum(e for e, _ in usage["pending"].values()) + extra
