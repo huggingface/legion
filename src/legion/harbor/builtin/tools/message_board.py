@@ -120,8 +120,18 @@ def post(
     request_id: str | None = None,
     path: str | None = None,
 ) -> dict:
-    """Post a message: `text`, or the content of the file at `path` (write the message to a file first, so
-    quotes, $ and math never pass through the shell). Reuse request_id when retrying the same logical post."""
+    r"""Post a message using `text` or a file at `path`. A quoted here-document preserves math, LaTeX,
+    quotes, apostrophes and newlines without shell expansion. In bash, write the message and post it:
+
+    ```sh
+    cat > /tmp/msg.txt <<'EOF'
+    Teammate's result: $x = 1$ and \frac{1}{2}.
+    EOF
+    legion-tool message_board.post --json '{"path": "/tmp/msg.txt"}'
+    ```
+
+    To reply, include `"reply_to": 7` with the message ID. Check the JSON output for the posted message
+    and its ID; fix errors and retry. Reuse request_id when retrying the same logical post."""
     if (text is None) == (path is None):
         raise ValueError("give exactly one of text or path")
     if path is not None:
@@ -208,8 +218,12 @@ def wait(
         return _fetch(board, channel, 0, True, compact, limit=100, wait=timeout)
 
 
-# post's arguments are all optional, but it needs one of text or path.
-EXAMPLES = {"post": {"text": "..."}}
+# The recommended examples use file-based posting and compact, unseen messages.
+EXAMPLES = {
+    "post": {"path": "/tmp/msg.txt"},
+    "read": {"unread": True, "compact": True},
+    "wait": {"unread": True, "compact": True},
+}
 
 TOOLS = {
     "whoami": whoami,
