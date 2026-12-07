@@ -429,3 +429,13 @@ def test_select_skips_a_serial_baseline_too_small_to_pool(tmp_path, respx_mock):
                                   selector_spec=_selector_spec(tmp_path), selector_cache=tmp_path / 'cache.jsonl')['arms']
         assert {'serial', 'Team@4', 'Select(Team@4)'} <= set(arms)
         assert not any(arm.startswith('serial ') for arm in arms)  # one run per task: no pool
+
+
+def test_a_pool_keeps_every_row_of_the_jobs_it_takes(tmp_path):
+    legacy = _bucket_run(tmp_path / 'legacy', None, [10, 10])  # a multi-agent job without a mode
+    result = legacy.bucket / 'agent/a2/harness/results/t2/result.json'  # its second agent: a task no one else ran
+    result.write_text(json.dumps({**json.loads(result.read_text()), 'task_name': 'math/two'}))
+    out = tmp_path / 'export'
+    export.export([legacy, _bucket_run(tmp_path / 'solo', None, [10])], out, export.Secrets(shell=False))
+    with pytest.raises(ValueError, match='multiple tasks'):  # not a solo run of math/one in a Vote@2 pool
+        comparison.compare([out], vote=[2])

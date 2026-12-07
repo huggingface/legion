@@ -164,13 +164,17 @@ def _pool(row: dict) -> tuple[str, object]:
 
 
 def _poolable(records: list[dict], size: int) -> list[dict]:
-    """The rows of pools with at least `size` runs: a smaller pool yields no Vote@k or Select@k,
-    so its rows (a serial baseline's single run per task, say) are neither checked nor selected."""
+    """The rows of the jobs in a pool with at least `size` runs: a smaller pool yields no Vote@k
+    or Select@k, so a job only in such pools (a serial baseline's single run of its task, say)
+    is neither checked nor selected. A job is kept or dropped whole, so `evidence.runs` still
+    sees every row of a job it validates."""
+    job = lambda row: (row.get('_source'), row.get('job'))
     jobs = defaultdict(set)
     for row in records:
         if row.get('selected') is not False:
-            jobs[_pool(row)].add((row.get('_source'), row.get('job')))
-    return [row for row in records if len(jobs[_pool(row)]) >= size]
+            jobs[_pool(row)].add(job(row))
+    kept = {job(row) for row in records if len(jobs[_pool(row)]) >= size}
+    return [row for row in records if job(row) in kept]
 
 
 def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: list[int],

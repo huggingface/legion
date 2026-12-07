@@ -6,7 +6,11 @@ Spec changes that need you to edit a spec or a stored swarm, newest first.
 
 `selector:` is now accepted on `mode: team` specs with fixed roles
 ([team selection](results.md#team-selection)). The SmallMath and AoPS `team.yaml` specs set
-`selector: {}`; a Slurm launch of either needs `bucket_id`, as their sweeps already set.
+`selector: {}`; a Slurm launch of either needs `bucket_id`, as their sweeps already set. The
+IMO-AnswerBench and IMO-ProofBench team specs (`team.yaml`, `hf-jobs-nothink.yaml`,
+`hf-jobs-thinking.yaml`) now declare `mode: team` and a selector (ProofBench's reads
+`/app/proof.md`), so `legion results` reports their runs as Team@4 and Select(Team@4); a
+remote launch of one needs `bucket_id`, or drop `selector:` to run without selection.
 `legion.selector_config.for_parallel_run` is renamed `for_run`. `legion results
 --selector-spec` now resolves a spec's `selector:` block as the controller does, including its
 default output budget and its `selector.artifact` files: a cache written earlier from such a spec reports a configuration
