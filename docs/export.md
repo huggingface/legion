@@ -52,6 +52,9 @@ files and the board export are then only in the Slurm run directory: export the 
   prompts.md    the team text, the loop, final and resume prompts (the run's compiled spec)
   events.jsonl  Legion's own log of the agent: loop prompts, turns, tokens
   board.md      the message board as one timeline; board.jsonl, channels.json as exported
+<out>/<job>/spec.yaml                        the run's spec: compiled (from the controller's
+                                              checkpoint or a local run's run.json), else the
+                                              experiment/spec.yaml it ran
 <out>/<job>/latency.json                     the run's derived latency (below)
 <out>/<job>/latency.jsonl                    every agent's latency summary (below), one after
                                               another, including spawned agents and the optional selector
@@ -78,6 +81,61 @@ follow the same incremental rule as worker calls. Token totals use reported inpu
 The compiled spec comes from the controller's checkpoint in the bucket
 (`controller/<swarm>/state.db`). Only its `swarms` table is read, from a private temporary folder,
 because the file also holds the agents' tokens.
+
+## Track evals
+
+`--track` also uploads the exported runs to an eval bucket laid out for comparing models,
+benchmarks and modes:
+
+```sh
+legion export runs/aops-sweep --out runs-view --track
+legion export "hf://buckets/my-org/my-run-bucket/team-*" --out runs-view \
+  --track-to hf://buckets/my-org/my-evals
+```
+
+The bucket is `--track-to`'s, else the run spec's `track: hf://buckets/NS/NAME[/prefix]` (a
+YAML profile can set it), else `hf://buckets/HuggingFaceSwarms/swarm-evals`. It must exist and
+be private (checked before and after the upload). Each run goes to one leaf:
+
+```
+<model org>/<model name>/main/<benchmark>/<mode>/<timestamp>/
+  <job>/...        the exported job, as above
+  index.jsonl      the leaf's rows of index.jsonl
+  manifest.json    the compiled spec, its spec_digest, and the runs (job, attempt, status)
+  summary.json     metadata, primary_metric and metrics; written last
+```
+
+- **Path parts** come from the run's compiled spec: the controller's checkpoint for a bucket run
+  (HF Jobs), `run.json` for a local run, and a Slurm run's `experiment/spec.yaml` compiled
+  offline. The model is the types' (`mixed/<hash>` when they differ), the revision is `main`
+  and the benchmark is the task repo's name.
+- **Mode**: the spec's `mode:` with its planned agents k (as the index rows give them):
+  `serial`, `parallel@k` or `team@k`. A spec without `mode:` gets `serial` for one agent,
+  `parallel@k` for k agents without a board, else `team@k`; `team@dynamic` when spawned agents
+  leave k unknown.
+- **One leaf per Legion arm; metrics copied from legion results.** Runs share a leaf when they
+  are one sweep `arm` (none outside a sweep) and their compiled specs match without the run name,
+  the task selector and the endpoint URLs: an arm's problems share one, each seed arm gets its
+  own. `summary.json`'s metadata names the arm, the `spec_digest` and the settings that tell
+  configs apart (agents, output budget, reasoning effort, loop limits, tools, board, endpoint).
+- **Timestamp**: the start of the leaf's newest run (a sweep attempt's start, else its job's),
+  UTC to the millisecond. The same runs always make the same leaf, so tracking again skips a
+  leaf whose `summary.json` is there ("already tracked") and uploads again one without it (an
+  upload that stopped). A leaf another set of runs already holds is refused, never overwritten.
+  A retried cell or a new run starts later and makes a new leaf beside the old one.
+- **Score**: copied from what `legion results` computes on the export
+  ([single-mode results](results.md#single-mode-results)), never computed here: one entry per
+  Legion arm entry by accuracy (`name: accuracy`) and by reward (`name: reward`), `reducer` its
+  name (`S1`, `Pass@k`, `Vote@k`, `Select@k`, `Team@k`, ...), `value` its mean and `params` its
+  `ci95` and `tasks`. `primary_metric` is the accuracy entry `legion results` takes as its
+  default baseline (the solo arm, S1, else the first). A sample is a task: `total_samples`
+  counts the leaf's tasks, `scored_samples` is the primary's `tasks` and `completed_samples`
+  counts tasks whose runs all completed.
+- Only a sweep's selected attempts are tracked. A sweep with a cell not settled yet (`pending`,
+  `preparing`, `running`, ...), a sweep attempt folder in such a phase, or a local run that has
+  not ended is refused before anything is exported. A Slurm or bucket run has no end marker:
+  track it after `legion stop`. A run without a spec or a known start time is skipped
+  ("not tracked: NAME").
 
 ## Derived latency
 

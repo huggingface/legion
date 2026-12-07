@@ -129,6 +129,11 @@ def _clock_scope(mode: str | None, planned: int | None, agents: set[str], meta: 
             'partial_cohort': len(agents) < (planned or 0) or bool(observed - streamed)}
 
 
+def tracked_summary(doc) -> bool:
+    """A `legion export --track` leaf's summary.json: its index.jsonl rows are read instead."""
+    return isinstance(doc, dict) and 'primary_metric' in doc and 'metadata' in doc
+
+
 def replay_rates(rows: list[dict], *, rerating: bool = False) -> dict:
     measured = {tuple(latency_module.recorded_rates(r.get('_rates') or {}).values()) for r in rows
                 if r.get('latency_s') is not None or r.get('agent_latency_complete')}

@@ -880,9 +880,13 @@ def test_baseline_orientation_and_unmatched_tasks(tmp_path):
 
 @pytest.mark.parametrize('doc', [None, {}, [], [1], 'bad'])
 def test_invalid_summary_is_rejected(tmp_path, doc):
+    (tmp_path / 'index.jsonl').write_text(json.dumps(
+        {'job': 'j', 'task': 'x', 'trial': 't', 'agent': 'a', 'reward': 1}) + '\n')
     (tmp_path / 'summary.json').write_text(json.dumps(doc))
     with pytest.raises(ValueError, match='unknown summary format'):
-        comparison.compare([tmp_path])
+        comparison.compare([tmp_path])  # even beside rows
+    (tmp_path / 'summary.json').write_text(json.dumps({'metadata': {}, 'primary_metric': None}))
+    assert comparison.compare([tmp_path])['arms']  # a tracked leaf's: its rows are read
 
 
 def test_relative_export_paths_have_arm_names(tmp_path, monkeypatch):

@@ -44,6 +44,8 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         summary_path = path / 'summary.json' if path.is_dir() else path if path.name == 'summary.json' else path.parent / 'summary.json'
         has_summary = summary_path.is_file()
         doc = json.loads(summary_path.read_text()) if has_summary else None
+        if evidence.tracked_summary(doc) and (summary_path.parent / 'index.jsonl').is_file():
+            has_summary, doc = False, None
         if has_summary and (not isinstance(doc, dict) or doc.get('format') != 'legion-summary/1'):
             raise ValueError(f'{summary_path}: unknown summary format')
         if doc:
@@ -106,8 +108,7 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
     if not all_arms:
         raise ValueError('no scored task evidence in exports')
     if baseline is None:
-        baseline = next((arm for arm, value in all_arms.items() if value.get('kind') == 'solo'),
-                        next(iter(all_arms)))
+        baseline = default_baseline(all_arms)
     if baseline not in all_arms:
         raise ValueError(f'unknown baseline {baseline!r}')
     pairs = []
@@ -192,6 +193,11 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
                 made.add('vote')
     data['per_task'] = [{'task': task, 'arms': rows} for task, rows in sorted(aligned.items())]
     return made
+
+
+def default_baseline(arms: dict) -> str:
+    """The first solo arm (S1), else the first arm."""
+    return next((arm for arm, value in arms.items() if value.get('kind') == 'solo'), next(iter(arms)))
 
 
 def _add_arm(data: dict, name: str, kind: str, rows: list[dict]) -> None:

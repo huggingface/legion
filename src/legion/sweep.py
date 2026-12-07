@@ -264,10 +264,11 @@ def _team_token_budgets(path: Path) -> tuple[Path, dict[str, tuple[str, Any]]]:
         source = path if path.name in ("summary.json", "index.jsonl") and path.is_file() else None
     if source is None:
         raise ValueError(f"--match-tokens {path}: expected an export with summary.json or index.jsonl")
+    doc = json.loads(source.read_text()) if source.name == "summary.json" else None
+    if evidence.tracked_summary(doc) and (source.parent / "index.jsonl").is_file():
+        source = source.parent / "index.jsonl"
     if source.name == "index.jsonl":
         doc = evidence.summarize(evidence.load_paths([source]), draws=1)
-    else:
-        doc = json.loads(source.read_text())
     items = doc.get("per_task") if isinstance(doc, dict) else None
     arms = doc.get("arms", {}) if isinstance(doc, dict) else {}
     if not isinstance(items, list) or not isinstance(arms, dict) or any(
@@ -420,7 +421,9 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
             raise ValueError(f"{labels}: provide existing inference endpoints for a sweep")
         if spec.type_loops().keys() != roles.keys() or not re.fullmatch(r"[0-9a-f]{40}", spec.task.revision):
             raise ValueError(f"{labels}: configure a loop and pin task.revision to a commit SHA")
-        fingerprint = _digest([labels, spec.model_dump(mode="json"), source_hash, dependency_hash])
+        # `track` says where results go, not what runs: it never changes a cell's fingerprint
+        fingerprint = _digest([labels, spec.model_dump(mode="json", exclude={"track"}),
+                               source_hash, dependency_hash])
         cell = Cell(key, labels, raw, spec, fingerprint, dependencies, dependency_hash)
         if cell.agents < 1 or (config.max_agents is not None and cell.agents > config.max_agents):
             raise ValueError(f"{labels}: {cell.agents} agents do not fit the sweep's capacity")

@@ -564,6 +564,13 @@ def export_(
     push_to: str | None = typer.Option(
         None, "--push", metavar="ORG/NAME",
         help="Upload the folder to this dataset, created private; a public one is refused."),
+    track: bool = typer.Option(
+        False, "--track", help="Also upload each run to the eval tracker's bucket, laid out by "
+                               "model, benchmark and mode: the run spec's `track`, else "
+                               "hf://buckets/HuggingFaceSwarms/swarm-evals (private)."),
+    track_to: str | None = typer.Option(
+        None, "--track-to", metavar="hf://buckets/NS/NAME",
+        help="--track to this private bucket (a path inside it allowed) instead."),
 ) -> None:
     """Write finished runs as a Harbor jobs folder that `harbor view` shows (docs/export.md):
     one job per run, one trial per agent Trial with its result, ATIF trajectory, verifier files
@@ -580,6 +587,9 @@ def export_(
         for path in secrets or []:  # fails closed: a missing or unreadable file stops here
             values |= export.Secrets.read(path, every_value=True)
         keep = export.Secrets(values)
+        if track or track_to:  # before any download: refuse a sweep or run not finished yet
+            from legion import tracker
+            tracker.check_settled(runs)
         selected = profile_path(profile)
         if selected and not bucket:
             if is_yaml(selected):
@@ -624,6 +634,9 @@ def export_(
             rows = export.export(sources, out, keep, workers=workers, prefill_rate=prefill_rate, decode_rate=decode_rate)
         trials = sum(r['trial'] is not None for r in rows)
         typer.echo(f"{len(sources)} runs, {trials} trials -> {out}")
+        if track or track_to:
+            for line in tracker.track(sources, out, rows, keep, track_to):
+                typer.echo(line)
         if push_to:
             typer.echo(export.push(out, push_to))
     except (OSError, ValueError, yaml.YAMLError, httpx.HTTPError) as e:
