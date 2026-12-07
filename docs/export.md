@@ -132,9 +132,11 @@ private (checked before and after the upload). Each run goes to one leaf:
   `value` its mean and `params` its `ci95` and `tasks`, and the derived latency
   (`name: latency_s`: mean, with its median, ci95 and tasks) and token means (`output_tokens`,
   `total_tokens`); `reducer` is the arm's name and metadata `rates` the token rates the latency
-  uses. `primary_metric` is one of these accuracy entries, picked by the leaf's mode: Pass@k
-  for `parallel@k` (every parallel run has it, races included), else the leaf's one arm
-  (`serial`, `Team@k` or a sweep arm); a leaf without that arm isn't tracked. A sample is a task: `total_samples` is the primary arm's task count, `scored_samples` and
+  uses. `primary_metric` is the accuracy entry of the arm the leaf's mode names: `serial`,
+  `Pass@k` for `parallel@k` (every parallel run has it, races included), `Team@k`; in a sweep,
+  as `legion results` names the arm's runs (`ARM Pass@k`, else `ARM`). The leaf's other arms
+  are only extra entries; a leaf without that arm isn't tracked. A sample is a task:
+  `total_samples` is the primary arm's task count, `scored_samples` and
   `completed_samples` its scored tasks, and `status` is `success` when they are equal, else
   `error` (fewer scored than total).
 - **Metadata**: the leaf's arms and the settings that tell configs apart (agents, output
@@ -147,8 +149,8 @@ private (checked before and after the upload). Each run goes to one leaf:
 - Only a sweep's selected attempts are tracked. A sweep with a cell not settled yet (`pending`,
   `preparing`, `running`, ...), a sweep attempt folder in such a phase, or a local run that has
   not ended is refused before anything is exported. A Slurm or bucket run has no end marker:
-  track it after `legion stop`. A run without a spec, `mode:` or task repo is skipped ("not
-  tracked: NAME ..."). A run with no Trial, which `legion results` leaves out, joins the one
+  track it after `legion stop`. A run without a spec, `mode:` or task repo, or whose
+  spec doesn't compile, is skipped ("not tracked: NAME ..."). A run with no Trial, which `legion results` leaves out, joins the one
   leaf of its path and sweep arm; with no such leaf it is skipped ("no scored rows"). Each
   leaf's line is printed as it is uploaded.
 

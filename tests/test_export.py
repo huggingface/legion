@@ -479,9 +479,12 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
     assert len(json.loads(store.files[leaf + "1.000/manifest.json"])["runs"]) == 2, res.output
     spec = root / "c2/sweep-abc-c2-r0/experiment/spec.yaml"  # solo-s1's p2, without mode:
     spec.write_text(spec.read_text().replace("mode: serial\n", ""))
+    (root / "c3/sweep-abc-c3-r0/experiment/spec.yaml").write_text("mode: [")  # a failed attempt's
     store.files = {}
     res = track("--push-to-hub", out="no-mode")
     assert "arm solo-s1 (its run" in res.output and not any(k.startswith(seeds) for k in store.files)
+    assert "(broken spec" in res.output and "arm short (its run" in res.output
+    assert res.exit_code == 0 and f"{leaf}1.000/summary.json" in store.files  # solo-s2 still is
 
 
 def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_path):
@@ -548,15 +551,17 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     cohort = [{"job": "j", "agent": agent, "trial": "t1", "task": "x", "mode": "parallel",
                "planned_agents": 2, "answer": "1", "reward": reward}
               for agent, reward in (("a", 1), ("b", 0))]
-    assert tracker.primary_arm(["S1", "Pass@2", "Vote@2"], "parallel@2") == "Pass@2"
-    assert tracker.primary_arm(["x S1", "x Pass@2"], "parallel@2") == "x Pass@2"  # a sweep arm
-    assert tracker.primary_arm(["Parallel@2"], "parallel@2") is None  # refused, not guessed
-    assert tracker.primary_arm(["Team@2", "solo"], "team@2") is None
+    assert [tracker.primary_arm(m, None) for m in ("serial", "parallel@2", "team@2")] == [
+        "serial", "Pass@2", "Team@2"]  # by name: a leaf's other arms, Vote@2 say, are extras
+    assert tracker.primary_arm("parallel@2", "x") == "x Pass@2"  # sweep arms, as results names them
+    assert tracker.primary_arm("team@2", "x") == tracker.primary_arm("serial", "x") == "x"
+    assert tracker.primary_arm("swarm@2", None) is None  # no fallback for another mode
     primary, metrics, *_ = tracker.scores(cohort, "Pass@2")
     assert (primary["reducer"], primary["value"]) == ("Pass@2", 1.0)
     assert {m["reducer"] for m in metrics} == {"S1", "Pass@2", "Vote@2", "Parallel@2"}
     short = [{**cohort[0], "mode": "team"}]  # 1 of 2 planned agents ran
-    meta = tracker.summary(short, [], {**config, "mode": "team@2", "arms": ["Team@2"]})["metadata"]
+    meta = tracker.summary(short, [], {**config, "mode": "team@2", "arms": ["Team@2"]},
+                           "Team@2")["metadata"]
     assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("error", 1, 0)
     race = [{**r, "stop_on_success": True} for r in cohort]
     assert tracker.scores(race, "Pass@2")[0]["reducer"] == "Pass@2"

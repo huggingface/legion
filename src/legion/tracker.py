@@ -41,6 +41,8 @@ def compiled(source: export.Source) -> tuple[dict | None, str | None]:
         return None, None
     if (doc := results._bundle(root)) and doc.get("spec"):
         return doc["spec"], "run.json"
+    import yaml
+
     from legion.harbor.spec import Spec, compile_spec  # Harbor: only a Slurm run needs it
 
     env: dict[str, str] = {}
@@ -49,9 +51,12 @@ def compiled(source: export.Source) -> tuple[dict | None, str | None]:
             env |= read_env_file(path)
     if not (path := export.safe_file(root, "experiment/spec.yaml")):
         return None, None  # a sweep cell whose setup failed before staging its experiment
-    spec = Spec.load(path, env)
-    return compile_spec(spec, spec.task.model_dump(mode="json")).model_dump(
-        mode="json", by_alias=True, exclude_none=True), "experiment/spec.yaml"
+    try:
+        spec = Spec.load(path, env)
+        return compile_spec(spec, spec.task.model_dump(mode="json")).model_dump(
+            mode="json", by_alias=True, exclude_none=True), "experiment/spec.yaml"
+    except (ValueError, yaml.YAMLError) as e:  # a failed attempt's spec: skip its run, not all
+        raise ValueError(f"{source.name} (broken spec: {str(e).splitlines()[0]})") from e
 
 
 def _config(value, key: str | None = None):
@@ -177,12 +182,18 @@ def check_settled(paths: list[str]) -> None:
         # shortcut: a Slurm or bucket run has no end marker to check; track it after `legion stop`
 
 
-def primary_arm(arms: list[str], mode: str) -> str | None:
-    """The arm whose accuracy is a leaf's primary metric: a parallel@k leaf's Pass@k (every
-    parallel run has it, races included), else the leaf's one arm; None when it has no such arm."""
-    want = [a for a in arms if a.split(" ")[-1] == "Pass@" + mode.split("@")[-1]] \
-        if mode.startswith("parallel@") else arms
-    return want[0] if len(want) == 1 else None
+def primary_arm(mode: str, label: str | None) -> str | None:
+    """The arm whose accuracy is a leaf's primary metric, by its mode: `serial`, `Pass@k` for
+    parallel@k (every parallel run has it, races included), `Team@k`; None for another mode.
+    `label`: the runs' sweep arm, which results puts before a parallel run's arms and in place
+    of any other run's."""
+    base, _, k = mode.partition("@")
+    name = {"serial": "serial", "parallel": f"Pass@{k}", "team": f"Team@{k}"}.get(base)
+    if not (name and label):
+        return name
+    if base != "parallel":
+        return label
+    return name if label == base else f"{label} {name}"
 
 
 def scores(rows: list[dict], head: str) -> tuple[dict | None, list[dict], int, dict]:
@@ -212,10 +223,10 @@ def scores(rows: list[dict], head: str) -> tuple[dict | None, list[dict], int, d
             accuracy["arms"][head]["tasks"], accuracy["rates"])
 
 
-def summary(scored: list[dict], times: list[tuple], config: dict) -> dict:
+def summary(scored: list[dict], times: list[tuple], config: dict, head: str) -> dict:
     """The leaf's summary.json, in the eval tracker's schema: `scored` its index rows as
-    `legion results` reads them."""
-    primary, metrics, total, rates = scores(scored, primary_arm(config["arms"], config["mode"]))
+    `legion results` reads them, `head` the primary arm."""
+    primary, metrics, total, rates = scores(scored, head)
     done = primary["params"]["tasks"] if primary else 0
     starts = [start for start, _ in times if start]
     ends = [datetime.fromisoformat(end) for _, end in times if end]
@@ -269,8 +280,8 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
         hit = [a for a in arms if a[0] & names]
         arms = [a for a in arms if a not in hit] + [
             (names.union(*(a[0] for a in hit)), [job, *(j for a in hit for j in a[1])])]
-        spec, origin = compiled(source)
         try:
+            spec, origin = compiled(source)
             if spec is None:
                 raise ValueError(f"{source.name} (no spec)")
             parts, config = describe(spec, next(
@@ -302,8 +313,9 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
         if not (starts := [runs[j][5] for j in jobs if runs[j][5]]):
             skipped.append(f"not tracked: arm {label} (no start time)")
             continue
-        if not primary_arm(sorted(names), (path := paths.pop())[-1]):
-            skipped.append(f"not tracked: arm {label} (no single primary arm for {path[-1]})")
+        head = primary_arm((path := paths.pop())[-1], runs[jobs[0]][0].axes.get("arm"))
+        if head not in names:
+            skipped.append(f"not tracked: arm {label} (no primary arm {head} for {path[-1]})")
             continue
         key = "/".join((*path, _stamp(max(starts))))  # its newest run's start
         if key in found:
@@ -315,7 +327,7 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
                             if v is None and any(c[k] is not None for c in configs)):
             skipped.append(f"note: arm {label} pools runs whose {', '.join(pooled)} differ (null)")
         group = found[key] = {
-            "sources": [(runs[j][0], j) for j in jobs], "config": config | {"arms": sorted(names)},
+            "head": head, "sources": [(runs[j][0], j) for j in jobs], "config": config | {"arms": sorted(names)},
             "rows": [r for j in jobs for r in by_job.get(j, [])],
             "times": [(runs[j][5], (export.load_json(out / j / "result.json") or {}).get(
                 "finished_at")) for j in jobs],
@@ -363,7 +375,8 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
                 "specs": group["specs"], "runs": group["runs"], "digest": group["digest"],
                 "legion": legion.__version__}, indent=2), keep)
             export.put(local / "summary.json", json.dumps(
-                summary([r for r in scored if r["job"] in jobs], group["times"], group["config"])
+                summary([r for r in scored if r["job"] in jobs], group["times"], group["config"],
+                        group["head"])
                 | {"legion": {"digest": group["digest"]}}, indent=2, default=str), keep)
             if dirty := [p.name for p in local.iterdir() if keep.scrubber.found(p)]:
                 raise ValueError(f"{leaf}: secrets remain in {dirty}, not tracked")
