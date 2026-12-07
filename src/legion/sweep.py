@@ -39,7 +39,6 @@ from legion.models import (
     Inference,
     SwarmSpec,
     load_spec_yaml,
-    saved_selector,
 )
 from legion.profiles import is_sensitive_env_key, is_yaml, overlay, profile_path, yaml_profile
 from legion.redact import MIN_SECRET
@@ -1659,7 +1658,7 @@ def _stop_managed_direct(run: Path, attempt: Attempt) -> None:
     path = export.safe_file(run, 'experiment/spec.yaml')
     if path is None:
         raise ValueError(f'{run}: cannot reconcile managed servers without the staged spec')
-    original = Spec.model_validate(saved_selector(substitute(_yaml(path), env)))  # a retained run's
+    original = Spec.model_validate(substitute(_yaml(path), env))
     types = {}
     for name, role in original.roles().items():
         block = role.inference or original.inference

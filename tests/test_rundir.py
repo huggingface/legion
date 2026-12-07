@@ -72,7 +72,7 @@ def test_init_saves_templated_selector_inference_key(tmp_path, monkeypatch):
     spec = {
         "swarm": "parallel", "mode": "parallel", "compute": "slurm",
         "bucket_id": "ns/sh", "inference": {"urls": ["http://worker.example/v1"]},
-        "selector": {"inference": {"urls": ["http://selector.example/v1"],
+        "selector": {"enabled": True, "inference": {"urls": ["http://selector.example/v1"],
                                   "api_key_env": "${SELECTOR_API_KEY_ENV:-}"}},
         "types": {"agent": {**HB, "model": "m", "replicas": 2,
                             "loop": {"prompt": "solve", "while": {"max_rounds": 1}}}},

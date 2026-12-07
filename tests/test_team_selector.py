@@ -12,7 +12,7 @@ import yaml
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from legion import cli, comparison, evidence, export, latency, results, selector_config
+from legion import cli, comparison, evidence, export, latency, selector_config
 from legion.controller.api import create_app
 from legion.controller.reconcile import reconcile
 from legion.harbor.spec import Spec, compile_spec
@@ -21,8 +21,6 @@ from legion.specrender import render
 from tests.conftest import TOKEN
 from tests.test_export import trial_result, write
 from tests.test_parallel_mode import REMOTE_URL, _bucket_run, _release, _reply, selection_endpoint  # noqa: F401
-from tests.test_results import SPEC as RESULTS_SPEC
-from tests.test_results import slurm_run
 from tests.worker_fakes import MemoryStore
 
 TASK = {'repo': 'ns/tasks', 'selector': 't'}
@@ -79,17 +77,18 @@ def test_selector_enabled_is_required_and_false_turns_the_block_off(tmp_path):
     with pytest.raises(ValueError, match='valid boolean'):
         Spec.model_validate({**TEAM, 'selector': {'enabled': 'yes'}})
     on = compile_spec(Spec.model_validate({**TEAM, 'selector': {'enabled': True}}), TASK)
-    assert on.selector.enabled and SwarmSpec.model_validate(on.model_dump(mode='json')).selector == on.selector
-    stored = {**on.model_dump(mode='json'), 'selector': {}}  # compiled before `enabled` existed: on
-    assert SwarmSpec.model_validate(stored).selector == on.selector
+    compiled = on.model_dump(mode='json')
+    assert on.selector.enabled and SwarmSpec.model_validate(compiled).selector == on.selector
+    with pytest.raises(ValueError, match='selector.enabled is required'):  # a compiled spec too
+        SwarmSpec.model_validate({**compiled, 'selector': {}})
 
     # Off, the block's other fields are ignored, and so are a selector's requirements.
     off = {'enabled': False, 'model': 'judge', 'artifact': ['/app/proof.md']}
     lone = Spec.model_validate({**TEAM, 'agents': {'count': 1}, 'stop_on_success': True,
                                 'success_check': {'service': 'maze', 'command': 'check'}, 'selector': off})
     assert lone.selector is None and compile_spec(lone, TASK).selector is None
-    assert SwarmSpec.model_validate({**stored, 'selector': off}).selector is None
-    assert not selector_enabled(off) and selector_enabled({})  # a stored or exported spec's raw block
+    assert SwarmSpec.model_validate({**compiled, 'selector': off}).selector is None
+    assert not selector_enabled(off) and not selector_enabled({}) and selector_enabled({'enabled': True})
     disabled = _selector_spec(tmp_path, selector='\n  enabled: false\n  artifact: [/app/proof.md]')
     assert selector_config.artifacts_from_spec(disabled) == []
     (tmp_path / 'without').mkdir()
@@ -495,16 +494,3 @@ def test_a_disabled_selector_needs_none_of_its_variables(tmp_path, monkeypatch):
     path.write_text(template.replace('enabled: true', 'enabled: "false"'))  # a string, not a bool
     with pytest.raises(ValueError, match='valid boolean'):
         Spec.load(path)
-
-
-def test_a_retained_run_saved_before_selector_enabled_still_reads_as_selecting(tmp_path):
-    run = slurm_run(tmp_path / 'run')
-    spec = run / 'experiment' / 'spec.yaml'
-    spec.write_text(RESULTS_SPEC + 'bucket_id: ns/results\nmode: parallel\nselector: {}\n'
-                    'loop:\n  prompt: Solve\n  while:\n    until: 1m\n')
-    with pytest.raises(ValueError, match='selector.enabled is required'):
-        Spec.load(spec)  # a launch still needs it
-    loaded = results.load(run)
-    assert (loaded.mode, loaded.selector_configured, loaded.task['repo']) == ('parallel', True, 'ns/t')
-    assert not any(reason.startswith('spec:') for reason in loaded.reasons), loaded.reasons
-    assert selector_config.from_run(loaded, 'agent-001')[0] == 'm'

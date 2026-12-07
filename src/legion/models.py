@@ -1306,14 +1306,13 @@ EvalMode = Literal["parallel", "serial", "team"]
 
 
 class RunSelector(BaseModel):
-    """A controller-side choice among the finished Trials of a parallel run or a team. A Harbor
-    spec must say `enabled: true` (`harbor.spec.Spec`); `enabled: false` turns the block off
-    (`selector_switch`), so a validated selector is always on. A compiled spec stored before
-    `enabled` existed has none: it was on."""
+    """A controller-side choice among the finished Trials of a parallel run or a team. The block
+    must say `enabled`; `enabled: false` turns it off (`selector_switch`), so a validated
+    selector is always on."""
 
     model_config = {"extra": "forbid"}
 
-    enabled: StrictBool = True
+    enabled: StrictBool
     model: str | None = None
     inference: Inference | None = None
     artifact: list[str] = Field(default_factory=list)
@@ -1340,14 +1339,14 @@ class RunSelector(BaseModel):
             raise ValueError("selector requires Chat Completions inference")
 
 
-def selector_switch(value: Any, *, required: bool = False) -> Any:
+def selector_switch(value: Any) -> Any:
     """A `selector:` block before validation: None (no selection) when it says `enabled: false`,
-    whatever else it sets, so a disabled selector meets none of a selector's constraints.
-    `required`: the block must say `enabled` (a Harbor spec's)."""
+    whatever else it sets, so a disabled selector meets none of a selector's constraints. The
+    block must say `enabled`."""
     if isinstance(value, RunSelector):
         return value if value.enabled else None
     if isinstance(value, dict):
-        if required and "enabled" not in value:
+        if "enabled" not in value:
             raise ValueError("selector.enabled is required: set `enabled: true` to select a Trial, "
                              "or `enabled: false` (or leave `selector:` out) to run without selection")
         if value.get("enabled") is False:
@@ -1365,18 +1364,9 @@ def selector_off(data: Any, resolve: Callable[[Any], Any]) -> Any:
     return {**data, "selector": {"enabled": False}} if resolve(block["enabled"]) is False else data
 
 
-def saved_selector(data: Any) -> Any:
-    """A retained run's spec as it ran: a `selector:` block saved before `enabled` existed
-    selected, so it reads as `enabled: true`. For readers of finished runs only: a launch
-    still requires `enabled`."""
-    if isinstance(data, dict) and isinstance(block := data.get("selector"), dict) and "enabled" not in block:
-        return {**data, "selector": {"enabled": True, **block}}
-    return data
-
-
 def selector_enabled(block: Any) -> bool:
-    """Whether a spec's raw `selector:` block (a stored or exported spec's) selects."""
-    return selector_switch(block) is not None
+    """Whether a spec's raw `selector:` block (an exported or released spec's) selects."""
+    return isinstance(block, dict) and block.get("enabled") is True
 
 
 class SwarmSpec(BaseModel):

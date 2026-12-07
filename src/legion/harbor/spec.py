@@ -47,7 +47,6 @@ from legion.models import (
     loopback_url,
     max_workers,
     parse_duration,
-    saved_selector,
     selector_off,
     selector_switch,
 )
@@ -207,7 +206,7 @@ class Spec(Config):
     @classmethod
     def _selector_switch(cls, value):
         """`selector.enabled` is required; `enabled: false` is no selector at all."""
-        return selector_switch(value, required=True)
+        return selector_switch(value)
 
     def roles(self):
         """Role name -> Role; `agents.count` is one role, `agent`, whose agents have no role."""
@@ -428,15 +427,14 @@ class Spec(Config):
         return self
 
     @classmethod
-    def load(cls, path: Path, env=None, *, data=None, saved: bool = False):
-        """`env` fills `${VAR}` (default: the process environment). `saved`: a retained run's
-        spec, whose `selector:` block may predate `selector.enabled` (`saved_selector`)."""
+    def load(cls, path: Path, env=None, *, data=None):
+        """`env` fills `${VAR}` (default: the process environment)."""
         path = Path(path).resolve()
         here = path.parent
         # YAML 1.2 booleans, as legion's specs: `on:` stays a key
         if data is None:
             data = substitute(load_spec_yaml(path.read_text()), os.environ if env is None else env)
-        spec = cls.model_validate(saved_selector(data) if saved else data)
+        spec = cls.model_validate(data)
         # as the upstream Config.load: a path set in the YAML is relative to it
         for field in ("output_dir", "tools_dir", "resources_dir"):
             value = getattr(spec, field)

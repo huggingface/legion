@@ -1322,7 +1322,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                     for n, ts in spec.types.items()}
         compiled_secrets = {"types": compiled}
         if selector_key in more:
-            compiled_secrets["selector"] = {"inference": {"api_key_env": selector_key}}
+            compiled_secrets["selector"] = {"enabled": True, "inference": {"api_key_env": selector_key}}
         write_run_env(d / RUN_ENV, compiled_secrets, str(experiment or exp),
                       {k: v for k, v in fill.items() if k in more}, rep, note_unused=False)
         values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # for the checks below
