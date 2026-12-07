@@ -213,8 +213,10 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
 
 async def test_program_tar_is_main_whatever_its_gitattributes(tmp_path, team):
     """The tree's .gitattributes cannot hide files from program.tar or rewrite them."""
-    source = {".gitattributes": "src/** export-ignore\nversion.txt export-subst\n",
-              "src/core.py": "x = 1\n", "version.txt": "$Format:%H$\n"}
+    source = {".gitattributes": "src/** export-ignore\nversion.txt export-subst\n"
+                                "run.sh text eol=crlf\nid.txt ident\n",
+              "src/core.py": "x = 1\n", "version.txt": "$Format:%H$\n",
+              "run.sh": "#!/bin/sh\necho ok\n", "id.txt": "$Id$\n"}
     resource, _, _, _, _ = await team(source)
     await resource.export(tmp_path / "export")
     with tarfile.open(tmp_path / "export/program.tar") as program:

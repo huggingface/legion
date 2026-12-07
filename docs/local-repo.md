@@ -68,7 +68,8 @@ The export holds these files:
 - `repository.json`: the refs and the push log.
 - `commit.json`: final `main`, the seed and the export status.
 - `program.tar`: exactly `main`'s tree. The tree's `.gitattributes` cannot leave files out or
-  rewrite them.
+  rewrite them (`export-ignore`, `export-subst`, `eol`, `ident`, `working-tree-encoding` and
+  filters are all off).
 
 If `program.tar` would exceed `export_max` bytes (default 64 MiB, tar headers included), it
 is not written, and `commit.json` says `"export": "too_large"`.

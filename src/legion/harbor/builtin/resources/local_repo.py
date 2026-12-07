@@ -25,10 +25,10 @@ as `REMOTE_USER`. The host hooks live in a temporary directory no Trial mounts:
 
 Export, in one consistent cut (no admitted push in progress): `repository.bundle` (all refs),
 `repository.json` (refs, the recorded initial commit, the push log), `program.tar` (main's tree:
-`info/attributes` turns off export-ignore and export-subst, so it is exactly the tree) and
-`commit.json`. A `program.tar` that would pass `export_max` bytes (tar headers and padding
-count) is not kept, and commit.json says `"export": "too_large"`. Needs host Git 2.39.1+
-(CVE-2022-23521 in attribute parsing).
+`info/attributes` turns off every attribute `git archive` applies, so it holds exactly the
+tree's blobs) and `commit.json`. A `program.tar` that would pass `export_max` bytes (tar headers
+and padding count) is not kept, and commit.json says `"export": "too_large"`. Needs host Git
+2.39.1+ (CVE-2022-23521 in attribute parsing).
 """
 
 import asyncio
@@ -59,6 +59,8 @@ GIT_MIN = (2, 39, 1)
 MIB = 1 << 20
 # Each hook runs this module (host-only, as is the hooks directory) with the state and quota.
 HOOK = "#!/bin/sh\nexec {python} -I {module} {hook} {state} {quota}\n"
+# git archive applies these from the tree's .gitattributes; info/attributes overrides them all
+ATTRIBUTES = "* -export-ignore -export-subst -text !eol -ident !working-tree-encoding -filter\n"
 QUARANTINE = ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH")
 
 
@@ -285,7 +287,7 @@ class Resource:
             git(self.repository, "config", key, value)
         # program.tar is exactly main's tree, whatever .gitattributes the tree holds
         (self.repository / "info").mkdir(exist_ok=True)
-        (self.repository / "info" / "attributes").write_text("* -export-ignore -export-subst\n")
+        (self.repository / "info" / "attributes").write_text(ATTRIBUTES)
         with _locked(self.state_dir):  # no push in flight survives a restart
             write_json(self.state_dir / "quota.json", {"pending": {}})
             usage = _usage(self.state_dir)
