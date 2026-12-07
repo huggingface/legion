@@ -321,6 +321,27 @@ def test_compiled_team_selector_requires_one_shared_task():
         SwarmSpec.model_validate(data)
 
 
+def test_compiled_team_selector_requires_every_role_to_pin_the_same_task():
+    team = {**TEAM, 'agents': {'roles': {'solver': {'count': 1}, 'checker': {'count': 1}}}, 'selector': {}}
+    data = compile_spec(Spec.model_validate(team), TASK).model_dump(mode='json')
+
+    def pin(role, task, selector):
+        harbor = data['types'][role]['harbor']
+        harbor['task']['task'] = {'git_url': 'https://huggingface.co/datasets/ns/tasks',
+                                  'git_commit_id': 'a' * 40, 'path': f'tasks/{task}'}
+        harbor['config']['task']['selector'] = selector
+
+    pin('solver', 'math', 'math')
+    pin('checker', 'math', 'math')
+    SwarmSpec.model_validate(data)
+    pin('checker', 'geography', 'geography')
+    with pytest.raises(ValueError, match='every role to pin the same task'):
+        SwarmSpec.model_validate(data)
+    pin('checker', 'geography', 'math')  # the pinned path alone differs
+    with pytest.raises(ValueError, match='every role to pin the same task'):
+        SwarmSpec.model_validate(data)
+
+
 def test_a_dormant_role_does_not_hold_back_team_selection(tmp_path, store, jobs, settings, clock, respx_mock):
     name = 'dormant-r0'
     bucket = MemoryStore()

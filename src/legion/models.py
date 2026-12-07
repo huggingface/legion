@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import re
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
@@ -994,6 +995,14 @@ class HarborSpec(BaseModel):
         container of its own): what the agent's sandbox must outlive its run by."""
         return float(self.task.get("agent_env_wait") or self.verify_wait)
 
+    def pinned_task(self) -> str:
+        """The task this type's agents answer: the pinned task (repository, commit and path)
+        and the request it was pinned from (repo, dataset, revision and selector)."""
+        request = self.config.get("task") or {}
+        return json.dumps([self.task.get("task"),
+                           [request.get(k) for k in ("repo", "dataset", "revision", "selector")]],
+                          sort_keys=True)
+
 
 class TypeSpec(BaseModel):
     """One agent type inside a swarm. See design.md 'Spec'."""
@@ -1409,6 +1418,9 @@ class SwarmSpec(BaseModel):
             if any(ts.harbor.task.get("tasks") or isinstance((ts.harbor.config.get("task") or {}).get("selector"), list)
                    for ts in self.types.values()):  # candidates must answer the same problem
                 raise ValueError("a selector requires one task.selector shared by every agent")
+            if len({ts.harbor.pinned_task() for ts in self.types.values()}) > 1:
+                raise ValueError("a selector requires every role to pin the same task "
+                                 "(repository, revision and task path)")
             workers = [(ts.resolved_model.model_id, ts.resolved_model.inference) for ts in self.types.values()]
             if any(w != workers[0] for w in workers[1:]) and (
                     self.selector.model is None or self.selector.inference is None):

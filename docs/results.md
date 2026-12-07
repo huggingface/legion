@@ -120,7 +120,8 @@ flags replay the recorded calls, including those from the selector.
 
 A `mode: team` spec can set `selector:` with the same fields and defaults as a parallel spec.
 It requires fixed roles with at least two agents in total, a loop, no spawn, one
-`task.selector` shared by every agent (candidates must answer the same problem) and
+`task.selector` shared by every agent (candidates must answer the same problem; a compiled
+spec whose roles pin different tasks is refused) and
 `stop_on_success: false`; roles with different models must name `selector.model` and
 `selector.inference`. The controller selects once the team's loops have ended, its final
 round included, and every worker has drained and synced. A role with `count: 0` has no
