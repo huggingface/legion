@@ -229,7 +229,7 @@ async def test_program_tar_is_main_whatever_its_gitattributes(tmp_path, team):
 
 async def test_main_stays_under_export_max_and_branches_under_the_cap(tmp_path, team):
     """The limit is on the tar itself: empty files hold no content but 512 bytes of header
-    each. A push cannot take main over it, and a push cannot pass the branch cap."""
+    each. A push cannot take main over it, and pushes cannot pass the branch cap, even at once."""
     resource, url, _, seed_commit, as_agent = await team(
         {f"empty-{i}.txt": "" for i in range(100)}, export_max=61_440)  # the seed's tar: 61440
     clone = tmp_path / "clone"
@@ -242,9 +242,14 @@ async def test_main_stays_under_export_max_and_branches_under_the_cap(tmp_path, 
                              check=False)
     assert refused.returncode and "over the export limit of 61440" in refused.stderr
     await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:side")
-    many = [f"HEAD:refs/heads/b{i}" for i in range(local_repo.BRANCHES)]
-    refused = await as_agent("agent-001", "-C", str(clone), "push", "origin", *many, check=False)
-    assert refused.returncode and "more than 1000 branches" in refused.stderr
+    count = local_repo.BRANCHES * 3 // 5  # two of these pass the cap together, not alone
+    racing = await asyncio.gather(*(
+        as_agent("agent-001", "-C", str(clone), "push", "origin",
+                 *(f"HEAD:refs/heads/{p}{i}" for i in range(count)), check=False)
+        for p in "xy"))
+    assert sorted(r.returncode == 0 for r in racing) == [False, True]
+    assert any("more than 1000 branches" in r.stderr for r in racing)
+    assert len(local_repo.refs(resource.repository)) == 2 + count
     resource.options.export_max = 1024  # the export's own cap, behind start and pre-receive
     files = await resource.export(tmp_path / "export")
     assert "program" not in files and not (tmp_path / "export/program.tar").exists()

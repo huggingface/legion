@@ -18,8 +18,9 @@ as `REMOTE_USER`. The host hooks live in a temporary directory no Trial mounts:
   recounting whenever the refs changed since the last count, and reserves what it admits until
   post-receive, so concurrent pushes cannot overshoot together. It refuses a `main` whose
   program.tar would pass `export_max` (an upper bound from `ls-tree`, exact for plain files), and
-  a push that would make more than BRANCHES branches. It also removes what pushes killed mid-way
-  left: quarantine directories and branch ref locks older than 3 minutes.
+  a push after which there could be more than BRANCHES branches (new branches are reserved like
+  bytes). It also removes what pushes killed mid-way left: quarantine directories and branch ref
+  locks older than 3 minutes.
 - post-receive logs one JSON line per push: the agent (`REMOTE_USER`) and the refs it changed.
   Refused pushes are logged by pre-receive. Ref updates are compare-and-swap, so of two racing
   pushes from the same base only the first lands; the other is refused by Git after the hooks
@@ -167,9 +168,11 @@ def _alive(pid):
 def _usage(state):
     """The quota state (call under the lock): the bytes the current refs reach (recounted
     whenever the refs differ from the last count, so a push whose post-receive never ran is
-    counted too), and the bytes reserved by admitted pushes whose post-receive has not run."""
+    counted too), and the bytes and new branches reserved by admitted pushes whose
+    post-receive has not run: {pid: (bytes, admitted at, branches)}."""
     usage = json.loads((state / "quota.json").read_text())
-    usage["pending"] = {pid: (extra, at) for pid, (extra, at) in usage["pending"].items()
+    usage["pending"] = {pid: (extra, at, branches)
+                        for pid, (extra, at, branches) in usage["pending"].items()
                         if time.time() - at < RESERVE_S and _alive(int(pid))}
     repository = state / "repo.git"
     current = git(repository, "for-each-ref", "--format=%(refname) %(objectname)").stdout
@@ -231,18 +234,19 @@ def hook(name, state, quota, export_max):
                               f"the export limit of {export_max}, so main could not be "
                               "submitted: remove large or generated files and push again")
         created = sum(map(_zero, (old for old, _, _ in updates)))
-        if created and len(refs(repository)) + created > BRANCHES:
+        reserved = sum(b for _, _, b in usage["pending"].values())  # admitted, not yet landed
+        if created and len(refs(repository)) + reserved + created > BRANCHES:
             denied.append(f"the repository would hold more than {BRANCHES} branches: push to "
                           "existing branches instead")
         if not denied:
             extra = size(repository, *(new for _, new, _ in updates), "--not", "--all", env=env)
-            total = usage["total"] + sum(e for e, _ in usage["pending"].values()) + extra
+            total = usage["total"] + sum(e for e, _, _ in usage["pending"].values()) + extra
             if total > quota:
                 denied.append(f"the repository would reach {total} bytes (all versions of all "
                               f"files, uncompressed), over its quota of {quota}: remove large or "
                               "generated files from these commits (history counts) and push again")
             else:
-                usage["pending"][pid] = (extra, time.time())
+                usage["pending"][pid] = (extra, time.time(), created)
                 write_json(state / "quota.json", usage)
         if denied:
             _log(state, {"agent": agent, "accepted": False, "refused": denied,
