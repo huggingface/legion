@@ -3,11 +3,11 @@
 
     <model org>/<model name>/<revision>/<benchmark>/<mode>/<timestamp>/
 
-One leaf per Legion arm (a sweep's `arm` axis) and config: the runs whose compiled specs match
-once the run name, the task selector and the endpoint URLs are left out (an arm's problems share a
-leaf). Its metrics are copied from what `legion results` computes. A leaf holds the runs' exported
-jobs under runs/, their index.jsonl rows, manifest.json (the compiled spec) and summary.json,
-uploaded last: a leaf without it is incomplete. A leaf is never
+One leaf per arm that `legion results` prints for the export (a parallel run's S1, Pass@k, ...
+share one), its mode the runs' own `mode:`. Its metrics are copied from what `legion results`
+computes. A leaf holds the runs' exported jobs under runs/, their index.jsonl rows,
+manifest.json (the compiled specs) and summary.json, uploaded last: a leaf without it is
+incomplete. A leaf is never
 overwritten: its timestamp is its newest run's start, so the same runs make the same leaf (tracked
 again, it is skipped) and a retried or new run makes a new one.
 """
@@ -31,15 +31,16 @@ REVISION = "main"  # a spec names no model revision
 UNSETTLED = export.UNSETTLED | {"pending"}  # a sweep cell's status before it has an outcome
 
 
-def compiled(source: export.Source) -> dict | None:
-    """The run's compiled spec: the controller's checkpoint (a bucket run), a local bundle's
-    run.json, or a Slurm run's experiment/spec.yaml compiled here (offline); None: no spec."""
+def compiled(source: export.Source) -> tuple[dict | None, str | None]:
+    """The run's compiled spec and where it came from: the controller's checkpoint (a bucket
+    run), a local bundle's run.json, or a Slurm run's experiment/spec.yaml compiled here
+    (offline, without the pinned task or tool bundle); None: no spec."""
     if source.spec:
-        return source.spec
+        return source.spec, "checkpoint"
     if (root := source.run_dir) is None:
-        return None
+        return None, None
     if (doc := results._bundle(root)) and doc.get("spec"):
-        return doc["spec"]
+        return doc["spec"], "run.json"
     from legion.harbor.spec import Spec, compile_spec  # Harbor: only a Slurm run needs it
 
     env: dict[str, str] = {}
@@ -47,10 +48,10 @@ def compiled(source: export.Source) -> dict | None:
         if path := export.safe_file(root, name):
             env |= read_env_file(path)
     if not (path := export.safe_file(root, "experiment/spec.yaml")):
-        return None  # a sweep cell whose setup failed before staging its experiment
+        return None, None  # a sweep cell whose setup failed before staging its experiment
     spec = Spec.load(path, env)
     return compile_spec(spec, spec.task.model_dump(mode="json")).model_dump(
-        mode="json", by_alias=True, exclude_none=True)
+        mode="json", by_alias=True, exclude_none=True), "experiment/spec.yaml"
 
 
 def _config(value, key: str | None = None):
@@ -67,12 +68,14 @@ def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def describe(spec: dict, planned: int | None = None) -> tuple[tuple[str, ...], dict]:
+def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
     """The leaf's path parts below the bucket (all but the timestamp), and the config fields
     summary.json records. `planned`: the run's planned agents, as its index rows give them."""
     types = spec.get("types") or {}
     if not types:
         raise ValueError(f"{spec.get('swarm')}: the spec has no agent types")
+    if not spec.get("mode"):
+        raise ValueError(f"{spec.get('swarm')}: the spec has no mode:")
     first = types[min(types)]
     harbor = first.get("harbor") or {}
     task = (harbor.get("config") or {}).get("task") or {}  # harbor.task: the pinned record
@@ -84,16 +87,13 @@ def describe(spec: dict, planned: int | None = None) -> tuple[tuple[str, ...], d
         model = (export.segment(org or "unknown"), export.segment(name))
     else:  # types of different models: one leaf per set of models
         model = ("mixed", _digest(models)[:8])
-    if planned is None and not spec.get("spawn"):  # as export.build_job counts them
-        planned = sum(int(t.get("replicas") or 0) for t in types.values()) or None
     board = any("message_board" in ((t.get("harbor") or {}).get("resources") or {})
                 for t in types.values()) or bool(spec.get("comms"))
-    mode = spec.get("mode") or ("serial" if planned == 1 else "parallel" if planned and not board
-                                else "team")  # a spec without `mode:`: as its agents run
-    mode = "serial" if mode == "serial" else f"{mode}@{planned or 'dynamic'}"  # dynamic: spawned
+    mode = "serial" if spec["mode"] == "serial" else f"{spec['mode']}@{planned or 'dynamic'}"
     loop = first.get("loop") or {}
     repo = task["repo"].rstrip("/")
-    benchmark = export.segment(repo.rsplit("/", 1)[-1])
+    name = (task.get("dataset") or repo).split("@")[0]  # a dataset is name@version
+    benchmark = export.segment(name.rsplit("/", 1)[-1])
     inference = ((first.get("resolved_model") or {}).get("inference") or first.get("inference")
                  or spec.get("inference") or {})
     loop_while = loop.get("while") or {}
@@ -107,17 +107,19 @@ def describe(spec: dict, planned: int | None = None) -> tuple[tuple[str, ...], d
         "max_tokens": inference.get("max_tokens"),
         "dataset_path": repo.split("/datasets/", 1)[-1],
         "dataset_revision": task.get("revision"),
+        "dataset_config": task.get("dataset"),
         "task": benchmark,
         "mode": mode,
         "agents": planned,
+        "stop_on_success": bool(spec.get("stop_on_success")),
         "agent_output_tokens": loop_while.get("agent_output_tokens"),
         "loop_until": loop_while.get("until"),
         "loop_max_rounds": loop_while.get("max_rounds"),
         "tools": sorted({tool for t in types.values()
                          for tool in ((t.get("harbor") or {}).get("config") or {}).get("tools") or []}),
         "message_board": board,
-        "inference_endpoint": inference.get("urls") or inference.get("hf_router")
-        or inference.get("hf_jobs"),
+        "inference_endpoint": next((inference[k] for k in ("urls", "hf_router", "hf_jobs")
+                                    if inference.get(k) is not None), None),
         # the pinned task (harbor.task) is per problem: only its dataset commit is config
         "spec_digest": _digest(_config({
             **{k: v for k, v in spec.items() if k != "swarm"},
@@ -165,11 +167,11 @@ def check_settled(paths: list[str]) -> None:
         # shortcut: a Slurm or bucket run has no end marker to check; track it after `legion stop`
 
 
-def scores(rows: list[dict]) -> tuple[dict | None, list[dict], int]:
-    """The primary metric, every metric and the primary arm's task count of one arm's rows (as
-    evidence.load_paths reads them), copied from what `legion results` computes on an export: its
-    accuracy and reward summaries. The primary is the accuracy of the arm results takes as its
-    default baseline."""
+def scores(rows: list[dict]) -> tuple[dict | None, list[dict], int, dict]:
+    """The primary metric, every metric, the primary arm's task count and the token rates of a
+    leaf's rows (as evidence.load_paths reads them), copied from what `legion results` computes
+    on an export: its accuracy and reward summaries, and each arm's derived latency and token
+    means. The primary is the accuracy of the arm results takes as its default baseline."""
     rates = evidence.replay_rates(rows)
     accuracy = evidence.summarize(rows, **rates)
     metrics = [{"score_name": "reward", "scorer": "verifier", "reducer": arm, "name": name,
@@ -179,19 +181,26 @@ def scores(rows: list[dict]) -> tuple[dict | None, list[dict], int]:
                for name, data in (("accuracy", accuracy),
                                   ("reward", evidence.summarize(rows, metric="reward", **rates)))
                for arm, value in data["arms"].items()]
+    metrics += [{"score_name": name, "scorer": "legion", "reducer": arm, "name": name,
+                 "value": mean, "params": params, "stderr": None}
+                for arm, v in accuracy["arms"].items() for name, mean, params in (
+                    ("latency_s", v["latency_s"]["mean"],
+                     {k: v["latency_s"][k] for k in ("median", "ci95", "tasks")}),
+                    ("output_tokens", v["tokens"]["output_mean"], {}),
+                    ("total_tokens", v["tokens"]["total_mean"], {}))]
     if not accuracy["arms"]:
-        return None, metrics, 0
+        return None, metrics, 0, accuracy["rates"]
     head = comparison.default_baseline(accuracy["arms"])
     return (next(m for m in metrics if m["name"] == "accuracy" and m["reducer"] == head), metrics,
-            accuracy["arms"][head]["tasks"])
+            accuracy["arms"][head]["tasks"], accuracy["rates"])
 
 
 def summary(scored: list[dict], times: list[tuple], config: dict) -> dict:
     """The leaf's summary.json, in the eval tracker's schema: `scored` its index rows as
     `legion results` reads them."""
-    primary, metrics, total = scores(scored)
+    primary, metrics, total, rates = scores(scored)
     done = primary["params"]["tasks"] if primary else 0
-    starts = [start for start, _ in times]
+    starts = [start for start, _ in times if start]
     ends = [datetime.fromisoformat(end) for _, end in times if end]
     ends = [end for end in ends if end.timestamp()]  # the epoch: an export's "not known"
     metadata = {
@@ -200,7 +209,8 @@ def summary(scored: list[dict], times: list[tuple], config: dict) -> dict:
         "top_k": None, "context_length": config["context_length"],
         "max_tokens": config["max_tokens"], "prompt_config": None,
         "dataset_path": config["dataset_path"], "dataset_revision": config["dataset_revision"],
-        "dataset_config": None, "grader_model": None, "grader_reasoning_effort": None,
+        "dataset_config": config["dataset_config"], "grader_model": None,
+        "grader_reasoning_effort": None,
         "task": config["task"], "task_args": {}, "task_args_passed": {},
         "started_at": min(starts).isoformat() if starts else None,
         "completed_at": max(ends).isoformat() if ends else None,
@@ -209,57 +219,87 @@ def summary(scored: list[dict], times: list[tuple], config: dict) -> dict:
         "total_samples": total, "scored_samples": done, "completed_samples": done,
         "model_length_samples": None, "model_length_fraction": None, "truncated_samples": None,
         "truncated_fraction": None, "stop_reasons": None,
-        "error_types": None, "retried_samples": None,
+        "error_types": None, "retried_samples": None, "rates": rates,
         **{k: config[k] for k in ("mode", "arms", "spec_digest", "agents", "agent_output_tokens",
                                   "loop_until", "loop_max_rounds", "tools", "message_board",
-                                  "inference_endpoint")},
+                                  "stop_on_success", "inference_endpoint")},
     }
     return {"metadata": metadata, "primary_metric": primary, "metrics": metrics}
 
 
-def leaves(sources: list[export.Source], out: Path, rows: list[dict],
+def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: list[dict],
            skipped: list[str]) -> dict[str, dict]:
-    """Leaf path -> the leaf's sources, rows, times, spec and config. A sweep's attempts that are
-    not their cell's selected one are left out; a run without a spec, a start time or a task repo
-    is added to `skipped`."""
+    """Leaf path -> the leaf's sources, rows, times, specs and config: one per arm `legion results`
+    prints for the export (`scored`: its rows as results reads them), runs whose rows make
+    several arms (a parallel run's S1, Pass@k, ...) joining them into one leaf. A sweep's attempts
+    that are not their cell's selected one are left out. A run without a spec, `mode:` or task
+    repo is added to `skipped`, and so is its arm, or an arm whose runs need two paths."""
     by_job: dict[str, list[dict]] = {}
     for row in rows:
         by_job.setdefault(row["job"], []).append(row)
-    groups: dict[tuple, dict] = {}
+    scored_by_job: dict[str, list[dict]] = {}
+    for row in scored:
+        scored_by_job.setdefault(row["job"], []).append(row)
+    runs: dict[str, tuple] = {}  # job -> source, spec, its origin, path parts, config, start
+    arms: list[tuple[set, list]] = []  # results' arm names -> their runs
     for source in sources:
         if source.selected is False:
             continue
         if source.status in UNSETTLED:
             raise ValueError(f"{source.name}: {source.status}, not tracked")
         job = export.job_name(source)
-        if (spec := compiled(source)) is None or (started := _started(source, out / job)) is None:
-            skipped.append(f"not tracked: {source.name} (no {'spec' if spec is None else 'start time'})")
-            continue
+        names = set(evidence.summarize(scored_by_job.get(job, []), draws=1)["arms"])
+        hit = [a for a in arms if a[0] & names]
+        arms = [a for a in arms if a not in hit] + [
+            (names.union(*(a[0] for a in hit)), [job, *(j for a in hit for j in a[1])])]
+        spec, origin = compiled(source)
         try:
+            if spec is None:
+                raise ValueError(f"{source.name} (no spec)")
             parts, config = describe(spec, next(
                 (r.get("planned_agents") for r in by_job.get(job, [])), None))
         except ValueError as e:
             skipped.append(f"not tracked: {e}")
             continue
-        label = source.axes.get("arm")  # one leaf per arm, as legion results scores them
-        group = groups.setdefault((parts, config["spec_digest"], label), {
-            "sources": [], "spec": spec, "config": config, "start": None})
-        group["start"] = max(group["start"] or started, started)
-        group["sources"].append((source, job, started))
+        runs[job] = (source, spec, origin, parts, config, _started(source, out / job))
+    empty = [jobs[0] for names, jobs in arms if not names and jobs[0] in runs]
+    arms = [a for a in arms if a[0]]
+    for job in empty:  # results scores none of its rows (no Trial ran): its path's arm, if one
+        here = (runs[job][3], runs[job][0].axes.get("arm"))
+        fit = [a for a in arms if any(j in runs and (runs[j][3], runs[j][0].axes.get("arm")) == here
+                                      for j in a[1])]
+        if len(fit) == 1:
+            fit[0][1].append(job)
+        else:
+            skipped.append(f"not tracked: {runs[job][0].name} (no scored rows)")
     found: dict[str, dict] = {}
-    for (parts, _, label), group in sorted(groups.items(), key=lambda item: str(item[0])):
-        key = "/".join((*parts, _stamp(group["start"])))
+    for names, jobs in sorted(arms, key=lambda a: sorted(a[0])):
+        label = ", ".join(sorted(names))
+        if missing := [j for j in jobs if j not in runs]:
+            skipped.append(f"not tracked: arm {label} (its run {missing[0]} is not tracked)")
+            continue
+        if len(paths := {runs[j][3] for j in jobs}) > 1:
+            skipped.append(f"not tracked: arm {label} spans {sorted('/'.join(p) for p in paths)}"
+                           ": export them separately")
+            continue
+        if not (starts := [runs[j][5] for j in jobs if runs[j][5]]):
+            skipped.append(f"not tracked: arm {label} (no start time)")
+            continue
+        key = "/".join((*paths.pop(), _stamp(max(starts))))  # its newest run's start
         if key in found:
-            raise ValueError(f"{key}: two configs start in the same millisecond, not tracked")
-        jobs = sorted(group["sources"], key=lambda s: s[1])
-        group["config"]["arms"] = [label] if label is not None else []
-        group["rows"] = [r for _, job, _ in jobs for r in by_job.get(job, [])]
-        group["times"] = [(started, (export.load_json(out / job / "result.json") or {}).get(
-            "finished_at")) for _, job, started in jobs]
-        group["sources"] = [(s, job) for s, job, _ in jobs]
-        group["runs"] = [[job, s.name, s.status] for s, job in group["sources"]]
+            raise ValueError(f"{key}: two arms start in the same millisecond, not tracked")
+        jobs.sort()
+        configs = [runs[j][4] for j in jobs]  # a field the runs disagree on is null
+        config = {k: v if all(c[k] == v for c in configs) else None for k, v in configs[0].items()}
+        group = found[key] = {
+            "sources": [(runs[j][0], j) for j in jobs], "config": config | {"arms": sorted(names)},
+            "rows": [r for j in jobs for r in by_job.get(j, [])],
+            "times": [(runs[j][5], (export.load_json(out / j / "result.json") or {}).get(
+                "finished_at")) for j in jobs],
+            "specs": {runs[j][4]["spec_digest"]: runs[j][1] for j in jobs},
+            "runs": [[j, runs[j][0].name, runs[j][0].status, runs[j][4]["spec_digest"],
+                      runs[j][2]] for j in jobs]}
         group["digest"] = _digest(group["runs"])
-        found[key] = group
     return found
 
 
@@ -275,11 +315,11 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
     `url` (else DEFAULT) is the bucket, which must be private. Yields a line per leaf as it goes,
     so the lines before a failure are still shown."""
     skipped: list[str] = []
-    found = leaves(sources, out, rows, skipped)
+    scored = evidence.load_paths([out])  # as `legion results` reads an export
+    found = leaves(sources, out, rows, scored, skipped)
     yield from skipped
     keep = secrets.with_values({v for g in found.values() for s, _ in g["sources"]
                                 for v in export.run_secrets(s, secrets).values})
-    scored = evidence.load_paths([out])  # as `legion results` reads an export
     bucket = url or DEFAULT
     store = HubBucketStore(bucket)
     _private(store)
@@ -297,8 +337,7 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
             export.put(local / "index.jsonl", "".join(json.dumps(r, default=str) + "\n"
                                                       for r in group["rows"]), keep)
             export.put(local / "manifest.json", json.dumps({
-                "spec": group["spec"], "spec_digest": group["config"]["spec_digest"],
-                "runs": group["runs"], "digest": group["digest"],
+                "specs": group["specs"], "runs": group["runs"], "digest": group["digest"],
                 "legion": legion.__version__}, indent=2), keep)
             export.put(local / "summary.json", json.dumps(
                 summary([r for r in scored if r["job"] in jobs], group["times"], group["config"])
