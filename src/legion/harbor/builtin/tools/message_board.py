@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def _client(max_retries=10):
 # read/wait with unread=True keep, per channel, the last message the agent was shown: one container per
 # agent, and each tool call is its own process, so the place lives in a file. It lives in the container's
 # /tmp, outside the saved session: a new Trial or worker starts again from the channel's first message.
-UNREAD_DIR = Path("/tmp/legion-board")
+UNREAD_DIR = Path(tempfile.gettempdir()) / "legion-board"
 
 
 @contextmanager
@@ -120,8 +121,19 @@ def post(
     request_id: str | None = None,
     path: str | None = None,
 ) -> dict:
-    """Post a message: `text`, or the content of the file at `path` (write the message to a file first, so
-    quotes, $ and math never pass through the shell). Reuse request_id when retrying the same logical post."""
+    r"""Post a message using `text` or a file at `path`. A quoted here-document preserves quotes, `$`,
+    backslashes and newlines without shell expansion. In bash, write the message and post it:
+
+    ```sh
+    cat > /tmp/msg.txt <<'EOF'
+    your message
+    EOF
+    legion-tool message_board.post --json '{"path": "/tmp/msg.txt"}'
+    ```
+
+    To reply to a message, add its numeric ID as `"reply_to"` (for example,
+    `{"path": "/tmp/msg.txt", "reply_to": <id>}`). Check the JSON output for the posted message
+    and its ID; fix errors and retry. Reuse request_id when retrying the same logical post."""
     if (text is None) == (path is None):
         raise ValueError("give exactly one of text or path")
     if path is not None:
@@ -208,8 +220,12 @@ def wait(
         return _fetch(board, channel, 0, True, compact, limit=100, wait=timeout)
 
 
-# post's arguments are all optional, but it needs one of text or path.
-EXAMPLES = {"post": {"text": "..."}}
+# The recommended examples use file-based posting and compact, unseen messages.
+EXAMPLES = {
+    "post": {"path": "/tmp/msg.txt"},
+    "read": {"unread": True, "compact": True},
+    "wait": {"unread": True, "compact": True},
+}
 
 TOOLS = {
     "whoami": whoami,

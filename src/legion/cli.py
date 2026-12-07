@@ -445,7 +445,7 @@ def results_(
     baseline: str | None = typer.Option(None, "--baseline", help="Comparison baseline arm."),
     group_by: str = typer.Option("arm", "--group-by", help="Sweep axis used to group arms."),
     metric: Annotated[_ResultMetric, typer.Option("--metric", help="Compare by accuracy or raw verifier reward.")] = _ResultMetric.ACCURACY,
-    select: Annotated[list[int] | None, typer.Option("--select", help="Select K solo candidates; repeatable.")] = None,
+    select: Annotated[list[int] | None, typer.Option("--select", help="Select among K solo candidates, or within each K-agent team; repeatable.")] = None,
     selector_cache: Annotated[Path | None, typer.Option("--selector-cache", help="Selector cache; offline without a spec.")] = None,
     selector_spec: Annotated[Path | None, typer.Option("--selector-spec", help="Spec for live selector calls.")] = None,
     selector_artifact: Annotated[list[str] | None, typer.Option("--selector-artifact", help="Candidate artifact path; repeatable.")] = None,

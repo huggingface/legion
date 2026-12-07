@@ -1,4 +1,6 @@
-"""Select among independently graded Trials after the workers have drained."""
+"""Select among graded Trials after the workers have drained: a parallel run's independent
+candidates, or a team's agents once its final round has ended. Each agent's latest Trial is one
+candidate, read the same way in both modes (legion.selector.extract)."""
 from __future__ import annotations
 
 import hashlib
@@ -28,18 +30,26 @@ class SelectionError(ValueError):
         self.status = status
 
 
+def planned_agents(spec: SwarmSpec) -> int:
+    """A selector's fixed cohort: every agent of every type (one type in parallel mode)."""
+    return sum(ts.replicas for ts in spec.types.values())
+
+
 def drained_agents(store: Store, spec: SwarmSpec) -> dict[str, str]:
-    """The full cohort once its loop has ended and the final sync has settled."""
+    """The full cohort once its loops have ended (a team's final round included) and the final
+    sync has settled."""
     swarm = spec.swarm
-    loops = store.get_loops(swarm)
+    agents = {a["name"]: a["type"] for a in store.list_agents(swarm)}
+    # A dormant type (no replicas, no agents) has no rounds to run, as in localrun.loops_settled.
+    dormant = {name for name, ts in spec.types.items() if ts.replicas == 0 and name not in agents.values()}
+    loops = {name: state for name, state in store.get_loops(swarm).items() if name not in dormant}
     if (not store.swarm_flags(swarm).get("released")
             or any(w["job_id"] for w in store.list_workers(swarm))
             or not loops or any(state["state"] != "done" for state in loops.values())
             or store.get_control(swarm, "unsynced")):
         raise SelectionError("selection requires finished loops and synced, drained workers", 409)
-    agents = {a["name"]: a["type"] for a in store.list_agents(swarm)}
-    if len(agents) != next(iter(spec.types.values())).replicas:
-        raise SelectionError("selection requires every parallel agent", 409)
+    if len(agents) != planned_agents(spec):
+        raise SelectionError(f"selection requires every {spec.mode} agent", 409)
     return agents
 
 
@@ -48,7 +58,7 @@ def _evaluate(spec: SwarmSpec, agents: dict[str, Path], env: Mapping[str, str]) 
     from legion import export, results, selector
 
     cfg = spec.selector
-    model, inference, timeout = selector_config.for_parallel_run(spec)
+    model, inference, timeout = selector_config.for_run(spec)
     names = sorted(agents)
     candidates, trials = [], []
     for name in names:

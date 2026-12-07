@@ -47,6 +47,8 @@ from legion.models import (
     loopback_url,
     max_workers,
     parse_duration,
+    selector_off,
+    selector_switch,
 )
 from legion.world.protocol import ADMIN_TOKEN_ENV
 
@@ -200,6 +202,12 @@ class Spec(Config):
     def _compute_short(cls, value):
         return {"kind": value} if isinstance(value, str) else value
 
+    @field_validator("selector", mode="before")
+    @classmethod
+    def _selector_switch(cls, value):
+        """`selector.enabled` is required; `enabled: false` is no selector at all."""
+        return selector_switch(value)
+
     def roles(self):
         """Role name -> Role; `agents.count` is one role, `agent`, whose agents have no role."""
         return self.agents.roles or {"agent": Role(count=self.agents.count)}
@@ -284,15 +292,27 @@ class Spec(Config):
                                       or any(r.ramp for r in roles.values())):
             raise ValueError("serial mode requires one fixed agent")
         if self.selector is not None:
-            if self.mode != "parallel" or self.stop_on_success:
-                raise ValueError("selector requires parallel mode with stop_on_success disabled")
-            role = next(iter(roles.values()))
-            worker = role.inference or self.inference
-            if self.selector.inference is None:
-                worker = worker.model_copy(update={"api_format": api_format(self.harness_of(role), worker)})
-            self.selector.check_inference(worker)
+            if self.mode not in ("parallel", "team") or self.stop_on_success:
+                raise ValueError("selector requires parallel or team mode with stop_on_success disabled")
+            loops = self.type_loops()
+            if self.mode == "team" and (
+                    self.spawn or sum(r.count for r in roles.values()) < 2
+                    or any(r.ramp or loops.get(name) is None for name, r in roles.items())):
+                raise ValueError("a team selector requires fixed roles with at least two agents, "
+                                 "a loop, and no spawn")
+            if isinstance(self.task.selector, list):  # candidates must answer the same problem
+                raise ValueError("a selector requires one task.selector shared by every agent")
+            workers = [(role.model or self.model, role.inference or self.inference) for role in roles.values()]
+            if any(w != workers[0] for w in workers[1:]) and (
+                    self.selector.model is None or self.selector.inference is None):
+                raise ValueError("roles use different models: set selector.model and selector.inference")
+            for role in roles.values():
+                worker = role.inference or self.inference
+                if self.selector.inference is None:
+                    worker = worker.model_copy(update={"api_format": api_format(self.harness_of(role), worker)})
+                self.selector.check_inference(worker)
             if self.compute.kind != "local" and not self.bucket_id:
-                raise ValueError("a remote parallel selector requires bucket_id")
+                raise ValueError(f"a remote {self.mode} selector requires bucket_id")
         loops = self.type_loops().values()
         for loop in loops:
             try:
@@ -736,7 +756,7 @@ def substitute(data, env):
                 return typed
         return out
 
-    result = walk(data)
+    result = walk(selector_off(data, lambda v: substitute(v, env)))  # a disabled selector's variables aren't needed
     if missing:
         raise ValueError("unset variables without a default: " + ", ".join(sorted(missing)))
     return result

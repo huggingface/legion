@@ -177,8 +177,9 @@ more on SIGTERM, and a new controller restores them before it opens the store
 A swarm spec (`SwarmSpec`) names the swarm, its compute, optional billing `namespace` and `bucket_id`, its `inference:`
 block and its `types:`; `legion launch` writes it from a Harbor spec (README, docs/local.md).
 Evaluation specs can declare `mode: parallel`, `serial` or `team`. Parallel runs have a
-fixed cohort of isolated Trials and can configure a controller-side `selector`. The
-selector runs after the workers finish and drain. Its choice and token counts form a
+fixed cohort of isolated Trials and can configure a controller-side `selector`; a team with
+fixed roles can configure one too. The selector runs after the workers finish and drain (a
+team's final round included). Its choice and token counts form a
 dependent stream in the run's latency evidence. See [tasks](tasks.md#independent-trials).
 Each type sets `harness: harbor`, its `harbor:` block (written by the compile step), its model
 (and optionally its own `inference` and its `pricing`), `replicas`, packing (`agents_per_worker` 50, `max_working_per_worker` 20), lifetime, `workdir`,
@@ -265,7 +266,7 @@ proxy may still require its own authentication.
 | POST | `/swarms/{swarm}/preflight` | probe each model on its inference block |
 | POST, GET, DELETE | `/swarms/{swarm}/servers` | start (or reattach to) the spec's `hf_jobs` servers; their status; cancel them |
 | GET, DELETE | `/swarms/{swarm}` | spec and aggregates; drain and remove everything |
-| POST | `/swarms/{swarm}/selection` | finalize a remote parallel selector after a clean release |
+| POST | `/swarms/{swarm}/selection` | finalize a remote parallel or team selector after a clean release |
 | GET | `/swarms/{swarm}/agents` | paginated agent list |
 | GET | `/agents/{name}` | one agent's status |
 | POST | `/agents/{name}/prompt` | prompt one agent; acks with `turn_id` when a turn started |

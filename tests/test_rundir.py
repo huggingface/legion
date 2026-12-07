@@ -72,7 +72,7 @@ def test_init_saves_templated_selector_inference_key(tmp_path, monkeypatch):
     spec = {
         "swarm": "parallel", "mode": "parallel", "compute": "slurm",
         "bucket_id": "ns/sh", "inference": {"urls": ["http://worker.example/v1"]},
-        "selector": {"inference": {"urls": ["http://selector.example/v1"],
+        "selector": {"enabled": True, "inference": {"urls": ["http://selector.example/v1"],
                                   "api_key_env": "${SELECTOR_API_KEY_ENV:-}"}},
         "types": {"agent": {**HB, "model": "m", "replicas": 2,
                             "loop": {"prompt": "solve", "while": {"max_rounds": 1}}}},
@@ -191,6 +191,17 @@ def test_spec_check_fails_on_an_empty_required_var(tmp_path):
     assert _by_name(rundir.init(run, env={}))["spec"].detail == "empty, no default: NS"
     (run / "run.env").write_text((run / "run.env").read_text().replace("NS=", "NS=ns"))
     assert _by_name(rundir.init(run, env={}))["spec"].ok
+
+
+@pytest.mark.parametrize("enabled", [False, "${SELECT:-false}"])
+def test_init_needs_no_variable_of_a_disabled_selector(tmp_path, enabled):
+    selector = {"enabled": enabled, "model": "judge",
+                "inference": {"urls": ["${JUDGE_URL}"], "api_key_env": "${JUDGE_KEY_NAME}"}}
+    rep = rundir.init(tmp_path / "r", _folder(tmp_path, {**SPEC, "selector": selector}), env={})
+    assert _by_name(rep)["spec"].ok, _by_name(rep)["spec"].detail
+    assert "JUDGE_URL" not in (tmp_path / "r" / "run.env").read_text()
+    on = set(rundir.spec_keys({"selector": selector}, env={"SELECT": "true"}))
+    assert ({"JUDGE_URL", "JUDGE_KEY_NAME"} <= on) == (enabled is not False)  # SELECT=true turns it on
 
 
 def _spec(tmp_path, spec=SPEC):

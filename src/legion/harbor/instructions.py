@@ -60,7 +60,7 @@ def build_agent_instructions(
             "These are bash commands invoked through `legion-tool`, not native tool calls (do not call them as tool names); they return JSON.",
             'Errors print {"error": "..."} and exit with code 1.',
             "Run `legion-tool NAME --json '{...}'` in bash, or pass JSON through stdin with `--json -`.",
-            "Examples show required arguments. Run `legion-tool --list` for full argument schemas, including optional parameters and defaults.",
+            "Examples show how to call each tool. Run `legion-tool --list` for full argument schemas, including optional parameters and defaults.",
         ]
     )
     for name, definition in manifest["tools"].items():

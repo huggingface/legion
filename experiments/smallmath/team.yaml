@@ -1,27 +1,28 @@
-name: smallmath
-model: Qwen/Qwen3.8-27B
+# A team on one SmallMath problem, sharing a message board. What it needs and how to launch: README.md.
+name: team-${N:-4}
+mode: team
+model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:
   api_format: vllm_chat_completions
-  urls:
-    - ${SERVER_URL}
-  api_key_env: HF_INFERENCE_TOKEN
-  max_tokens: 65536
-  # For Qwen3.8 thinking use xhigh (not high); its template accepts xhigh, medium, low.
+  urls: ${SERVER_URL:-http://localhost:8000/v1}
+  api_key_env: ${INFERENCE_API_KEY_ENV:-}
   reasoning_effort: 'off'
 task:
   repo: HuggingFaceSwarms/SmallMath
-  selector: ${TASK_ID}
+  selector: smallmath-${TASK_ID:-0015}
   revision: 57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc
 agents:
-  count: 4
+  count: ${N:-4}
 team_file: team.md
+selector:  # after the final round, choose one agent's Trial using the workers' inference settings
+  enabled: true
 resources:
   message_board:
     channels: [general]
     wake: ["mention", "thread", "channel"]
     rules:
-      max_len: 2000
+      max_len: 4000
       min_post_gap: 5s
       max_posts: 40
       max_channels: 1
@@ -29,11 +30,11 @@ tools: [message_board.post, message_board.read, message_board.wait]
 environment:
   backend: podman
 workers:
-  agents_per_worker: 4
+  agents_per_worker: ${N:-4}
   turn_timeout: 6m
 loop:
-  prompt: Continue solving and ensure /app/answer.txt contains your final submission.
-  every: 24h
+  prompt: "Continue until /app/answer.txt holds your final answer, then stop."
+  every: 24h          # no timed re-prompts: agents are prompted once, then woken by board posts
   notices: true
   on: ["message_board.channel", "message_board.mention", "message_board.thread"]
   wake:
@@ -42,11 +43,12 @@ loop:
   while:
     until: 30m
     until_from: first_turn
-    quiet: 90s
-    max_rounds: 100
-    agent_output_tokens: 65536
+    quiet: 45s        # stop once every agent has been idle 45 s, then the final round
+    max_rounds: 1000
+    agent_output_tokens: 32768   # per agent, reasoning tokens included
   final:
-    prompt: "The run is ending. Make sure /app/answer.txt holds just your final answer, then stop."
+    agent_output_tokens: 2048
+    prompt: "The run is ending. Make sure /app/answer.txt holds just your final answer (the value only), then stop."
 limits:
   run_timeout_seconds: 2400
   agent_max_turns: 60

@@ -45,7 +45,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from legion import token_accounting as accounting
 from legion.harbor.results import safe_error
-from legion.models import EvalMode
+from legion.models import EvalMode, selector_enabled
 from legion.specrender import read_env_file
 
 WORKERS = "_workers"  # the incarnation records' folder, beside the agents' folders
@@ -525,7 +525,7 @@ def _local(root: Path, run: dict) -> RunResult:
         | (config.get("limits") or {}),
         task={k: v for k, v in (config.get("task") or {}).items() if v is not None},
         mode=spec.get("mode"), stop_on_success=bool(spec.get("stop_on_success")),
-        selector_configured=spec.get("selector") is not None,
+        selector_configured=selector_enabled(spec.get("selector")),
         planned_agents=planned,
         agents=[_agent(n, trials.get(n, []), list(workers.values())) for n in names],
         workers=sorted(workers.values(), key=lambda w: w.id),

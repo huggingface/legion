@@ -1,0 +1,34 @@
+name: serial
+mode: serial
+model: Qwen/Qwen3.5-9B
+naming: consecutive-id
+inference:
+  api_format: vllm_chat_completions
+  urls: ${SERVER_URL:-http://localhost:8000/v1}
+  api_key_env: ${INFERENCE_API_KEY_ENV:-}
+  reasoning_effort: 'off'
+task:
+  repo: HuggingFaceSwarms/SmallMath
+  selector: smallmath-${TASK_ID:-0015}
+  revision: 57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc
+agents:
+  count: 1
+environment:
+  backend: podman
+workers:
+  agents_per_worker: 1
+  turn_timeout: 6m
+loop:
+  start_prompt: Solve the problem carefully and write your best answer to /app/answer.txt.
+  prompt: Check your answer using a different method and update /app/answer.txt if needed.
+  every: turn_end
+  while:
+    until: 90m
+    until_from: first_turn
+    agent_output_tokens: 137216  # 4 × (32768 + 2048) less the final 2048 below
+  final:
+    agent_output_tokens: 2048
+    prompt: Leave just your final answer in /app/answer.txt.
+limits:
+  run_timeout_seconds: 6000
+  agent_max_turns: 60

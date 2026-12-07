@@ -149,13 +149,47 @@ async def test_instruction_examples_run_as_written(board, tmp_path):
     text = build_agent_instructions("agent-001", {"agent-001": None}, manifest)
     assert "not native tool calls" in text
     assert "bash commands" in text
-    example = next(line for line in text.splitlines()
-                   if "Example: `legion-tool message_board.post " in line)
-    command = shlex.split(example.split("`")[1])
+    script = text.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    assert "cat > /tmp/msg.txt <<'EOF'" in script
+    assert "legion-tool message_board.post --json '{\"path\": \"/tmp/msg.txt\"}'" in script
+    assert '"reply_to": <id>' in text and "numeric ID" in text and "JSON output" in text
+    assert "text" in manifest["tools"]["message_board.post"]["parameters"]["properties"]
     identity = board.provision(["agent-001"])[0]
-    env = {"MSGBOARD_URL": board.url, "MSGBOARD_TOKEN": identity["token"]}
-    result = invoke_bundle(directory, command[1], json.loads(command[3]), env)
+    env = {"MSGBOARD_URL": board.url, "MSGBOARD_TOKEN": identity["token"], "TMPDIR": str(tmp_path)}
+    command = f"{shlex.quote(sys.executable)} -S {shlex.quote(str(directory / 'bin/legion-tool'))}"
+    script = script.replace("/tmp/msg.txt", str(tmp_path / "msg.txt")).replace("legion-tool", command)
+    result = await asyncio.to_thread(
+        subprocess.run, ["bash", "-c", script],
+        env={**os.environ, **env, "LEGION_TOOLS_MANIFEST": str(directory / "manifest.json")},
+        capture_output=True, text=True, timeout=15,
+    )
     assert result.returncode == 0, result.stdout + result.stderr
+    posted = json.loads(result.stdout)
+    assert posted["body"] == "your message"
+    for name in ("read", "wait"):
+        example = next(line for line in text.splitlines()
+                       if f"Example: `legion-tool message_board.{name} " in line)
+        args = json.loads(shlex.split(example.split("`")[1])[3])
+        assert args == {"unread": True, "compact": True}
+        # Avoid waiting for new activity after the first call consumes the message.
+        if name == "wait":
+            args["timeout"] = 0
+        result = invoke_bundle(directory, f"message_board.{name}", args, env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        if name == "read":
+            assert json.loads(result.stdout)["messages"] == [
+                f"#{posted['id']} agent-001 (you): {posted['body']}"
+            ]
+            assert len(list((tmp_path / "legion-board").glob("*.seq"))) == 1
+    special = "A 'quote', \"double quotes\", $variable, \\slash\nsecond line"
+    special_script = script.replace("your message", special)
+    result = await asyncio.to_thread(
+        subprocess.run, ["bash", "-c", special_script],
+        env={**os.environ, **env, "LEGION_TOOLS_MANIFEST": str(directory / "manifest.json")},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["body"] == special
 
 
 def extract_bundle(tmp_path, names):

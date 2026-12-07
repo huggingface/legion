@@ -48,7 +48,15 @@ from pydantic import ValidationError
 from legion.buckets import bucket_url, resolve_bucket_id
 from legion.hub_retry import HubCooldown, HubStopped, retry, retry_delay, transient
 from legion.hub_retry import _chain as _causes
-from legion.models import CommsSpec, SwarmSpec, board_url_default, load_spec_yaml, max_workers
+from legion.models import (
+    CommsSpec,
+    SwarmSpec,
+    board_url_default,
+    load_spec_yaml,
+    max_workers,
+    selector_enabled,
+    selector_off,
+)
 from legion.profiles import overlay
 from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import Spec, resolve, validation_lines
@@ -183,10 +191,22 @@ def run_context(run_dir: str | Path) -> tuple[dict[str, str], list[str]]:
 
 # ---------------------------------------------------------------- what the spec reads
 
-def spec_keys(data: Any, cluster: Mapping[str, str] | None = None) -> dict[str, tuple[str | None, str]]:
+def spec_keys(data: Any, cluster: Mapping[str, str] | None = None,
+              env: Mapping[str, str] | None = None) -> dict[str, tuple[str | None, str]]:
     """Name -> (default or None, one-line comment) for every ${VAR} in the raw spec's values
     (comments in the file are not values), then every secret it names, in spec order. A key
-    `cluster` (cluster.env) sets is commented with its value there; a secret's is not shown."""
+    `cluster` (cluster.env) sets is commented with its value there; a secret's is not shown.
+    A selector block that is off (its `enabled` filled from `env`, else the process
+    environment and `cluster`) reads none of its variables, as the renderers skip them."""
+    values = {**os.environ, **(cluster or {}), **(env or {})}
+
+    def enabled(value: Any) -> Any:
+        try:
+            return substitute(value, values)
+        except ValueError:
+            return value  # unset: not known to be off
+
+    data = selector_off(data, enabled)
     out: dict[str, tuple[str | None, str]] = {}
     paths: dict[str, list[str]] = {}
 
@@ -232,7 +252,7 @@ def secret_names(data: Any) -> list[tuple[Any, str]]:
     named.append(((data.get("comms") or {}).get("invite_env"), "comms.invite_env"))
     # the inference keys (a swarm's or a Harbor run's block, a type's or a role's own), and a
     # Harbor spec's resources' tokens
-    selector = data.get("selector")
+    selector = data.get("selector") if selector_enabled(data.get("selector")) else None
     blocks = [("inference", data.get("inference")),
               ("selector.inference", selector.get("inference") if isinstance(selector, dict) else None)] + [
         (f"{where}.{n}.inference", x.get("inference"))
@@ -1302,12 +1322,12 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                     for n, ts in spec.types.items()}
         compiled_secrets = {"types": compiled}
         if selector_key in more:
-            compiled_secrets["selector"] = {"inference": {"api_key_env": selector_key}}
+            compiled_secrets["selector"] = {"enabled": True, "inference": {"api_key_env": selector_key}}
         write_run_env(d / RUN_ENV, compiled_secrets, str(experiment or exp),
                       {k: v for k, v in fill.items() if k in more}, rep, note_unused=False)
         values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # for the checks below
     _note_unused(fill, [*read, *more], rep)
-    unset = [n for n, (default, why) in spec_keys(data).items()  # `NAME=` substitutes ""
+    unset = [n for n, (default, why) in spec_keys(data, env={**env, **values}).items()  # `NAME=` substitutes ""
              if default is None and not why.startswith("secret:") and not values.get(n)
              and not env.get(n)]
     rep.checks.append(Check("spec", not unset, f"{spec.swarm}: loads and validates with "

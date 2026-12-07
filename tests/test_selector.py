@@ -12,8 +12,8 @@ from legion import evidence, export, results
 from legion.cli import app
 from legion.evidence import load_paths
 from legion.harbor.results import safe_error
-from legion.models import Inference
-from legion.selector import choose, extract, select
+from legion.models import DEFAULT_PI_MAX_TOKENS, Inference
+from legion.selector import _prompt_budget, cache_config, choose, extract, select
 from legion.selector_config import from_run, from_spec, selector_timeout
 from tests.conftest import make_spec
 from tests.evidence_helpers import row
@@ -240,6 +240,44 @@ def test_small_selector_context_leaves_room_for_candidate_text():
     assert 3500 < len(request['messages'][1]['content']) < 3650
 
 
+
+@respx.mock
+@pytest.mark.parametrize('effort,window,first,retry', [
+    ('off', 16384, 8192, 128),  # a corrective retry asks only for the choice
+    (None, 16384, 8192, 8192),  # a thinking model keeps its full budget on the retry too
+    (None, None, DEFAULT_PI_MAX_TOKENS, DEFAULT_PI_MAX_TOKENS),
+])
+def test_selector_sends_no_temperature_and_a_full_turn_budget(effort, window, first, retry):
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=[
+        httpx.Response(200, json={'choices': [{'message': {'content': 'Both look fine'}}]}),
+        httpx.Response(200, json={'choices': [{'message': {'content': '<choice>1</choice>'}}]})])
+    inference = Inference(urls=['http://test/v1'], reasoning_effort=effort, context_window=window)
+    assert choose([('x' * 40000, 'problem')] * 2, model='m', inference=inference, usage=[]) == 0
+    requests = [json.loads(call.request.content) for call in route.calls]
+    assert [r['max_tokens'] for r in requests] == [first, retry]
+    assert not any('temperature' in r for r in requests)
+    if window:  # half the window stays for the candidates: (16384 - 8192 - 1024) * 2 characters
+        assert _prompt_budget(inference) == 14336
+        assert 14000 < len(requests[0]['messages'][1]['content']) < 14500
+
+
+def test_a_cache_from_before_server_sampling_is_refused(tmp_path):
+    inference = Inference(urls=['http://test/v1'], max_tokens=64)
+    cache = tmp_path / 'old.jsonl'  # an earlier legion's: it sent temperature 0
+    cache.write_text(json.dumps({'format': 'legion-selector/1', 'model': 'm',
+                                 'inference': inference.model_dump(mode='json')}) + '\n')
+    with pytest.raises(ValueError, match='temperature 0'):
+        cache_config(cache)
+    with pytest.raises(ValueError, match='temperature 0'):
+        select(_solo_pool(), sizes=[2], model='m', inference=inference, cache=cache, draws=1)
+    fresh = tmp_path / 'new.jsonl'
+    with respx.mock:
+        respx.post('http://test/v1/chat/completions').respond(200, json={'choices': [{'message': {'content': '<choice>1</choice>'}}]})
+        select(_solo_pool(), sizes=[2], model='m', inference=inference, cache=fresh, draws=1)
+    assert json.loads(fresh.read_text().splitlines()[0])['sampling'] == 'server-default'
+    assert cache_config(fresh)[0] == 'm'
+
+
 @respx.mock
 def test_selector_halves_context_without_spending_a_choice_attempt():
     route = respx.post('http://test/v1/chat/completions').mock(side_effect=[
@@ -452,7 +490,8 @@ def test_multiple_endpoints_and_tagged_reasoning():
     assert result['sizes'][2]['accuracy']['mean'] is not None
     assert {url for url, _ in bodies} == {'http://a/v1/chat/completions', 'http://b/v1/chat/completions'}
     assert all(body['chat_template_kwargs'] == {'enable_thinking': False} for _, body in bodies)
-    assert all(body['max_tokens'] == 2048 for _, body in bodies)
+    # Replay without a max_tokens: a worker's single-turn default, and the server's own sampling.
+    assert all(body['max_tokens'] == DEFAULT_PI_MAX_TOKENS and 'temperature' not in body for _, body in bodies)
 
 
 @respx.mock

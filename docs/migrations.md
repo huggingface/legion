@@ -2,6 +2,41 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-07 · `selector.enabled` and team selection
+
+A Harbor spec's `selector:` block now requires `enabled`. Replace `selector: {}` with
+
+```yaml
+selector:
+  enabled: true
+```
+
+and add `enabled: true` to a block that sets `model`, `inference` or `artifact`; `selector: {}`
+is refused with an error naming `selector.enabled`. `enabled: false` turns the block off,
+whatever else it sets (`legion launch SPEC --selector.enabled false`). This holds for compiled
+specs too: a stored swarm or a run dir's `experiment/spec.yaml` with `selector: {}` no longer
+validates, so edit it before reloading it. Every `experiments/` spec with a selector now says
+`enabled: true`.
+
+`selector:` is now accepted on `mode: team` specs with fixed roles
+([team selection](results.md#team-selection)). The SmallMath, AoPS, IMO-AnswerBench,
+IMO-ProofBench and ProgramBench team specs enable one; the IMO specs (`team.yaml`,
+`hf-jobs-nothink.yaml`, `hf-jobs-thinking.yaml`) and ProgramBench's now also declare
+`mode: team`, so `legion results` reports their runs as Team@k and Select(Team@k).
+ProofBench's selector reads `/app/proof.md`. A remote launch of any of them needs `bucket_id`,
+as the SmallMath and AoPS sweeps already set, or `--selector.enabled false` to run without
+selection. `legion.selector_config.for_parallel_run` is renamed `for_run`. `legion results
+--selector-spec` now resolves a spec's `selector:` block as the controller does, including its
+default output budget and its `selector.artifact` files: a cache written earlier from such a
+spec reports a configuration mismatch, so start a new cache or replay it offline with
+`--selector-cache` and the same `--selector-artifact` files.
+
+The selector no longer sends `temperature: 0`: the server's or provider's default sampling
+applies, as for the workers. Selector caches written before this change are refused ("made
+with temperature 0 by an earlier legion"); start a new one. A selector without `max_tokens`
+(its own `inference`, or an offline replay) now asks for up to 32,768 output tokens, at most
+half a known context window, instead of 2,048 or 4,096.
+
 ## 2026-12-06 · Task dataset IDs
 
 `task.repo` now requires a bare Hugging Face dataset ID (`owner/repo`). Replace full

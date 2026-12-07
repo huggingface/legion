@@ -7,14 +7,14 @@ needs, what it costs and how to launch it.
 - [aops-math](aops-math/README.md): parallel agents with a selector, a serial agent, and a team solve AoPS competition problems; a verifier grades each answer exactly, with an LLM judge for structured answers the exact grader rejects.
 - [cib](cib/README.md): one agent evaluated as a teammate on the Collaborative Intelligence Benchmark.
 - [escape-room](escape-room/README.md): serial, independent parallel and team evaluation across 45 AgentEscapeBench rooms.
-- [imo-answerbench](imo-answerbench/README.md): teams solve and cross-check short-answer IMO problems, graded offline by each task's Harbor verifier.
-- [imo-proofbench](imo-proofbench/README.md): teams synthesize and review proofs, graded by each task's Harbor-native LLM verifier.
+- [imo-answerbench](imo-answerbench/README.md): teams solve and cross-check short-answer IMO problems, graded offline by each task's Harbor verifier; a selector picks one agent's answer after the final round.
+- [imo-proofbench](imo-proofbench/README.md): teams synthesize and review proofs, graded by each task's Harbor-native LLM verifier; a selector picks one agent's proof after the final round.
 - [mini-swarm](mini-swarm/README.md): three agents greet each other on a Space board, each in an HF Sandbox.
-- [programbench](programbench/README.md): two agents implement csview and exchange source through a private HF dataset.
+- [programbench](programbench/README.md): two agents implement csview and exchange source through a private HF dataset; a selector picks one agent's submission after the round.
 - [pybot](pybot/README.md): a swarm in ten lanes builds a Python chatbot through pull requests, on HF Jobs.
 - [s3-aggregation](s3-aggregation/team.yaml): agents each hold a private number and list the team's numbers in order ([docs](../docs/tasks.md#s3-aggregation)).
 - [s3-maze](s3-maze/README.md): serial, independent parallel and team search over 32 trees of rooms ([docs](../docs/tasks.md#s3-maze)).
-- [smallmath](smallmath/README.md): teams solve exact-integer math tasks across difficulty levels 1–6, graded offline by each task's Harbor verifier.
+- [smallmath](smallmath/README.md): parallel, serial and team evaluations of exact-integer math tasks across difficulty levels 1–6, graded offline by each task's Harbor verifier.
 
 ## What goes in a folder
 

@@ -1,6 +1,7 @@
 """Load run and export evidence for task-level comparisons."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -249,7 +250,9 @@ def _mode_rows(run: results.RunResult, selector_artifacts: list[str] | None) -> 
         meta, streams = stored_meta, latency_module.read_summaries(path)
     else:
         configured = configured or (run.mode == "parallel" and path is not None)
-        selection = export.controller_record(path, secrets) if run.mode == "parallel" else []
+        # A team's selection follows its final round, after the same drain as a parallel run's.
+        selects = run.mode == "parallel" or run.mode == "team" and configured
+        selection = export.controller_record(path, secrets) if selects else []
         streams, meta = [selection] if selection else [], {}
         if doc:
             source = export.Source(run.swarm, run_dir=run.root, spec=doc.get("spec"))
@@ -505,19 +508,127 @@ def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]
                 pass  # Contradictory verifier rewards make the vote unscorable.
         metrics[f'Vote@{k}'] = _metric(vote, straggler if complete else None,
                                       output if complete else None, total if complete else None)
-    if first.get('selector_configured') or first.get('selector_called'):
-        selection = first.get('selection') or {}
-        winner = next((r for r in scored if r['agent'] == selection.get('agent')
-                       and r['trial'] == selection.get('trial')), None)
-        extra_out, extra_in = first.get('selector_output_tokens'), first.get('selector_input_tokens')
-        scored_choice = complete and winner is not None
-        metrics[f'Select@{k}'] = _metric(
-            float(winner['reward'] >= 1) if scored_choice else None,
-            first.get('latency_s') if complete and full_cohort and first.get('latency_complete') else None,
-            output + extra_out if complete and output is not None and extra_out is not None else None,
-            total + extra_out + extra_in if complete and None not in (total, extra_out, extra_in) else None,
-        )
+    if _selects(first):
+        metrics[f'Select@{k}'] = _selected(first, scored, complete=complete, full_cohort=full_cohort,
+                                           output=output, total=total)
     return metrics
+
+
+def _selects(first: dict) -> bool:
+    return bool(first.get('selector_configured') or first.get('selector_called'))
+
+
+def _selected(first: dict, scored: list[dict], *, complete: bool, full_cohort: bool,
+              output, total) -> dict:
+    """The controller's chosen Trial: its grade, the cohort's clock plus the selector's calls
+    (`latency_s` replays them after the workers' join), and the cohort's tokens plus the
+    selector's. A choice without a parseable answer is unscored; its usage still counts."""
+    selection = first.get('selection') or {}
+    winner = next((r for r in scored if r['agent'] == selection.get('agent')
+                   and r['trial'] == selection.get('trial')), None)
+    extra_out, extra_in = first.get('selector_output_tokens'), first.get('selector_input_tokens')
+    return _metric(
+        float(winner['reward'] >= 1) if complete and winner is not None else None,
+        first.get('latency_s') if complete and full_cohort and first.get('latency_complete') else None,
+        output + extra_out if complete and output is not None and extra_out is not None else None,
+        total + extra_out + extra_in if complete and None not in (total, extra_out, extra_in) else None,
+    )
+
+
+def _latest(entries: list[dict]) -> list[dict]:
+    """Each agent's latest Trial row."""
+    latest = {}
+    for row in entries:
+        if row.get('agent'):
+            agent = row['agent']
+            if agent not in latest or (row.get('trial') and (not latest[agent].get('trial') or
+                    export.trial_order(row['trial']) > export.trial_order(latest[agent]['trial']))):
+                latest[agent] = row
+    return list(latest.values())
+
+
+def _graded(row: dict) -> bool:
+    return bool(row.get('task') and row.get('trial') and not row.get('exception_type')
+                and row.get('agent_outcome') in (None, 'completed')
+                and type(row.get('reward')) in (int, float) and math.isfinite(row['reward']))
+
+
+def select_teams(rows: list[dict], sizes: list[int], *, prefill_rate: float = latency_module.PREFILL_RATE,
+                 decode_rate: float = latency_module.DECODE_RATE, **options) -> tuple[list[dict], int]:
+    """Replay the controller's team selection on team runs that ran without one: for each
+    complete k-agent team with k in `sizes`, one choice among its agents' latest Trials (their
+    `_candidate` evidence, rotated by the run's name as the controller orders them), made by
+    `legion.selector.select_cohorts` with `options`. The rows gain the fields a controller record
+    gives them, so `summarize` scores Select(Team@k) the same way for both: `selection`, the
+    selector's tokens, and `latency_s`, the team's critical path (its latest agent clock) plus the
+    replayed selector calls. A team that cannot be chosen from (an infrastructure failure, a
+    missing Trial or grade) is marked as selecting with no choice, so its Select(Team@k) is
+    unscored. Returns the new rows and the number of K-agent teams with a selection, replayed
+    or the controller's."""
+    from legion.selector import select_cohorts  # Selection is optional and may call a model.
+
+    latency_module.validate_rates(prefill_rate, decode_rate)
+    jobs = defaultdict(list)
+    for row in rows:
+        if row.get('selected') is not False:
+            jobs[(row.get('_source', ''), row.get('job'))].append(row)
+    cohorts, targets, recorded = [], [], 0
+    for (source, job), entries in jobs.items():
+        latest = _latest(entries)
+        if not latest:
+            continue
+        first = latest[0]
+        planned = first.get('planned_agents')
+        k = planned or len(latest)
+        if first.get('mode') != 'team' or first.get('stop_on_success') or k not in sizes:
+            continue
+        if _selects(first):  # the controller's own choice
+            recorded += 1
+            continue
+        tasks = {r.get('task') for r in latest} - {None, ''}
+        clean = (all(r.get('status') in (None, 'completed') for r in entries)
+                 and _clean_cohort(latest, planned, race=False))
+        if not (clean and len(tasks) == 1 and len(latest) == k and all(_graded(r) for r in latest)):
+            targets.append(((source, job), None))
+            continue
+        names = sorted(r['agent'] for r in latest)
+        run_name = str(first.get('run') or job)
+        offset = int.from_bytes(hashlib.sha256(run_name.encode()).digest()[:8], 'big') % len(names)
+        by_name = {r['agent']: r for r in latest}
+        ordered = [by_name[n] for n in names[offset:] + names[:offset]]
+        candidates = []
+        for row in ordered:
+            text, problem = row.get('_candidate') or (None, None)
+            candidates.append((text or '[no output]', problem))
+        cohorts.append({'task': next(iter(tasks)), 'name': run_name, 'candidates': candidates})
+        targets.append(((source, job), ordered))
+    choices = iter(select_cohorts(cohorts, **options) if cohorts else [])
+    updates = {}
+    for key, ordered in targets:
+        update = {'selector_configured': True, 'selector_called': False, 'selection': None,
+                  'selector_input_tokens': None, 'selector_output_tokens': None,
+                  'latency_s': None, 'latency_complete': False}
+        if ordered is not None:
+            choice = next(choices)
+            usage = choice['usage']
+            winner = ordered[choice['index']] if choice['index'] is not None else None
+
+            def tokens(field, usage=usage):
+                values = [u.get(field) for u in usage]
+                return sum(values) if values and all(type(v) is int and v >= 0 for v in values) else None
+
+            team = _straggler_clock(ordered)
+            calls = latency_module.selector_call_latency(usage, prefill_rate, decode_rate)
+            seconds = team + calls if team is not None and calls is not None else None
+            update |= {'selector_called': bool(usage),
+                       'selection': {'agent': winner['agent'], 'trial': winner['trial']} if winner else None,
+                       'selector_input_tokens': tokens('prompt_tokens'),
+                       'selector_output_tokens': tokens('completion_tokens'),
+                       'latency_s': seconds, 'latency_complete': seconds is not None}
+        updates[key] = update
+    out = [{**row, **updates[key]} if (key := (row.get('_source', ''), row.get('job'))) in updates
+           and row.get('selected') is not False else row for row in rows]
+    return out, recorded + len(targets)
 
 
 def validate_metric(metric: str) -> None:
@@ -537,14 +648,7 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
             jobs[(row.get('_source', ''), row.get('job'))].append(row)
     cohorts = []
     for entries in jobs.values():
-        latest = {}
-        for row in entries:
-            if row.get('agent'):
-                agent = row['agent']
-                if agent not in latest or (row.get('trial') and (not latest[agent].get('trial') or
-                        export.trial_order(row['trial']) > export.trial_order(latest[agent]['trial']))):
-                    latest[agent] = row
-        cohorts.append((list(latest.values()), all(r.get('status') in (None, 'completed') for r in entries)))
+        cohorts.append((_latest(entries), all(r.get('status') in (None, 'completed') for r in entries)))
     answer_arms = {(row.get('axes') or {}).get('arm')
                    for group, _ in cohorts for row in group
                    if row.get('mode') == 'parallel' and not row.get('stop_on_success')
@@ -554,9 +658,7 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
     for latest, valid_status in cohorts:
         task_names = {r.get('task') for r in latest} - {None, ''}
         single_task = len(task_names) == 1
-        graded = [r for r in latest if r.get('task') and r.get('trial') and not r.get('exception_type')
-                  and r.get('agent_outcome') in (None, 'completed')
-                  and type(r.get('reward')) in (int, float) and math.isfinite(r['reward'])]
+        graded = [r for r in latest if _graded(r)]
         for task in task_names:
             group = [r for r in latest if r.get('task') == task]
             first = group[0]
@@ -594,15 +696,23 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
             have_usage = full_cohort or bool(winners and single_task)
             output, inp = (tokens.get('output'), tokens.get('total_input')) if have_usage else (None, None)
             total = inp + output if type(inp) in (int, float) and type(output) in (int, float) else None
+            # A team with a selector: `latency_s` ends with the selector's calls, so the team's
+            # own critical path is its latest agent clock (each includes its message dependencies).
+            selected_team = mode == 'team' and not race and _selects(first)
             seconds = None
             if winners:
                 seconds = _winning_clock(winners)
             elif full_cohort:
-                if mode == 'parallel':
+                if mode == 'parallel' or selected_team:
                     seconds = _straggler_clock(group)
                 elif first.get('latency_complete'):
                     seconds = first.get('latency_s')
             tasks[arm, task].append(_metric(score, seconds, output, total, metric=metric))
+            if selected_team and metric == 'accuracy':
+                name = f'{label} Select(Team@{k})' if label and label != mode else f'Select(Team@{k})'
+                tasks[name, task].append(_selected(first, scored, complete=complete, full_cohort=full_cohort,
+                                                   output=output, total=total))
+                modes[name] = ('select', arm)
     aligned, arms = [], {}
     for (arm, task), records in sorted(tasks.items()):
         def mean(field, records=records):

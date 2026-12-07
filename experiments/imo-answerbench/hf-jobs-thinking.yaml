@@ -1,4 +1,5 @@
 name: imo-answerbench
+mode: team
 model: Qwen/Qwen3.8-27B
 naming: consecutive-id
 inference:
@@ -20,6 +21,8 @@ task:
 agents:
   count: 4
 team_file: team.md
+selector:  # after the final round, choose one agent's Trial using the workers' inference settings
+  enabled: true
 resources:
   message_board:
     wake: ["mention", "thread", "channel"]

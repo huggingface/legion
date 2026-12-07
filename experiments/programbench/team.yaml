@@ -1,4 +1,5 @@
 name: programbench-repo
+mode: team
 compute: local
 model: Qwen/Qwen3.8-27B
 inference:
@@ -11,6 +12,8 @@ task:
   revision: 71a3477240b19b966da44873be69e15364e50481
   selector: wfxr--csview.8ac4de0
 team_file: prompts/team.md
+selector:  # after the round, choose one agent's Trial using the workers' inference settings
+  enabled: true
 resources:
   hf_repo:
     repo_id: ${HF_REPO_ID}

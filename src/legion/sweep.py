@@ -33,7 +33,13 @@ from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
 from legion.hub_retry import HubCooldown, HubStopped, _chain, retry_at, retry_delay, transient
-from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
+from legion.models import (
+    DRAIN_HEADROOM_S,
+    INFRA_STOP_REASONS,
+    Inference,
+    SwarmSpec,
+    load_spec_yaml,
+)
 from legion.profiles import is_sensitive_env_key, is_yaml, overlay, profile_path, yaml_profile
 from legion.redact import MIN_SECRET
 from legion.secrets_file import SecretsFileError, read_file

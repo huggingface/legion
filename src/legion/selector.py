@@ -23,13 +23,17 @@ from huggingface_hub import get_token
 
 from legion import export, latency, stats
 from legion.harbor.results import safe_error
-from legion.models import Inference
+from legion.models import DEFAULT_PI_MAX_TOKENS, Inference
 from legion.selector_config import DEFAULT_SELECTOR_TIMEOUT
 
 MAX_TEXT = 64000
 MAX_OBSERVATION = 4000
 DRAWS = 4
-TEMPERATURE = 0
+# No temperature is sent: the server's generation config (or the provider's default) samples, as
+# it does for the workers, whose Pi requests omit it. Caches record it, so a cache made by an
+# earlier legion, which sent temperature 0, is refused rather than mixed with these choices.
+SAMPLING = 'server-default'
+_OLD_CACHE = 'made with temperature 0 by an earlier legion; start a new cache'
 _CONTEXT_LENGTH = re.compile(
     r'context_length_exceeded|max(?:imum)? context length|context window|max_model_len|'
     r'maximum model length|prompt is too long|reduce the length of the input prompt|'
@@ -262,6 +266,8 @@ def _read_cache(cache: Path | None) -> dict:
                 try:
                     record = json.loads(line)
                     if isinstance(record, dict) and record.get('format') == 'legion-selector/1':
+                        if record.get('sampling') != SAMPLING:
+                            raise ValueError(_OLD_CACHE)
                         model = record.get('model')
                         if not isinstance(model, str) or not model.strip() or not isinstance(record.get('inference'), dict):
                             raise ValueError('invalid metadata')
@@ -305,20 +311,25 @@ def cache_config(path: Path) -> tuple[str, Inference]:
             try:
                 entry = json.loads(line)
                 if isinstance(entry, dict) and entry.get('format') == 'legion-selector/1':
+                    if entry.get('sampling') != SAMPLING:
+                        raise ValueError(_OLD_CACHE)
                     if not isinstance(entry.get('model'), str) or not entry['model'].strip() or not isinstance(entry.get('inference'), dict):
                         raise ValueError('invalid selector metadata')
                     return entry['model'], Inference.model_validate(entry['inference'])
             except (ValueError, KeyError, TypeError) as exc:
-                raise ValueError(f'{path}:{number}: invalid selector metadata') from exc
+                raise ValueError(f'{path}:{number}: invalid selector metadata: {exc}') from exc
     raise ValueError(f'{path}: selector metadata missing; create a cache with a live selector first')
 
 
 
 def _max_output(inference: Inference) -> int:
+    """The first call's output cap: explicit `max_tokens`, else a worker's single-turn default
+    (DEFAULT_PI_MAX_TOKENS), at most half a known context window so the candidates fit."""
     if inference.max_tokens is not None:
         return inference.max_tokens
-    limit = 2048 if inference.reasoning_effort == 'off' else 4096
-    return min(limit, max(1, inference.context_window // 2)) if inference.context_window else limit
+    if inference.context_window:
+        return min(DEFAULT_PI_MAX_TOKENS, max(1, inference.context_window // 2))
+    return DEFAULT_PI_MAX_TOKENS
 
 
 def cache_inference(inference: Inference, model: str = '') -> dict:
@@ -337,13 +348,15 @@ def _ensure_metadata(cache: Path, model: str, inference: Inference) -> None:
         if line:
             try:
                 entry = json.loads(line)
+                if isinstance(entry, dict) and entry.get('format') == 'legion-selector/1' and entry.get('sampling') != SAMPLING:
+                    raise ValueError(_OLD_CACHE)
                 if (not isinstance(entry, dict) or entry.get('format') != 'legion-selector/1'
                         or (entry.get('model'), cache_inference(Inference.model_validate(entry.get('inference')), model)) != (model, cache_inference(inference, model))):
                     raise ValueError('selector configuration differs from cache')
             except (ValueError, TypeError) as exc:
-                raise ValueError(f'{cache}:1: invalid or mismatched selector metadata') from exc
+                raise ValueError(f'{cache}:1: invalid or mismatched selector metadata: {exc}') from exc
         else:
-            f.write(json.dumps({'format': 'legion-selector/1', 'model': model,
+            f.write(json.dumps({'format': 'legion-selector/1', 'model': model, 'sampling': SAMPLING,
                                 'inference': inference.model_dump(mode='json')}) + '\n')
             f.flush()
         fcntl.flock(f, fcntl.LOCK_UN)
@@ -482,7 +495,7 @@ def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, m
     correction = []
     for attempt in range(2):
         limit = min(max_output, 128) if attempt and inference.reasoning_effort == 'off' else max_output
-        payload = {'model': inference.request_model(model), 'temperature': TEMPERATURE, 'max_tokens': limit}
+        payload = {'model': inference.request_model(model), 'max_tokens': limit}  # no temperature (SAMPLING)
         if (kwargs := inference.thinking_template_kwargs()) is not None:
             payload['chat_template_kwargs'] = kwargs
         elif inference.reasoning_effort not in (None, 'off', 'on'):
@@ -611,11 +624,8 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         texts = [r['candidate'] for r in candidates]
                         messages = _messages(texts, budget_chars)
                         identity = {'version': 5, **cache_identity, 'messages': messages, 'task': task,
-                                    'size': n, 'draw': draw, 'seed': seed, 'temperature': TEMPERATURE}
+                                    'size': n, 'draw': draw, 'seed': seed, 'sampling': SAMPLING}
                         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-                        if offline and digest not in saved:  # existing caches retain their original selection evidence
-                            identity['version'] = 4
-                            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
                         offset = request_number
                         request_number += 1
                         def choose(digest=digest, texts=texts, offset=offset, n=n, task=task):
@@ -676,3 +686,70 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
     return {'model': model, 'draws': draws, 'sizes': by_size,
             'tokens_by_size': {n: _telemetry(records) for n, records in sorted(calls_by_size.items())},
             'per_task': task_results}
+
+
+def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: Inference | None = None,
+                   cache: Path | None = None, offline: bool = False, env=None,
+                   timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> list[dict]:
+    """One choice per fixed cohort, such as a team's agents, as the controller makes it once
+    the run has ended. Each cohort is {'task', 'name', 'candidates': [(text, problem)]}, its
+    candidates in prompt order. Returns {'index': zero-based or None, 'usage'} per cohort.
+    Choices are cached by their prompt, so a cache replays them offline."""
+    if offline:
+        if cache is None:
+            raise ValueError('offline selection requires --selector-cache')
+        model, inference = cache_config(cache)
+    if not isinstance(model, str) or not model.strip() or inference is None:
+        raise ValueError('selector model and inference are required')
+    model = model.strip()
+    for cohort in cohorts:
+        if len(cohort['candidates']) < 2 or any(not _text(text) for text, _ in cohort['candidates']):
+            raise ValueError(f"{cohort['task']}: selection requires at least two candidates with text")
+    endpoints, key = _endpoint(model, inference, offline=offline, env=env)
+    budget = _prompt_budget(inference)
+    identity = {'model': model, 'inference': cache_inference(inference, model)}
+    if cache and not offline:
+        _ensure_metadata(cache, model, inference)
+    saved = _read_cache(cache)
+    lock = Lock()
+    headers = {'Authorization': f'Bearer {key}'} if key else {}
+    workers = min(32, inference.max_working or max(4, 8 * len(endpoints)))
+    limits = httpx.Limits(max_connections=max(100, workers), max_keepalive_connections=workers)
+    keys = []
+    for cohort in cohorts:
+        messages = _messages(cohort['candidates'], budget)
+        keys.append(hashlib.sha256(json.dumps({
+            'version': 1, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
+            'size': len(cohort['candidates']), 'sampling': SAMPLING}, sort_keys=True).encode()).hexdigest())
+    with (nullcontext(None) if offline else httpx.Client(timeout=timeout, headers=headers, limits=limits)) as client, \
+            ThreadPoolExecutor(max_workers=workers) as executor:
+        def choose(number: int, cohort: dict, digest: str) -> dict:
+            size = len(cohort['candidates'])
+            result = saved.get(digest)
+            if result is not None and result['size'] != size:
+                raise ValueError(f'{cache}: cached selector size does not match the cohort')
+            if result is None:
+                if offline:
+                    raise ValueError(f"{cache}: missing selection for {cohort['task']} ({cohort['name']}); "
+                                     'run selection live to fill the cache')
+                usage = []
+                index = _choose(client, endpoints, number, key, model, inference, cohort['candidates'],
+                                budget, usage)
+                result = {'index': index, 'size': size, 'usage': usage}
+                with lock:
+                    if cache:
+                        _write_cache(cache, {'key': digest, 'value': result})
+            return result
+
+        # One call per prompt: cohorts with the same prompt share its choice and usage, live as in
+        # a replay of the cache, which keeps one record per prompt.
+        futures = {}
+        for number, (cohort, digest) in enumerate(zip(cohorts, keys, strict=True)):
+            if digest not in futures:
+                futures[digest] = executor.submit(choose, number, cohort, digest)
+        try:
+            results = [futures[digest].result() for digest in keys]
+        except BaseException:
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
+    return [{'index': r['index'] - 1 if r['index'] is not None else None, 'usage': r['usage']} for r in results]

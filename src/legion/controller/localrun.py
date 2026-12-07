@@ -61,7 +61,7 @@ from legion.controller.reconcile import (
     run_reconciler,
     worker_state,
 )
-from legion.controller.selection import local_selection
+from legion.controller.selection import local_selection, planned_agents
 from legion.controller.state import DEFAULT_INTERVAL, state_sync_from_env
 from legion.controller.store import Store, agent_tokens
 from legion.current import CURRENT_FILE, clear_current, write_current
@@ -703,7 +703,7 @@ async def run_local(opts: RunOptions) -> RunResult:
         await _stop_workers(store, jobs, spec, reconcile_task, grace, force)
         if spec.selector is not None and reason == "idle" and not force.is_set():
             agents = [a["name"] for a in store.list_agents(spec.swarm)]
-            if len(agents) == next(iter(spec.types.values())).replicas:
+            if len(agents) == planned_agents(spec):
                 try:
                     await asyncio.to_thread(local_selection, spec, jobs.work_root, run_dir, agents, env)
                 except Exception as exc:  # noqa: BLE001 - preserve the verified worker results

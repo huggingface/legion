@@ -36,6 +36,7 @@ from legion.models import (
     SwarmSpec,
     loop_refusals,
     parse_duration,
+    selector_enabled,
 )
 from legion.speccli import Spec, validation_lines
 from legion.specrender import render, source_of
@@ -723,7 +724,7 @@ def stop(api: Client, swarm: str, *, types: list[str] | None = None,
             raise
         done["success"] = released["status"].get("success")
         try:
-            if (released["spec"].get("selector") is not None and released["spec"]["compute"]["kind"] != "local"
+            if (selector_enabled(released["spec"].get("selector")) and released["spec"]["compute"]["kind"] != "local"
                     and not done["unsynced"] and released["status"]["types"]
                     and all((t.get("loop") or {}).get("state") == "done"
                             for t in released["status"]["types"].values())):

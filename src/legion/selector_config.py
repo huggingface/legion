@@ -46,24 +46,33 @@ def from_types(spec: dict, agent_type: str | None = None) -> tuple[str, Inferenc
     return model, block
 
 
-def for_parallel_run(spec: SwarmSpec) -> tuple[str, Inference, float]:
-    """Resolve the selector's model, generation budget and timeout for a parallel run."""
+def _budget(inference: Inference, budgets: list[int | None]) -> Inference:
+    """The controller's first-call cap: the loop's per-agent output budget (or Pi's default),
+    at most half a known context window. Explicit `max_tokens` wins."""
+    if inference.max_tokens is not None:
+        return inference
+    cap = max((b for b in budgets if b), default=None) or DEFAULT_PI_MAX_TOKENS
+    if inference.context_window is not None:
+        cap = min(cap, max(1, inference.context_window // 2))
+    return inference.model_copy(update={'max_tokens': cap})
+
+
+def for_run(spec: SwarmSpec) -> tuple[str, Inference, float]:
+    """Resolve the selector's model, generation budget and timeout for a parallel run or a team.
+    A team's roles share one model and inference block unless `selector` names both."""
     cfg = spec.selector
     if cfg is None:
         raise ValueError('run has no selector')
-    ts = next(iter(spec.types.values()))
-    worker = ts.resolved_model
-    inference = cfg.inference or worker.inference
-    if cfg.inference is None:
-        if cfg.model in (None, worker.model_id) and worker.context_window is not None:
-            inference = inference.model_copy(update={'context_window': worker.context_window})
-        if inference.max_tokens is None:
-            budget = ts.loop.while_.agent_output_tokens if ts.loop else None
-            cap = budget or DEFAULT_PI_MAX_TOKENS
-            if inference.context_window is not None:
-                cap = min(cap, max(1, inference.context_window // 2))
-            inference = inference.model_copy(update={'max_tokens': cap})
-    return cfg.model or worker.model_id, inference, selector_timeout(ts.turn_timeout)
+    kinds = list(spec.types.values())
+    worker = kinds[0].resolved_model
+    timeout = max(selector_timeout(ts.turn_timeout) for ts in kinds)
+    if cfg.inference is not None:
+        return cfg.model or worker.model_id, cfg.inference, timeout
+    inference = worker.inference
+    if cfg.model in (None, worker.model_id) and worker.context_window is not None:
+        inference = inference.model_copy(update={'context_window': worker.context_window})
+    budgets = [ts.loop.while_.agent_output_tokens if ts.loop else None for ts in kinds]
+    return cfg.model or worker.model_id, _budget(inference, budgets), timeout
 
 
 def from_run(run, agent: str) -> tuple[str, Inference] | None:
@@ -112,6 +121,19 @@ def from_spec(path) -> tuple[str, Inference]:
     return model, inference
 
 
+def artifacts_from_spec(path) -> list[str]:
+    """The candidate files the spec's `selector.artifact` names ([] without a selector)."""
+    from legion.harbor.spec import Spec
+    from legion.specrender import render
+
+    try:
+        data = render(path)
+    except yaml.YAMLError:
+        raise ValueError(f'{path}: invalid YAML') from None
+    spec = Spec.model_validate(data) if isinstance(data, dict) and 'task' in data else SwarmSpec.model_validate(data)
+    return list(spec.selector.artifact) if spec.selector is not None else []
+
+
 def request_from_spec(path) -> tuple[str, Inference, float]:
     """Read spec settings with Legion substitution without pinning or fetching tasks."""
     from legion.harbor.spec import Spec
@@ -124,13 +146,23 @@ def request_from_spec(path) -> tuple[str, Inference, float]:
     if isinstance(data, dict) and 'task' in data:
         spec = Spec.model_validate(data)
         roles = spec.roles().values()
+        timeout = max(selector_timeout((r.workers and r.workers.turn_timeout) or spec.workers.turn_timeout)
+                      for r in roles)
+        cfg = spec.selector
+        if cfg is not None and cfg.model is not None and cfg.inference is not None:
+            return cfg.model, cfg.inference, timeout
         values = [(r.model or spec.model, r.inference or spec.inference) for r in roles]
         if not values or any(value != values[0] for value in values[1:]):
             raise ValueError('selector spec must resolve one model and inference block')
-        timeout = max(selector_timeout((r.workers and r.workers.turn_timeout) or spec.workers.turn_timeout)
-                      for r in roles)
-        return *values[0], timeout
+        model, inference = values[0]
+        if cfg is not None:  # resolve `selector:` as the controller does (for_run)
+            model = cfg.model or model
+            inference = cfg.inference or _budget(inference, [
+                loop.while_.agent_output_tokens for loop in spec.type_loops().values() if loop])
+        return model, inference, timeout
     spec = SwarmSpec.model_validate(data)
+    if spec.selector is not None:  # a compiled spec's selector, as its controller resolves it
+        return for_run(spec)
     value = from_types(spec.model_dump(mode='json'))
     if value is None:
         raise ValueError('selector spec must resolve one model and inference block')

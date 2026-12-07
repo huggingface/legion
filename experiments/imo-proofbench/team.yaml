@@ -1,4 +1,5 @@
 name: imo-proofbench
+mode: team
 model: Qwen/Qwen3.8-27B
 naming: consecutive-id
 inference:
@@ -17,6 +18,9 @@ task:
 agents:
   count: 4
 team_file: team.md
+selector:  # after the final round, choose one agent's Trial by its graded proof
+  enabled: true
+  artifact: [/app/proof.md]
 resources:
   message_board:
     channels: [general]

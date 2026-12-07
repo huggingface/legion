@@ -45,7 +45,7 @@ def test_names_paths_and_missing(tmp_path, monkeypatch):
 @pytest.mark.parametrize('command', ['launch', 'update', 'serve'])
 def test_cli_profile_precedence(command, tmp_path):
     profile = tmp_path / 'cluster.yaml'
-    profile.write_text('compute:\n  kind: slurm\n  partition: cpu\nmodel: profile-model\n')
+    profile.write_text('compute:\n  kind: slurm\n  partition: cpu\nbucket_id: test/bucket\nmodel: profile-model\n')
     result = RUNNER.invoke(app, [command, str(SPEC), '--profile', str(profile), '--dry-run', '--json',
                                  '--model', 'cli-model', *BASE])
     assert result.exit_code == 0, result.output

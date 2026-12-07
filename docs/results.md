@@ -74,7 +74,9 @@ their usual names. Reward metrics use full-cohort latency even for first-success
 The default table gives accuracy, paired differences, complete derived latency and speedups, and
 output tokens. `--json` also includes aligned `per_task` data and all pairwise tests. Repeat `--vote K`
 for majority voting over solo runs and `--select K --selector-cache PATH` to replay cached
-selection; `--selector-spec PATH` permits live selection. Set `--selector-draws` to the number
+selection (an arm with fewer solo runs of a task than the smallest K, such as a serial
+baseline's one run per task, is left out of those pools and not checked); `--selector-spec PATH` permits live selection. `--select K` also replays a
+controller selection on [team runs](#team-selection) that ran without one. Set `--selector-draws` to the number
 of draws in a cache when it differs from four. Use `--selector-seed` and repeatable
 `--selector-artifact` to match the settings that created it. Change either replay rate with
 `--prefill-rate` or `--decode-rate`. Re-rating requires the exported latency records and, when used, board records.
@@ -101,8 +103,10 @@ legion results exports/parallel exports/serial exports/team --baseline S1
 | Select@k | The controller's chosen Trial passes | Largest worker clock plus selector calls |
 | serial | One extended-budget Trial's verifier accuracy | Its worker clock |
 | Team@k | Mean Trial accuracy for the collaborating team | Team critical path with message dependencies |
+| Select(Team@k) | The controller's chosen team Trial passes | Team critical path plus selector calls |
 
-Parallel exports include these metrics automatically. Vote@k is included when an arm has
+Parallel exports include these metrics automatically, and team exports with a selector
+include Select(Team@k) next to Team@k. Vote@k is included when an arm has
 canonical answers. A fully graded task with no answers and no correct Trials scores zero.
 Conflicting grades for the same answer leave vote accuracy unscored. Complete worker
 latency and token usage still count. First-success parallel and team runs score a verified
@@ -114,16 +118,102 @@ in the arm summary. A selector response without a parseable choice leaves Select
 unscored. Complete selector usage still contributes to latency and token totals. Both rate
 flags replay the recorded calls, including those from the selector.
 
+### Team selection
+
+A `mode: team` spec can set `selector:` with the same fields and defaults as a parallel spec
+([enabling a selector](#enabling-a-selector)).
+It requires fixed roles with at least two agents in total, a loop, no spawn, one
+`task.selector` shared by every agent (candidates must answer the same problem; a compiled
+spec whose roles pin different tasks is refused) and
+`stop_on_success: false`; roles with different models must name `selector.model` and
+`selector.inference`. The controller selects once the team's loops have ended, its final
+round included, and every worker has drained and synced. A role with `count: 0` has no
+rounds to run and does not hold selection back. It records the choice in the same
+`_selector` latency stream as a parallel run, joined after every team agent, and the export
+reports the same `selector_configured`, `selection` and selector token fields.
+
+The team selector reads exactly what a parallel selector reads, one candidate per agent from
+its latest Trial: the first `selector.artifact` file found, else its ATIF trajectory or Pi
+session (agent messages, tool calls with bounded arguments, bounded tool observations) followed
+by its final answer, else the answer alone. Board traffic appears only as the agent's own
+`message_board` calls and their observations; the board export is not read. Candidates are
+ordered by agent name, rotated by a hash of the run's name, and share one prompt budget.
+
+The selected team arm is `Select(Team@k)` (`<label> Select(Team@k)` for a labelled arm), next
+to `Team@k`, which keeps the team's mean Trial accuracy. Following Avalon-M1 App. C.2:
+
+- **Accuracy**: the chosen Trial's verifier passes. It is unscored when the team is incomplete
+  or the selector gave no parseable choice.
+- **Latency**: `team_critical_path_latency + selector_call_latency`. The team's critical path
+  is its latest agent clock, message dependencies included; Team@k reports it alone.
+- **Tokens**: `team_tokens + selector_tokens`: the team's output plus the selector's
+  completion tokens, and the team's total plus the selector's prompt and completion tokens.
+
+With `--metric reward`, Team@k reports the team's mean reward and its own critical path, and
+there is no selected arm.
+
+Team runs without a controller selection, such as exports of runs launched without an
+enabled `selector:`, can be scored offline. `--select K` makes one selector call for each complete
+K-agent team, over the same candidates in the same order, and caches it by prompt in
+`--selector-cache`. Teams whose prompts are identical share one call and its choice, so a
+cache-only replay reports what the live replay did. With `--selector-spec`, the spec's
+`selector:` block is resolved as the controller resolves it, for a Harbor spec or a compiled
+one: its model, inference, default output budget and `selector.artifact` candidate files, which
+a repeated `--selector-artifact` overrides. Without a spec, the cache must already hold every
+choice; pass the same `--selector-artifact` values the cache was made with. The replay uses the export's agent clocks and the recorded selector
+usage at the comparison's rates. Teams whose export already has a controller selection keep it.
+
+```sh
+legion results exports/parallel exports/team --baseline S1 --select 4 \
+  --selector-spec experiments/smallmath/team.yaml --selector-cache exports/team-selector.jsonl
+legion results exports/parallel exports/team --baseline S1 --select 4 \
+  --selector-cache exports/team-selector.jsonl   # offline: no model calls
+```
+
+The controller pins the model's served context window, which sets the candidate text budget.
+Offline, the budget uses `inference.context_window` from the spec when it is set, else a
+64,000-character starting budget.
+
 Pairwise speedup is the ratio of the baseline's mean latency to the comparison arm's mean
 latency over the same paired latency-complete tasks. The 95% interval resamples task pairs.
 JSON also reports the median of defined per-task ratios. Zero-latency tasks stay in the
 paired count. A zero denominator leaves its ratio undefined.
 
-With `selector: {}`, the first call uses the workers' explicit `inference.max_tokens` when
+#### Enabling a selector
+
+A spec's `selector:` block must set `enabled`:
+
+```yaml
+selector:
+  enabled: true                # choose one Trial after the run
+  artifact: [/app/proof.md]    # optional: the candidate file to read
+```
+
+`selector: {}` is refused with an error that asks for `selector.enabled`. With
+`enabled: false` the block is ignored, whatever else it sets, so the run has no selector and
+none of its requirements (two agents, one shared task, no `stop_on_success`, a remote run's
+`bucket_id`). A launch can therefore turn one off without editing the spec:
+`legion launch experiments/imo-proofbench/team.yaml --selector.enabled false --agents.count 1`.
+A disabled block's `${VAR}` placeholders are not filled, so it needs none of them; `enabled`
+itself may be one (`enabled: ${SELECT:-false}`).
+`--selector-spec` resolves an enabled block as the controller does; a spec without one falls
+back to the workers' model and inference.
+
+With `selector.enabled: true` and no `model` or `inference`, the first call uses the workers' explicit `inference.max_tokens` when
 set. The fallback is the loop's per-agent output budget or 32,768 tokens, capped at half the
-known context window. Selector requests use the worker turn timeout, with a minimum of 120
+known context window. A selector with its own `inference` but no `max_tokens`, and an offline
+`--select` replay whose inference sets none, get a worker's single-turn default the same way:
+32,768 tokens, at most half a known window, so a thinking model is not cut short and the
+candidates keep the other half. Selector requests use the worker turn timeout, with a minimum of 120
 seconds. If the first response needs correction, the selector asks for the choice alone and
-caps the second response at 128 tokens when thinking is disabled.
+caps the second response at 128 tokens when thinking is disabled; a thinking model keeps its
+full budget.
+
+Selector requests send no `temperature`, as the workers' Pi requests do not: the server's
+generation config (vLLM's `generation_config.json` or `--override-generation-config`) or the
+provider's default samples, as for the agents. A selector cache records this; a cache written
+by an earlier legion, which sent `temperature: 0`, is refused with an error that says so, live
+or offline, so its choices are never mixed with these. Start a new cache.
 The selector reads agent messages, tool names, bounded arguments, and bounded tool observations
 from ATIF trajectories or Pi sessions. It budgets up to two characters per available context
 token, with a 64,000-character starting budget when the window is unknown. If the provider

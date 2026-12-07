@@ -9,7 +9,7 @@ can also use an LLM judge. The sweeps use the same 200 numeric tasks.
 | --- | --- | --- |
 | [parallel.yaml](parallel.yaml) | Four independent agents and a controller-side selector | S1, Vote@4, Pass@4, Select@4 |
 | [serial.yaml](serial.yaml) | One agent with an extended output budget | Single-Trial accuracy |
-| [team.yaml](team.yaml) | Four agents sharing one message board | Mean Trial accuracy and team critical path |
+| [team.yaml](team.yaml) | Four agents sharing one message board and a controller-side selector | Team@4 (mean Trial accuracy, team critical path) and Select(Team@4) |
 
 Every spec defaults to Qwen/Qwen3.5-9B with thinking off. Start an OpenAI-compatible vLLM
 server with tool calling enabled and use an address reachable from the controller and
@@ -31,7 +31,10 @@ uv run legion results exports/parallel
 On the HF cluster, use a [Slurm profile](../../docs/slurm.md) with a worker partition and
 bucket. Export `VENV` for the Slurm scripts and `BUCKET_ID` for export. Use the same
 profile, endpoint and output root when resuming a sweep. The parallel selector ranks the
-four solutions, giving S1, Vote@4, Pass@4 and Select@4 in the results. Export the team
+four solutions, giving S1, Vote@4, Pass@4 and Select@4 in the results. After the team's
+final round, the team selector reads each agent's latest Trial the same way and picks one,
+giving Team@4 and Select(Team@4). Select(Team@4)'s latency is the team's critical path plus
+the selector's calls, and its tokens are the team's plus the selector's. Export the team
 results before starting the serial sweep to match its output budget per problem. Without
 `--match-tokens`, serial uses its configured budget.
 
@@ -51,6 +54,15 @@ uv run legion sweep experiments/aops-math/sweep-serial.yaml --profile hfc-slurm 
   --match-tokens exports/team
 uv run legion export runs/aops-serial --bucket "hf://buckets/$BUCKET_ID" --out exports/serial
 uv run legion results exports/parallel exports/serial exports/team --baseline S1
+```
+
+Score a team export without a controller selection offline: `--select 4` makes one
+selector call per four-agent team with the settings in `team.yaml`'s `selector:` block and
+caches it. Rerun with only `--selector-cache` to replay the cache without calling the model.
+
+```sh
+uv run legion results exports/parallel exports/serial exports/team --baseline S1 \
+  --select 4 --selector-spec experiments/aops-math/team.yaml --selector-cache exports/team-selector.jsonl
 ```
 
 See the [export guide](../../docs/export.md) for replay and the [results guide](../../docs/results.md)

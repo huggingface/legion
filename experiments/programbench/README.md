@@ -34,3 +34,19 @@ See [repository tools](../../docs/hf-repo.md) for the clone, commit, PR, review,
 merge, and sync workflow. Keep the task's reference executable and hidden tests out
 of the collaboration repository. Reuse a dataset only when you intend to retain
 its previous source and PRs.
+
+## Results
+
+The spec is `mode: team` with `selector.enabled: true`: once the round ends and the worker has synced,
+the controller asks the workers' model to choose one agent's Trial, read from its trajectory
+and final answer. `legion results` reports Team@2 (mean Trial accuracy over the two agents'
+own submissions) and Select(Team@2) (the chosen Trial's grade). Select(Team@2) latency adds the
+selector call to the team's critical path, and its tokens add the selector's. A team export
+without a controller selection can be scored offline
+([results guide](../../docs/results.md#team-selection)); the spec's `${HF_REPO_ID}` must be set,
+as for a launch:
+
+```sh
+HF_REPO_ID=<your-username>/<name> uv run legion results exports/team --select 2 \
+  --selector-spec experiments/programbench/team.yaml --selector-cache exports/team-selector.jsonl
+```

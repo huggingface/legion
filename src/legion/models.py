@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import re
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Any, Literal, NamedTuple
@@ -19,6 +21,7 @@ from pydantic import (
     AfterValidator,
     BaseModel,
     Field,
+    StrictBool,
     field_validator,
     model_serializer,
     model_validator,
@@ -994,6 +997,14 @@ class HarborSpec(BaseModel):
         container of its own): what the agent's sandbox must outlive its run by."""
         return float(self.task.get("agent_env_wait") or self.verify_wait)
 
+    def pinned_task(self) -> str:
+        """The task this type's agents answer: the pinned task (repository, commit and path)
+        and the request it was pinned from (repo, dataset, revision and selector)."""
+        request = self.config.get("task") or {}
+        return json.dumps([self.task.get("task"),
+                           [request.get(k) for k in ("repo", "dataset", "revision", "selector")]],
+                          sort_keys=True)
+
 
 class TypeSpec(BaseModel):
     """One agent type inside a swarm. See design.md 'Spec'."""
@@ -1295,10 +1306,13 @@ EvalMode = Literal["parallel", "serial", "team"]
 
 
 class RunSelector(BaseModel):
-    """A controller-side choice among the finished Trials of a parallel run."""
+    """A controller-side choice among the finished Trials of a parallel run or a team. The block
+    must say `enabled`; `enabled: false` turns it off (`selector_switch`), so a validated
+    selector is always on."""
 
     model_config = {"extra": "forbid"}
 
+    enabled: StrictBool
     model: str | None = None
     inference: Inference | None = None
     artifact: list[str] = Field(default_factory=list)
@@ -1323,6 +1337,36 @@ class RunSelector(BaseModel):
             raise ValueError("selector.inference: use existing endpoints or inherit the workers' hf_jobs")
         if block.api_format not in ("openai_chat_completions", "vllm_chat_completions"):
             raise ValueError("selector requires Chat Completions inference")
+
+
+def selector_switch(value: Any) -> Any:
+    """A `selector:` block before validation: None (no selection) when it says `enabled: false`,
+    whatever else it sets, so a disabled selector meets none of a selector's constraints. The
+    block must say `enabled`."""
+    if isinstance(value, RunSelector):
+        return value if value.enabled else None
+    if isinstance(value, dict):
+        if "enabled" not in value:
+            raise ValueError("selector.enabled is required: set `enabled: true` to select a Trial, "
+                             "or `enabled: false` (or leave `selector:` out) to run without selection")
+        if value.get("enabled") is False:
+            return None
+    return value
+
+
+def selector_off(data: Any, resolve: Callable[[Any], Any]) -> Any:
+    """A spec mapping before its placeholders are filled: a `selector:` block whose `enabled`
+    is false (after `resolve` fills that one value, `${SELECT:-false}`) is cut to
+    `{enabled: false}`, so a disabled selector needs none of its own variables. Overrides are
+    applied first, so `--selector.enabled false` counts too."""
+    if not isinstance(data, dict) or not isinstance(block := data.get("selector"), dict) or "enabled" not in block:
+        return data
+    return {**data, "selector": {"enabled": False}} if resolve(block["enabled"]) is False else data
+
+
+def selector_enabled(block: Any) -> bool:
+    """Whether a spec's raw `selector:` block (an exported or released spec's) selects."""
+    return isinstance(block, dict) and block.get("enabled") is True
 
 
 class SwarmSpec(BaseModel):
@@ -1363,6 +1407,11 @@ class SwarmSpec(BaseModel):
         return max((ts.harbor.verify_wait for ts in self.types.values() if ts.harbor),
                    default=VERIFY_WAIT) + STOP_SLACK_S
 
+    @field_validator("selector", mode="before")
+    @classmethod
+    def _selector_switch(cls, value: Any) -> Any:
+        return selector_switch(value)
+
     @field_validator("tools_version")
     @classmethod
     def _valid_tools_version(cls, v: str | None) -> str | None:
@@ -1399,12 +1448,27 @@ class SwarmSpec(BaseModel):
                                       or any(t.replicas_ramp for t in self.types.values())):
             raise ValueError("serial mode requires one fixed agent")
         if self.selector is not None:
-            if self.mode != "parallel" or self.stop_on_success:
-                raise ValueError("selector requires parallel mode with stop_on_success disabled")
-            ts = next(iter(self.types.values()))
-            self.selector.check_inference(ts.resolved_model.inference)
+            if self.mode not in ("parallel", "team") or self.stop_on_success:
+                raise ValueError("selector requires parallel or team mode with stop_on_success disabled")
+            if self.mode == "team" and (
+                    self.spawn or sum(ts.replicas for ts in self.types.values()) < 2
+                    or any(ts.replicas_ramp or not ts.loop or not ts.harbor for ts in self.types.values())):
+                raise ValueError("a team selector requires fixed Harbor roles with at least two agents, "
+                                 "a loop, and no spawn")
+            if any(ts.harbor.task.get("tasks") or isinstance((ts.harbor.config.get("task") or {}).get("selector"), list)
+                   for ts in self.types.values()):  # candidates must answer the same problem
+                raise ValueError("a selector requires one task.selector shared by every agent")
+            if len({ts.harbor.pinned_task() for ts in self.types.values()}) > 1:
+                raise ValueError("a selector requires every role to pin the same task "
+                                 "(repository, revision and task path)")
+            workers = [(ts.resolved_model.model_id, ts.resolved_model.inference) for ts in self.types.values()]
+            if any(w != workers[0] for w in workers[1:]) and (
+                    self.selector.model is None or self.selector.inference is None):
+                raise ValueError("roles use different models: set selector.model and selector.inference")
+            for _, inference in workers:
+                self.selector.check_inference(inference)
             if self.compute.kind != "local" and not self.bucket_id:
-                raise ValueError("a remote parallel selector requires bucket_id")
+                raise ValueError(f"a remote {self.mode} selector requires bucket_id")
         for type_name, ts in self.types.items():
             cap = ts.loop.while_.agent_usd if ts.loop else None
             if isinstance(cap, dict) and agent_cap(ts) is None:

@@ -17,6 +17,8 @@ task:
 agents:
   count: ${N:-4}
 team_file: team.md
+selector:  # after the final round, choose one agent's Trial using the workers' inference settings
+  enabled: true
 resources:
   message_board:
     channels: [general]

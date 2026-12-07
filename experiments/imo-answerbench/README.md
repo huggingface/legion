@@ -73,4 +73,11 @@ uv run legion launch experiments/imo-answerbench/team.yaml \
 
 Grading runs natively inside each task's Harbor verifier (`tests/test.sh`): it validates `/app/answer.txt` offline with bundled SymPy/mpmath wheels against the hidden reference answer (numbers, sets, tuples, intervals, and symbolic expressions) and writes the binary reward (`0` or `1`) to Harbor's `verifier_result.rewards` (and `verifier/grade.json`). Load finished `.legion/` bundles, Slurm `RUN_DIR`s, or `legion sweep` directories through [`legion.results`](../../docs/results.md) to read per-agent rewards, outcomes, token counts, and exported board posts.
 
+The team specs (`team.yaml`, `hf-jobs-nothink.yaml`, `hf-jobs-thinking.yaml`) are `mode: team` with `selector.enabled: true`: after the team's final round the controller asks the workers' model to choose one agent's Trial, read from its trajectory and final answer. `legion results` reports Team@4 (mean collaborating Trial accuracy) and Select(Team@4) (the chosen Trial), whose latency adds the selector call to the team's critical path and whose tokens add the selector's. A team export without a controller selection can be scored offline ([results guide](../../docs/results.md#team-selection)). The spec's `${SERVER_URL}` and `${TASK_ID}` must be set, as for a launch; rerun with only `--selector-cache` to replay the cache without a model call:
+
+```sh
+SERVER_URL=https://example.hf.jobs/v1 TASK_ID=imo-bench-algebra-001 uv run legion results exports/team --select 4 \
+  --selector-spec experiments/imo-answerbench/team.yaml --selector-cache exports/team-selector.jsonl
+```
+
 Keeping `IMO-AnswerBench` zero-network and SymPy-only preserves fast offline grading without verifier API keys; optional Stage-2 LLM adjudication for non-numeric expressions may be added as a separate dataset revision or regrade workflow in the future.
