@@ -9,7 +9,7 @@ Spec changes that need you to edit a spec or a stored swarm, newest first.
 `selector: {}`; a Slurm launch of either needs `bucket_id`, as their sweeps already set.
 `legion.selector_config.for_parallel_run` is renamed `for_run`. `legion results
 --selector-spec` now resolves a spec's `selector:` block as the controller does, including its
-default output budget: a cache written earlier from such a spec reports a configuration
+default output budget and its `selector.artifact` files: a cache written earlier from such a spec reports a configuration
 mismatch, so start a new cache or replay it offline with `--selector-cache` alone.
 
 ## 2026-12-06 · Task dataset IDs

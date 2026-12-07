@@ -119,10 +119,12 @@ flags replay the recorded calls, including those from the selector.
 ### Team selection
 
 A `mode: team` spec can set `selector:` with the same fields and defaults as a parallel spec.
-It requires fixed roles with at least two agents in total, a loop, no spawn and
+It requires fixed roles with at least two agents in total, a loop, no spawn, one
+`task.selector` shared by every agent (candidates must answer the same problem) and
 `stop_on_success: false`; roles with different models must name `selector.model` and
 `selector.inference`. The controller selects once the team's loops have ended, its final
-round included, and every worker has drained and synced. It records the choice in the same
+round included, and every worker has drained and synced. A role with `count: 0` has no
+rounds to run and does not hold selection back. It records the choice in the same
 `_selector` latency stream as a parallel run, joined after every team agent, and the export
 reports the same `selector_configured`, `selection` and selector token fields.
 
@@ -143,12 +145,18 @@ to `Team@k`, which keeps the team's mean Trial accuracy. Following Avalon-M1 App
 - **Tokens**: `team_tokens + selector_tokens`: the team's output plus the selector's
   completion tokens, and the team's total plus the selector's prompt and completion tokens.
 
+With `--metric reward`, Team@k reports the team's mean reward and its own critical path, and
+there is no selected arm.
+
 Team runs without a controller selection, such as exports of runs launched without
 `selector:`, can be scored offline. `--select K` makes one selector call for each complete
 K-agent team, over the same candidates in the same order, and caches it by prompt in
-`--selector-cache`. With `--selector-spec`, the spec's `selector:` block is resolved as the
-controller resolves it, including its default output budget. Without a spec, the cache must
-already hold every choice. The replay uses the export's agent clocks and the recorded selector
+`--selector-cache`. Teams whose prompts are identical share one call and its choice, so a
+cache-only replay reports what the live replay did. With `--selector-spec`, the spec's
+`selector:` block is resolved as the controller resolves it, for a Harbor spec or a compiled
+one: its model, inference, default output budget and `selector.artifact` candidate files, which
+a repeated `--selector-artifact` overrides. Without a spec, the cache must already hold every
+choice; pass the same `--selector-artifact` values the cache was made with. The replay uses the export's agent clocks and the recorded selector
 usage at the comparison's rates. Teams whose export already has a controller selection keep it.
 
 ```sh

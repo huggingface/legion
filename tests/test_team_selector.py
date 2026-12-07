@@ -2,9 +2,13 @@
 
 import hashlib
 import json
+import statistics
+import time
 from pathlib import Path
 
+import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
@@ -12,12 +16,12 @@ from legion import cli, comparison, evidence, export, latency, selector_config
 from legion.controller.api import create_app
 from legion.controller.reconcile import reconcile
 from legion.harbor.spec import Spec, compile_spec
+from legion.models import SwarmSpec
 from tests.conftest import TOKEN
 from tests.test_export import trial_result, write
 from tests.test_parallel_mode import REMOTE_URL, _bucket_run, _release, _reply, selection_endpoint  # noqa: F401
 from tests.worker_fakes import MemoryStore
 
-ROOT = Path(__file__).resolve().parents[1]
 TASK = {'repo': 'ns/tasks', 'selector': 't'}
 TEAM = {'name': 'team', 'mode': 'team', 'task': TASK, 'model': 'fake-model', 'agents': {'count': 2},
         'resources': {'message_board': {'channels': ['general']}},
@@ -58,6 +62,7 @@ def test_team_selector_schema_and_inherited_request():
      'stop_on_success disabled'),
     ({'compute': 'slurm'}, 'remote team selector requires bucket_id'),
     ({'harness': 'codex'}, 'Chat Completions'),
+    ({'task': {**TASK, 'selector': ['a', 'b']}, 'naming': 'consecutive-id'}, 'one task.selector'),
 ])
 def test_team_selector_schema_rejects_incompatible_fields(fields, error):
     with pytest.raises(ValueError, match=error):
@@ -164,14 +169,18 @@ def test_remote_team_selects_after_final_round_and_reports_the_selected_arm(
     # A team that the controller selected for is not replayed: no cache or model call is needed.
     assert comparison.compare([out], select=[2], selector_cache=tmp_path / 'unused.jsonl')['arms'] == arms
     assert route.call_count == 1
+    # Reward scoring keeps the team's own critical path and has no selected accuracy arm.
+    reward = comparison.compare([out], metric='reward')['arms']
+    assert set(reward) == {'Team@2'} and reward['Team@2']['latency_s']['mean'] == pytest.approx(4)
     named = comparison.compare([], named={'mine': out})['arms']
     assert set(named) == {'mine', 'mine Select(Team@2)'}
 
 
-def _selector_spec(tmp_path: Path) -> Path:
-    path = tmp_path / 'team.yaml'
-    path.write_text(f'''name: team
-mode: team
+def _selector_spec(tmp_path: Path, *, mode: str = 'team', selector: str = '{}') -> Path:
+    path = tmp_path / f'{mode}.yaml'
+    board = 'resources:\n  message_board:\n    channels: [general]\n' if mode == 'team' else ''
+    path.write_text(f'''name: {mode}
+mode: {mode}
 model: fake-model
 task:
   repo: ns/tasks
@@ -180,11 +189,8 @@ agents:
   count: 2
 inference:
   urls: [{REMOTE_URL}]
-selector: {{}}
-resources:
-  message_board:
-    channels: [general]
-loop:
+selector: {selector}
+{board}loop:
   prompt: Solve
   while:
     until: 1m
@@ -289,15 +295,98 @@ loop:
     assert arms['local Select(Team@2)']['accuracy']['tasks'] == 1
 
 
-@pytest.mark.parametrize('experiment', ['smallmath', 'aops-math'])
-def test_team_experiment_specs_select_like_parallel(experiment):
-    folder = ROOT / 'experiments' / experiment
-    env = {'SERVER_URL': 'http://model.example/v1'}
-    team, parallel = (Spec.load(folder / name, env=env) for name in ('team.yaml', 'parallel.yaml'))
-    assert team.mode == 'team' and team.selector is not None and team.selector == parallel.selector
-    swarm, single = (compile_spec(spec, spec.task.model_dump()) for spec in (team, parallel))
-    assert selector_config.for_run(swarm) == selector_config.for_run(single)
-    model, inference, timeout = selector_config.for_run(swarm)
-    assert (model, inference.max_tokens, timeout) == ('Qwen/Qwen3.5-9B', 32768, 360)
-    offline = selector_config.request_from_spec(folder / 'team.yaml')
-    assert offline[0] == 'Qwen/Qwen3.5-9B' and offline[1].max_tokens == 32768 and offline[2] == 360
+def test_selector_spec_resolves_a_team_selector_as_the_controller_does(tmp_path):
+    """`--selector-spec` gives offline replay the request the controller would make."""
+    harbor = _selector_spec(tmp_path)
+    team = compile_spec(Spec.load(harbor), TASK)
+    parallel = compile_spec(Spec.load(_selector_spec(tmp_path, mode='parallel')), TASK)
+    assert selector_config.for_run(team) == selector_config.for_run(parallel)
+    assert selector_config.request_from_spec(harbor) == selector_config.for_run(team)
+    assert selector_config.request_from_spec(harbor)[1].max_tokens == 4096
+
+    # A compiled spec's own selector wins over its workers' inference, even across models.
+    roles = {'a': {'count': 1}, 'b': {'count': 1, 'model': 'other'}}
+    judge = {'model': 'judge', 'inference': {'urls': ['http://judge.example/v1'], 'max_tokens': 37}}
+    compiled = compile_spec(Spec.model_validate({**TEAM, 'agents': {'roles': roles}, 'selector': judge}), TASK)
+    path = tmp_path / 'compiled.yaml'
+    path.write_text(yaml.safe_dump(compiled.model_dump(mode='json')))
+    model, inference, _ = selector_config.request_from_spec(path)
+    assert (model, inference.urls, inference.max_tokens) == ('judge', ['http://judge.example/v1'], 37)
+
+
+def test_compiled_team_selector_requires_one_shared_task():
+    data = compile_spec(Spec.model_validate({**TEAM, 'selector': {}}), TASK).model_dump(mode='json')
+    data['types']['agent']['harbor']['config']['task']['selector'] = ['a', 'b']
+    with pytest.raises(ValueError, match='one task.selector'):
+        SwarmSpec.model_validate(data)
+
+
+def test_a_dormant_role_does_not_hold_back_team_selection(tmp_path, store, jobs, settings, clock, respx_mock):
+    name = 'dormant-r0'
+    bucket = MemoryStore()
+    app = create_app(store, TOKEN, buckets=lambda _: bucket, loop_interval=0, servers_interval=0)
+    spec = compile_spec(Spec.model_validate({
+        **TEAM, 'name': name, 'agents': {'roles': {'solver': {'count': 2}, 'reserve': {'count': 0}}},
+        'compute': {'kind': 'slurm', 'partition': 'cpu'}, 'bucket_id': 'ns/results', 'selector': {},
+        'inference': {'urls': [REMOTE_URL]},
+        'loop': {'prompt': 'Solve', 'while': {'until': '1m', 'until_from': 'first_turn'}}}), TASK)
+    assert spec.types['reserve'].replicas == 0
+    store.put_swarm(spec, clock().timestamp())
+    reconcile(store, jobs, clock(), settings)
+    agents = sorted(a['name'] for a in store.list_agents(name))
+    root = tmp_path / name
+    _team_trials(root, agents, [10, 30], kind='solver')
+    bucket.upload([(p, f'{name}/{p.relative_to(root)}') for p in root.rglob('*') if p.is_file()])
+    respx_mock.post(REMOTE_URL + '/chat/completions').respond(200, json=_reply('<choice>1</choice>'))
+    _release(app, store, name)
+    store.put_loop(name, 'solver', {'state': 'done'})
+    store.put_loop(name, 'reserve', {'state': 'running'})  # it never had an agent to start its rounds
+    with TestClient(app, headers={'Authorization': f'Bearer {TOKEN}'}) as client:
+        response = client.post(f'/swarms/{name}/selection')
+    assert response.status_code == 200, response.text
+    assert response.json()['selected']['agent'] in agents
+
+
+def test_teams_with_the_same_prompt_share_one_choice_live_and_in_the_cache(tmp_path, respx_mock):
+    sources = []
+    for run in ('team-a', 'team-b', 'team-c'):
+        source = _bucket_run(tmp_path / run, 'team', [10, 30])
+        for i in (1, 2):  # every agent answers alike, so each team's prompt is the same
+            write(source.bucket / f'agent/a{i}/harness/results/t{i}/artifacts/app/answer.txt', '7')
+        sources.append(source)
+    out = tmp_path / 'export'
+    export.export(sources, out, export.Secrets(shell=False))
+    replies = iter((1, 2, 1))
+
+    def slow(_):  # concurrent teams all miss the cache before any choice is written
+        n = next(replies)
+        time.sleep(.3)
+        return httpx.Response(200, json=_reply(f'<choice>{n}</choice>'))
+
+    route = respx_mock.post(REMOTE_URL + '/chat/completions').mock(side_effect=slow)
+    cache = tmp_path / 'cache.jsonl'
+    live = comparison.compare([out], select=[2], selector_spec=_selector_spec(tmp_path), selector_cache=cache)
+    assert route.call_count == 1
+    assert len(cache.read_text().splitlines()) == 2  # its settings, then one choice
+    offline = comparison.compare([out], select=[2], selector_cache=cache)
+    assert offline['arms'] == live['arms'] and offline['per_task'] == live['per_task']
+    # The choice is the first candidate for every team; which agent that is follows each run's name.
+    expected = statistics.fmean(_first(['a1', 'a2'], run) == 'a1' for run in ('team-a', 'team-b', 'team-c'))
+    assert live['arms']['Select(Team@2)']['accuracy']['mean'] == pytest.approx(expected)
+
+
+def test_offline_replay_reads_the_spec_artifacts_unless_the_flag_overrides_them(tmp_path, respx_mock):
+    source = _bucket_run(tmp_path / 'team', 'team', [10, 30])
+    for i in (1, 2):
+        write(source.bucket / f'agent/a{i}/harness/results/t{i}/artifacts/app/proof.md', f'Proof by agent {i}')
+    out = tmp_path / 'export'
+    export.export([source], out, export.Secrets(shell=False))
+    route = respx_mock.post(REMOTE_URL + '/chat/completions').respond(200, json=_reply('<choice>1</choice>'))
+    spec = _selector_spec(tmp_path, selector='\n  artifact: [/app/proof.md]')
+    comparison.compare([out], select=[2], selector_spec=spec, selector_cache=tmp_path / 'cache.jsonl')
+    prompt = json.loads(route.calls[-1].request.content)['messages'][1]['content']
+    assert 'Proof by agent 1' in prompt and 'Proof by agent 2' in prompt
+    comparison.compare([out], select=[2], selector_spec=spec, selector_cache=tmp_path / 'cache.jsonl',
+                       selector_artifacts=['/app/answer.txt'])
+    prompt = json.loads(route.calls[-1].request.content)['messages'][1]['content']
+    assert 'Proof by agent' not in prompt and route.call_count == 2
