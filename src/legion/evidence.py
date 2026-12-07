@@ -310,8 +310,8 @@ def _mode_rows(run: results.RunResult, selector_artifacts: list[str] | None) -> 
 
 
 def job_dir(root: Path, name: str) -> Path | None:
-    """An export's job folder: beside its index.jsonl, or under runs/ in a tracked leaf."""
-    return export.safe_dir(root, name) or export.safe_dir(root, Path('runs') / name)
+    """An export's job folder: under runs/ in a tracked leaf, else beside its index.jsonl."""
+    return export.safe_dir(root / 'runs', name) or export.safe_dir(root, name)
 
 
 def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list[str] | None = None) -> list[dict]:

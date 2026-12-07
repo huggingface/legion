@@ -358,12 +358,15 @@ def test_index_without_summary_preserves_recorded_rates_and_rejects_invalid_meta
     trial_result(bucket / 'agent/a/harness/results/t1', 't1')
     write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
     out = tmp_path / 'out'
-    export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False),
+    export.export([export.Source('runs', bucket=bucket)], out, export.Secrets(shell=False),
                   prefill_rate=120, decode_rate=10)
     (out / 'summary.json').unlink()
+    (out / 'runs').rename(tmp_path / 'job')  # a tracked leaf's layout, with a job named `runs`
+    (out / 'runs').mkdir()
+    (tmp_path / 'job').rename(out / 'runs/runs')
     assert comparison.compare([out])['rates'] == {'prefill_rate': 120, 'decode_rate': 10}
     assert comparison.compare([out], decode_rate=20)['rates'] == {'prefill_rate': 120, 'decode_rate': 20}
-    meta = out / 'run/latency.json'
+    meta = out / 'runs/runs/latency.json'
     meta.write_text(json.dumps({**json.loads(meta.read_text()), 'decode_rate': 0}))
     with pytest.raises(ValueError, match='finite and positive'):
         comparison.compare([out])
