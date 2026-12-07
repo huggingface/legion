@@ -81,18 +81,18 @@ because the file also holds the agents' tokens.
 
 ## Track evals
 
-`--track` also uploads the exported runs to an eval bucket laid out for comparing models,
-benchmarks and modes:
+`--push-to-hub` (or `--push_to_hub`) also uploads the exported runs to an eval bucket laid out
+for comparing models, benchmarks and modes:
 
 ```sh
-legion export runs/aops-sweep --out runs-view --track
+legion export runs/aops-sweep --out runs-view --push-to-hub
 legion export "hf://buckets/my-org/my-run-bucket/team-*" --out runs-view \
-  --track-to hf://buckets/my-org/my-evals
+  --hub-bucket hf://buckets/my-org/my-evals
 ```
 
-The bucket is `--track-to`'s (`hf://buckets/NS/NAME[/prefix]`, checked before the export), else
-`hf://buckets/HuggingFaceSwarms/swarm-evals`. It must exist and be private (checked before and
-after the upload). Each run goes to one leaf:
+The bucket is `--hub-bucket`'s (or `--hub_bucket`'s: `hf://buckets/NS/NAME[/prefix]`, checked
+before the export), else `hf://buckets/HuggingFaceSwarms/swarm-evals`. It must exist and be
+private (checked before and after the upload). Each run goes to one leaf:
 
 ```
 <model org>/<model name>/main/<benchmark>/<mode>/<timestamp>/

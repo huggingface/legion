@@ -388,7 +388,7 @@ def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
         return CliRunner().invoke(cli.app, ["export", str(root), "--out", str(tmp_path / out),
                                             *flags])
 
-    res = track("--track")
+    res = track("--push-to-hub")
     assert res.exit_code == 0, res.output
     assert urls == [tracker.DEFAULT] and "not tracked: sweep-abc-c4-r0 (no spec)" in res.output
     leaf = "org/m/main/bench/serial/2001-09-09T01:46:4"  # each arm's newest start
@@ -424,7 +424,7 @@ def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
         write(tmp_path / "leaf" / key, store.files[f"{seeds}/{key}"].decode())
     assert legion(tmp_path / "leaf") == {m: {"solo-s1": a["solo-s1"]} for m, a in scores.items()}
     res = CliRunner().invoke(cli.app, ["export", str(root / "c0/sweep-abc-c0-r0"), "--out",
-                                       str(tmp_path / "single"), "--track"])  # no arm
+                                       str(tmp_path / "single"), "--push_to_hub"])  # no arm
     ((_, one),) = legion(tmp_path / "single")["accuracy"].items()
     assert res.exit_code == 0 and copied(leaf + "0.000")[0] == (
         "default", "accuracy", one["accuracy"]["mean"], one["accuracy"]["ci95"], 1)
@@ -433,17 +433,17 @@ def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
     assert json.loads(store.files[f"{seeds}/manifest.json"])["spec"]["types"]
     assert len((store.files[f"{seeds}/index.jsonl"]).splitlines()) == 2
 
-    res = track("--track-to", "hf://buckets/me/evals", out="again")
+    res = track("--hub_bucket", "hf://buckets/me/evals", out="again")
     assert res.exit_code == 0 and res.output.count("already tracked") == 3, res.output
     assert urls[-1] == "hf://buckets/me/evals" and len(store.uploads) == 8  # nothing new
     del store.files[f"{other}/summary.json"]  # an upload that stopped before its end
-    res = track("--track", out="retry")
+    res = track("--push-to-hub", out="retry")
     assert res.exit_code == 0 and f"tracked: {tracker.DEFAULT}/{other}" in res.output
     store.files[f"{seeds}/summary.json"] = json.dumps({"legion": {"digest": "other"}}).encode()
-    res = track("--track", out="taken")
+    res = track("--push-to-hub", out="taken")
     assert res.exit_code == 1 and "not overwritten" in res.output
     store.public = True
-    res = track("--track", out="public")
+    res = track("--push-to-hub", out="public")
     assert res.exit_code == 1 and "public" in res.output
 
 
@@ -465,7 +465,7 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     for path, message in ((sweep, "finish the sweep"), (running, "not settled"),
                           (unended, "has not ended")):
         res = CliRunner().invoke(cli.app, ["export", str(path), "--out", str(tmp_path / "out"),
-                                           "--track"])
+                                           "--push-to-hub"])
         assert res.exit_code == 1 and message in res.output
         assert not (tmp_path / "out").exists()
     bundle = local_bundle(tmp_path / "local", [(1, ["a", "b"], "drained")], workers={"w0": 0})

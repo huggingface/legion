@@ -1,4 +1,4 @@
-"""`legion export --track`: the exported runs uploaded to a bucket laid out for comparing evals
+"""`legion export --push-to-hub`: the exported runs uploaded to a bucket laid out for comparing evals
 (docs/export.md "Track evals"):
 
     <model org>/<model name>/<revision>/<benchmark>/<mode>/<timestamp>/

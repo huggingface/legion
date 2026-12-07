@@ -565,12 +565,13 @@ def export_(
         None, "--push", metavar="ORG/NAME",
         help="Upload the folder to this dataset, created private; a public one is refused."),
     track: bool = typer.Option(
-        False, "--track", help="Also upload each run to the eval tracker's bucket, laid out by "
+        False, "--push-to-hub", "--push_to_hub",
+        help="Also upload each run to the eval tracker's bucket, laid out by "
                                "model, benchmark and mode: "
                                "hf://buckets/HuggingFaceSwarms/swarm-evals (private)."),
     track_to: str | None = typer.Option(
-        None, "--track-to", metavar="hf://buckets/NS/NAME",
-        help="--track to this private bucket (a path inside it allowed) instead."),
+        None, "--hub-bucket", "--hub_bucket", metavar="hf://buckets/NS/NAME",
+        help="--push-to-hub to this private bucket instead of the default."),
 ) -> None:
     """Write finished runs as a Harbor jobs folder that `harbor view` shows (docs/export.md):
     one job per run, one trial per agent Trial with its result, ATIF trajectory, verifier files

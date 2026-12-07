@@ -130,7 +130,7 @@ def _clock_scope(mode: str | None, planned: int | None, agents: set[str], meta: 
 
 
 def tracked_summary(doc) -> bool:
-    """A `legion export --track` leaf's summary.json: its index.jsonl rows are read instead."""
+    """A `legion export --push-to-hub` leaf's summary.json: its index.jsonl rows are read instead."""
     return isinstance(doc, dict) and 'primary_metric' in doc and 'metadata' in doc
 
 
