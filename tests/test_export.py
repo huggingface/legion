@@ -395,13 +395,13 @@ def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
     seeds, other = leaf + "2.000", leaf + "3.000"  # solo-s1 (p2 started last), short
     layout = {k.removeprefix(seeds + "/") for k in store.files if k.startswith(seeds + "/")}
     assert {k.split("/")[0] for k in layout} == {"summary.json", "manifest.json", "index.jsonl", "runs"}
-    assert {"runs/solo-s1__p1__sweep-abc-c0-r0/spec.yaml", "runs/solo-s1__p1__sweep-abc-c0-r0/result.json"} <= layout
+    assert "runs/solo-s1__p1__sweep-abc-c0-r0/result.json" in layout
     batches = [b for b in store.uploads if b[0].startswith(seeds)]
     assert batches[-1] == [f"{seeds}/summary.json"] and len(batches) == 2  # last: complete
     summary = json.loads(store.files[f"{seeds}/summary.json"])
     meta = summary["metadata"]
     assert (meta["model_id"], meta["mode"], meta["arms"]) == ("org/m", "serial", ["solo-s1"])
-    assert (meta["total_samples"], meta["scored_samples"], meta["completed_samples"]) == (1, 1, 1)
+    assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("success", 1, 1)
     assert meta["started_at"].startswith("2001-09-09T01:46:40")
 
     def legion(path):  # legion results --json, by accuracy and by reward
@@ -459,7 +459,11 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     from tests.test_results import local_bundle
 
     running = sweep / "c2" / "sweep-abc-c2-r0"
-    for path, message in ((sweep, "finish the sweep"), (running, "not settled")):
+    unended = local_bundle(tmp_path / "unended", [(1, ["a", "b"], "drained")], workers={"w0": 0})
+    doc = json.loads((unended / "run.json").read_text())
+    write(unended / "run.json", json.dumps({**doc, "ended_at": None}))
+    for path, message in ((sweep, "finish the sweep"), (running, "not settled"),
+                          (unended, "has not ended")):
         res = CliRunner().invoke(cli.app, ["export", str(path), "--out", str(tmp_path / "out"),
                                            "--track"])
         assert res.exit_code == 1 and message in res.output
@@ -497,9 +501,12 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     cohort = [{"job": "j", "agent": agent, "trial": "t1", "task": "x", "mode": "parallel",
                "planned_agents": 2, "answer": "1", "reward": reward}
               for agent, reward in (("a", 1), ("b", 0))]
-    primary, metrics = tracker.scores(cohort)  # results' default baseline: S1, else the first
+    primary, metrics, _ = tracker.scores(cohort)  # results' default baseline: S1, else the first
     assert (primary["reducer"], primary["value"]) == ("S1", 0.5)
     assert {m["reducer"] for m in metrics} == {"S1", "Pass@2", "Vote@2", "Parallel@2"}
+    short = [{k: v for k, v in cohort[0].items() if k != "mode"}]  # 1 of 2 planned agents ran
+    meta = tracker.summary(short, short, [], {**config, "arms": []})["metadata"]
+    assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("error", 1, 0)
     race = [{**r, "stop_on_success": True} for r in cohort]
     assert tracker.scores(race)[0]["reducer"] == "Pass@2"
     with pytest.raises(ValueError, match="task repo"):

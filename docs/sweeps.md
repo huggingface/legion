@@ -119,7 +119,8 @@ Run and export the team sweep, then run the parallel sweep and the serial sweep 
 team export. The team and parallel sweeps can also run concurrently. For the full commands, see the
 [AoPS sweep example](../experiments/aops-math/README.md#per-task-token-matching).
 
-`--match-tokens PATH` accepts an export directory, `summary.json`, or `index.jsonl`.
+`--match-tokens PATH` accepts an export directory, `summary.json`, or `index.jsonl` (for a
+[tracked leaf](export.md#track-evals), its `index.jsonl`).
 The export needs one identifiable team arm and a positive output-token total for each
 single-agent cell's task. Task names can include a dataset prefix when their final
 components are unique. Legion rounds the team total, subtracts the cell's configured final

@@ -890,11 +890,6 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         derived = {"latency_s": None, "error": f"{type(exc).__name__}: {exc}"}
     if derived is not None:
         put(job / "latency.json", json.dumps(derived, indent=2), secrets)
-    if kept := source.spec:  # the compiled spec, else as written
-        put(job / "spec.yaml", yaml.safe_dump(json.loads(json.dumps(kept, default=str)),  # enums: str
-                                              sort_keys=False), secrets)
-    elif source.run_dir is not None and (path := safe_file(source.run_dir, "experiment/spec.yaml")):
-        put(job / "spec.yaml", path, secrets)
     record = job / "latency.jsonl"
     summaries = latency.read_summaries(record) if record.is_file() else []
     trial_agents = {r['agent'] for r in rows if r.get('agent') and r.get('trial')}

@@ -29,9 +29,6 @@ def validate_track_url(value: str) -> str:
     return value
 
 
-TrackUrl = Annotated[str, AfterValidator(validate_track_url)]
-
-
 def resolve_bucket_id(bucket_id: str, namespace: str, api: Any) -> str:
     """Qualify a bare name using the explicit namespace, else HF_TOKEN's account."""
     validate_bucket_id(bucket_id)

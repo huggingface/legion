@@ -38,7 +38,8 @@ Read a Slurm run after `legion stop --release`. Its Trials are verified as the w
 
 ## Export comparisons
 
-`legion results` accepts export directories, `index.jsonl` and `summary.json` files. A sweep
+`legion results` accepts export directories (a [tracked leaf](export.md#track-evals) too),
+`index.jsonl` and `summary.json` files. A sweep
 export is grouped by `axes.arm`; use `--group-by` for a different axis. Named single-arm exports
 can be compared with `--arm NAME=PATH` and `--baseline NAME`:
 

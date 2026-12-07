@@ -24,7 +24,7 @@ from typer.core import TyperCommand, TyperGroup
 
 from legion import ops, results, rundir
 from legion import status as legion_status
-from legion.buckets import resolve_bucket_id
+from legion.buckets import resolve_bucket_id, validate_track_url
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error
 from legion.harbor.spec import Spec
@@ -566,7 +566,7 @@ def export_(
         help="Upload the folder to this dataset, created private; a public one is refused."),
     track: bool = typer.Option(
         False, "--track", help="Also upload each run to the eval tracker's bucket, laid out by "
-                               "model, benchmark and mode: the run spec's `track`, else "
+                               "model, benchmark and mode: "
                                "hf://buckets/HuggingFaceSwarms/swarm-evals (private)."),
     track_to: str | None = typer.Option(
         None, "--track-to", metavar="hf://buckets/NS/NAME",
@@ -587,8 +587,10 @@ def export_(
         for path in secrets or []:  # fails closed: a missing or unreadable file stops here
             values |= export.Secrets.read(path, every_value=True)
         keep = export.Secrets(values)
-        if track or track_to:  # before any download: refuse a sweep or run not finished yet
+        if track or track_to:  # before any download: a bad URL, a sweep or run not finished yet
             from legion import tracker
+            if track_to:
+                validate_track_url(track_to)
             tracker.check_settled(runs)
         selected = profile_path(profile)
         if selected and not bucket:
