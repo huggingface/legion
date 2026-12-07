@@ -4,6 +4,7 @@ gateway's /git route (smart HTTP, the token's agent as REMOTE_USER)."""
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -84,6 +85,17 @@ def portable_tools(tmp_path):
     return portable
 
 
+def old_git(tmp_path):
+    """A PATH directory whose git ignores GIT_CONFIG_COUNT/KEY_<n>/VALUE_<n>, as Git before
+    2.31 does (Ubuntu 20.04 ships 2.25, Debian 11 2.30.2)."""
+    folder = tmp_path / "old-git"
+    folder.mkdir()
+    git = shutil.which("git")
+    (folder / "git").write_text(f'#!/bin/sh\nunset GIT_CONFIG_COUNT\nexec {git} "$@"\n')
+    (folder / "git").chmod(0o755)
+    return folder
+
+
 async def workspace_tool(bundle, env, name, ok=True, **args):
     proc = await asyncio.to_thread(
         subprocess.run, [sys.executable, "-S", str(bundle / "bin/legion-tool"),
@@ -97,6 +109,7 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
     source = {"app.py": "def run(): return 0\n", "data.txt": "a\n"}
     resource, url, tokens, seed_commit, as_agent = await team(source)
     portable = portable_tools(tmp_path)
+    path = f"{old_git(tmp_path)}:{os.environ['PATH']}"  # the token must not need Git 2.31
     envs, folders = {}, {}
     for name in AGENTS:
         folder = tmp_path / name / "app"  # each agent's own untouched task folder ("/app")
@@ -106,7 +119,7 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
         binding = resource.bind(name)["env"]
         assert binding["LEGION_LOCAL_REPO_GIT_DIR"] == local_repo.GIT_DIR_TARGET
         assert not {"GIT_DIR", "GIT_WORK_TREE"} & binding.keys()  # plain git stays normal
-        envs[name] = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+        envs[name] = {"PATH": path, "GIT_CONFIG_NOSYSTEM": "1",
                       "GIT_CONFIG_GLOBAL": os.devnull, **binding,
                       "LEGION_LOCAL_REPO_WORKSPACE": str(folder),
                       "LEGION_LOCAL_REPO_GIT_DIR": str(tmp_path / name / "team-git"),
@@ -124,6 +137,8 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
     assert "##" in (await workspace_tool(portable, ea, "status"))["status"]  # attaches lazily
     attached = await workspace_tool(portable, ea, "attach")
     assert attached["kept"] and attached["head"] == seed_commit
+    config = Path(ea["LEGION_LOCAL_REPO_GIT_DIR"]) / "config"
+    assert config.stat().st_mode & 0o777 == 0o600 and tokens["agent-001"] in config.read_text()
     (a / "app.py").write_text("def run(): return 1\n")  # edited in place, in the task folder
     await workspace_tool(portable, ea, "commit", files=["app.py"], message="Fix run")
     assert (await workspace_tool(portable, ea, "publish"))["ok"]
@@ -133,8 +148,9 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
     (b / "data.txt").write_text("b\n")
     stale = await workspace_tool(portable, eb, "commit", files=["data.txt"], message="Data")
     shell = ["--git-dir=" + eb["LEGION_LOCAL_REPO_GIT_DIR"], "--work-tree=" + str(b)]
-    refused = await as_agent("agent-002", *shell, "push", "--force", "team",
-                             "HEAD:refs/heads/main", check=False)  # forced: the server decides
+    refused = await asyncio.to_thread(  # the shell_git form: its config sends B's token
+        git_out, *shell, "push", "--force", "team", "HEAD:refs/heads/main", env={"PATH": path},
+        check=False)  # forced: the server decides
     assert refused.returncode and "only fast-forward updates" in refused.stderr
     assert git_out(*shell, "rev-parse", "HEAD") == stale["commit"]
     assert (b / "data.txt").read_text() == "b\n"

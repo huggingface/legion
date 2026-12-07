@@ -2,13 +2,14 @@
 
 Every agent's task folder is a checkout of one team repository that started as the task source,
 and the team's final `main` is its single submission. The worker's gateway serves the repository
-(LEGION_LOCAL_REPO_URL); these tools authenticate with the Trial's token
-(LEGION_LOCAL_REPO_TOKEN), passed to their own Git processes only, never in an argument or a file.
-The team's Git metadata lives outside the task folder (LEGION_LOCAL_REPO_GIT_DIR), so the task's
-own `.git` is never touched, and only these tools point Git at it: plain `git` elsewhere behaves
-normally. Each tool first attaches the folder when needed: a new checkout starts at the seed
-commit with the files left as they are. Nothing here resets a checkout's work, rebases,
-force-pushes or picks a whole side of a conflict.
+(LEGION_LOCAL_REPO_URL). The team's Git metadata lives outside the task folder
+(LEGION_LOCAL_REPO_GIT_DIR), so the task's own `.git` is never touched, and only these tools and
+their shell_git form point Git at it: plain `git` elsewhere behaves normally. Its config, readable
+by its owner only, holds the Trial's token (LEGION_LOCAL_REPO_TOKEN, already in the agent's env)
+as a header for the team URL only, so any Git 2.9+ sends it and no argument carries it. Each tool
+first attaches the folder when needed: a new checkout starts at the seed commit with the files
+left as they are. Nothing here resets a checkout's work, rebases, force-pushes or picks a whole
+side of a conflict.
 """
 
 import os
@@ -33,13 +34,8 @@ def _shell():
 def _git(*args, check=True):
     workspace = _workspace()
     agent = os.environ["LEGION_LOCAL_REPO_AGENT"]
-    url = os.environ["LEGION_LOCAL_REPO_URL"]
-    n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
     env = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0",
-           "GIT_DIR": os.environ["LEGION_LOCAL_REPO_GIT_DIR"], "GIT_WORK_TREE": str(workspace),
-           # the gateway's token header, only for the team repository's URL
-           "GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": f"http.{url}.extraHeader",
-           f"GIT_CONFIG_VALUE_{n}": "X-World-Token: " + os.environ["LEGION_LOCAL_REPO_TOKEN"]}
+           "GIT_DIR": os.environ["LEGION_LOCAL_REPO_GIT_DIR"], "GIT_WORK_TREE": str(workspace)}
     try:
         proc = subprocess.run(
             ["git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null",
@@ -63,17 +59,26 @@ def _out(*args):
 def _attach():
     """Make the task folder a checkout of the team repository once. True: it already was."""
     url = os.environ["LEGION_LOCAL_REPO_URL"]
-    if _git("rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0:
-        if _git("config", "--get", f"remote.{REMOTE}.url", check=False).stdout.strip() != url:
-            _out("remote", "set-url", REMOTE, url)  # a restarted worker's gateway
-        return True
-    _out("init", "-q")
-    _out("symbolic-ref", "HEAD", "refs/heads/main")
-    _git("remote", "remove", REMOTE, check=False)  # left by an interrupted attach
-    _out("remote", "add", REMOTE, url)
-    _out("fetch", "-q", REMOTE, "main")
-    _out("reset", "-q", "--mixed", os.environ["LEGION_LOCAL_REPO_SEED"])  # the index only
-    return False
+    kept = _git("rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0
+    if not kept:
+        _out("init", "-q")
+        _out("symbolic-ref", "HEAD", "refs/heads/main")
+        _git("remote", "remove", REMOTE, check=False)  # left by an interrupted attach
+        _out("remote", "add", REMOTE, url)
+    else:
+        old = _git("config", "--get", f"remote.{REMOTE}.url", check=False).stdout.strip()
+        if old != url:  # a restarted worker's gateway
+            _out("remote", "set-url", REMOTE, url)
+            _git("config", "--remove-section", f"http.{old}", check=False)  # its old token
+    # The Trial's token, for every Git on this checkout (Git 2.9+; the GIT_CONFIG_* variables
+    # need 2.31). Written each time, so a new Trial's token replaces the old one.
+    (Path(os.environ["LEGION_LOCAL_REPO_GIT_DIR"]) / "config").chmod(0o600)  # Git keeps it
+    _out("config", "--replace-all", f"http.{url}.extraHeader",
+         "X-World-Token: " + os.environ["LEGION_LOCAL_REPO_TOKEN"])
+    if not kept:
+        _out("fetch", "-q", REMOTE, "main")
+        _out("reset", "-q", "--mixed", os.environ["LEGION_LOCAL_REPO_SEED"])  # the index only
+    return kept
 
 
 def attach() -> dict:
@@ -92,8 +97,8 @@ def status() -> dict:
     """Show your branch, edits not yet committed, and recent team commits.
 
     For other Git commands on the team checkout, use the shell_git form it returns (explicit
-    --git-dir/--work-tree); plain git in other directories is unaffected. Fetch and publish
-    with these tools: shell Git has no access to the team repository.
+    --git-dir/--work-tree); plain git in other directories is unaffected. Sync and publish with
+    these tools.
     """
     _attach()
     return {"status": _out("status", "--short", "--branch"),

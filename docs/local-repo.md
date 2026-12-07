@@ -18,14 +18,18 @@ tools: [local_workspace.*, message_board.*]
 Prepare the seed model-free from the task's own environment, so it matches what agents start
 with. All agents must run on one worker, since each worker has its own repository. The spec
 refuses a run of more than one worker: a role each, `agents_per_worker` below the count, or
-`workers.max_extra`. The task image needs `git`.
+`workers.max_extra`. The task image needs `git` 2.9 or newer: nothing installs it yet.
 
 ## How agents reach it
 
 Agents reach the repository only through the worker's gateway, as Git smart HTTP at
 `$LEGION_LOCAL_REPO_URL` (`<gateway>/git/repo.git`). The gateway authenticates each call with
 the Trial's token and passes the agent's name to the repository's hooks. The `local_workspace`
-tools send the token from `$LEGION_LOCAL_REPO_TOKEN`, in their own Git processes only.
+tools write the token (`$LEGION_LOCAL_REPO_TOKEN`) into the checkout's own Git config, as a
+header for the repository's URL only, readable by its owner only. So the tools and their shell
+form fetch and push with any Git 2.9 or newer. The file stays in the agent's container, which
+has the token in its environment already. Nothing collects it, unless a task lists
+`/tmp/legion-team-git` among its Harbor `artifacts`.
 
 The first tool call turns the task folder into a checkout of `main` at `seed_commit`, without
 changing its files. Its Git metadata stays outside the folder (`/tmp/legion-team-git`). So the
