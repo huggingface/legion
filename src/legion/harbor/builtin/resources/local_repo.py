@@ -16,8 +16,10 @@ as `REMOTE_USER`. The host hooks live in a temporary directory no Trial mounts:
   `fsckObjects` stay on as well), and refuses a push after which all branches would reach more
   than `quota` bytes (every version of every file, uncompressed). It checks under a lock,
   recounting whenever the refs changed since the last count, and reserves what it admits until
-  post-receive, so concurrent pushes cannot overshoot together. It also removes what pushes
-  killed mid-way left: quarantine directories and branch ref locks older than 3 minutes.
+  post-receive, so concurrent pushes cannot overshoot together. It refuses a `main` whose
+  program.tar would pass `export_max` (an upper bound from `ls-tree`, exact for plain files). It
+  also removes what pushes killed mid-way left: quarantine directories and branch ref locks older
+  than 3 minutes.
 - post-receive logs one JSON line per push: the agent (`REMOTE_USER`) and the refs it changed.
   Refused pushes are logged by pre-receive. Ref updates are compare-and-swap, so of two racing
   pushes from the same base only the first lands; the other is refused by Git after the hooks
@@ -27,8 +29,8 @@ Export, in one consistent cut (no admitted push in progress): `repository.bundle
 `repository.json` (refs, the recorded initial commit, the push log), `program.tar` (main's tree:
 `info/attributes` turns off every attribute `git archive` applies, so it holds exactly the
 tree's blobs) and `commit.json`. A `program.tar` that would pass `export_max` bytes (tar headers
-and padding count) is not kept, and commit.json says `"export": "too_large"`. Needs host Git
-2.39.1+ (CVE-2022-23521 in attribute parsing).
+and padding count) is not kept, and commit.json says `"export": "too_large"`; pre-receive keeps
+`main` below that. Needs host Git 2.39.1+ (CVE-2022-23521 in attribute parsing).
 """
 
 import asyncio
@@ -57,8 +59,8 @@ RESERVE_S = GIT_TIMEOUT + 60  # an admitted push's reservation outlives its rece
 STALE_S = 180  # a killed push's leftovers: the gateway ends every call at GIT_TIMEOUT
 GIT_MIN = (2, 39, 1)
 MIB = 1 << 20
-# Each hook runs this module (host-only, as is the hooks directory) with the state and quota.
-HOOK = "#!/bin/sh\nexec {python} -I {module} {hook} {state} {quota}\n"
+# Each hook runs this module (host-only, as is the hooks directory) with the state and limits.
+HOOK = "#!/bin/sh\nexec {python} -I {module} {hook} {state} {quota} {export_max}\n"
 # git archive applies these from the tree's .gitattributes; info/attributes overrides them all
 ATTRIBUTES = "* -export-ignore -export-subst -text !eol -ident !working-tree-encoding -filter\n"
 QUARANTINE = ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH")
@@ -116,6 +118,26 @@ def size(repository, *revs, env=None):
     return sum(map(int, sizes.split()))
 
 
+def _blocks(n):
+    return -(-n // 512) * 512
+
+
+def tar_bound(repository, rev, env=None):
+    """Bytes of `git archive --format=tar <rev>^{tree}`, from its entries: exact for files and
+    directories with short names, above it for symlinks and long names (pax headers)."""
+    out = git(repository, "ls-tree", "-r", "-t", "-l", "-z", rev, env=env).stdout
+    total = 0
+    for entry in filter(None, out.split(b"\0")):
+        meta, path = entry.split(b"\t", 1)
+        mode, kind, _, size = meta.split()
+        size = 0 if size == b"-" else int(size)
+        total += 512 + (0 if mode == b"120000" else _blocks(size))
+        for long in (len(path) + (kind != b"blob"), size if mode == b"120000" else 0):
+            if long > 100:
+                total += 512 + _blocks(long + 32)
+    return -(-(total + 1024) // 10240) * 10240  # end blocks, in 10 KiB records
+
+
 @contextmanager
 def _locked(state):
     with (state / "push.lock").open("a") as lock:
@@ -168,7 +190,7 @@ def _zero(sha):
     return not sha.strip("0")
 
 
-def hook(name, state, quota):
+def hook(name, state, quota, export_max):
     """pre-receive or post-receive, run by receive-pack with its ref updates on stdin."""
     repository = state / "repo.git"
     env = {k: os.environ[k] for k in QUARANTINE if k in os.environ}  # a push's new objects
@@ -195,6 +217,10 @@ def hook(name, state, quota):
                                         env=env, check=False).returncode:
                 denied.append(f"{ref}: only fast-forward updates are accepted: fetch, merge "
                               "and push again")
+            elif ref == "refs/heads/main" and (tar := tar_bound(repository, new, env)) > export_max:
+                denied.append(f"{ref}: its files would make a program.tar of {tar} bytes, over "
+                              f"the export limit of {export_max}, so main could not be "
+                              "submitted: remove large or generated files and push again")
         if not denied:
             extra = size(repository, *(new for _, new, _ in updates), "--not", "--all", env=env)
             total = usage["total"] + sum(e for e, _ in usage["pending"].values()) + extra
@@ -252,7 +278,8 @@ class Resource:
             for name in ("pre-receive", "post-receive"):
                 (hooks / name).write_text(HOOK.format(
                     python=shlex.quote(sys.executable), module=shlex.quote(__file__), hook=name,
-                    state=shlex.quote(str(self.state_dir)), quota=self.options.quota))
+                    state=shlex.quote(str(self.state_dir)), quota=self.options.quota,
+                    export_max=self.options.export_max))
                 (hooks / name).chmod(0o755)
             self.hooks = str(hooks)
         except BaseException:
@@ -388,4 +415,4 @@ class Resource:
 
 
 if __name__ == "__main__":  # a hook (HOOK)
-    sys.exit(hook(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3])))
+    sys.exit(hook(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])))

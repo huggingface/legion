@@ -53,6 +53,8 @@ The worker's own hooks enforce these rules. Nothing pushed can change them.
 - `quota` (default 128 MiB) bounds the bytes all branches reach after a push: every version of
   every file, uncompressed. A push over it is refused with the total, so remove generated files
   (`node_modules/`, `.venv/`, build output) from those commits.
+- A push to `main` is refused if its files would make `program.tar` larger than `export_max`
+  (see Export), so the team always has a program that can be exported.
 - `upload_max` (default 20 MiB) caps one request's body.
 - The gateway ends every call after 2 minutes. What a killed push leaves behind (its temporary
   objects, a branch lock) is removed by the next push once it is 3 minutes old.
