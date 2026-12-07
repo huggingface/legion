@@ -95,10 +95,11 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
             records = candidates if candidates is not None else evidence.load_paths([path])
             # Parallel cohorts and teams are scored above; the pools here are solo runs.
             records = [r for r in records if r.get('mode') not in ('parallel', 'team')]
-            if prefill_rate is not None or decode_rate is not None:
-                records = evidence.rerate(records, prefill_rate=data['rates']['prefill_rate'], decode_rate=data['rates']['decode_rate'])
             if group_by != 'arm':
                 records = [{**r, 'axes': {**(r.get('axes') or {}), 'arm': (r.get('axes') or {}).get(group_by, 'default')}} for r in records]
+            records = _poolable(records, min((k for k in (vote or []) + (select or []) if type(k) is int), default=1))
+            if prefill_rate is not None or decode_rate is not None:
+                records = evidence.rerate(records, prefill_rate=data['rates']['prefill_rate'], decode_rate=data['rates']['decode_rate'])
             derived_kinds |= _derived(data, evidence.runs(records, 1.0, selection=bool(select)), vote or [], select or [],
                                       selector_cache, selector_spec, selector_draws or 4, seed or 0)
         def arm_name(arm, original_arms=original_arms, label=label, path=path, arms=data['arms']):
@@ -157,6 +158,21 @@ def _team_selector(cache: Path | None, spec: Path | None) -> dict:
     return options
 
 
+def _pool(row: dict) -> tuple[str, object]:
+    """The (arm, task) pool `_derived` puts a solo run's row in."""
+    return str((row.get('axes') or {}).get('arm') or row.get('mode') or 'default'), row.get('task')
+
+
+def _poolable(records: list[dict], size: int) -> list[dict]:
+    """The rows of pools with at least `size` runs: a smaller pool yields no Vote@k or Select@k,
+    so its rows (a serial baseline's single run per task, say) are neither checked nor selected."""
+    jobs = defaultdict(set)
+    for row in records:
+        if row.get('selected') is not False:
+            jobs[_pool(row)].add((row.get('_source'), row.get('job')))
+    return [row for row in records if len(jobs[_pool(row)]) >= size]
+
+
 def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: list[int],
              cache: Path | None, spec: Path | None, draws: int, seed: int) -> set[str]:
     if any(type(k) is not int or k < 1 for k in vote_sizes + select_sizes):
@@ -174,14 +190,16 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
         tasks = defaultdict(list)
         for run in pool:
             tasks[run['task']].append(run)
-        if select_sizes:
+        # A pool too small for every size (kept for a vote) has nothing to select.
+        selectable = [run for run in pool if select_sizes and len(tasks[run['task']]) >= min(select_sizes)]
+        if selectable:
             from legion.selector import select  # Selection is optional and may call a model.
             options = {'cache': cache, 'offline': spec is None, 'draws': draws}
             if spec is not None:
                 # The spec loader is needed only for live selection.
                 from legion.selector_config import request_from_spec
                 options['model'], options['inference'], options['timeout'] = request_from_spec(spec)
-            chosen = select(pool, sizes=select_sizes, seed=seed, prefill_rate=data['rates']['prefill_rate'],
+            chosen = select(selectable, sizes=select_sizes, seed=seed, prefill_rate=data['rates']['prefill_rate'],
                             decode_rate=data['rates']['decode_rate'], **options)
             for size in select_sizes:
                 name = f'{arm} Select@{size}'

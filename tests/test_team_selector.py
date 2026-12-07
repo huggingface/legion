@@ -411,3 +411,21 @@ def test_offline_replay_reads_the_spec_artifacts_unless_the_flag_overrides_them(
                        selector_artifacts=['/app/answer.txt'])
     prompt = json.loads(route.calls[-1].request.content)['messages'][1]['content']
     assert 'Proof by agent' not in prompt and route.call_count == 2
+
+
+def test_select_skips_a_serial_baseline_too_small_to_pool(tmp_path, respx_mock):
+    exports = {}
+    for name, mode, outputs in [('parallel', 'parallel', [10, 20, 30, 40]), ('team', 'team', [10, 20, 30, 40]),
+                                ('textless', 'serial', [10]), ('failed', 'serial', [10])]:
+        source = _bucket_run(tmp_path / name, mode, outputs, answers=mode != 'serial')
+        if name == 'failed':  # an infrastructure failure: never a candidate
+            trial_result(source.bucket / 'agent/a1/harness/results/t1', 't1', error='RuntimeError')
+        out = tmp_path / f'{name}-export'
+        export.export([source], out, export.Secrets(shell=False))
+        exports[name] = out
+    respx_mock.post(REMOTE_URL + '/chat/completions').respond(200, json=_reply('<choice>1</choice>'))
+    for serial in ('failed', 'textless'):
+        arms = comparison.compare([exports['parallel'], exports[serial], exports['team']], baseline='serial', select=[4],
+                                  selector_spec=_selector_spec(tmp_path), selector_cache=tmp_path / 'cache.jsonl')['arms']
+        assert {'serial', 'Team@4', 'Select(Team@4)'} <= set(arms)
+        assert not any(arm.startswith('serial ') for arm in arms)  # one run per task: no pool

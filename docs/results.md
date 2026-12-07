@@ -73,7 +73,8 @@ their usual names. Reward metrics use full-cohort latency even for first-success
 The default table gives accuracy, paired differences, complete derived latency and speedups, and
 output tokens. `--json` also includes aligned `per_task` data and all pairwise tests. Repeat `--vote K`
 for majority voting over solo runs and `--select K --selector-cache PATH` to replay cached
-selection; `--selector-spec PATH` permits live selection. `--select K` also replays a
+selection (an arm with fewer solo runs of a task than the smallest K, such as a serial
+baseline's one run per task, is left out of those pools and not checked); `--selector-spec PATH` permits live selection. `--select K` also replays a
 controller selection on [team runs](#team-selection) that ran without one. Set `--selector-draws` to the number
 of draws in a cache when it differs from four. Use `--selector-seed` and repeatable
 `--selector-artifact` to match the settings that created it. Change either replay rate with
