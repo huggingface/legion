@@ -72,10 +72,13 @@ def _attach():
             _out("remote", "set-url", REMOTE, url)
             _git("config", "--remove-section", f"http.{old}", check=False)  # its old token
     # The Trial's token, for every Git on this checkout (Git 2.9+; the GIT_CONFIG_* variables
-    # need 2.31). Written each time, so a new Trial's token replaces the old one.
-    (Path(os.environ["LEGION_LOCAL_REPO_GIT_DIR"]) / "config").chmod(0o600)  # Git keeps it
-    _out("config", "--replace-all", f"http.{url}.extraHeader",
-         "X-World-Token: " + os.environ["LEGION_LOCAL_REPO_TOKEN"])
+    # need 2.31). Checked each time, so a new Trial's token replaces the old one; written only
+    # when it changed, so parallel tool calls do not race for the config's lock.
+    key = f"http.{url}.extraHeader"
+    header = "X-World-Token: " + os.environ["LEGION_LOCAL_REPO_TOKEN"]
+    if _git("config", "--get-all", key, check=False).stdout.strip() != header:
+        (Path(os.environ["LEGION_LOCAL_REPO_GIT_DIR"]) / "config").chmod(0o600)  # Git keeps it
+        _out("config", "--replace-all", key, header)
     if not kept:
         _out("fetch", "-q", REMOTE, "main")
         _out("reset", "-q", "--mixed", os.environ["LEGION_LOCAL_REPO_SEED"])  # the index only
