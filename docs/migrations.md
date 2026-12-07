@@ -11,6 +11,8 @@ IMO-AnswerBench and IMO-ProofBench team specs (`team.yaml`, `hf-jobs-nothink.yam
 `hf-jobs-thinking.yaml`) now declare `mode: team` and a selector (ProofBench's reads
 `/app/proof.md`), so `legion results` reports their runs as Team@4 and Select(Team@4); a
 remote launch of one needs `bucket_id`, or drop `selector:` to run without selection.
+`experiments/programbench/team.yaml` likewise declares `mode: team` and `selector: {}`, and is
+reported as Team@2 and Select(Team@2).
 `legion.selector_config.for_parallel_run` is renamed `for_run`. `legion results
 --selector-spec` now resolves a spec's `selector:` block as the controller does, including its
 default output budget and its `selector.artifact` files: a cache written earlier from such a spec reports a configuration
