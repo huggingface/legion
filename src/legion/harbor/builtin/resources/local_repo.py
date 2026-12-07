@@ -90,6 +90,11 @@ class Options(BaseModel):
         path = PurePosixPath(value)
         if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
             raise ValueError("workspace must be an absolute container directory below /")
+        team_git = PurePosixPath(GIT_DIR_TARGET)
+        if team_git.is_relative_to(path) or path.is_relative_to(team_git):
+            # its config holds the Trial's token: a shell `git add -A` would commit it
+            raise ValueError(f"workspace must not contain or be inside {GIT_DIR_TARGET}, the "
+                             "team checkout's Git directory")
         return value
 
 

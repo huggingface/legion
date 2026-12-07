@@ -564,6 +564,10 @@ def test_a_local_repo_team_is_on_one_worker(tmp_path):
         compiled()  # agents_per_worker below the count
     data["agents"]["roles"]["answers"]["workers"]["agents_per_worker"] = 3
     assert "local_repo" in compiled().types["answers"].harbor.resources
+    for workspace in ("/tmp", "/tmp/legion-team-git", "/tmp/legion-team-git/app"):
+        data["resources"]["local_repo"]["workspace"] = workspace  # its config holds the token
+        with pytest.raises(ValueError, match="must not contain or be inside /tmp/legion-team-git"):
+            compiled()
 
 
 def test_roles_sharing_the_run_loop_split_its_reserve(tmp_path):

@@ -19,6 +19,8 @@ Prepare the seed model-free from the task's own environment, so it matches what 
 with. All agents must run on one worker, since each worker has its own repository. The spec
 refuses a run of more than one worker: a role each, `agents_per_worker` below the count, or
 `workers.max_extra`. The task image needs `git` 2.9 or newer: nothing installs it yet.
+`workspace` must not contain or be inside `/tmp/legion-team-git` (so not `/tmp`), where the
+checkout's Git metadata and token live.
 
 ## How agents reach it
 
