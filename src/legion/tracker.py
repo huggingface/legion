@@ -55,10 +55,11 @@ def compiled(source: export.Source) -> tuple[dict | None, str | None]:
 
 
 def _config(value, key: str | None = None):
-    """The spec without what differs between a config's runs: endpoint URLs, task selectors."""
+    """The spec without what differs between a config's runs: endpoint URLs, board Spaces, task
+    selectors."""
     if isinstance(value, dict):
         return {k: _config(v, k) for k, v in value.items()
-                if k != "urls" and not (key == "task" and k == "selector")}
+                if k not in ("urls", "space_id") and not (key == "task" and k == "selector")}
     if isinstance(value, list):
         return [_config(v) for v in value]
     return value
@@ -66,6 +67,11 @@ def _config(value, key: str | None = None):
 
 def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _agree(fields: list[dict]) -> dict:
+    """The fields as the dicts give them; one they disagree on is null."""
+    return {k: v if all(f[k] == v for f in fields) else None for k, v in fields[0].items()}
 
 
 def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
@@ -90,21 +96,30 @@ def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
     board = any("message_board" in ((t.get("harbor") or {}).get("resources") or {})
                 for t in types.values()) or bool(spec.get("comms"))
     mode = "serial" if spec["mode"] == "serial" else f"{spec['mode']}@{planned or 'dynamic'}"
-    loop = first.get("loop") or {}
     repo = task["repo"].rstrip("/")
     name = (task.get("dataset") or repo).split("@")[0]  # a dataset is name@version
     benchmark = export.segment(name.rsplit("/", 1)[-1])
-    inference = ((first.get("resolved_model") or {}).get("inference") or first.get("inference")
-                 or spec.get("inference") or {})
-    loop_while = loop.get("while") or {}
+
+    def settings(t: dict) -> dict:  # one type's: null in the run's when its types disagree
+        inference = ((t.get("resolved_model") or {}).get("inference") or t.get("inference")
+                     or spec.get("inference") or {})
+        loop_while = (t.get("loop") or {}).get("while") or {}
+        return {
+            "backend": "vllm" if inference.get("api_format") == "vllm_chat_completions" or (
+                inference.get("hf_jobs") and inference.get("api_format") == "openai_chat_completions")
+            else inference.get("api_format"),
+            "reasoning_effort": inference.get("reasoning_effort"),
+            "context_length": inference.get("context_window"),
+            "max_tokens": inference.get("max_tokens"),
+            "agent_output_tokens": loop_while.get("agent_output_tokens"),
+            "loop_until": loop_while.get("until"),
+            "loop_max_rounds": loop_while.get("max_rounds"),
+            "inference_endpoint": next((inference[k] for k in ("urls", "hf_router", "hf_jobs")
+                                        if inference.get(k) is not None), None)}
+
     config = {
         "model_id": models[0] if len(models) == 1 else models,
-        "backend": "vllm" if inference.get("api_format") == "vllm_chat_completions" or (
-            inference.get("hf_jobs") and inference.get("api_format") == "openai_chat_completions")
-        else inference.get("api_format"),
-        "reasoning_effort": inference.get("reasoning_effort"),
-        "context_length": inference.get("context_window"),
-        "max_tokens": inference.get("max_tokens"),
+        **_agree([settings(t) for t in types.values()]),
         "dataset_path": repo.split("/datasets/", 1)[-1],
         "dataset_revision": task.get("revision"),
         "dataset_config": task.get("dataset"),
@@ -112,14 +127,9 @@ def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
         "mode": mode,
         "agents": planned,
         "stop_on_success": bool(spec.get("stop_on_success")),
-        "agent_output_tokens": loop_while.get("agent_output_tokens"),
-        "loop_until": loop_while.get("until"),
-        "loop_max_rounds": loop_while.get("max_rounds"),
         "tools": sorted({tool for t in types.values()
                          for tool in ((t.get("harbor") or {}).get("config") or {}).get("tools") or []}),
         "message_board": board,
-        "inference_endpoint": next((inference[k] for k in ("urls", "hf_router", "hf_jobs")
-                                    if inference.get(k) is not None), None),
         # the pinned task (harbor.task) is per problem: only its dataset commit is config
         "spec_digest": _digest(_config({
             **{k: v for k, v in spec.items() if k != "swarm"},
@@ -289,8 +299,11 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
         if key in found:
             raise ValueError(f"{key}: two arms start in the same millisecond, not tracked")
         jobs.sort()
-        configs = [runs[j][4] for j in jobs]  # a field the runs disagree on is null
-        config = {k: v if all(c[k] == v for c in configs) else None for k, v in configs[0].items()}
+        configs = [runs[j][4] for j in jobs]
+        config = _agree(configs)  # a field the runs disagree on is null
+        if pooled := sorted(k for k, v in config.items()
+                            if v is None and any(c[k] is not None for c in configs)):
+            skipped.append(f"note: arm {label} pools runs whose {', '.join(pooled)} differ (null)")
         group = found[key] = {
             "sources": [(runs[j][0], j) for j in jobs], "config": config | {"arms": sorted(names)},
             "rows": [r for j in jobs for r in by_job.get(j, [])],
@@ -299,7 +312,7 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
             "specs": {runs[j][4]["spec_digest"]: runs[j][1] for j in jobs},
             "runs": [[j, runs[j][0].name, runs[j][0].status, runs[j][4]["spec_digest"],
                       runs[j][2]] for j in jobs]}
-        group["digest"] = _digest(group["runs"])
+        group["digest"] = _digest([r[:3] for r in group["runs"]])  # the runs, not their specs
     return found
 
 

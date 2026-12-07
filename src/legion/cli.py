@@ -566,7 +566,7 @@ def export_(
         help="Upload the folder to this dataset, created private; a public one is refused."),
     track: bool = typer.Option(
         False, "--push-to-hub", "--push_to_hub",
-        help="Also upload each run to the eval tracker's bucket, laid out by "
+        help="Also upload the runs, one leaf per arm, to the eval tracker's bucket, laid out by "
                                "model, benchmark and mode: "
                                "hf://buckets/HuggingFaceSwarms/swarm-evals (private)."),
     track_to: str | None = typer.Option(

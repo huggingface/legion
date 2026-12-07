@@ -4,6 +4,7 @@ viewer Space's read-only boundary over that folder."""
 
 import importlib.util
 import json
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -366,10 +367,11 @@ def tracked_sweep(root: Path, cells: list[tuple] | None = None) -> Path:
     return root
 
 
-def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
-    """Seeds and problems share a leaf, another config gets its own, a run without a spec is
-    skipped; summary.json goes last; tracking again is a no-op; a leaf without summary.json is
-    uploaded again; other runs' leaf is refused."""
+def test_track_uploads_one_leaf_per_arm_once(tmp_path, monkeypatch):
+    """One leaf per arm: an arm's problems share it, each seed arm gets its own, a run without a
+    spec is skipped; summary.json goes last; tracking again is a no-op; a leaf without
+    summary.json is uploaded again; other runs' leaf is refused; an arm that needs two paths or
+    has an untracked run is refused, and a run without a Trial joins its arm."""
     from legion import comparison, tracker
     from tests.worker_fakes import MemoryStore
 
@@ -461,6 +463,7 @@ def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
     res = CliRunner().invoke(cli.app, ["export", str(budgets), "--out", str(tmp_path / "b"),
                                        "--push-to-hub"])
     assert res.exit_code == 0 and res.output.count("tracked:") == 1, res.output
+    assert "arm serial pools runs whose agent_output_tokens, spec_digest differ" in res.output
     meta = json.loads(store.files[leaf + "1.000/summary.json"])["metadata"]
     assert meta["arms"] == ["serial"] and meta["agent_output_tokens"] is meta["spec_digest"] is None
     spec = budgets / "c1/sweep-abc-c1-r0/experiment/spec.yaml"
@@ -469,6 +472,16 @@ def test_track_uploads_one_leaf_per_config_once(tmp_path, monkeypatch):
     res = CliRunner().invoke(cli.app, ["export", str(budgets), "--out", str(tmp_path / "b2"),
                                        "--push-to-hub"])
     assert res.exit_code == 0 and "arm serial spans" in res.output and not store.files
+    spec.write_text(spec.read_text().replace("org/other", "org/bench"))
+    shutil.rmtree(budgets / "c0/sweep-abc-c0-r0/results")  # no Trial: it joins its arm's leaf
+    res = CliRunner().invoke(cli.app, ["export", str(budgets), "--out", str(tmp_path / "b3"),
+                                       "--push-to-hub"])
+    assert len(json.loads(store.files[leaf + "1.000/manifest.json"])["runs"]) == 2, res.output
+    spec = root / "c2/sweep-abc-c2-r0/experiment/spec.yaml"  # solo-s1's p2, without mode:
+    spec.write_text(spec.read_text().replace("mode: serial\n", ""))
+    store.files = {}
+    res = track("--push-to-hub", out="no-mode")
+    assert "arm solo-s1 (its run" in res.output and not any(k.startswith(seeds) for k in store.files)
 
 
 def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_path):
@@ -530,13 +543,15 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     _, parts, config = describe(dataset="aime@1")  # the benchmark is the dataset's, not the repo's
     assert parts[3] == "aime" and config["dataset_config"] == "aime@1"
     assert describe("inference:\n  hf_router: {}\n")[2]["inference_endpoint"] == {}
+    budgets = "agents:\n  roles:\n    a: {count: 1, inference: {max_tokens: 10}}\n    b: {count: 1}\n"
+    assert describe(budgets, mode="team")[2]["max_tokens"] is None  # the roles disagree
     cohort = [{"job": "j", "agent": agent, "trial": "t1", "task": "x", "mode": "parallel",
                "planned_agents": 2, "answer": "1", "reward": reward}
               for agent, reward in (("a", 1), ("b", 0))]
     primary, metrics, *_ = tracker.scores(cohort)  # results' default baseline: S1, else the first
     assert (primary["reducer"], primary["value"]) == ("S1", 0.5)
     assert {m["reducer"] for m in metrics} == {"S1", "Pass@2", "Vote@2", "Parallel@2"}
-    short = [{k: v for k, v in cohort[0].items() if k != "mode"}]  # 1 of 2 planned agents ran
+    short = [{**cohort[0], "mode": "team"}]  # 1 of 2 planned agents ran
     meta = tracker.summary(short, [], {**config, "arms": []})["metadata"]
     assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("error", 1, 0)
     race = [{**r, "stop_on_success": True} for r in cohort]

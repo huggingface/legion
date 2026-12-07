@@ -107,9 +107,11 @@ private (checked before and after the upload). Each run goes to one leaf:
   for the export: a sweep `arm`, else the runs' mode (`serial`, `Team@k`). A parallel run's
   arms (`S1`, `Pass@k`, `Vote@k`, `Select@k`, `Parallel@k`) share one leaf. A token-matched
   sweep, whose cells differ only in their budgets, is one arm and one leaf, as are an arm's
-  problems; each seed arm gets its own. An arm whose runs would need two paths (two models,
-  benchmarks or team sizes) is not tracked ("not tracked: arm NAME spans ...": export them
-  separately), nor an arm with a run that is not tracked.
+  problems; each seed arm gets its own. Two configs of one mode, model and benchmark exported
+  together are one arm, as `legion results` prints them (each task's scores averaged); the
+  export prints a note naming the settings they differ in. An arm whose runs would need two
+  paths (two models, benchmarks or team sizes) is not tracked ("not tracked: arm NAME spans
+  ...": export them separately), nor an arm with a run that is not tracked.
 - **Path parts** come from the runs' compiled specs: the controller's checkpoint for a bucket
   run (HF Jobs), `run.json` for a local run, and a Slurm run's `experiment/spec.yaml` compiled
   offline (manifest.json says which). The model is the types' (`mixed/<hash>` when they differ),
@@ -137,16 +139,18 @@ private (checked before and after the upload). Each run goes to one leaf:
   `error` (fewer scored than total).
 - **Metadata**: the leaf's arms and the settings that tell configs apart (agents, output
   budget, reasoning effort, loop limits, tools, board, `stop_on_success`, endpoint), each null
-  when the leaf's runs disagree (a token-matched sweep's budgets), and so is the
-  `spec_digest`, a hash of the compiled spec (infrastructure included) without the run name,
-  task selector and endpoint URLs. Fields Legion does not record (`error_types`,
-  `retried_samples`, `temperature`, ...) are null.
+  when the leaf's runs, or a run's roles, disagree (a token-matched sweep's budgets), and so is
+  the `spec_digest`, a hash of the compiled spec (infrastructure included) without the run
+  name, task selector, endpoint URLs and board Space. Fields Legion does not record
+  (`error_types`, `retried_samples`, `temperature`, ...) are null. manifest.json's specs are
+  copies with the runs' secrets redacted, so a digest may not reproduce from them.
 - Only a sweep's selected attempts are tracked. A sweep with a cell not settled yet (`pending`,
   `preparing`, `running`, ...), a sweep attempt folder in such a phase, or a local run that has
   not ended is refused before anything is exported. A Slurm or bucket run has no end marker:
   track it after `legion stop`. A run without a spec, `mode:` or task repo is skipped ("not
   tracked: NAME ..."). A run with no Trial, which `legion results` leaves out, joins the one
-  leaf of its path and sweep arm. Each leaf's line is printed as it is uploaded.
+  leaf of its path and sweep arm; with no such leaf it is skipped ("no scored rows"). Each
+  leaf's line is printed as it is uploaded.
 
 ## Derived latency
 
