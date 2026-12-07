@@ -108,7 +108,8 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
     if not all_arms:
         raise ValueError('no scored task evidence in exports')
     if baseline is None:
-        baseline = default_baseline(all_arms)
+        baseline = next((arm for arm, value in all_arms.items() if value.get('kind') == 'solo'),
+                        next(iter(all_arms)))
     if baseline not in all_arms:
         raise ValueError(f'unknown baseline {baseline!r}')
     pairs = []
@@ -193,11 +194,6 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
                 made.add('vote')
     data['per_task'] = [{'task': task, 'arms': rows} for task, rows in sorted(aligned.items())]
     return made
-
-
-def default_baseline(arms: dict) -> str:
-    """The first solo arm (S1), else the first arm."""
-    return next((arm for arm, value in arms.items() if value.get('kind') == 'solo'), next(iter(arms)))
 
 
 def _add_arm(data: dict, name: str, kind: str, rows: list[dict]) -> None:

@@ -548,14 +548,18 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     cohort = [{"job": "j", "agent": agent, "trial": "t1", "task": "x", "mode": "parallel",
                "planned_agents": 2, "answer": "1", "reward": reward}
               for agent, reward in (("a", 1), ("b", 0))]
-    primary, metrics, *_ = tracker.scores(cohort)  # results' default baseline: S1, else the first
-    assert (primary["reducer"], primary["value"]) == ("S1", 0.5)
+    assert tracker.primary_arm(["S1", "Pass@2", "Vote@2"], "parallel@2") == "Pass@2"
+    assert tracker.primary_arm(["x S1", "x Pass@2"], "parallel@2") == "x Pass@2"  # a sweep arm
+    assert tracker.primary_arm(["Parallel@2"], "parallel@2") is None  # refused, not guessed
+    assert tracker.primary_arm(["Team@2", "solo"], "team@2") is None
+    primary, metrics, *_ = tracker.scores(cohort, "Pass@2")
+    assert (primary["reducer"], primary["value"]) == ("Pass@2", 1.0)
     assert {m["reducer"] for m in metrics} == {"S1", "Pass@2", "Vote@2", "Parallel@2"}
     short = [{**cohort[0], "mode": "team"}]  # 1 of 2 planned agents ran
-    meta = tracker.summary(short, [], {**config, "arms": []})["metadata"]
+    meta = tracker.summary(short, [], {**config, "mode": "team@2", "arms": ["Team@2"]})["metadata"]
     assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("error", 1, 0)
     race = [{**r, "stop_on_success": True} for r in cohort]
-    assert tracker.scores(race)[0]["reducer"] == "Pass@2"
+    assert tracker.scores(race, "Pass@2")[0]["reducer"] == "Pass@2"
     with pytest.raises(ValueError, match="task repo"):
         tracker.describe({"mode": "serial", "types": {"a": {"model": "o/m", "replicas": 1}}}, 1)
     for bad in ("hf://buckets/a/../b", "hf://buckets/a", "s3://a/b"):

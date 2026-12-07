@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import legion
-from legion import comparison, evidence, export, results
+from legion import evidence, export, results
 from legion.specrender import read_env_file
 from legion.worker.sync import HubBucketStore
 
@@ -177,11 +177,19 @@ def check_settled(paths: list[str]) -> None:
         # shortcut: a Slurm or bucket run has no end marker to check; track it after `legion stop`
 
 
-def scores(rows: list[dict]) -> tuple[dict | None, list[dict], int, dict]:
-    """The primary metric, every metric, the primary arm's task count and the token rates of a
-    leaf's rows (as evidence.load_paths reads them), copied from what `legion results` computes
-    on an export: its accuracy and reward summaries, and each arm's derived latency and token
-    means. The primary is the accuracy of the arm results takes as its default baseline."""
+def primary_arm(arms: list[str], mode: str) -> str | None:
+    """The arm whose accuracy is a leaf's primary metric: a parallel@k leaf's Pass@k (every
+    parallel run has it, races included), else the leaf's one arm; None when it has no such arm."""
+    want = [a for a in arms if a.split(" ")[-1] == "Pass@" + mode.split("@")[-1]] \
+        if mode.startswith("parallel@") else arms
+    return want[0] if len(want) == 1 else None
+
+
+def scores(rows: list[dict], head: str) -> tuple[dict | None, list[dict], int, dict]:
+    """The primary metric (the accuracy of arm `head`), every metric, the primary arm's task
+    count and the token rates of a leaf's rows (as evidence.load_paths reads them), copied from
+    what `legion results` computes on an export: its accuracy and reward summaries, and each
+    arm's derived latency and token means."""
     rates = evidence.replay_rates(rows)
     accuracy = evidence.summarize(rows, **rates)
     metrics = [{"score_name": "reward", "scorer": "verifier", "reducer": arm, "name": name,
@@ -198,9 +206,8 @@ def scores(rows: list[dict]) -> tuple[dict | None, list[dict], int, dict]:
                      {k: v["latency_s"][k] for k in ("median", "ci95", "tasks")}),
                     ("output_tokens", v["tokens"]["output_mean"], {}),
                     ("total_tokens", v["tokens"]["total_mean"], {}))]
-    if not accuracy["arms"]:
+    if head not in accuracy["arms"]:
         return None, metrics, 0, accuracy["rates"]
-    head = comparison.default_baseline(accuracy["arms"])
     return (next(m for m in metrics if m["name"] == "accuracy" and m["reducer"] == head), metrics,
             accuracy["arms"][head]["tasks"], accuracy["rates"])
 
@@ -208,7 +215,7 @@ def scores(rows: list[dict]) -> tuple[dict | None, list[dict], int, dict]:
 def summary(scored: list[dict], times: list[tuple], config: dict) -> dict:
     """The leaf's summary.json, in the eval tracker's schema: `scored` its index rows as
     `legion results` reads them."""
-    primary, metrics, total, rates = scores(scored)
+    primary, metrics, total, rates = scores(scored, primary_arm(config["arms"], config["mode"]))
     done = primary["params"]["tasks"] if primary else 0
     starts = [start for start, _ in times if start]
     ends = [datetime.fromisoformat(end) for _, end in times if end]
@@ -295,7 +302,10 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
         if not (starts := [runs[j][5] for j in jobs if runs[j][5]]):
             skipped.append(f"not tracked: arm {label} (no start time)")
             continue
-        key = "/".join((*paths.pop(), _stamp(max(starts))))  # its newest run's start
+        if not primary_arm(sorted(names), (path := paths.pop())[-1]):
+            skipped.append(f"not tracked: arm {label} (no single primary arm for {path[-1]})")
+            continue
+        key = "/".join((*path, _stamp(max(starts))))  # its newest run's start
         if key in found:
             raise ValueError(f"{key}: two arms start in the same millisecond, not tracked")
         jobs.sort()
