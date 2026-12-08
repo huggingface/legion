@@ -247,7 +247,7 @@ Set `XDG_CONFIG_HOME` or `LEGION_CONFIG_DIR`
 to relocate the profile directory. Existing `--profile cluster.env` files remain supported
 and provide environment variables for placeholders and Slurm scripts. Do not put credentials
 in YAML: use a mode-600 `secrets.env` with `init --secrets` or `sweep --secrets`. `legion export`
-reads a Slurm run's bucket from its own `run.env` or `cluster.env` (`BUCKET_ID`). Profile
+reads a Slurm run's bucket from its staged spec's `bucket_id`, else its `BUCKET_ID`. Profile
 loading is explicit.
 
 Slurm jobs require `VENV`. With a YAML profile, export it in the driver's shell: `init`

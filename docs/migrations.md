@@ -14,9 +14,10 @@ legion export RUN... --output_dir PATH [--push_to_hub] [--hub_bucket_id NS/NAME]
 - `--out` is now `--output_dir` (or `--output-dir`), and `--workers` is now `--num_proc` (or
   `--num-proc`). The old names are refused.
 - `--bucket` and `--profile` are removed. A Slurm run directory, sweep attempt or sweep root
-  reads each run's bucket side from the `BUCKET_ID` its `run.env`, else its `cluster.env`,
-  sets. Drop `--bucket "hf://buckets/$BUCKET_ID"` from export commands; a run without
-  `BUCKET_ID` is exported offline.
+  reads each run's bucket side from the `bucket_id` of its staged `experiment/spec.yaml`
+  (`${VAR}`s filled from its `cluster.env`, then `run.env`), else from the `BUCKET_ID` those
+  files set. Drop `--bucket "hf://buckets/$BUCKET_ID"` from export commands; a run with
+  neither is exported offline.
 - `--prefill-rate` and `--decode-rate` are removed from `legion export`: latency is always
   derived at 15,000 / 50 tokens per second. Re-rate with `legion results --prefill-rate
   --decode-rate`, which is unchanged.

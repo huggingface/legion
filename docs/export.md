@@ -30,9 +30,12 @@ A run is one of:
 - a finished local bundle, such as `.legion/parallel-4-YYYYMMDD-HHMMSS`;
 - a local copy of a run's bucket folder;
 - a Slurm run directory or sweep attempt ([run results](results.md)). Its bucket side
-  (sessions, trajectories, board) comes from the bucket its `run.env`, else its `cluster.env`,
-  sets as `BUCKET_ID` (`run.env` wins, as for the Slurm jobs). A bare name is qualified by the
-  spec's `namespace`, else HF_TOKEN's account. A run without `BUCKET_ID` is read offline;
+  (sessions, trajectories, board) comes from the `bucket_id` of its staged
+  `experiment/spec.yaml`, with `${VAR}`s filled from its `cluster.env`, then `run.env` (later
+  wins). A spec without `bucket_id` falls back to the `BUCKET_ID` those files set. A bare name
+  is qualified by the spec's `namespace`, else HF_TOKEN's account. A run with neither, or with
+  `bucket_id: ""`, is read offline. A `bucket_id` with an unset `${VAR}` stops the export;
+  set the variable in the run's `run.env`;
 - a sweep root: its `rows.jsonl` names every attempt (inside the root), and each attempt's job is
   named after its cell's axes, `arm` and `problem` first, then the others by name
   (`team4__0449505ca1df8892__sweep-...-r0`; a character other than letters, digits, `.`, `_`

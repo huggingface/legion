@@ -370,26 +370,41 @@ def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = Fals
 
 
 def run_bucket(run_dir: Path) -> tuple[str, str]:
-    """A Slurm run's (BUCKET_ID, spec namespace): BUCKET_ID from its run.env, else its cluster.env
-    (run.env wins, as in legion.rundir), and the namespace its experiment/spec.yaml gives with
-    those values, which qualifies a bare name. ("", "") for a local `.legion/` bundle or a run
-    without BUCKET_ID. Nothing is read through a link."""
+    """A Slurm run's (bucket_id, namespace): the bucket_id its staged experiment/spec.yaml gives,
+    `${VAR}`s filled from its cluster.env then run.env (later wins, as legion.results reads the
+    spec). A spec that omits bucket_id, or no readable spec, falls back to BUCKET_ID from those
+    files; `bucket_id: ""` (or null) stays offline. The namespace the spec gives qualifies a bare
+    name. ("", "") for a local `.legion/` bundle. Raises ValueError when the spec sets bucket_id
+    (or, for a bare one, namespace) to a value that cannot be filled (an unset `${VAR}`) or is not
+    a string, rather than export the run without its bucket side. Nothing is read through a link."""
     if safe_file(run_dir, "run.json") is not None and results._bundle(run_dir):
         return "", ""
     env: dict[str, str] = {}
     for name in ("cluster.env", "run.env"):  # later wins
         if (path := safe_file(run_dir, name)) is not None:
             env |= parse_env(path, strict=False)
-    bucket_id = env.get("BUCKET_ID", "")
+    data: Any = None
+    if (spec := safe_file(run_dir, "experiment/spec.yaml")) is not None:
+        # unreadable: a failed attempt's spec, which legion.tracker reports on its own
+        with contextlib.suppress(OSError, yaml.YAMLError):
+            data = load_spec_yaml(spec.read_text())
+    data = data if isinstance(data, dict) else {}
+
+    def spec_value(key: str) -> str:
+        try:
+            value = substitute(data.get(key), env)
+        except ValueError as e:  # only the run's env files fill it here, not this shell
+            unset = str(e).split(" (set them")[0]
+            raise ValueError(f"{run_dir}: experiment/spec.yaml {key}: {unset}; set them in the "
+                             "run's run.env") from None
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{run_dir}: experiment/spec.yaml {key}: not a string")
+        return value or ""
+
+    bucket_id = spec_value("bucket_id") if "bucket_id" in data else env.get("BUCKET_ID", "")
     if not bucket_id or "/" in bucket_id:
         return bucket_id, ""
-    spec = safe_file(run_dir, "experiment/spec.yaml")
-    try:
-        data = load_spec_yaml(spec.read_text()) if spec is not None else None
-        namespace = substitute(data.get("namespace") or "", env) if isinstance(data, dict) else ""
-    except (OSError, ValueError, yaml.YAMLError):  # an unset ${VAR}: HF_TOKEN's account then
-        namespace = ""
-    return bucket_id, namespace if isinstance(namespace, str) else ""
+    return bucket_id, spec_value("namespace")
 
 
 def fetch_bucket_sides(sources: Sequence[Source], cache: Path, token: str | None = None, *,
@@ -408,7 +423,7 @@ def fetch_bucket_sides(sources: Sequence[Source], cache: Path, token: str | None
             try:
                 qualified[key] = resolve_bucket_id(*key, HfApi(token=token))
             except ValueError as e:
-                raise ValueError(f"{source.name}: BUCKET_ID {source.bucket_id!r}: {e}") from None
+                raise ValueError(f"{source.name}: bucket_id {source.bucket_id!r}: {e}") from None
         if qualified[key] not in buckets:
             buckets[qualified[key]] = Bucket(bucket_url(qualified[key]), token)
     threads = 1 if workers > 1 and len(wanted) > 1 else None

@@ -1121,20 +1121,12 @@ agents:
     assert json.loads((missing / 'index.jsonl').read_text().splitlines()[0])['tokens'] is None
 
 
-def test_slurm_runs_read_their_bucket_from_run_env_then_cluster_env(sweep, tmp_path, monkeypatch):
-    """No bucket flag: each attempt's BUCKET_ID comes from its run.env, else its cluster.env
-    (run.env wins), a bare name qualified by the spec's namespace, else HF_TOKEN's account; an
-    attempt without one is exported offline. One client per bucket."""
-    c1, c2 = sweep / "c1/sweep-abc-c1-r0", sweep / "c2/sweep-abc-c2-r0"
-    write(c1 / "cluster.env", "BUCKET_ID=ns/cluster\n")
-    with (c1 / "run.env").open("a") as f:
-        f.write("BUCKET_ID=run  # bare\n")
-    spec = c1 / "experiment/spec.yaml"
-    spec.write_text(spec.read_text() + "namespace: on\n")  # a string, not YAML 1.1's true
-    write(c2 / "cluster.env", "export BUCKET_ID=cluster\n")  # no spec: the account's
+def fake_hub(monkeypatch) -> tuple[dict, list, list]:
+    """The Hub, faked: who HF_TOKEN is, and buckets whose fetch records the URL. Returns the
+    fetched run -> bucket URL, the clients made and the whoami calls."""
     fetched, clients, accounts = {}, [], []
 
-    class Hub:  # the Hub, faked: who HF_TOKEN is
+    class Hub:
         def __init__(self, token=None):
             pass
 
@@ -1153,6 +1145,21 @@ def test_slurm_runs_read_their_bucket_from_run_env_then_cluster_env(sweep, tmp_p
 
     monkeypatch.setattr(export, "HfApi", Hub)
     monkeypatch.setattr(export, "Bucket", Bucket)
+    return fetched, clients, accounts
+
+
+def test_slurm_runs_read_their_bucket_from_run_env_then_cluster_env(sweep, tmp_path, monkeypatch):
+    """A spec without bucket_id: each attempt's BUCKET_ID comes from its run.env, else its
+    cluster.env (run.env wins), a bare name qualified by the spec's namespace, else HF_TOKEN's
+    account; an attempt without one is exported offline. One client per bucket."""
+    c1, c2 = sweep / "c1/sweep-abc-c1-r0", sweep / "c2/sweep-abc-c2-r0"
+    write(c1 / "cluster.env", "BUCKET_ID=ns/cluster\n")
+    with (c1 / "run.env").open("a") as f:
+        f.write("BUCKET_ID=run  # bare\n")
+    spec = c1 / "experiment/spec.yaml"
+    spec.write_text(spec.read_text() + "namespace: on\n")  # a string, not YAML 1.1's true
+    write(c2 / "cluster.env", "export BUCKET_ID=cluster\n")  # no spec: the account's
+    fetched, clients, accounts = fake_hub(monkeypatch)
     res = CliRunner().invoke(cli.app, ["export", str(sweep), "--output_dir", str(tmp_path / "out")])
     assert res.exit_code == 0, res.output
     assert fetched == {"sweep-abc-c1-r0": "hf://buckets/on/run",
@@ -1162,8 +1169,48 @@ def test_slurm_runs_read_their_bucket_from_run_env_then_cluster_env(sweep, tmp_p
     assert "3 runs" in res.output
 
 
+def test_slurm_runs_read_their_bucket_from_their_staged_spec(sweep, tmp_path, monkeypatch):
+    """The staged spec's bucket_id is the run's bucket, before BUCKET_ID: a YAML profile's
+    literal ID with no BUCKET_ID anywhere, a bare one with the spec's namespace, and a
+    `${BUCKET_ID:-}` filled from cluster.env then run.env (run.env wins)."""
+    runs = [sweep / f"c{n}/sweep-abc-c{n}-r0" for n in (1, 2, 3)]
+    spec = runs[0] / "experiment/spec.yaml"
+    spec.write_text(spec.read_text() + "bucket_id: ns/bucket\n")  # a YAML profile's
+    write(runs[1] / "experiment/spec.yaml", "name: r\nbucket_id: my-runs\nnamespace: on\n")
+    write(runs[1] / "cluster.env", "BUCKET_ID=ns/other\n")  # the spec's wins
+    write(runs[2] / "experiment/spec.yaml", 'name: r\nbucket_id: "${BUCKET_ID:-}"\n')
+    write(runs[2] / "cluster.env", "BUCKET_ID=ns/cluster\n")
+    write(runs[2] / "run.env", "BUCKET_ID=ns/run\n")
+    fetched, clients, accounts = fake_hub(monkeypatch)
+    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--output_dir", str(tmp_path / "out")])
+    assert res.exit_code == 0, res.output
+    assert fetched == {"sweep-abc-c1-r0": "hf://buckets/ns/bucket",
+                       "sweep-abc-c2-r0": "hf://buckets/on/my-runs",
+                       "sweep-abc-c3-r0": "hf://buckets/ns/run"}
+    assert sorted(clients) == sorted(fetched.values())
+    assert accounts == [] and "3 runs" in res.output
+
+
+@pytest.mark.parametrize(("spec", "message"), [
+    ('bucket_id: "${MY_BUCKET}"\n', "MY_BUCKET; set them in the run's run.env"),
+    ('bucket_id: "${BUCKET_ID}"\n', "BUCKET_ID; set them in the run's run.env"),
+    ("bucket_id: [ns, b]\n", "bucket_id: not a string"),
+    ('bucket_id: runs\nnamespace: "${NS}"\n', "namespace: unset variables without a default: NS"),
+])
+def test_a_staged_bucket_id_that_cannot_be_filled_fails_the_export(sweep, tmp_path, monkeypatch,
+                                                                   spec, message):
+    """Never an export without the run's bucket side: the spec names a bucket this cannot fill."""
+    run = sweep / "c1/sweep-abc-c1-r0"
+    write(run / "experiment/spec.yaml", "name: r\n" + spec)
+    fetched, _, _ = fake_hub(monkeypatch)
+    res = CliRunner().invoke(cli.app, ["export", str(sweep), "--output_dir", str(tmp_path / "out")])
+    assert res.exit_code != 0 and "experiment/spec.yaml" in res.output, res.output
+    assert message in " ".join(res.output.split()) and not fetched
+
+
 def test_local_runs_without_a_bucket_id_stay_offline(sweep, tmp_path, monkeypatch):
-    """A local bundle and a Slurm run without BUCKET_ID never reach the Hub."""
+    """A local bundle, a Slurm run without BUCKET_ID and one whose spec sets `bucket_id: ""`
+    over a BUCKET_ID never reach the Hub."""
     from tests.test_results import local_bundle
 
     def offline(*args, **kwargs):
@@ -1171,6 +1218,9 @@ def test_local_runs_without_a_bucket_id_stay_offline(sweep, tmp_path, monkeypatc
 
     monkeypatch.setattr(export, "HfApi", offline)
     monkeypatch.setattr(export, "Bucket", offline)
+    spec = sweep / "c1/sweep-abc-c1-r0/experiment/spec.yaml"
+    spec.write_text(spec.read_text() + 'bucket_id: ""\n')
+    write(spec.parent.parent / "cluster.env", "BUCKET_ID=ns/cluster\n")
     bundle = local_bundle(tmp_path / "local", [(1, ["a", "b"], "drained")], workers={"w0": 0})
     res = CliRunner().invoke(cli.app, ["export", str(bundle), str(sweep),
                                        "--output_dir", str(tmp_path / "out")])

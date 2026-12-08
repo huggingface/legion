@@ -30,7 +30,7 @@ uv run legion results exports/parallel
 
 On the HF cluster, use a [Slurm profile](../../docs/slurm.md) with a worker partition and
 bucket. Export `VENV` for the Slurm scripts and `BUCKET_ID` for the sweeps' `bucket_id`
-(each run's `run.env` keeps it, so `legion export` reads the bucket from there). Use the same
+(each run's `run.env` keeps it, so `legion export` can fill the staged spec's `bucket_id`). Use the same
 profile, endpoint and output root when resuming a sweep. The parallel selector ranks the
 four solutions, giving S1, Vote@4, Pass@4 and Select@4 in the results. After the team's
 final round, the team selector reads each agent's latest Trial the same way and picks one,
