@@ -337,7 +337,7 @@ class Resource:
             shutil.rmtree(self.repository, ignore_errors=True)
             if self.options.seed_repository is None:
                 git(self.state_dir, "init", "--quiet", "--bare", "--initial-branch", "main",
-                    str(self.repository))
+                    self.repository.name)
                 commit = empty_seed(self.repository, write=True)
                 git(self.repository, "update-ref", "refs/heads/main", commit)
             else:
