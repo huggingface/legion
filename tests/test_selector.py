@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import respx
 import yaml
 from typer.testing import CliRunner
 
-from legion import evidence, export, results
+from legion import comparison, evidence, export, results
 from legion.cli import app
 from legion.evidence import load_paths
 from legion.harbor.results import safe_error
@@ -640,3 +641,49 @@ def test_cache_replays_from_local_to_export(tmp_path):
     replay = select(exported, sizes=[2], cache=cache, draws=2, offline=True)
     assert replay['sizes'][2]['accuracy'] == live['sizes'][2]['accuracy']
     assert route.call_count == 2
+
+
+@respx.mock
+def test_reward_metric_scores_solo_selection_by_the_chosen_runs_reward(tmp_path):
+    """`--metric reward --select K` on solo pools scores each draw by the chosen run's own
+    reward: picking the better of two partial scores is not thresholded to zero."""
+    rows = []
+    for task, rewards in [('x', (.75, .25)), ('y', (.25, .5))]:
+        rows += [{'job': f'{task}-{i}', 'task': task, 'trial': 't1', 'agent': 'a', 'reward': reward,
+                  'answer': f'score {reward}', 'axes': {'arm': 'solo'}, 'new_prefill': 0,
+                  'latency_complete': True, 'latency_s': 2, 'tokens': {'output': 10, 'total_input': 5}}
+                 for i, reward in enumerate(rewards)]
+    (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+
+    def best(request):  # a selector that always picks the higher-scoring candidate
+        prompt = json.loads(request.content)['messages'][1]['content']
+        scores = [float(re.search(r'score ([0-9.]+)', part)[1]) for part in prompt.split('Candidate ')[1:]]
+        return httpx.Response(200, json={
+            'choices': [{'message': {'content': f'<choice>{scores.index(max(scores)) + 1}</choice>'}}],
+            'usage': {'prompt_tokens': 20, 'completion_tokens': 2}})
+
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=best)
+    cache = tmp_path / 'selector.jsonl'
+    pool = evidence.runs(load_paths([tmp_path], selector_artifacts=[]), 1.0, selection=True)
+    live = select(pool, sizes=[1, 2], model='m', url='http://test/v1', cache=cache, draws=4, metric='reward')
+    assert live['sizes'][1]['reward']['mean'] == pytest.approx(.4375)  # the mean run
+    assert live['sizes'][2]['reward']['mean'] == pytest.approx(.625)  # each task's best run
+    assert 'accuracy' not in live['sizes'][2]
+    calls = route.call_count
+
+    data = comparison.compare([tmp_path], metric='reward', select=[2], selector_cache=cache)
+    arm = data['arms']['solo Select@2']
+    assert data['metric'] == 'reward' and data['baseline'] == 'solo' and arm['kind'] == 'select'
+    assert arm['reward']['mean'] == pytest.approx(.625) and arm['reward']['tasks'] == 2
+    assert arm['reward']['ci95'] == pytest.approx([.5, .75])
+    assert data['per_task'][0]['arms']['solo Select@2']['reward'] == pytest.approx(.75)
+    pair, = data['pairwise']
+    assert pair['arm'] == 'solo Select@2' and pair['reward']['delta'] == pytest.approx(.625 - .4375)
+    accuracy = comparison.compare([tmp_path], select=[2], selector_cache=cache)
+    assert accuracy['arms']['solo Select@2']['accuracy']['mean'] == 0  # no run reaches a reward of 1
+    assert route.call_count == calls  # both comparisons replay the cache
+
+    result = CliRunner().invoke(app, ['results', str(tmp_path), '--metric', 'reward', '--select', '2',
+                                      '--selector-cache', str(cache)])
+    assert result.exit_code == 0, result.output
+    assert 'Reward (95% CI)' in result.output and 'solo Select@2' in result.output

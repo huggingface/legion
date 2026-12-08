@@ -21,8 +21,8 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
     evidence.validate_metric(metric)
     selector_options = any(option is not None for option in
                            (selector_cache, selector_spec, selector_draws, selector_artifacts, seed))
-    if metric == 'reward' and (vote or select or selector_options):
-        raise ValueError('--metric reward is incompatible with --vote, --select and selector options')
+    if metric == 'reward' and vote:
+        raise ValueError('--metric reward is incompatible with --vote')  # voting needs pass/fail answers
     group_by = group_by.removeprefix('axes.')
     if selector_options and not select:
         raise ValueError('selector options require --select')
@@ -103,7 +103,7 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
             if prefill_rate is not None or decode_rate is not None:
                 records = evidence.rerate(records, prefill_rate=data['rates']['prefill_rate'], decode_rate=data['rates']['decode_rate'])
             derived_kinds |= _derived(data, evidence.runs(records, 1.0, selection=bool(select)), vote or [], select or [],
-                                      selector_cache, selector_spec, selector_draws or 4, seed or 0)
+                                      selector_cache, selector_spec, selector_draws or 4, seed or 0, metric=metric)
         def arm_name(arm, original_arms=original_arms, label=label, path=path, arms=data['arms']):
             original = next((a for a in sorted(original_arms, key=len, reverse=True) if arm == a or arm.startswith(a + ' ')), arm)
             prefix = label or (((path.parent.name if path.is_file() else path.name) or 'default') if original == 'default' else original)
@@ -180,7 +180,8 @@ def _poolable(records: list[dict], size: int) -> list[dict]:
 
 
 def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: list[int],
-             cache: Path | None, spec: Path | None, draws: int, seed: int) -> set[str]:
+             cache: Path | None, spec: Path | None, draws: int, seed: int, *,
+             metric: str = 'accuracy') -> set[str]:
     if any(type(k) is not int or k < 1 for k in vote_sizes + select_sizes):
         raise ValueError('vote and selection sizes must be positive integers')
     if select_sizes and cache is None and spec is None:
@@ -206,19 +207,19 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
                 from legion.selector_config import request_from_spec
                 options['model'], options['inference'], options['timeout'] = request_from_spec(spec)
             chosen = select(selectable, sizes=select_sizes, seed=seed, prefill_rate=data['rates']['prefill_rate'],
-                            decode_rate=data['rates']['decode_rate'], **options)
+                            decode_rate=data['rates']['decode_rate'], metric=metric, **options)
             for size in select_sizes:
                 name = f'{arm} Select@{size}'
                 values = []
                 for item in chosen['per_task']:
                     result = item['sizes'][size]
                     if result is not None:
-                        row = {'accuracy': result['accuracy'], 'latency_s': result['latency'],
+                        row = {metric: result[metric], 'latency_s': result['latency'],
                                'output_tokens': result['output_tokens'], 'total_tokens': None}
                         aligned.setdefault(item['task'], {})[name] = row
                         values.append(row)
                 if values:
-                    _add_arm(data, name, 'select', values)
+                    _add_arm(data, name, 'select', values, metric=metric)
                     made.add('select')
         for size in vote_sizes:
             name, values = f'{arm} Vote@{size}', []
@@ -245,13 +246,13 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
     return made
 
 
-def _add_arm(data: dict, name: str, kind: str, rows: list[dict]) -> None:
+def _add_arm(data: dict, name: str, kind: str, rows: list[dict], *, metric: str = 'accuracy') -> None:
     def vals(field):
         return [row[field] for row in rows if row[field] is not None]
-    accuracy = stats.summary(vals('accuracy'))
+    score = stats.summary(vals(metric))
     outputs = vals('output_tokens')
     data['arms'][name] = {'kind': kind, 'tasks': len(rows),
-                          'accuracy': {'mean': accuracy['mean'], 'ci95': accuracy['ci95'], 'tasks': accuracy['tasks']},
+                          metric: {'mean': score['mean'], 'ci95': score['ci95'], 'tasks': score['tasks']},
                           'latency_s': stats.summary(vals('latency_s')),
                           'tokens': {'output_mean': statistics.fmean(outputs) if outputs else None,
                                      'total_mean': None}}

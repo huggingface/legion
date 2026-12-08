@@ -553,8 +553,17 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
            prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE,
            model: str | None = None, inference: Inference | None = None, url: str | None = None,
            api_key_env: str | None = None, cache: Path | None = None, draws: int = DRAWS,
-           offline: bool = False, env=None, timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> dict:
-    """Select from evidence-loaded solo runs, reporting task-balanced results at each size."""
+           offline: bool = False, env=None, timeout: float = DEFAULT_SELECTOR_TIMEOUT,
+           metric: str = 'accuracy') -> dict:
+    """Select from evidence-loaded solo runs, reporting task-balanced results at each size.
+    Each draw scores its chosen run: whether it passes, or its raw verifier reward (the run's
+    `rewards`) with `metric='reward'`. Scores are reported under the `metric` key."""
+    if metric not in ('accuracy', 'reward'):
+        raise ValueError(f"unknown metric {metric!r}; expected 'accuracy' or 'reward'")
+
+    def grade(run: dict) -> float:
+        return float(run['rewards'][0]) if metric == 'reward' else float(run['votes'][0][1])
+
     if type(draws) is not int or draws < 1 or not sizes or any(type(n) is not int or n < 1 for n in sizes):
         raise ValueError('selector draws and sizes must be positive integers')
     if len(set(sizes)) != len(sizes):
@@ -611,7 +620,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                     if n > m:
                         continue
                     if n == 1:
-                        values[n] = {'accuracy': statistics.fmean(float(r['votes'][0][1]) for r in pool),
+                        values[n] = {metric: statistics.fmean(grade(r) for r in pool),
                                      'scored': m, 'unscored': 0,
                                      'latency': statistics.fmean(r['latency'] for r in pool) if pool_has_latency else None,
                                      'output_tokens': statistics.fmean(r['output'] for r in pool) if all(r['output'] is not None for r in pool) else None}
@@ -660,11 +669,11 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         critical = max(r['latency'] for r in candidates) + selector_latency if pool_has_latency and selector_latency is not None else None
                         output = (n * c1 + sum(u['completion_tokens'] for u in usage)
                                   if c1 is not None and all(u.get('completion_tokens') is not None for u in usage) else None)
-                        outcomes.append({'correct': float(candidates[index - 1]['votes'][0][1]) if index is not None else None,
+                        outcomes.append({'correct': grade(candidates[index - 1]) if index is not None else None,
                                          'latency': critical, 'output_tokens': output})
                     scored = [x['correct'] for x in outcomes if x['correct'] is not None]
                     latencies = [x['latency'] for x in outcomes if x['latency'] is not None]
-                    values[n] = {'accuracy': statistics.fmean(scored) if scored else None,
+                    values[n] = {metric: statistics.fmean(scored) if scored else None,
                                  'scored': len(scored), 'unscored': draws - len(scored),
                                  'latency': statistics.fmean(latencies) if len(latencies) == len(outcomes) and latencies else None,
                                  'output_tokens': statistics.fmean(x['output_tokens'] for x in outcomes)
@@ -679,7 +688,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
         def field(name, task_values=task_values):
             return [value[name] for value in task_values if value is not None and value[name] is not None]
         outputs = field('output_tokens')
-        by_size[n] = {'accuracy': stats.summary(field('accuracy'), seed),
+        by_size[n] = {metric: stats.summary(field(metric), seed),
                       'latency_s': stats.summary(field('latency'), seed),
                       'output_tokens': statistics.fmean(outputs) if outputs and len(outputs) == sum(value is not None for value in task_values) else None,
                       'insufficient_pool_tasks': sum(value is None for value in task_values)}

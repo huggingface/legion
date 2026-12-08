@@ -414,7 +414,7 @@ def runs(rows: list[dict], threshold: float, *, selection: bool = False) -> list
         tasks = {r['task'] for r in selected}
         if len(tasks) != 1:
             raise ValueError(f'{key}: run contains multiple tasks; cannot allocate run tokens')
-        votes = []
+        votes, rewards = [], []
         for row in selected:
             if row.get('run_outcome') not in (None, 'completed') or row.get('agent_outcome') not in (None, 'completed') or row.get('exception_type'):
                 raise ValueError(f'{key}: infrastructure failure')
@@ -422,11 +422,12 @@ def runs(rows: list[dict], threshold: float, *, selection: bool = False) -> list
             if type(reward) not in (int, float) or not math.isfinite(reward):
                 raise ValueError(f'{key}: trial has no finite reward')
             votes.append((answer, reward >= threshold))
+            rewards.append(reward)
         token = selected[0].get('tokens') or {}
         output, inp = (_number(token.get(k), k) for k in ('output', 'total_input'))
         new = _number(selected[0].get('_new_prefill'), 'prefill')
         latency = _number(selected[0].get('latency_s'), 'latency')
-        runs.append({'task': next(iter(tasks)), 'votes': votes,
+        runs.append({'task': next(iter(tasks)), 'votes': votes, 'rewards': rewards,
                      'output': output, 'total': inp + output if inp is not None and output is not None else None,
                      'unique': new + output if new is not None and output is not None else None,
                      'latency': latency, 'axes': selected[0].get('axes') or {}, 'mode': selected[0].get('mode'),
@@ -514,24 +515,57 @@ def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]
     return metrics
 
 
+def _parallel_reward(group: list[dict], first: dict, complete: bool, scored: list[dict], *,
+                     clean: bool, single_task: bool) -> dict[str, dict]:
+    """A fixed, non-race cohort's continuous-reward arms besides `Parallel@k`: `S1` (the mean
+    Trial reward at a single Trial's cost), `Best@k` (the oracle best Trial's reward) and, with
+    a selector, `Select@k` (the chosen Trial's reward)."""
+    k = first.get('planned_agents') or len(group)
+    complete = complete and len(scored) == k
+    full_cohort = clean and single_task and len(group) == k
+    straggler = _straggler_clock(group) if full_cohort else None
+    tokens = (first.get('tokens') or {}) if full_cohort else {}
+    output, inp = tokens.get('output'), tokens.get('total_input')
+    total = inp + output if inp is not None and output is not None else None
+    rewards = [r['reward'] for r in scored]
+    clocks = [r.get('agent_latency_s') for r in group]
+    metrics = {
+        'S1': _metric(statistics.fmean(rewards) if complete else None,
+                      statistics.fmean(clocks) if complete and straggler is not None else None,
+                      output / k if complete and output is not None else None,
+                      total / k if complete and total is not None else None, metric='reward'),
+        f'Best@{k}': _metric(max(rewards) if complete else None, straggler if complete else None,
+                             output if complete else None, total if complete else None, metric='reward'),
+    }
+    if _selects(first):
+        metrics[f'Select@{k}'] = _selected(first, scored, complete=complete, full_cohort=full_cohort,
+                                           output=output, total=total, metric='reward')
+    return metrics
+
+
 def _selects(first: dict) -> bool:
     return bool(first.get('selector_configured') or first.get('selector_called'))
 
 
 def _selected(first: dict, scored: list[dict], *, complete: bool, full_cohort: bool,
-              output, total) -> dict:
-    """The controller's chosen Trial: its grade, the cohort's clock plus the selector's calls
-    (`latency_s` replays them after the workers' join), and the cohort's tokens plus the
-    selector's. A choice without a parseable answer is unscored; its usage still counts."""
+              output, total, metric: str = 'accuracy') -> dict:
+    """The controller's chosen Trial: its grade (whether it passes, or its reward under
+    `metric='reward'`), the cohort's clock plus the selector's calls (`latency_s` replays them
+    after the workers' join), and the cohort's tokens plus the selector's. A choice without a
+    parseable answer is unscored; its usage still counts."""
     selection = first.get('selection') or {}
     winner = next((r for r in scored if r['agent'] == selection.get('agent')
                    and r['trial'] == selection.get('trial')), None)
     extra_out, extra_in = first.get('selector_output_tokens'), first.get('selector_input_tokens')
+    grade = None
+    if complete and winner is not None:
+        grade = float(winner['reward']) if metric == 'reward' else float(winner['reward'] >= 1)
     return _metric(
-        float(winner['reward'] >= 1) if complete and winner is not None else None,
+        grade,
         first.get('latency_s') if complete and full_cohort and first.get('latency_complete') else None,
         output + extra_out if complete and output is not None and extra_out is not None else None,
         total + extra_out + extra_in if complete and None not in (total, extra_out, extra_in) else None,
+        metric=metric,
     )
 
 
@@ -680,7 +714,14 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
             k = planned or len(group)
             arm = str(label or ({'team': f'Team@{k}', 'parallel': f'Parallel@{k}'}.get(mode) or mode or 'default'))
             if mode:
-                modes[arm] = (mode, None)
+                # A parallel arm's metrics share its group, as `compare` names them together.
+                modes[arm] = (mode, label or mode if mode == 'parallel' and metric == 'reward' and not race else None)
+            if mode == 'parallel' and metric == 'reward' and not race:
+                for name, values in _parallel_reward(group, first, complete, scored, clean=clean,
+                                                     single_task=single_task).items():
+                    extra = f'{label} {name}' if label and label != mode else name
+                    tasks[extra, task].append(values)
+                    modes[extra] = ('solo' if name == 'S1' else name.split('@')[0].lower(), label or mode)
             use_winner = metric == 'accuracy' and mode == 'team' and race and clean
             winners = [r for r in scored if r['reward'] >= 1] if use_winner else []
             score = None
@@ -708,10 +749,10 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
                 elif first.get('latency_complete'):
                     seconds = first.get('latency_s')
             tasks[arm, task].append(_metric(score, seconds, output, total, metric=metric))
-            if selected_team and metric == 'accuracy':
+            if selected_team:
                 name = f'{label} Select(Team@{k})' if label and label != mode else f'Select(Team@{k})'
                 tasks[name, task].append(_selected(first, scored, complete=complete, full_cohort=full_cohort,
-                                                   output=output, total=total))
+                                                   output=output, total=total, metric=metric))
                 modes[name] = ('select', arm)
     aligned, arms = [], {}
     for (arm, task), records in sorted(tasks.items()):

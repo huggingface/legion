@@ -214,16 +214,19 @@ def scores(rows: list[dict], head: str) -> tuple[dict | None, list[dict], int, d
     arm's derived latency and token means."""
     rates = evidence.replay_rates(rows)
     accuracy = evidence.summarize(rows, **rates)
+    reward = evidence.summarize(rows, metric="reward", **rates)
     metrics = [{"score_name": "reward", "scorer": "verifier", "reducer": arm, "name": name,
                 "value": value[name]["mean"],
                 "params": {"ci95": value[name]["ci95"], "tasks": value[name]["tasks"]},
                 "stderr": None}  # results gives a bootstrap ci95, not a stderr
-               for name, data in (("accuracy", accuracy),
-                                  ("reward", evidence.summarize(rows, metric="reward", **rates)))
+               for name, data in (("accuracy", accuracy), ("reward", reward))
                for arm, value in data["arms"].items()]
+    # An arm's latency and tokens are the same by either metric; reward-only arms (a parallel
+    # run's Best@k and Parallel@k) add theirs.
+    costs = accuracy["arms"] | {arm: v for arm, v in reward["arms"].items() if arm not in accuracy["arms"]}
     metrics += [{"score_name": name, "scorer": "legion", "reducer": arm, "name": name,
                  "value": mean, "params": params, "stderr": None}
-                for arm, v in accuracy["arms"].items() for name, mean, params in (
+                for arm, v in costs.items() for name, mean, params in (
                     ("latency_s", v["latency_s"]["mean"],
                      {k: v["latency_s"][k] for k in ("median", "ci95", "tasks")}),
                     ("output_tokens", v["tokens"]["output_mean"], {}),

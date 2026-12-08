@@ -5,7 +5,7 @@ import pytest
 import respx
 from typer.testing import CliRunner
 
-from legion import comparison, evidence, export, latency, stats
+from legion import comparison, evidence, export, latency, stats, tracker
 from legion.cli import app
 from legion.evidence import load_paths
 from legion.selector import select
@@ -463,9 +463,10 @@ def test_comparison_validates_metric_and_binary_options(tmp_path):
         evidence.summarize([], metric='REWARD')
     with pytest.raises(ValueError, match='unknown metric'):
         comparison.compare([tmp_path], metric='score')
-    for option in ('vote', 'select'):
-        with pytest.raises(ValueError, match=fr'--metric reward is incompatible.*--{option}'):
-            comparison.compare([tmp_path], metric='reward', **{option: [2]})
+    with pytest.raises(ValueError, match='--metric reward is incompatible with --vote'):
+        comparison.compare([tmp_path], metric='reward', vote=[2])
+    with pytest.raises(ValueError, match='--select requires --selector-cache or --selector-spec'):
+        comparison.compare([tmp_path], metric='reward', select=[2])
 
 
 @pytest.mark.parametrize('bad', ['running', 'missing_task', 'failed'])
@@ -488,6 +489,28 @@ def test_incomplete_jobs_do_not_contribute_metrics(bad, metric):
     assert arm['tokens']['output_mean'] is None
 
 
+def test_reward_scores_the_controllers_team_choice_by_its_reward():
+    """A team's recorded selection scores the chosen Trial's continuous reward under
+    `--metric reward`, at the same clock and tokens as its accuracy, and a leaf records it."""
+    base = {'job': 'team', 'task': 'x', 'trial': 't1', 'mode': 'team', 'planned_agents': 2,
+            'selector_configured': True, 'selector_called': True, 'selection': {'agent': 'b', 'trial': 't1'},
+            'selector_output_tokens': 3, 'selector_input_tokens': 5, 'tokens': {'output': 20, 'total_input': 10},
+            'latency_s': 9, 'latency_complete': True, 'worker_latency_complete': True, 'agent_latency_complete': True}
+    rows = [{**base, 'agent': 'a', 'reward': .25, 'agent_latency_s': 4},
+            {**base, 'agent': 'b', 'reward': .75, 'agent_latency_s': 6}]
+    reward = evidence.summarize(rows, metric='reward')
+    assert reward['per_task'][0]['arms'] == {
+        'Team@2': {'reward': .5, 'latency_s': 6, 'output_tokens': 20, 'total_tokens': 30},
+        'Select(Team@2)': {'reward': .75, 'latency_s': 9, 'output_tokens': 23, 'total_tokens': 38}}
+    assert reward['arms']['Select(Team@2)']['kind'] == 'select'
+    accuracy = evidence.summarize(rows)['per_task'][0]['arms']['Select(Team@2)']
+    assert accuracy == {'accuracy': 0.0, 'latency_s': 9, 'output_tokens': 23, 'total_tokens': 38}
+    _, metrics, *_ = tracker.scores(rows, 'Team@2')
+    recorded = {(m['reducer'], m['name']): m['value'] for m in metrics}
+    assert recorded[('Select(Team@2)', 'reward')] == .75 and recorded[('Select(Team@2)', 'accuracy')] == 0
+    assert recorded[('Select(Team@2)', 'latency_s')] == 9
+
+
 @pytest.mark.parametrize('mode,arm,latency_s', [('parallel', 'Parallel@2', 10), ('team', 'Team@2', 12)])
 def test_reward_race_needs_full_grades_and_uses_full_cohort_latency(mode, arm, latency_s):
     winner = {'job': 'race', 'agent': 'a', 'trial': 't1', 'task': 'maze', 'reward': 1,
@@ -496,6 +519,7 @@ def test_reward_race_needs_full_grades_and_uses_full_cohort_latency(mode, arm, l
               'latency_s': 12, 'latency_complete': True, 'tokens': {'output': 20, 'total_input': 10}}
     peer = {**winner, 'agent': 'b', 'reward': .5, 'agent_latency_s': 10}
     summary = evidence.summarize([winner, peer], metric='reward')
+    assert set(summary['arms']) == {arm}  # a race censors its peers: no S1, Best@k or Select@k
     assert summary['per_task'][0]['arms'][arm] == {
         'reward': .75, 'latency_s': latency_s, 'output_tokens': 20, 'total_tokens': 30}
     partial = evidence.summarize([winner, {**peer, 'reward': None, 'exception_type': 'CancelledError'}],

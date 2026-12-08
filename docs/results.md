@@ -63,13 +63,25 @@ intervals bootstrap tasks, and pairwise results include the standard error and o
 
 Use a run directory or an export's `index.jsonl`. A `summary.json` with the requested metric
 works on its own with the default grouping and recorded rates. To switch metrics, keep the
-export's `index.jsonl` alongside the summary. `--vote`, `--select` and selector options require
-`--metric accuracy`, the default.
+export's `index.jsonl` alongside the summary. `--vote` requires `--metric accuracy`, the
+default, since a vote needs pass/fail answers. `--select` and selector options work with either
+metric: in reward mode `Select@k` and `Select(Team@k)` score the chosen Trial's own reward, at
+the same latency and tokens as in accuracy mode.
 
 In reward mode, a complete parallel cohort contributes one score with the mean Trial
 reward, the largest worker clock, and combined worker tokens. The default arm name is
 `Parallel@k`, and an explicit `axes.arm` label overrides it. Serial and team arms keep
 their usual names. Reward metrics use full-cohort latency even for first-success runs.
+A parallel cohort without `stop_on_success` also reports a reward breakdown next to
+`Parallel@k`, named and grouped like its accuracy arms:
+
+| Arm | Reward | Derived latency | Tokens |
+| --- | --- | --- | --- |
+| S1 | Mean Trial reward | Mean worker clock | A k-th of the cohort's |
+| Best@k | The best Trial's reward (an oracle) | Largest worker clock | The cohort's |
+| Select@k | The controller's chosen Trial's reward | Largest worker clock plus selector calls | The cohort's plus the selector's |
+
+A first-success cohort's peers are cancelled once one passes, so it reports `Parallel@k` alone.
 
 The default table gives accuracy, paired differences, complete derived latency and speedups, and
 output tokens. `--json` also includes aligned `per_task` data and all pairwise tests. Repeat `--vote K`
@@ -150,7 +162,7 @@ to `Team@k`, which keeps the team's mean Trial accuracy. Following Avalon-M1 App
   completion tokens, and the team's total plus the selector's prompt and completion tokens.
 
 With `--metric reward`, Team@k reports the team's mean reward and its own critical path, and
-there is no selected arm.
+Select(Team@k) reports the chosen Trial's reward with the same latency and tokens as above.
 
 Team runs without a controller selection, such as exports of runs launched without an
 enabled `selector:`, can be scored offline. `--select K` makes one selector call for each complete

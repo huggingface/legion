@@ -125,7 +125,7 @@ bucket's root. Each run goes to one leaf:
 
 - **One leaf per Legion arm.** A leaf holds the runs of one arm as `legion results` prints it
   for the export: a sweep `arm`, else the runs' mode (`serial`, `Team@k`). A parallel run's
-  arms (`S1`, `Pass@k`, `Vote@k`, `Select@k`, `Parallel@k`) share one leaf. A token-matched
+  arms (`S1`, `Pass@k`, `Vote@k`, `Select@k`, `Parallel@k`, `Best@k`) share one leaf. A token-matched
   sweep, whose cells differ only in their budgets, is one arm and one leaf, as are an arm's
   problems; each seed arm gets its own. Two configs of one mode, model and benchmark exported
   together are one arm, as `legion results` prints them (each task's scores averaged); the
@@ -156,8 +156,10 @@ bucket's root. Each run goes to one leaf:
   `legion results` prints by accuracy gets an entry (`name: accuracy`), and each arm it prints
   by reward gets one too (`name: reward`). Both entries have `value` (the mean) and `params`
   (its `ci95` and `tasks`). The two sets of arms are the same except in a parallel leaf: there
-  the accuracy arms are `S1`, `Pass@k`, `Vote@k` (and `Select@k` with a selector), and the one
-  reward arm is `Parallel@k` (in a sweep, `ARM S1`, ... and `ARM`). Each accuracy arm also gets the derived latency (`name: latency_s`: mean, with
+  the accuracy arms are `S1`, `Pass@k`, `Vote@k` (and `Select@k` with a selector), and the
+  reward arms are `Parallel@k`, `S1`, `Best@k` (and `Select@k`); a first-success run has
+  `Pass@k` and `Parallel@k` only (in a sweep, `ARM S1`, ... and `ARM`). Each arm also gets the
+  derived latency (`name: latency_s`: mean, with
   its median, ci95 and tasks) and token means (`output_tokens`, `total_tokens`). `reducer` is
   the arm's name, and metadata `rates` holds the token rates the latency uses.
   `primary_metric` is the accuracy entry of the arm the leaf's mode names: `serial`,

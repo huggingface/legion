@@ -603,7 +603,10 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
         {"Team@2"}, {"Team@2", "Team@3"}, set())] == ["Team@2", None, None]  # the one it ran
     primary, metrics, *_ = tracker.scores(cohort, "Pass@2")
     assert (primary["reducer"], primary["value"]) == ("Pass@2", 1.0)
-    assert {m["reducer"] for m in metrics} == {"S1", "Pass@2", "Vote@2", "Parallel@2"}
+    assert {m["reducer"] for m in metrics} == {"S1", "Pass@2", "Vote@2", "Parallel@2", "Best@2"}
+    # Reward-only arms record their reward and their derived cost.
+    best = {m["name"]: m["value"] for m in metrics if m["reducer"] == "Best@2"}
+    assert set(best) == {"reward", "latency_s", "output_tokens", "total_tokens"} and best["reward"] == 1
     short = [{**cohort[0], "mode": "team"}]  # 1 of 2 planned agents ran
     meta = tracker.summary(short, [], {**config, "mode": "team@2", "arms": ["Team@2"]},
                            "Team@2")["metadata"]

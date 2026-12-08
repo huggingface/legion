@@ -203,9 +203,11 @@ def test_remote_team_selects_after_final_round_and_reports_the_selected_arm(
     # A team that the controller selected for is not replayed: no cache or model call is needed.
     assert comparison.compare([out], select=[2], selector_cache=tmp_path / 'unused.jsonl')['arms'] == arms
     assert route.call_count == 1
-    # Reward scoring keeps the team's own critical path and has no selected accuracy arm.
+    # Reward scoring keeps the team's own critical path and scores the chosen Trial's reward.
     reward = comparison.compare([out], metric='reward')['arms']
-    assert set(reward) == {'Team@2'} and reward['Team@2']['latency_s']['mean'] == pytest.approx(4)
+    assert set(reward) == {'Team@2', 'Select(Team@2)'} and reward['Team@2']['latency_s']['mean'] == pytest.approx(4)
+    assert reward['Select(Team@2)']['reward']['mean'] == select['accuracy']['mean']
+    assert reward['Select(Team@2)']['latency_s']['mean'] == pytest.approx(4 + SELECTOR_S)
     named = comparison.compare([], named={'mine': out})['arms']
     assert set(named) == {'mine', 'mine Select(Team@2)'}
 
@@ -275,6 +277,38 @@ def test_offline_replay_selects_within_exported_teams_and_replays_the_cache(tmp_
     with pytest.raises(ValueError, match='no eligible solo runs or teams'):
         comparison.compare([out], select=[3], selector_cache=cache)
     assert route.call_count == 1
+
+
+def test_reward_replay_scores_the_chosen_team_trial_by_its_reward(tmp_path, respx_mock):
+    """`--metric reward --select K` replays team selection and scores the chosen Trial's own
+    fractional reward, live and from the cache."""
+    source = _bucket_run(tmp_path / 'team', 'team', [10, 30], rewards=[.75, .25])
+    for i in (1, 2):
+        write(source.bucket / f'agent/a{i}/harness/results/t{i}/agent/trajectory.json', _trajectory(i))
+    out = tmp_path / 'export'
+    export.export([source], out, export.Secrets(shell=False), prefill_rate=100, decode_rate=10)
+    route = respx_mock.post(REMOTE_URL + '/chat/completions').respond(200, json=_reply('<choice>1</choice>'))
+    cache = tmp_path / 'team-selector.jsonl'
+    live = comparison.compare([out], metric='reward', select=[2], selector_spec=_selector_spec(tmp_path),
+                              selector_cache=cache)
+    chosen = _first(['a1', 'a2'], 'team')
+    arms = live['arms']
+    assert live['metric'] == 'reward' and set(arms) == {'Team@2', 'Select(Team@2)'}
+    assert arms['Team@2']['reward']['mean'] == pytest.approx(.5)
+    assert arms['Select(Team@2)']['reward']['mean'] == {'a1': .75, 'a2': .25}[chosen]  # not thresholded
+    assert arms['Select(Team@2)']['latency_s']['mean'] == pytest.approx(4 + SELECTOR_S)
+    offline = comparison.compare([out], metric='reward', select=[2], selector_cache=cache)
+    assert offline['arms'] == arms and route.call_count == 1
+    runner = CliRunner()
+    args = ['results', str(out), '--metric', 'reward', '--select', '2', '--selector-cache', str(cache)]
+    result = runner.invoke(cli.app, [*args, '--json'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['arms'] == arms
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert 'Reward (95% CI)' in result.output and 'Select(Team@2)' in result.output
+    result = runner.invoke(cli.app, [*args, '--vote', '2'])
+    assert result.exit_code == 1 and '--metric reward is incompatible with --vote' in result.output
 
 
 def _reseeded(cache: Path, tmp_path: Path) -> Path:
