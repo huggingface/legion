@@ -664,6 +664,10 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     config = tracker.describe({**asked, "types": {name: served}}, 1)[1]
     meta = tracker.summary([], [], {**config, "arms": ["serial"]}, "serial")["metadata"]
     assert (meta["temperature"], meta["top_p"], meta["top_k"]) == (0.6, 0.9, 20)
+    assert (parts[2], config["revision"], meta["revision"]) == ("main", None, None)  # unpinned
+    _, parts, config = describe("inference:\n  urls: [http://gpu:8000/v1]\n  revision: refs/pr/3\n")
+    meta = tracker.summary([], [], {**config, "arms": ["serial"]}, "serial")["metadata"]
+    assert (parts[2], config["revision"], meta["revision"]) == ("refs-pr-3", "refs/pr/3", "refs/pr/3")
     budgets = "agents:\n  roles:\n    a: {count: 1, inference: {max_tokens: 10}}\n    b: {count: 1}\n"
     assert describe(budgets, mode="team")[2]["max_tokens"] is None  # the roles disagree
     cohort = [{"job": "j", "agent": agent, "trial": "t1", "task": "x", "mode": "parallel",
@@ -1267,6 +1271,31 @@ def test_slurm_runs_read_their_bucket_from_their_staged_spec(sweep, tmp_path, mo
                        "sweep-abc-c3-r0": "hf://buckets/ns/run"}
     assert sorted(clients) == sorted(fetched.values())
     assert accounts == [] and "3 runs" in res.output
+
+
+def test_a_slurm_run_with_a_bucket_is_described_by_its_controllers_checkpoint(sweep, tmp_path,
+                                                                             monkeypatch):
+    """A Slurm controller pushes its state to <bucket>/controller/<run>: the export reads the
+    compiled spec there, with what the apply pinned (the Hub's sampling defaults), not the staged
+    spec compiled offline."""
+    from legion import tracker
+
+    run = sweep / "c1/sweep-abc-c1-r0"
+    write(run / "experiment/spec.yaml", SPEC.format(name="r", extra="mode: serial\n", problem="p1")
+          + "bucket_id: ns/bucket\ninference:\n  urls: [http://gpu:8000/v1]\n  revision: v1.0\n")
+    (source,) = [s for s in export.local_sources(sweep) if s.name == "sweep-abc-c1-r0"]
+    offline, origin = tracker.compiled(source)
+    assert origin == "experiment/spec.yaml" and "temperature" not in offline["types"]["agent"]["resolved_model"]
+    checkpoint = json.loads(json.dumps(offline))
+    checkpoint["types"]["agent"]["resolved_model"]["temperature"] = 0.6  # as the apply pinned it
+    fake_hub(monkeypatch)
+    monkeypatch.setattr(export.Bucket, "fetch", lambda self, name, cache, *, threads=None:
+                        export.Source(name, spec=checkpoint))
+    export.fetch_bucket_sides([source], tmp_path / "cache")
+    spec, origin = tracker.compiled(source)
+    assert origin == "checkpoint"
+    parts, config = tracker.describe(spec, 1)
+    assert (parts[2], config["revision"], config["temperature"]) == ("v1.0", "v1.0", 0.6)
 
 
 @pytest.mark.parametrize(("spec", "message"), [

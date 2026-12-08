@@ -132,10 +132,12 @@ bucket's root. Each run goes to one leaf:
   export prints a note naming the settings they differ in. An arm whose runs would need two
   paths (two models, benchmarks or team sizes) is not tracked ("not tracked: arm NAME spans
   ...": export them separately), nor an arm with a run that is not tracked.
-- **Path parts** come from the runs' compiled specs: the controller's checkpoint for a bucket
-  run (HF Jobs), `run.json` for a local run, and a Slurm run's `experiment/spec.yaml` compiled
-  offline (manifest.json says which). The model is the types' (`mixed/<hash>` when they differ),
-  the revision is `main` (a spec names no model revision), the benchmark is the task's `dataset` name when it has one (also in
+- **Path parts** come from the runs' compiled specs: the controller's checkpoint in the run's
+  bucket (`controller/<run>/state.db`, which HF Jobs and Slurm controllers both push), `run.json`
+  for a local run, and else, for a Slurm run read offline or without a checkpoint, its
+  `experiment/spec.yaml` compiled here (manifest.json says which). The model is the types'
+  (`mixed/<hash>` when they differ), the revision is the types' `inference.revision` as one
+  safe segment (`refs/pr/3` -> `refs-pr-3`), else `main`, the benchmark is the task's `dataset` name when it has one (also in
   `dataset_config`), else the task repo's name, and the mode is the spec's `mode:` with its
   planned agents k (as the index rows give them): `serial`, `parallel@k` or `team@k`
   (`team@dynamic` when spawned agents leave k unknown). A run without `mode:` is not tracked.
@@ -180,12 +182,14 @@ bucket's root. Each run goes to one leaf:
   copies with the runs' secrets redacted, so a digest may not reproduce from them.
   `temperature`, `top_p` and `top_k` are the sampling the agents sent, as the controller
   pinned it (`resolved_model`, the model's Hub `generation_config.json` defaults included),
-  else the spec's `inference`; null when none was sent.
-  `inference_endpoint` is the spec's `{hf_router: ...}` or `{hf_jobs: ...}` block, null for
+  else the spec's `inference`; null when none was sent. `revision` is the types'
+  `inference.revision` as the spec pins it, else null: legion never claims a commit it did not
+  pin. `inference_endpoint` is the spec's `{hf_router: ...}` or `{hf_jobs: ...}` block, null for
   `urls` (a Slurm run's node addresses). `context_length` is the window the model is served
-  with, as the controller pins it (`resolved_model.context_window`, e.g. vLLM's `max_model_len`), else the
-  spec's `inference.context_window`. A Slurm run's spec is compiled offline, so it has only the
-  latter.
+  with, as the controller pins it (`resolved_model.context_window`, e.g. vLLM's `max_model_len`),
+  else the spec's `inference.context_window`. A spec compiled offline (a Slurm run without its
+  bucket checkpoint) has only what the spec itself sets: no pinned window or Hub sampling
+  defaults.
 - Only a sweep's selected attempts are tracked. A sweep with a cell not settled yet (`pending`,
   `preparing`, `running`, ...), a sweep attempt folder in such a phase, or a local run that has
   not ended is refused before anything is exported. A Slurm or bucket run has no end marker:

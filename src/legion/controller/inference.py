@@ -20,13 +20,13 @@ A block's `max_tokens` must fit that window (minus OUTPUT_MARGIN_TOKENS for the 
 The same check pins each type's sampling (docs/open-models.md "Sampling"): the block's own
 `temperature`, `top_p` and `top_k`, and for an open-weights model on Pi's Chat Completions the
 fields it leaves unset from the model's Hub `generation_config.json` (`do_sample: false` is
-greedy: temperature 0). A missing, gated or unreachable file leaves them unset.
+greedy: temperature 0), read at the block's `revision` (main when unset). A missing, gated or
+unreachable file leaves them unset.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -36,6 +36,7 @@ from huggingface_hub import constants, get_token
 
 from legion.models import (
     HF_ROUTER_URL,
+    HUB_REPO_RE,
     HFRouter,
     Inference,
     ResolvedModel,
@@ -126,8 +127,6 @@ def _router_windows(router: HFRouter, model: str, listing: Any) -> list[tuple[st
             for p in tools]
 
 
-# A Hub model repo id (`org/name`), which a hosted API's names (`gpt-*`, `claude-*`) are not
-_HUB_REPO = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
 # Hosted APIs of proprietary models: their defaults are the provider's, never the Hub's
 _PROPRIETARY_HOSTS = frozenset({"api.openai.com", "api.anthropic.com"})
 
@@ -138,7 +137,7 @@ def hub_defaults_apply(inference: Inference, model: str, harness: str | None) ->
     that no proprietary API hosts."""
     return (harness in (None, "pi") and inference.preflight
             and inference.api_format in ("openai_chat_completions", "vllm_chat_completions")
-            and _HUB_REPO.fullmatch(model) is not None
+            and HUB_REPO_RE.fullmatch(model) is not None
             and not any((urlsplit(u).hostname or "").rstrip(".") in _PROPRIETARY_HOSTS
                         for u in inference.urls or []))
 
@@ -162,10 +161,12 @@ def generation_defaults(config: Any) -> dict[str, float | int]:
     return out
 
 
-def fetch_generation_config(client: httpx.Client, model: str, token: str | None) -> Any:
-    """`model`'s generation_config.json on the Hub (main), or None when the repo or file is
-    missing, gated, or the Hub cannot be reached."""
-    url = f"{constants.ENDPOINT.rstrip('/')}/{model}/resolve/main/generation_config.json"
+def fetch_generation_config(client: httpx.Client, model: str, token: str | None,
+                            revision: str | None = None) -> Any:
+    """`model`'s generation_config.json on the Hub at `revision` (None: main), or None when the
+    repo, revision or file is missing, gated, or the Hub cannot be reached."""
+    rev = quote(revision or "main", safe="")
+    url = f"{constants.ENDPOINT.rstrip('/')}/{model}/resolve/{rev}/generation_config.json"
     try:
         r = client.get(url, headers={"Authorization": f"Bearer {token}"} if token else {},
                        timeout=TIMEOUT_S, follow_redirects=True)
@@ -184,12 +185,14 @@ def fetch_generation_config(client: httpx.Client, model: str, token: str | None)
 def pin_sampling(r: ResolvedModel, harness: str | None, client: httpx.Client,
                  token: str | None, configs: dict[str, Any]) -> None:
     """Fill the sampling fields `r` leaves unset from its model's Hub generation_config.json
-    when that applies (hub_defaults_apply); `configs` caches the files by model."""
+    at the block's `revision` when that applies (hub_defaults_apply); `configs` caches the
+    files by model and revision."""
     if not hub_defaults_apply(r.inference, r.model_id, harness):
         return
-    if r.model_id not in configs:
-        configs[r.model_id] = fetch_generation_config(client, r.model_id, token)
-    for field, value in generation_defaults(configs[r.model_id]).items():
+    at = f"{r.model_id}@{r.inference.revision or 'main'}"
+    if at not in configs:
+        configs[at] = fetch_generation_config(client, r.model_id, token, r.inference.revision)
+    for field, value in generation_defaults(configs[at]).items():
         if getattr(r, field) is None:
             setattr(r, field, value)
 
@@ -280,7 +283,7 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
     up, and the window stays the one its workers' Trials hold. Sampling is pinned likewise
     (pin_sampling), and kept from `previous` with the window."""
     listings: dict[tuple[str, str, str | None, str | None], Any] = {}
-    configs: dict[str, Any] = {}  # generation_config.json by model
+    configs: dict[str, Any] = {}  # generation_config.json by model@revision
     hub_token = secrets.get("HF_TOKEN") or get_token()
     with httpx.Client(transport=transport or TRANSPORT) as client:
         for name, ts in spec.types.items():

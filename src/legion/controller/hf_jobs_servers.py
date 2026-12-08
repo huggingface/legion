@@ -37,22 +37,29 @@ PROBE_TIMEOUT_S = 10.0
 JOB_ENV = {"HF_HUB_DISABLE_PROGRESS_BARS": "1"}
 
 
-def vllm_command(model: str, block: HFJobs, max_working: int | None, gpus: int) -> list[str]:
-    """`vllm serve` for one replica. legion owns the address, the served name and the tool
-    flags; `max_num_seqs` (the block's max_working) and `tensor_parallel_size` (the flavor's
-    GPUs, divided by any data or pipeline parallel size set) are filled in unless `vllm_args`
-    sets them; every `vllm_args` entry is a flag (`true`/`false`: --flag/--no-flag)."""
+def vllm_command(model: str, block: HFJobs, max_working: int | None, gpus: int,
+                 revision: str | None = None) -> list[str]:
+    """`vllm serve` for one replica. legion owns the address, the served name, the tool flags
+    and the model's `--revision` (`inference.revision`); `max_num_seqs` (the block's
+    max_working), `tensor_parallel_size` (the flavor's GPUs, divided by any data or pipeline
+    parallel size set) and, with a revision, `tokenizer_revision` (the same, unless `vllm_args`
+    names another tokenizer) are filled in unless `vllm_args` sets them; every `vllm_args` entry
+    is a flag (`true`/`false`: --flag/--no-flag)."""
     given = {vllm_arg_key(e): e.split("=", 1)[1].strip() for e in block.vllm_args}
     split = int(given.get("data_parallel_size", 1)) * int(given.get("pipeline_parallel_size", 1))
     args = {"tensor_parallel_size": str(max(1, gpus // max(1, split)))}
     if max_working is not None:
         args["max_num_seqs"] = str(max_working)
+    if revision is not None and "tokenizer" not in given:
+        args["tokenizer_revision"] = revision
     args |= given  # an entry overrides a filled-in key
     cmd = ["vllm", "serve", model, "--host", "0.0.0.0", "--port", str(VLLM_PORT),
            "--served-model-name", model,
            "--enable-auto-tool-choice", "--tool-call-parser", block.tool_call_parser]
     if block.reasoning_parser:
         cmd += ["--reasoning-parser", block.reasoning_parser]
+    if revision is not None:
+        cmd += ["--revision", revision]
     for key, value in args.items():
         flag = "--" + key.replace("_", "-")
         cmd += [flag] if value == "true" else [f"--no-{flag[2:]}"] if value == "false" else [
@@ -147,7 +154,7 @@ class HFJobsServers:
         try:
             if missing:
                 command = vllm_command(group.model, block, group.max_working,
-                                       self.gpus(block.flavor))
+                                       self.gpus(block.flavor), group.revision)
                 timeout = int(parse_duration(block.timeout or DEFAULT_SERVER_TIMEOUT)
                               .total_seconds())
             for replica in missing:

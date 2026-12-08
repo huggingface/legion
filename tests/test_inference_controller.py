@@ -511,6 +511,17 @@ async def test_an_unreachable_hub_or_a_gated_repo_leaves_the_servers_defaults(st
             assert sampling(st["spec"]["types"]["worker"]["resolved_model"]) == {}
 
 
+async def test_generation_config_is_read_at_the_pinned_revision(store, clock):
+    seen: list[str] = []
+    resolved = await apply_sampling(store, clock, {**GPU1, "revision": "refs/pr/3"}, "Qwen/Small",
+                                    {"Qwen/Small": QWEN_GENERATION,
+                                     "Qwen/Small@refs/pr/3": {"temperature": 1.0}}, seen)
+    assert sampling(resolved) == {"temperature": 1.0}
+    assert resolved["inference"]["revision"] == "refs/pr/3"
+    assert [u for u in seen if fake_models.HUB_HOST in u] == [
+        f"https://{fake_models.HUB_HOST}/Qwen/Small/resolve/refs%2Fpr%2F3/generation_config.json"]
+
+
 async def test_a_reapply_keeps_the_pinned_sampling_without_a_hub_call(store, clock):
     seen: list[str] = []
     resolved = await apply_sampling(store, clock, {**GPU1, "max_working": 5}, "Qwen/Small",

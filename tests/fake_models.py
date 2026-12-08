@@ -5,7 +5,7 @@ generation_config.json files, for the controller's inference check
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from huggingface_hub import constants
@@ -32,15 +32,19 @@ def listing(models=MODELS, window: int | None = WINDOW, providers=PROVIDERS) -> 
 
 
 def generation_config(request: httpx.Request, configs: dict | None) -> httpx.Response | None:
-    """The Hub's answer to a generation_config.json request: `configs[model]`, else 404; None
-    for any other request."""
-    suffix = "/resolve/main/generation_config.json"
-    if request.url.host != HUB_HOST or not request.url.path.endswith(suffix):
+    """The Hub's answer to a generation_config.json request: `configs["<model>@<revision>"]`,
+    else at main `configs[model]`, else 404; None for any other request."""
+    path = request.url.raw_path.decode().split("?")[0]
+    if request.url.host != HUB_HOST or not path.endswith("/generation_config.json"):
         return None
-    model = request.url.path.removeprefix("/").removesuffix(suffix)
-    if configs and model in configs:
-        return httpx.Response(200, json=configs[model])
-    return httpx.Response(404, text="Entry not found")
+    model, _, revision = path.removeprefix("/").removesuffix("/generation_config.json").rpartition(
+        "/resolve/")
+    revision = unquote(revision)
+    found = (configs or {}).get(f"{model}@{revision}")
+    if found is None and revision == "main":
+        found = (configs or {}).get(model)
+    return (httpx.Response(200, json=found) if found is not None
+            else httpx.Response(404, text="Entry not found"))
 
 
 def transport(reply: dict | None = None, seen: list | None = None,

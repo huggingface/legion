@@ -234,6 +234,22 @@ def test_vllm_args_rules(controller, hub):
                             "--enforce-eager --no-enable-prefix-caching")
 
 
+def test_a_revision_is_what_vllm_serves(controller, hub):
+    """`inference.revision`: vLLM loads the model and its tokenizer at it (unless vllm_args names
+    another tokenizer), and it keys the group, so a new revision is a new group of servers."""
+    _, c = controller()
+    c.post("/swarms/s/servers", json=spec({"hf_jobs": HF_JOBS, "revision": "refs/pr/7"}))
+    command = hub.runs[0]["command"]
+    assert command[command.index("--revision") + 1] == "refs/pr/7"
+    assert command[command.index("--tokenizer-revision") + 1] == "refs/pr/7"
+    c.post("/swarms/s/servers", json=spec({"hf_jobs": {
+        **HF_JOBS, "vllm_args": ["tokenizer=Qwen/Tok"]}, "revision": "v2"}))
+    assert len(hub.runs) == 2 and "--tokenizer-revision" not in hub.runs[1]["command"]
+    assert hub.runs[0]["labels"]["inference"] != hub.runs[1]["labels"]["inference"]
+    c.post("/swarms/s/servers", json=spec({"hf_jobs": HF_JOBS}))  # unpinned: no flag
+    assert "--revision" not in hub.runs[2]["command"]
+
+
 def test_failures_stop_the_apply_and_cancel(controller, hub, proxy, clock):
     """A job that ends while starting (an OOM, an image pull) and one that never answers within
     startup_timeout fail their group with the reason and the job's last log lines, cancel what

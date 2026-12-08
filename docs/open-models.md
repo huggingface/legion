@@ -49,6 +49,7 @@ inference:
   temperature: 0.6                 # sampling, Pi only; unset: the model's Hub defaults (Sampling below)
   top_p: 0.95
   top_k: 20
+  revision: 0123abc                # the model's Hub revision the servers serve (urls, hf_jobs)
   metrics: true                    # urls only: scrape each server's vLLM /metrics (docs/health.md)
   api_format: openai_chat_completions  # Pi's wire API (default)
   preflight: true                     # check the models and probe tool calling (default)
@@ -72,6 +73,7 @@ inference:
 | `max_tokens` | The output cap per model call (request), passed to Pi as `maxTokens`. Unset: 32768, clamped to `context_window - 4096` when a smaller context window is known. Pi harness only ([below](#output-tokens)). Not `loop.while.agent_output_tokens`, the agent's budget across turns. |
 | `reasoning_effort` | Reasoning mode or effort. Unset inherits on vLLM Chat Completions. See [Reasoning](#reasoning). |
 | `temperature`, `top_p`, `top_k` | Sampling sent on every model call: `temperature >= 0`, `0 < top_p <= 1`, integer `top_k >= 1`. Unset: the model's Hub `generation_config.json`, else the server's default. Pi on OpenAI Chat Completions or Responses only. See [Sampling](#sampling). |
+| `revision` | The model's Hub revision (branch, tag or commit, e.g. `refs/pr/1`) the servers serve: `hf_jobs` starts vLLM with `--revision` (and `--tokenizer-revision`, unless `vllm_args` names a `tokenizer`); with `urls` you state what your server serves. The controller reads `generation_config.json` there ([Sampling](#sampling)) and the tracker records it ([export](export.md)). `model` must be a Hub id. Refused with `hf_router`, whose providers serve their own copy, and with hosted APIs. Unset: nothing is pinned or recorded (legion never guesses a commit). |
 | `metrics` | `urls` only: scrape each server's vLLM `/metrics` into the health snapshots. |
 | `api_format` | The endpoint's [API format](#api-format). The default is `openai_chat_completions`. |
 | `preflight` | `false`: the controller never calls the endpoints, for ones that exist only inside the Trial ([below](#endpoints-inside-the-trial)). Default `true`. |
@@ -317,7 +319,8 @@ servers Qwen/Qwen3.8-27B (hf_jobs a100-large, namespace you, types agent, contex
   with the most `replicas` (and the longest `startup_timeout`) any of them asks for.
   `legion status`, `GET /swarms/{swarm}/servers` and the status page list each job by model,
   with its URL, stage, state, flavor and uptime.
-- **The job.** `vllm serve <model>` on `hf_jobs.image`, with port 8000 exposed through the jobs
+- **The job.** `vllm serve <model>` (with `--revision` when `inference.revision` is set) on
+  `hf_jobs.image`, with port 8000 exposed through the jobs
   proxy (`expose=[8000]`, as `hf jobs run --expose 8000`) at `https://<job id>--8000.hf.jobs`,
   and `hf_jobs.timeout` as its `--timeout`. The jobs carry labels as workers do (`swarm`,
   `inference`: the group's settings hash, `replica`, `retire`: the deadline above); a restarted
@@ -329,10 +332,11 @@ servers Qwen/Qwen3.8-27B (hf_jobs a100-large, namespace you, types agent, contex
   flag as a `KEY=VALUE` string: `max_model_len=131072` becomes `--max-model-len 131072`, and
   `true` and `false` become `--flag` and `--no-flag`. Strings keep YAML from guessing types. A
   key legion owns is refused: `host`, `port`, `served_model_name`, `model`, the tool-calling and
-  reasoning flags (named fields), and `api_key` ([below](#keys-and-the-jobs-proxy)). So is a key
-  given twice. `max_num_seqs` (the block's `max_working`) and `tensor_parallel_size` (the
-  flavor's GPUs, divided by any `data_parallel_size` or `pipeline_parallel_size`) are filled in
-  unless `vllm_args` sets them.
+  reasoning flags (named fields), `revision` (`inference.revision`) and `api_key`
+  ([below](#keys-and-the-jobs-proxy)). So is a key given twice. `max_num_seqs` (the block's
+  `max_working`), `tensor_parallel_size` (the flavor's GPUs, divided by any
+  `data_parallel_size` or `pipeline_parallel_size`) and, with a revision, `tokenizer_revision`
+  (unless `vllm_args` names a `tokenizer`) are filled in unless `vllm_args` sets them.
 - **Failures** stop the launch with the reason and the job's last log lines, show in `legion
   status`, and cancel the group's jobs: an image that does not pull, vLLM running out of memory
   (a `max_model_len` the GPU cannot hold), or no answer within `startup_timeout` (also when
@@ -447,7 +451,8 @@ makes (Pi's `samplingParams` in its `models.json`, compaction calls included) an
 selector's calls when it inherits the workers' block. A field you set always wins.
 
 For each field left unset, the controller fills in the model's own default at apply: it reads
-`generation_config.json` from the model's Hub repo (main, with the controller's `HF_TOKEN`)
+`generation_config.json` from the model's Hub repo (at `inference.revision`, else main, with
+the controller's `HF_TOKEN`)
 when the role runs Pi on OpenAI Chat Completions (`hf_router`, `urls`, `hf_jobs`), `model` is
 a Hub id (`org/name`), the block keeps `preflight` on, and no URL is `api.openai.com` or
 `api.anthropic.com`. `do_sample: false` there means greedy decoding: `temperature: 0`, and no

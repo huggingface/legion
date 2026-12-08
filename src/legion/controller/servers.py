@@ -65,6 +65,7 @@ class Group:
     namespace: str | None  # None: the starter's default (the token's account), set at start
     labels: dict[str, str]  # what its jobs carry and are found by: {<label>: swarm, inference: key}
     types: list[str] = field(default_factory=list)
+    revision: str | None = None  # the block's `revision`: the model's Hub revision to serve
 
 
 @dataclass
@@ -151,10 +152,12 @@ def group_of(spec: SwarmSpec, ts: TypeSpec, label: str = "swarm") -> Group | Non
     what = [kind, r.model_id, r.inference.max_working, namespace,
             block.model_dump(mode="json", exclude={"startup_timeout", "replicas",
                                                    "timeout"})]
+    if r.inference.revision is not None:  # only when set, so unpinned groups keep their keys
+        what.append(r.inference.revision)
     key = hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:12]
     return Group(key=key, kind=kind, model=r.model_id, block=block,
                  max_working=r.inference.max_working, namespace=namespace,
-                 labels={label: spec.swarm, GROUP_LABEL: key})
+                 labels={label: spec.swarm, GROUP_LABEL: key}, revision=r.inference.revision)
 
 
 def groups(spec: SwarmSpec, label: str = "swarm") -> list[Group]:

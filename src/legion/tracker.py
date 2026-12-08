@@ -33,7 +33,7 @@ from legion.specrender import read_env_file
 from legion.worker.sync import HubBucketStore
 
 DEFAULT = "legion-evals"  # the bucket's name under HF_TOKEN's account, without --hub-bucket-id
-REVISION = "main"  # the path's revision: a spec names no model revision
+REVISION = "main"  # the path's revision when the spec pins none (`inference.revision`; metadata: null)
 UNSETTLED = export.UNSETTLED | {"pending"}  # a sweep cell's status before it has an outcome
 
 
@@ -146,6 +146,7 @@ def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
             "context_length": (t.get("resolved_model") or {}).get("context_window")
             or inference.get("context_window"),
             "max_tokens": inference.get("max_tokens"),
+            "revision": inference.get("revision"),  # only as the spec pins it, never guessed
             # the sampling Pi sent, as the controller pinned it (the Hub's defaults included),
             # else the spec's
             **{k: resolved[k] if resolved.get(k) is not None else inference.get(k)
@@ -179,7 +180,8 @@ def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
                 "task_commit": (((t.get("harbor") or {}).get("task") or {}).get("task")
                                 or {}).get("git_commit_id")}} for n, t in types.items()}})),
     }
-    return (*model, REVISION, benchmark, mode), config
+    revision = export.segment(config["revision"]) if config["revision"] else REVISION
+    return (*model, revision, benchmark, mode), config
 
 
 def _stamp(when: datetime) -> str:
@@ -274,7 +276,7 @@ def summary(scored: list[dict], times: list[tuple], config: dict, head: str) -> 
     ends = [datetime.fromisoformat(end) for _, end in times if end]
     ends = [end for end in ends if end.timestamp()]  # the epoch: an export's "not known"
     metadata = {
-        **{k: config[k] for k in ("model_id", "backend", "reasoning_effort", "temperature",
+        **{k: config[k] for k in ("model_id", "revision", "backend", "reasoning_effort", "temperature",
                                   "top_p", "top_k", "context_length", "max_tokens",
                                   "dataset_path", "dataset_revision", "dataset_config", "task")},
         "started_at": min(starts).isoformat() if starts else None,

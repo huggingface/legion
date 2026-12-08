@@ -84,6 +84,33 @@ def test_sampling_is_refused_where_a_request_cannot_carry_it(block, error):
         Inference(**block)
 
 
+@pytest.mark.parametrize("block, error", [
+    ({"urls": ["http://gpu:8000/v1"], "revision": "-x"}, "a Hub branch, tag or commit"),
+    ({"urls": ["http://gpu:8000/v1"], "revision": "a..b"}, "a Hub branch, tag or commit"),
+    ({"urls": ["http://gpu:8000/v1"], "revision": "v1 --trust-remote-code"}, "a Hub branch"),
+    ({"urls": ["http://gpu:8000/v1"], "revision": "refs/pr/"}, "a Hub branch, tag or commit"),
+    ({"hf_router": {}, "revision": "main"}, "the HF router's providers serve their own copy"),
+    ({"urls": ["https://router.huggingface.co/v1"], "revision": "main"}, "a hosted API"),
+    ({"urls": ["https://api.openai.com/v1"], "revision": "main"}, "a hosted API"),
+    ({"hf_jobs": {"flavor": "l4x1", "tool_call_parser": "hermes", "vllm_args": ["revision=v2"]}},
+     "set inference.revision instead"),
+])
+def test_a_revision_is_a_safe_hub_ref_on_servers_that_can_pin_it(block, error):
+    with pytest.raises(ValidationError, match=error):
+        Inference(**block)
+
+
+def test_a_revision_is_pinned_with_a_hub_model():
+    jobs = {"hf_jobs": {"flavor": "l4x1", "tool_call_parser": "hermes"}}
+    assert Inference(**jobs, revision="").revision is None  # `${MODEL_REVISION:-}` left unset
+    for revision in ("main", "v1.0", "refs/pr/1", "a" * 40):
+        assert Inference(urls=["http://gpu:8000/v1"], revision=revision).revision == revision
+    s = spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B"}}, {**jobs, "revision": "v1.0"})
+    assert s.types["a"].resolved_model.inference.revision == "v1.0"
+    assert "'my-model' is not a Hub model id" in err(
+        {"a": {**HB, "model": "my-model"}}, {"urls": ["http://gpu:8000/v1"], "revision": "v1"})
+
+
 def test_sampling_fields_are_optional_and_pinned_with_the_model():
     """Unset by default (`${TEMPERATURE:-}` too); what a block sets is its resolved_model's."""
     assert Inference(temperature="", top_p="").sampling_params() == {}
