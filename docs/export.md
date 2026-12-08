@@ -145,14 +145,16 @@ bucket's root. Each run goes to one leaf:
   job's), UTC to the millisecond, then the first 8 hex digits of a digest of the leaf's runs
   (each job, attempt and status) and the replay rates its latency is at, e.g.
   `2026-12-01T09:30:00.000_1a2b3c4d`. The full digest is in `manifest.json` and
-  `summary.json`. A run with no known start is still in the leaf. The same runs always make
-  the same leaf, whatever Legion version or `--secrets` exports them, so tracking again skips a
-  leaf whose `summary.json` is there ("already tracked") and uploads again one without it (an
-  upload that stopped). Other runs, or the same runs at other replay rates, make another leaf,
-  even with the same newest start. Bucket writes are not transactional, so two exports never
-  write to one leaf.
-  A leaf is never overwritten, and a retried cell or a new run makes a new leaf beside the old
-  one.
+  `summary.json`. A run with no known start is still in the leaf. The digest leaves out the
+  Legion version and `--secrets`, so the same runs keep the same leaf name; the rest of the
+  path comes from the Legion that exports them. Tracking again skips a leaf whose
+  `summary.json` is there ("already tracked") and uploads again one without it (an upload that
+  stopped). A leaf whose runs ended later since it was tracked (a stopped run resumed) is
+  refused: delete it to track them again. Other runs, or the same runs at other replay rates,
+  make another leaf, even with the same newest start, so two exports of other runs or rates
+  never write to one leaf (bucket writes are not transactional). Tracking again never rewrites
+  or re-redacts a leaf: delete it first. A retried cell or a new run makes a new leaf beside
+  the old one.
 - **Score**: copied from what `legion results` computes on the export
   ([single-mode results](results.md#single-mode-results)), never computed here. Each arm
   `legion results` prints by accuracy gets an entry (`name: accuracy`), and each arm it prints

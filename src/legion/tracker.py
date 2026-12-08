@@ -9,9 +9,10 @@ computes. A leaf holds the runs' exported jobs under runs/, their index.jsonl ro
 manifest.json (the compiled specs) and summary.json, uploaded last: a leaf without it is
 incomplete. A leaf is never
 overwritten: its last part is its newest run's start and a digest of its runs and replay rates,
-so the same runs make the same leaf whatever Legion exports them (tracked again, it is skipped),
-a retried or new run makes a new one, and two exports of other runs or rates never share one,
-even run at once (bucket writes are not transactional).
+so the same runs keep their leaf name whatever Legion version exports them (tracked again, it is
+skipped; refused if its runs ended later since), a retried or new run makes a new one, and two
+exports of other runs or rates never share one, even run at once (bucket writes are not
+transactional).
 """
 
 from __future__ import annotations
@@ -404,7 +405,7 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
           store: HubBucketStore) -> Iterator[str]:
     """Upload each leaf of the exported runs in `out` (export() wrote it, `rows` its index) to
     `store` (bucket() made it), its summary.json last; a leaf already tracked is skipped, one
-    whose digest names other runs refused, one with no scored task skipped. Yields a line per
+    whose digest names other runs, or whose runs have ended later since, refused, one with no scored task skipped. Yields a line per
     leaf as it goes, so the lines before a failure are still shown."""
     skipped: list[str] = []
     scored = evidence.load_paths([out])  # as `legion results` reads an export
@@ -440,9 +441,12 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
             leaf = f"{group['prefix']}_{digest[:8]}"
             if store.first(f"{leaf}/summary.json") is not None:
                 store.download([(f"{leaf}/summary.json", local / "old.json")])
-                old = json.loads((local / "old.json").read_text()).get("legion") or {}
-                if old.get("digest") != digest:
+                old = json.loads((local / "old.json").read_text())
+                if (old.get("legion") or {}).get("digest") != digest:
                     raise ValueError(f"{leaf}: tracked already with other runs, not overwritten")
+                if old["metadata"]["completed_at"] != doc["metadata"]["completed_at"]:  # resumed
+                    raise ValueError(f"{leaf}: tracked before its runs' last trial ended, not "
+                                     "overwritten: delete it to track them again")
                 yield f"already tracked: {url}/{leaf}"
                 continue
             if dirty := [p.name for p in local.iterdir() if keep.scrubber.found(p)]:

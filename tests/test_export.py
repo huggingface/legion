@@ -333,7 +333,8 @@ def tracked_leaves(store) -> list[str]:
 def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub, monkeypatch):
     """One leaf per arm: an arm's problems share it, each seed arm gets its own, a run without a
     spec is skipped; summary.json goes last; tracking again is a no-op; a leaf without
-    summary.json is uploaded again, also by a newer Legion; other runs' leaf is refused; an arm that needs two paths or
+    summary.json is uploaded again, also by a newer Legion; other runs' leaf, or one tracked
+    before its runs ended, is refused; an arm that needs two paths or
     has an untracked run is refused, and a run without a Trial joins its arm. The bucket is
     --hub-bucket-id's (NS/NAME, or NAME under HF_TOKEN's account), else <whoami>/legion-evals,
     created private; a public one, or --hub-bucket-id without --push-to-hub, is refused before
@@ -418,6 +419,12 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub, monkeypatch):
     res = track("--push_to_hub", out="newer")
     assert res.exit_code == 0 and res.output.count("already tracked") == 3, res.output
     assert len(store.uploads) == 8
+    trial = next(root.glob("c0/*/results/*/agent-001/trials/*/result.json"))
+    tracked = trial.read_text()  # resumed: its last trial ends later, under the same key
+    trial.write_text(json.dumps(json.loads(tracked) | {"finished_at": "2001-09-09T03:00:00Z"}))
+    res = track("--push_to_hub", out="resumed")
+    assert res.exit_code == 1 and "tracked before its runs' last trial ended" in res.output
+    trial.write_text(tracked)
     for flags, bucket_id in ((["--hub_bucket_id", "evals"], "me/evals"),
                              (["--hub-bucket-id", "org/evals"], "org/evals")):
         res = track("--push-to-hub", *flags, out=bucket_id)
