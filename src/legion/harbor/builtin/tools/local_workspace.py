@@ -2,15 +2,15 @@
 
 Every agent's task folder is a checkout of one team repository, and the team's final `main` is
 its single submission. `main` started as the task source (a prepared seed) or as one empty commit
-(no seed): then the folder's starter files stay untracked, and only committed files are submitted. The worker's gateway serves the repository
-(LEGION_LOCAL_REPO_URL). The team's Git metadata lives outside the task folder
-(LEGION_LOCAL_REPO_GIT_DIR), so the task's own `.git` is never touched, and only these tools and
-their shell_git form point Git at it: plain `git` elsewhere behaves normally. Its config, readable
-by its owner only, holds the Trial's token (LEGION_LOCAL_REPO_TOKEN, already in the agent's env)
-as a header for the team URL only, so any Git 2.9+ sends it and no argument carries it. Each tool
-first attaches the folder when needed: a new checkout starts at the seed commit with the files
-left as they are. Nothing here resets a checkout's work, rebases, force-pushes or picks a whole
-side of a conflict.
+(no seed): then the folder's starter files stay untracked, and only committed files are
+submitted. The worker's gateway serves the repository (LEGION_LOCAL_REPO_URL). The team's Git
+metadata lives outside the task folder (LEGION_LOCAL_REPO_GIT_DIR), so the task's own `.git` is
+never touched, and only these tools and their shell_git form point Git at it: plain `git`
+elsewhere behaves normally. Its config, readable by its owner only, holds the Trial's token
+(LEGION_LOCAL_REPO_TOKEN, already in the agent's env) as a header for the team URL only, so any
+Git 2.9+ sends it and no argument carries it. Each tool first attaches the folder when needed: a
+new checkout starts at the seed commit with the files left as they are. Nothing here resets a
+checkout's work, rebases, force-pushes or picks a whole side of a conflict.
 """
 
 import os

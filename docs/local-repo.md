@@ -53,9 +53,9 @@ has the token in its environment already. Nothing collects it, unless a task lis
 `/tmp/legion-team-git` among its Harbor `artifacts`.
 
 The first tool call turns the task folder into a checkout of `main` at its first commit
-(`seed_commit`, or the empty seed), without changing its files. Its Git metadata stays outside the folder (`/tmp/legion-team-git`). So the
-task's own `.git`, if any, is never touched, and plain `git` elsewhere in the container is
-unaffected.
+(`seed_commit`, or the empty seed), without changing its files. Its Git metadata stays outside
+the folder (`/tmp/legion-team-git`). So the task's own `.git`, if any, is never touched, and
+plain `git` elsewhere in the container is unaffected.
 
 Agents use these tools:
 - `commit` names files explicitly. It also completes a resolved merge.
