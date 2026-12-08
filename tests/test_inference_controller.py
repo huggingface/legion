@@ -485,6 +485,8 @@ def test_nonfinite_hub_defaults_are_never_pinned():
     """A generation_config.json's Infinity or NaN would be stored as null: not a default."""
     assert generation_defaults({"temperature": float("inf"), "top_p": float("nan"),
                                 "top_k": 5}) == {"top_k": 5}
+    # an integer too large for a float (a JSON literal 1e400 digits long) is no default either
+    assert generation_defaults({"temperature": 10**400, "top_p": 10**400}) == {}
 
 
 @pytest.mark.parametrize(("inference", "model"), [

@@ -370,7 +370,9 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("success", 1, 1)
     assert meta["started_at"].startswith("2001-09-09T01:46:40")
     assert meta["context_length"] is None  # no spec names it
-    assert not {"revision", "temperature", "completed_samples", "error_types"} & meta.keys()
+    assert (meta["revision"], meta["temperature"], meta["top_p"], meta["top_k"]) == (
+        None, None, None, None)  # kept, null: no spec pins a revision or sampling
+    assert not {"completed_samples", "error_types", "prompt_config"} & meta.keys()
 
     def legion(path):  # legion results --json, by accuracy and by reward
         return {m: json.loads(json.dumps(comparison.compare([path], metric=m)["arms"]))

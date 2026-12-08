@@ -143,6 +143,18 @@ def hub_defaults_apply(inference: Inference, model: str, harness: str | None) ->
                         for u in inference.urls or []))
 
 
+def _finite(value: Any) -> float | None:
+    """A JSON number as a finite float, else None (a bool, Infinity, NaN, or an integer too
+    large for a float)."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # a JSON integer literal such as 10**400
+        return None
+    return number if math.isfinite(number) else None
+
+
 def generation_defaults(config: Any) -> dict[str, float | int]:
     """The sampling a generation_config.json sets: `do_sample: false` is greedy (temperature
     0, no top_p or top_k); otherwise its temperature, top_p and top_k where valid and finite
@@ -152,11 +164,11 @@ def generation_defaults(config: Any) -> dict[str, float | int]:
     if config.get("do_sample") is False:
         return {"temperature": 0.0}
     out: dict[str, float | int] = {}
-    t, p, k = config.get("temperature"), config.get("top_p"), config.get("top_k")
-    if isinstance(t, int | float) and not isinstance(t, bool) and math.isfinite(t) and t >= 0:
-        out["temperature"] = float(t)
-    if isinstance(p, int | float) and not isinstance(p, bool) and math.isfinite(p) and 0 < p <= 1:
-        out["top_p"] = float(p)
+    t, p, k = _finite(config.get("temperature")), _finite(config.get("top_p")), config.get("top_k")
+    if t is not None and t >= 0:
+        out["temperature"] = t
+    if p is not None and 0 < p <= 1:
+        out["top_p"] = p
     if isinstance(k, int) and not isinstance(k, bool) and k >= 1:
         out["top_k"] = k
     return out
