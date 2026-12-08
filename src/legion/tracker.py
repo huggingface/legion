@@ -1,4 +1,4 @@
-"""`legion export --push-to-hub`: the exported runs uploaded to a bucket laid out for comparing evals
+"""`legion export --push_to_hub`: the exported runs uploaded to a bucket laid out for comparing evals
 (docs/export.md "Track evals"):
 
     <model org>/<model name>/<revision>/<benchmark>/<mode>/<timestamp>_<digest>/
@@ -8,10 +8,10 @@ share one), its mode the runs' own `mode:`. Its metrics are copied from what `le
 computes. A leaf holds the runs' exported jobs under runs/, their index.jsonl rows,
 manifest.json (the compiled specs) and summary.json, uploaded last: a leaf without it is
 incomplete. A leaf is never
-overwritten: its last part is its newest run's start and a digest of the files it holds, so the
-same export of the same runs makes the same leaf (tracked again, it is skipped), a retried or new
-run makes a new one, and two exports that differ in anything they upload (their runs, rates,
-redactions) never share one, even run at once (bucket writes are not transactional).
+overwritten: its last part is its newest run's start and a digest of its runs and replay rates,
+so the same runs make the same leaf whatever Legion exports them (tracked again, it is skipped),
+a retried or new run makes a new one, and two exports of other runs or rates never share one,
+even run at once (bucket writes are not transactional).
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from legion.buckets import bucket_url, resolve_bucket_id, validate_bucket_id
 from legion.specrender import read_env_file
 from legion.worker.sync import HubBucketStore
 
-DEFAULT = "legion-evals"  # the bucket's name under HF_TOKEN's account, without --hub-bucket-id
+DEFAULT = "legion-evals"  # the bucket's name under HF_TOKEN's account, without --hub_bucket_id
 REVISION = "main"  # the path's revision when the spec pins none (`inference.revision`; metadata: null)
 UNSETTLED = export.UNSETTLED | {"pending"}  # a sweep cell's status before it has an outcome
 
@@ -291,24 +291,6 @@ def summary(scored: list[dict], times: list[tuple], config: dict, head: str) -> 
     return {"metadata": metadata, "primary_metric": primary, "metrics": metrics}
 
 
-def _payload(files: list[tuple[Path, str]]) -> str:
-    """A digest of the files a leaf uploads, each by its path in the leaf."""
-    digest = hashlib.sha256()
-    for local, remote in sorted(files, key=lambda f: f[1]):
-        with local.open("rb") as f:
-            digest.update(f"{remote}\0{hashlib.file_digest(f, 'sha256').hexdigest()}\n".encode())
-    return digest.hexdigest()
-
-
-def _bodies(local: Path, manifest: dict, doc: dict, keep: export.Secrets,
-            digest: str | None = None) -> None:
-    """A leaf's manifest.json and summary.json, cleaned, with its digest when known."""
-    export.put(local / "manifest.json", json.dumps(
-        manifest | ({"digest": digest} if digest else {}), indent=2), keep)
-    export.put(local / "summary.json", json.dumps(
-        doc | ({"legion": {"digest": digest}} if digest else {}), indent=2, default=str), keep)
-
-
 def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: list[dict],
            skipped: list[str]) -> list[dict]:
     """Each leaf's path (but the digest track() adds), sources, rows, times, specs and config:
@@ -391,9 +373,9 @@ def leaves(sources: list[export.Source], out: Path, rows: list[dict], scored: li
 
 
 def check_bucket_id(bucket_id: str) -> str:
-    """--hub-bucket-id as a spec's `bucket_id` takes it: `NS/NAME`, or a bare `NAME` under
+    """--hub_bucket_id as a spec's `bucket_id` takes it: `NS/NAME`, or a bare `NAME` under
     HF_TOKEN's account; no hf://buckets/ URL and no prefix inside the bucket."""
-    message = (f"--hub-bucket-id {bucket_id!r}: give the bucket as NS/NAME or NAME, "
+    message = (f"--hub_bucket_id {bucket_id!r}: give the bucket as NS/NAME or NAME, "
                "without hf://buckets/ or a prefix")
     try:
         if bucket_id:  # validate_bucket_id lets a spec's empty one mean "no bucket"
@@ -411,7 +393,7 @@ def _private(store: HubBucketStore) -> None:
 def bucket(bucket_id: str | None = None, token: str | None = None) -> HubBucketStore:
     """The tracker's bucket: `bucket_id` (NS/NAME, or NAME under HF_TOKEN's account), else
     <whoami>/legion-evals. It is created private when missing; a public one is refused."""
-    qualified = resolve_bucket_id(check_bucket_id(bucket_id or DEFAULT), "", HfApi(token=token))
+    qualified = resolve_bucket_id(check_bucket_id(DEFAULT if bucket_id is None else bucket_id), "", HfApi(token=token))
     store = HubBucketStore(bucket_url(qualified), token)
     store.api.create_bucket(qualified, private=True, exist_ok=True)  # an existing one: as it is
     _private(store)
@@ -422,7 +404,7 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
           store: HubBucketStore) -> Iterator[str]:
     """Upload each leaf of the exported runs in `out` (export() wrote it, `rows` its index) to
     `store` (bucket() made it), its summary.json last; a leaf already tracked is skipped, one
-    whose digest names other files refused, one with no scored task skipped. Yields a line per
+    whose digest names other runs refused, one with no scored task skipped. Yields a line per
     leaf as it goes, so the lines before a failure are still shown."""
     skipped: list[str] = []
     scored = evidence.load_paths([out])  # as `legion results` reads an export
@@ -442,22 +424,25 @@ def track(sources: list[export.Source], out: Path, rows: list[dict], secrets: ex
                 yield (f"not tracked: arm {', '.join(group['config']['arms'])} ({done} scored "
                        f"tasks of {doc['metadata']['total_samples']})")
                 continue
-            manifest = {"specs": group["specs"], "runs": group["runs"], "legion": legion.__version__}
+            # the runs and the rates their latency is at, not the bytes: a newer Legion, its
+            # recompiled specs or other redactions export the same runs into the same leaf
+            digest = _digest([r[:3] for r in group["runs"]] + [doc["metadata"]["rates"]])
+            export.put(local / "manifest.json", json.dumps(
+                {"specs": group["specs"], "runs": group["runs"], "legion": legion.__version__,
+                 "digest": digest}, indent=2), keep)
+            export.put(local / "summary.json", json.dumps(
+                doc | {"legion": {"digest": digest}}, indent=2, default=str), keep)
             export.put(local / "index.jsonl", "".join(json.dumps(r, default=str) + "\n"
                                                       for r in group["rows"]), keep)
             files = [(p, f"runs/{job}/{p.relative_to(out / job).as_posix()}")
                      for _, job in group["sources"]
                      for p in sorted((out / job).rglob("*")) if p.is_file()]
-            _bodies(local, manifest, doc, keep)  # first without the digest, which covers them
-            digest = _payload(files + [(local / f, f) for f in (
-                "index.jsonl", "manifest.json", "summary.json")])  # as cleaned
-            _bodies(local, manifest, doc, keep, digest)
             leaf = f"{group['prefix']}_{digest[:8]}"
             if store.first(f"{leaf}/summary.json") is not None:
                 store.download([(f"{leaf}/summary.json", local / "old.json")])
                 old = json.loads((local / "old.json").read_text()).get("legion") or {}
                 if old.get("digest") != digest:
-                    raise ValueError(f"{leaf}: tracked already with other files, not overwritten")
+                    raise ValueError(f"{leaf}: tracked already with other runs, not overwritten")
                 yield f"already tracked: {url}/{leaf}"
                 continue
             if dirty := [p.name for p in local.iterdir() if keep.scrubber.found(p)]:

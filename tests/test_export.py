@@ -330,10 +330,10 @@ def tracked_leaves(store) -> list[str]:
                    if (m := re.match(r"(?:[^/]+/){5}[^/]+_[0-9a-f]{8}(?=/summary\.json$)", k))})
 
 
-def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
+def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub, monkeypatch):
     """One leaf per arm: an arm's problems share it, each seed arm gets its own, a run without a
     spec is skipped; summary.json goes last; tracking again is a no-op; a leaf without
-    summary.json is uploaded again; other runs' leaf is refused; an arm that needs two paths or
+    summary.json is uploaded again, also by a newer Legion; other runs' leaf is refused; an arm that needs two paths or
     has an untracked run is refused, and a run without a Trial joins its arm. The bucket is
     --hub-bucket-id's (NS/NAME, or NAME under HF_TOKEN's account), else <whoami>/legion-evals,
     created private; a public one, or --hub-bucket-id without --push-to-hub, is refused before
@@ -414,12 +414,17 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     res = track("--push_to_hub", "--hub-bucket-id", "me/legion-evals", out="again")
     assert res.exit_code == 0 and res.output.count("already tracked") == 3, res.output
     assert len(store.uploads) == 8  # nothing new
+    monkeypatch.setattr("legion.__version__", "99.0")  # other manifest bytes, the same runs
+    res = track("--push_to_hub", out="newer")
+    assert res.exit_code == 0 and res.output.count("already tracked") == 3, res.output
+    assert len(store.uploads) == 8
     for flags, bucket_id in ((["--hub_bucket_id", "evals"], "me/evals"),
                              (["--hub-bucket-id", "org/evals"], "org/evals")):
         res = track("--push-to-hub", *flags, out=bucket_id)
         assert res.exit_code == 0 and f"tracked: hf://buckets/{bucket_id}/{seeds}" in res.output
         assert visibility[bucket_id] and f"{seeds}/summary.json" in stores[bucket_id].files
     for flags, message in ((["--hub_bucket_id", "evals"], "--hub_bucket_id requires --push_to_hub"),
+                           (["--push_to_hub", "--hub_bucket_id", ""], "give the bucket as NS/NAME"),
                            (["--push-to-hub", "--hub-bucket-id", "hf://buckets/org/evals"],
                             "give the bucket as NS/NAME or NAME"),
                            (["--push-to-hub", "--hub-bucket-id", "org/evals/prefix"],

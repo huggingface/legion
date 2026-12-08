@@ -142,15 +142,15 @@ bucket's root. Each run goes to one leaf:
   planned agents k (as the index rows give them): `serial`, `parallel@k` or `team@k`
   (`team@dynamic` when spawned agents leave k unknown). A run without `mode:` is not tracked.
 - **Leaf name**: the start of the leaf's newest run (a sweep attempt's start, else its
-  job's), UTC to the millisecond, then the first 8 hex digits of a digest of the files the
-  leaf uploads (its jobs, `index.jsonl`, `manifest.json` and `summary.json`, as cleaned), e.g.
+  job's), UTC to the millisecond, then the first 8 hex digits of a digest of the leaf's runs
+  (each job, attempt and status) and the replay rates its latency is at, e.g.
   `2026-12-01T09:30:00.000_1a2b3c4d`. The full digest is in `manifest.json` and
-  `summary.json`. A run with no known start is still in the leaf. The same export of the same
-  runs always makes the same leaf, so tracking again skips a leaf whose `summary.json` is there
-  ("already tracked") and uploads again one without it (an upload that stopped). Two exports
-  that differ in anything they upload make two leaves, even with the same newest start. That
-  covers other runs, other `--secrets` and another
-  Legion version. Bucket writes are not transactional, so two exports never write to one leaf.
+  `summary.json`. A run with no known start is still in the leaf. The same runs always make
+  the same leaf, whatever Legion version or `--secrets` exports them, so tracking again skips a
+  leaf whose `summary.json` is there ("already tracked") and uploads again one without it (an
+  upload that stopped). Other runs, or the same runs at other replay rates, make another leaf,
+  even with the same newest start. Bucket writes are not transactional, so two exports never
+  write to one leaf.
   A leaf is never overwritten, and a retried cell or a new run makes a new leaf beside the old
   one.
 - **Score**: copied from what `legion results` computes on the export
