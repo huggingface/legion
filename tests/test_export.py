@@ -472,22 +472,37 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     assert not store.files  # an empty leaf is never uploaded
 
 
-def test_track_a_sweeps_cells_with_their_own_staged_folders_share_one_spec(tmp_path, hub):
-    """A Slurm sweep stages tools_dir and resources_dir in each cell's experiment/: cells of one
-    config still share one spec_digest, and manifest.json holds their spec once."""
+def test_track_hashes_a_sweeps_staged_folders_by_content_not_path(tmp_path, hub):
+    """A Slurm sweep stages tools_dir and resources_dir in each cell's experiment/: cells whose
+    folders hold the same files share one spec_digest and one spec in manifest.json, and a cell
+    whose folder differs gets its own digest."""
     stores, _ = hub
     staged = "tools_dir: tools\nresources_dir: resources\n"  # resolved per cell by Spec.load
     root = tracked_sweep(tmp_path / "sweep", [(None, p, staged, 1.0) for p in ("p1", "p2", "p3")])
-    res = CliRunner().invoke(cli.app, ["export", str(root), "--output_dir", str(tmp_path / "out"),
-                                       "--push-to-hub"])
-    assert len({(s.tools_dir, s.resources_dir) for s in map(Spec.load, root.glob(
-        "c*/*/experiment/spec.yaml"))}) == 3  # each cell's own
-    assert res.exit_code == 0 and "pools runs" not in res.output, res.output
-    (leaf,) = tracked_leaves(store := stores["me/legion-evals"])
-    meta = json.loads(store.files[f"{leaf}/summary.json"])["metadata"]
-    manifest = json.loads(store.files[f"{leaf}/manifest.json"])
+    specs = sorted(root.glob("c*/*/experiment/spec.yaml"))
+    for spec in specs:
+        write(spec.parent / "tools/check.py", "def run():\n    return 1\n")
+        write(spec.parent / "resources/notes.py", "NOTES = 'same'\n")
+    assert len({(s.tools_dir, s.resources_dir) for s in map(Spec.load, specs)}) == 3  # own paths
+
+    def track(out):
+        res = CliRunner().invoke(cli.app, ["export", str(root), "--output_dir", str(tmp_path / out),
+                                           "--push-to-hub"])
+        assert res.exit_code == 0, res.output
+        store = stores["me/legion-evals"]
+        (leaf,) = tracked_leaves(store)
+        files, store.files = store.files, {}  # the next export's leaf alone
+        return (res.output, json.loads(files[f"{leaf}/summary.json"])["metadata"],
+                json.loads(files[f"{leaf}/manifest.json"]))
+
+    output, meta, manifest = track("same")
+    assert "pools runs" not in output
     assert meta["spec_digest"] and list(manifest["specs"]) == [meta["spec_digest"]]
     assert [r[3] for r in manifest["runs"]] == [meta["spec_digest"]] * 3
+    write(specs[0].parent / "resources/notes.py", "NOTES = 'other'\n")  # one cell's differs
+    output, meta, manifest = track("other")
+    assert "pools runs whose spec_digest differ" in output and meta["spec_digest"] is None
+    assert len(manifest["specs"]) == 2 and len({r[3] for r in manifest["runs"]}) == 2
 
 
 def test_track_never_mixes_two_exports_in_one_leaf(tmp_path, hub):

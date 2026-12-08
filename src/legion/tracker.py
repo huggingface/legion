@@ -39,7 +39,8 @@ UNSETTLED = export.UNSETTLED | {"pending"}  # a sweep cell's status before it ha
 def compiled(source: export.Source) -> tuple[dict | None, str | None]:
     """The run's compiled spec and where it came from: the controller's checkpoint (a bucket
     run), a local bundle's run.json, or a Slurm run's experiment/spec.yaml compiled here
-    (offline, without the pinned task or tool bundle); None: no spec."""
+    (offline, without the pinned task or tool bundle, with its staged folders' content hash as
+    `legion launch` packs them); None: no spec."""
     if source.spec:
         return source.spec, "checkpoint"
     if (root := source.run_dir) is None:
@@ -48,7 +49,7 @@ def compiled(source: export.Source) -> tuple[dict | None, str | None]:
         return doc["spec"], "run.json"
     import yaml
 
-    from legion.harbor.spec import Spec, compile_spec  # Harbor: only a Slurm run needs it
+    from legion.harbor.spec import Spec, compile_spec, pack_folders  # Harbor: only Slurm needs it
 
     env: dict[str, str] = {}
     for name in ("cluster.env", "run.env"):  # later wins, as legion.results reads them
@@ -58,14 +59,15 @@ def compiled(source: export.Source) -> tuple[dict | None, str | None]:
         return None, None  # a sweep cell whose setup failed before staging its experiment
     try:
         spec = Spec.load(path, env)
-        return compile_spec(spec, spec.task.model_dump(mode="json")).model_dump(
+        folders = pack_folders(spec.tools_dir, spec.resources_dir).version  # spec_digest's
+        return compile_spec(spec, spec.task.model_dump(mode="json"), folders=folders).model_dump(
             mode="json", by_alias=True, exclude_none=True), "experiment/spec.yaml"
-    except (ValueError, yaml.YAMLError) as e:  # a failed attempt's spec: skip its run, not all
+    except (ValueError, yaml.YAMLError) as e:  # a failed attempt's spec or folders: skip its run
         raise ValueError(f"{source.name} (broken spec: {str(e).splitlines()[0]})") from e
 
 
-# what differs between a config's runs: endpoint URLs, board Spaces, and the folders a Slurm
-# sweep stages per cell (their content is config: `folders`, `tools_sha256`, `tools_version`)
+# what differs between a config's runs: endpoint URLs, board Spaces, and the paths of the folders
+# a Slurm sweep stages per cell (their content hash, `harbor.folders`, stays in)
 VOLATILE = ("urls", "space_id", "tools_dir", "resources_dir")
 
 
