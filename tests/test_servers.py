@@ -248,6 +248,10 @@ def test_a_revision_is_what_vllm_serves(controller, hub):
     assert hub.runs[0]["labels"]["inference"] != hub.runs[1]["labels"]["inference"]
     c.post("/swarms/s/servers", json=spec({"hf_jobs": HF_JOBS}))  # unpinned: no flag
     assert "--revision" not in hub.runs[2]["command"]
+    c.post("/swarms/s/servers", json=spec({"hf_jobs": HF_JOBS, "revision": "true"}))  # a branch
+    command = hub.runs[3]["command"]  # a value, never vllm_args' bool shorthand
+    assert command[command.index("--tokenizer-revision") + 1] == "true"
+    assert "--no-tokenizer-revision" not in command
 
 
 def test_failures_stop_the_apply_and_cancel(controller, hub, proxy, clock):

@@ -528,6 +528,21 @@ def test_selector_concurrency_is_bounded():
 
 
 @respx.mock
+@pytest.mark.parametrize('change', [{'revision': 'checkpoint-200'}, {'temperature': 1.0}])
+def test_a_cache_is_refused_for_another_revision_or_sampling(tmp_path, change):
+    """The model's weights and its sampling are the selector's: a cache made on checkpoint-100
+    never answers for checkpoint-200, nor one made at another temperature."""
+    respx.post('http://a/v1/chat/completions').mock(return_value=httpx.Response(200, json={
+        'choices': [{'message': {'content': '1'}}]}))
+    path = tmp_path / 'cache.jsonl'
+    block = Inference(urls=['http://a/v1'], revision='checkpoint-100', temperature=0.6)
+    select(_solo_pool(), sizes=[2], model='org/m', inference=block, draws=1, cache=path)
+    with pytest.raises(ValueError, match='selector configuration differs from cache'):
+        select(_solo_pool(), sizes=[2], model='org/m', inference=block.model_copy(update=change),
+               draws=1, cache=path)
+
+
+@respx.mock
 def test_cache_equivalence_ignores_transport_settings(tmp_path):
     route = respx.post('http://a/v1/chat/completions').mock(return_value=httpx.Response(200, json={
         'choices': [{'message': {'content': '1'}}]}))

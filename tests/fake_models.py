@@ -5,6 +5,7 @@ generation_config.json files, for the controller's inference check
 
 from __future__ import annotations
 
+import json
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -43,7 +44,8 @@ def generation_config(request: httpx.Request, configs: dict | None) -> httpx.Res
     found = (configs or {}).get(f"{model}@{revision}")
     if found is None and revision == "main":
         found = (configs or {}).get(model)
-    return (httpx.Response(200, json=found) if found is not None
+    return (httpx.Response(200, text=json.dumps(found))  # Python's JSON: `Infinity` as files have it
+            if found is not None
             else httpx.Response(404, text="Entry not found"))
 
 

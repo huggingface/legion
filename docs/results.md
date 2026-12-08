@@ -224,8 +224,9 @@ Selector requests sample as the workers do: with the workers' block, the `temper
 and `top_k` their controller pinned ([sampling](open-models.md#sampling)); with
 `selector.inference`, that block's own. Fields left unset are not sent, and the server's
 generation config (vLLM's `generation_config.json` or `--override-generation-config`) or the
-provider's default samples. A cache records the sampling with the rest of the selector's
-settings, and refuses a selector that samples differently. A selector cache records this; a cache written
+provider's default samples. A cache records the sampling and the model's `revision` with the
+rest of the selector's settings, and refuses a selector that differs in either. A selector on
+another revision never borrows the solo runs' `hf_jobs` servers. A selector cache records this; a cache written
 by an earlier legion, which sent `temperature: 0`, is refused with an error that says so, live
 or offline, so its choices are never mixed with these. Start a new cache.
 The selector reads agent messages, tool names, bounded arguments, and bounded tool observations

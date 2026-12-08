@@ -338,7 +338,8 @@ def cache_inference(inference: Inference, model: str = '') -> dict:
     return {'request_model': inference.request_model(model), 'api_format': inference.api_format,
             'thinking_template_kwargs': inference.thinking_template_kwargs(),
             'reasoning_effort': inference.reasoning_effort, 'max_tokens': _max_output(inference),
-            'context_window': inference.context_window, 'sampling': inference.sampling_params()}
+            'context_window': inference.context_window, 'sampling': inference.sampling_params(),
+            'revision': inference.revision}
 
 def _ensure_metadata(cache: Path, model: str, inference: Inference) -> None:
     cache.parent.mkdir(parents=True, exist_ok=True)

@@ -65,6 +65,9 @@ def test_max_tokens_must_leave_room_for_the_input(block, error):
 @pytest.mark.parametrize("block, error", [
     ({"temperature": -0.1}, "greater than or equal to 0"),
     ({"temperature": True}, "must be a number, not a boolean"),
+    ({"temperature": "inf"}, "finite number"),  # a spec's `.inf` would be stored as null
+    ({"temperature": float("nan")}, "finite number"),
+    ({"top_p": float("nan")}, "finite number"),
     ({"top_p": 0}, "greater than 0"),
     ({"top_p": 1.5}, "less than or equal to 1"),
     ({"top_k": 0}, "greater than or equal to 1"),

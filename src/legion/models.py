@@ -353,8 +353,8 @@ class Inference(BaseModel):
     # Sampling (Pi harness, OpenAI Chat Completions or Responses only; docs/open-models.md
     # "Sampling"). None: the model's Hub generation_config.json when the controller finds
     # one, else the server's or provider's default. Sent as Pi's `samplingParams`.
-    temperature: float | None = Field(default=None, ge=0.0)
-    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    temperature: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)
     top_k: int | None = Field(default=None, ge=1, strict=True)  # strict: `true` is no 1
     # The model's Hub revision (branch, tag or commit) the servers serve: hf_jobs starts vLLM at
     # it, a server you run (`urls`) is declared to serve it. The controller reads the model's

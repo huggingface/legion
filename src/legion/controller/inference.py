@@ -27,6 +27,7 @@ unreachable file leaves them unset.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -144,17 +145,17 @@ def hub_defaults_apply(inference: Inference, model: str, harness: str | None) ->
 
 def generation_defaults(config: Any) -> dict[str, float | int]:
     """The sampling a generation_config.json sets: `do_sample: false` is greedy (temperature
-    0, no top_p or top_k); otherwise its temperature, top_p and top_k where valid (a top_k of
-    0 or less turns top-k off, so it sets none)."""
+    0, no top_p or top_k); otherwise its temperature, top_p and top_k where valid and finite
+    (a top_k of 0 or less turns top-k off, so it sets none)."""
     if not isinstance(config, dict):
         return {}
     if config.get("do_sample") is False:
         return {"temperature": 0.0}
     out: dict[str, float | int] = {}
     t, p, k = config.get("temperature"), config.get("top_p"), config.get("top_k")
-    if isinstance(t, int | float) and not isinstance(t, bool) and t >= 0:
+    if isinstance(t, int | float) and not isinstance(t, bool) and math.isfinite(t) and t >= 0:
         out["temperature"] = float(t)
-    if isinstance(p, int | float) and not isinstance(p, bool) and 0 < p <= 1:
+    if isinstance(p, int | float) and not isinstance(p, bool) and math.isfinite(p) and 0 < p <= 1:
         out["top_p"] = float(p)
     if isinstance(k, int) and not isinstance(k, bool) and k >= 1:
         out["top_k"] = k

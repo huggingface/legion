@@ -335,8 +335,9 @@ servers Qwen/Qwen3.8-27B (hf_jobs a100-large, namespace you, types agent, contex
   reasoning flags (named fields), `revision` (`inference.revision`) and `api_key`
   ([below](#keys-and-the-jobs-proxy)). So is a key given twice. `max_num_seqs` (the block's
   `max_working`), `tensor_parallel_size` (the flavor's GPUs, divided by any
-  `data_parallel_size` or `pipeline_parallel_size`) and, with a revision, `tokenizer_revision`
-  (unless `vllm_args` names a `tokenizer`) are filled in unless `vllm_args` sets them.
+  `data_parallel_size` or `pipeline_parallel_size`) are filled in unless `vllm_args` sets them.
+  With a revision, `--tokenizer-revision` is the same unless `vllm_args` names a `tokenizer`
+  or its `tokenizer_revision`.
 - **Failures** stop the launch with the reason and the job's last log lines, show in `legion
   status`, and cancel the group's jobs: an image that does not pull, vLLM running out of memory
   (a `max_model_len` the GPU cannot hold), or no answer within `startup_timeout` (also when

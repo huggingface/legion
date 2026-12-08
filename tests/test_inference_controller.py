@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from legion.controller.api import create_app
+from legion.controller.inference import generation_defaults
 from legion.controller.jobs import FakeJobsClient
 from legion.controller.reconcile import rebuild_from_jobs, reconcile
 from legion.controller.store import Store
@@ -466,6 +467,7 @@ def sampling(resolved: dict) -> dict:
     # do_sample false is greedy; a top_k of 0 is top-k off
     (ROUTER, {"do_sample": False, "temperature": 0.6, "top_p": 0.95}, {"temperature": 0.0}),
     (ROUTER, {"temperature": 0.7, "top_k": 0}, {"temperature": 0.7}),
+    (ROUTER, {"temperature": float("inf"), "top_p": float("nan"), "top_k": 5}, {"top_k": 5}),
     # no generation_config.json (404) or none of its fields: nothing is sent but the spec's
     (ROUTER, None, {}),
     ({**ROUTER, "top_k": 40}, None, {"top_k": 40}),
@@ -477,6 +479,12 @@ async def test_apply_pins_sampling_from_the_spec_then_the_hubs_generation_config
     resolved = await apply_sampling(store, clock, inference, model,
                                     {model: generation} if generation else None)
     assert sampling(resolved) == expected
+
+
+def test_nonfinite_hub_defaults_are_never_pinned():
+    """A generation_config.json's Infinity or NaN would be stored as null: not a default."""
+    assert generation_defaults({"temperature": float("inf"), "top_p": float("nan"),
+                                "top_k": 5}) == {"top_k": 5}
 
 
 @pytest.mark.parametrize(("inference", "model"), [

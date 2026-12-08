@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import os
@@ -569,12 +570,14 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
 
 
 def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
-                  managed: bool = False, account_failure: bool = False) -> dict[str, list[dict]]:
+                  managed: bool = False, account_failure: bool = False,
+                  sampling: dict | None = None) -> dict[str, list[dict]]:
     """A fresh sweep attempt's world, faked where tests cannot reach: the Hub (the task pin, the
     bucket check), the model probe, Slurm (each job up at once) and the run's controller, whose
     swarm runs one agent to a 0 reward at once. `crash`: r0's worker crashes. `egress`: r0's
     worker cannot start a Trial (Harbor's egress probe keeps failing), so its agent leaves the
-    loop as `egress_probe_failed` with no Trial, and the loop keeps running."""
+    loop as `egress_probe_failed` with no Trial, and the loop keeps running. `sampling`: what a
+    managed run's controller pinned (the Hub's defaults)."""
     monkeypatch.setattr(sources, "resolve_task", fake_worker.resolve)
     monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
@@ -632,9 +635,10 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
             saved_spec = swarms[name]['spec'] if managed else {"compute": {"kind": "slurm"}}
             if managed:
                 for item in saved_spec['types'].values():
-                    item['resolved_model'] = {'model_id': 'test-model', 'inference': {
+                    item['resolved_model'] = {'model_id': item['model'], 'inference': {
                         'urls': ['http://model.example/v1'], 'hf_jobs': {
-                            'flavor': 'a10g-small', 'tool_call_parser': 'hermes'}}}
+                            'flavor': 'a10g-small', 'tool_call_parser': 'hermes'}},
+                        **(sampling or {})}
             count = swarms[name]['count']
             return httpx.Response(200, json={"spec": saved_spec, "status": {
                 "agents_total": count, "pending_prompts": 0,
@@ -1700,6 +1704,88 @@ def test_managed_sweep_runs_selection_before_server_cleanup(matrix, tmp_path, mo
         resumed = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root), *profile_args])
         assert resumed.exit_code == 0, resumed.output
         assert route.call_count == 1
+
+
+HUB_SAMPLING = {'temperature': 0.6, 'top_p': 0.95, 'top_k': 20}
+CHOICE = {'choices': [{'message': {'content': '<choice>1</choice>'}}],
+          'usage': {'prompt_tokens': 5, 'completion_tokens': 2}}
+
+
+def _managed(matrix, monkeypatch, selector: str = '', model: str = 'test-model') -> None:
+    """The matrix's runs on hf_jobs servers, with a size-2 selector (`selector`: more lines)."""
+    spec = matrix.parent / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('model: test-model', f'model: {model}').replace(
+        '  urls: [http://model.example/v1]',
+        '  api_key_env: HF_INFERENCE_TOKEN\n  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
+    monkeypatch.setenv('HF_INFERENCE_TOKEN', 'test-inference-key')
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n  draws: 1\n' + selector)
+
+
+def _standalone(monkeypatch) -> list:
+    """The selector-only server, faked: each block it is asked to serve, answered at the solo
+    runs' URL."""
+    asked = []
+
+    @contextlib.contextmanager
+    def serve(root, model, inference, namespace, env, say):
+        asked.append(inference)
+        yield inference.model_copy(update={'urls': ['http://model.example/v1']})
+
+    monkeypatch.setattr(sweep, '_standalone_selector_server', serve)
+    return asked
+
+
+def test_managed_sweep_resume_reuses_a_cache_made_with_hub_sampling(matrix, tmp_path, monkeypatch,
+                                                                    respx_mock):
+    """The selector samples as the workers' controllers resolved (the Hub's defaults); once the
+    servers are gone, a resume replays its complete cache, with no new server or call."""
+    _managed(matrix, monkeypatch)
+    root = tmp_path / 'runs'
+    _fake_cluster(monkeypatch, root, crash=False, managed=True, sampling=HUB_SAMPLING)
+    route = respx_mock.post('http://model.example/v1/chat/completions').respond(200, json=CHOICE)
+    args = ['sweep', str(matrix), '--root', str(root)]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    sent = json.loads(route.calls[0].request.content)
+    assert {k: sent.get(k) for k in HUB_SAMPLING} == HUB_SAMPLING
+    asked = _standalone(monkeypatch)
+    resumed = CliRunner().invoke(app, args)
+    assert resumed.exit_code == 0, resumed.output
+    assert route.call_count == 1 and asked == []
+
+
+def test_an_explicit_selector_inference_keeps_its_own_sampling(matrix, tmp_path, monkeypatch, respx_mock):
+    """selector.inference borrows the retained servers of the same model and block, but samples as
+    it says: no worker top_p or top_k fills its unset fields."""
+    _managed(matrix, monkeypatch, selector='  inference:\n    api_key_env: HF_INFERENCE_TOKEN\n'
+             '    hf_jobs:\n      flavor: a10g-small\n      tool_call_parser: hermes\n'
+             '    temperature: 1.0\n')
+    root = tmp_path / 'runs'
+    _fake_cluster(monkeypatch, root, crash=False, managed=True, sampling=HUB_SAMPLING)
+    asked = _standalone(monkeypatch)
+    route = respx_mock.post('http://model.example/v1/chat/completions').respond(200, json=CHOICE)
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+    assert result.exit_code == 0, result.output
+    assert asked == []  # the retained servers serve it
+    sent = json.loads(route.calls[0].request.content)
+    assert sent['temperature'] == 1.0 and 'top_p' not in sent and 'top_k' not in sent
+
+
+def test_a_selector_on_another_revision_never_borrows_the_solo_servers(matrix, tmp_path, monkeypatch,
+                                                                     respx_mock):
+    """The solo runs' retained servers serve main: a selector pinned to checkpoint-200 gets its
+    own server at that revision instead (whose vLLM --revision test_servers.py checks)."""
+    _managed(matrix, monkeypatch, model='org/test-model', selector=(
+        '  inference:\n    api_key_env: HF_INFERENCE_TOKEN\n'
+        '    hf_jobs:\n      flavor: a10g-small\n      tool_call_parser: hermes\n'
+        '    revision: checkpoint-200\n'))
+    root = tmp_path / 'runs'
+    _fake_cluster(monkeypatch, root, crash=False, managed=True)
+    asked = _standalone(monkeypatch)
+    route = respx_mock.post('http://model.example/v1/chat/completions').respond(200, json=CHOICE)
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+    assert result.exit_code == 0, result.output
+    assert route.call_count == 1 and [block.revision for block in asked] == ['checkpoint-200']
 
 
 def test_managed_sweep_selector_with_team_cells(matrix, tmp_path, monkeypatch, respx_mock):
