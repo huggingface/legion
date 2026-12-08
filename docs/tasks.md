@@ -161,6 +161,39 @@ token leave registry authentication to the Compose provider. Legion keeps the wo
 `HF_TOKEN` out of the task's Compose environment, where `${HF_TOKEN}` is empty
 unless set explicitly via `[environment.env]`.
 
+### Common pitfalls
+
+- **Git LFS pointers in a verifier image.** A verifier image's `/tests/` is what Harbor runs,
+  since it skips uploading `tests/` (see above). Built from a Git checkout of the dataset
+  without LFS, the image holds each LFS-tracked file (archives, binaries, data) as a
+  ~130-byte pointer starting `version https://git-lfs.github.com/spec/v1`, and the verifier
+  fails or misgrades. Fetch the build context with `hf download` (or `snapshot_download`, or
+  run `git lfs pull` in the checkout), and fail the build on pointers in the verifier
+  Dockerfile, or run `gzip -t` on the archives it expects:
+
+  ```dockerfile
+  RUN if grep -rlI '^version https://git-lfs.github.com/spec/v1' /tests; then \
+        echo 'Git LFS pointers in /tests' >&2; exit 1; fi
+  ```
+
+- **A `nop` run doesn't test the verifier.** Doing nothing often ends `test.sh` before it
+  unpacks test assets or runs the suite, so a broken verifier image still scores 0. Validate
+  the image with the oracle or a minimal real submission, and check the verifier output shows
+  the tests ran.
+- **Restrict the agent phase, not the environment.** `network_mode = "allowlist"` under
+  `[environment]` applies from container start, so it also blocks Harbor's agent setup, such
+  as installing the harness (`nvm` and Pi). Put `network_mode` and `allowed_hosts` under
+  `[agent]` and leave `[environment]` public: Harbor applies the agent's policy after setup,
+  before the first turn, and a backend that can't switch policies after start rejects the
+  task rather than run it unrestricted. Legion adds the inference host and its resources'
+  hosts, such as the board's, itself.
+
+  ```toml
+  [agent]
+  network_mode = "allowlist"
+  allowed_hosts = ["pypi.org", "files.pythonhosted.org"]  # what the task needs
+  ```
+
 ## Grade in the verifier
 
 A task grades itself. Its grading lives in `tests/`: Harbor runs `tests/test.sh` after the
