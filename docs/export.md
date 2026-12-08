@@ -187,7 +187,10 @@ bucket's root. Each run goes to one leaf:
   `preparing`, `running`, ...), a sweep attempt folder in such a phase, or a local run that has
   not ended is refused before anything is exported. A Slurm or bucket run has no end marker:
   track it after `legion stop`. A run without a spec, `mode:` or task repo, or whose
-  spec doesn't compile, is skipped ("not tracked: NAME ..."). A run with no Trial, which `legion results` leaves out, joins the one
+  spec doesn't compile, is skipped ("not tracked: NAME ..."). So is a Slurm run whose spec
+  sets a `tools_dir` or `resources_dir` outside the run (or reached through a link out of
+  it), or one with an unreadable file: the export hashes their content offline. A run with no
+  Trial, which `legion results` leaves out, joins the one
   leaf of its path and sweep arm; with no such leaf it is skipped ("no scored rows"). Each
   leaf's line is printed as it is uploaded.
 

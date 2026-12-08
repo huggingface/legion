@@ -2,6 +2,7 @@
 in any form, nothing read through a symlink, and unfinished attempts shown as such."""
 
 import json
+import os
 import re
 import shutil
 from datetime import UTC, datetime
@@ -503,6 +504,35 @@ def test_track_hashes_a_sweeps_staged_folders_by_content_not_path(tmp_path, hub)
     output, meta, manifest = track("other")
     assert "pools runs whose spec_digest differ" in output and meta["spec_digest"] is None
     assert len(manifest["specs"]) == 2 and len({r[3] for r in manifest["runs"]}) == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads an unreadable file")
+def test_track_skips_a_run_whose_folders_are_outside_it_or_unreadable(tmp_path, hub):
+    """A Slurm run's spec_digest hashes the tools_dir and resources_dir its spec sets only inside
+    the run: one outside it (an absolute path, `../`, a link out) or unreadable skips that run's
+    arm, and the other arms are still tracked."""
+    stores, _ = hub
+    outside = tmp_path / "outside"
+    write(outside / "check.py", "SECRET = 1\n")
+    staged = "tools_dir: tools\nresources_dir: resources\n"
+    root = tracked_sweep(tmp_path / "sweep", [
+        ("good", "p1", staged, 1.0), ("absolute", "p1", f"tools_dir: {outside}\n", 1.0),
+        ("parent", "p1", "resources_dir: ../../../../outside\n", 1.0),  # experiment/ up to tmp_path
+        ("link", "p1", "resources_dir: ../linked\n", 1.0), ("unreadable", "p1", staged, 1.0)])
+    for n in (0, 4):
+        write(root / f"c{n}/sweep-abc-c{n}-r0/experiment/tools/check.py", "X = 1\n")
+    (root / "c3/sweep-abc-c3-r0/linked").symlink_to(outside)  # in the run, out of its reach
+    (root / "c4/sweep-abc-c4-r0/experiment/tools/check.py").chmod(0)
+    res = CliRunner().invoke(cli.app, ["export", str(root), "--output_dir", str(tmp_path / "out"),
+                                       "--push-to-hub"])
+    assert res.exit_code == 0 and res.output.count("tracked: hf://") == 1, res.output
+    for n, field in ((1, "tools_dir"), (2, "resources_dir"), (3, "resources_dir")):
+        assert f"sweep-abc-c{n}-r0 (broken spec: {field}: {outside} is not a folder inside the run)" \
+            in res.output
+    assert "sweep-abc-c4-r0 (broken spec: [Errno 13] Permission denied" in res.output
+    (leaf,) = tracked_leaves(stores["me/legion-evals"])
+    meta = json.loads(stores["me/legion-evals"].files[f"{leaf}/summary.json"])["metadata"]
+    assert meta["arms"] == ["good"] and meta["spec_digest"]
 
 
 def test_track_never_mixes_two_exports_in_one_leaf(tmp_path, hub):

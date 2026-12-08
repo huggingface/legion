@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -59,11 +60,26 @@ def compiled(source: export.Source) -> tuple[dict | None, str | None]:
         return None, None  # a sweep cell whose setup failed before staging its experiment
     try:
         spec = Spec.load(path, env)
-        folders = pack_folders(spec.tools_dir, spec.resources_dir).version  # spec_digest's
-        return compile_spec(spec, spec.task.model_dump(mode="json"), folders=folders).model_dump(
-            mode="json", by_alias=True, exclude_none=True), "experiment/spec.yaml"
-    except (ValueError, yaml.YAMLError) as e:  # a failed attempt's spec or folders: skip its run
-        raise ValueError(f"{source.name} (broken spec: {str(e).splitlines()[0]})") from e
+        folders = pack_folders(*(_staged(root, spec, f) for f in ("tools_dir", "resources_dir")))
+        swarm = compile_spec(spec, spec.task.model_dump(mode="json"), folders=folders.version)
+        return swarm.model_dump(mode="json", by_alias=True, exclude_none=True), "experiment/spec.yaml"
+    # a failed attempt's spec, or folders outside the run or unreadable: skip its run, not all
+    except (ValueError, OSError, yaml.YAMLError) as e:
+        why = e.args[0][0][2] if isinstance(e, shutil.Error) else str(e)  # copytree's, per file
+        raise ValueError(f"{source.name} (broken spec: {why.splitlines()[0]})") from e
+
+
+def _staged(root: Path, spec, field: str) -> Path:
+    """The spec's `field` folder, hashed into its spec_digest: legion's built-in one unless the
+    spec sets it, and then only a folder inside the run, as export reads (a missing one is left
+    out). Spec.load resolved the path, so a link out of the run lands outside it."""
+    path, inside = getattr(spec, field), root.resolve()
+    if path == type(spec).model_fields[field].default.resolve():
+        return path
+    if not (path.is_relative_to(inside)
+            and (not path.exists() or export.safe_dir(root, path.relative_to(inside)))):
+        raise ValueError(f"{field}: {path} is not a folder inside the run")
+    return path
 
 
 # what differs between a config's runs: endpoint URLs, board Spaces, and the paths of the folders
