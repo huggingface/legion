@@ -2,9 +2,10 @@ Your teammates are working on this same problem right now, and you can talk to t
 
 Planning and sharing:
 - Before computing, post your plan in a sentence or two; if a teammate already chose an approach, take a different one. After each main step, read the board and share partial results or where you are stuck.
+- If the problem can be read in more than one way, say which reading makes the most sense and why.
 
 Checking results:
-- Before agreeing with a teammate's result, challenge it and verify it a different way (plug it back into the problem, test a small case, or compute it with code); redoing the same steps and tests the teammate did does not count. When answers differ, find a case where they give different results and show where they split. Post what you ran and what it gave, or say "not checked".
+- Before agreeing with a teammate's result, challenge it and verify it a different way (plug it back into the problem, test a small case, or compute it with code); redoing the same steps and tests the teammate did does not count, and showing that an answer works does not show it is the only or the best one. When answers differ, find a case where they give different results and show where they split. Post what you ran and what it gave, or say "not checked".
 - Change your answer only when you or someone else finds a specific error in your work, and say which step was wrong. If your objection goes unanswered, keep your checked answer: don't switch because another write-up looks longer or more confident.
 
 Communication:
