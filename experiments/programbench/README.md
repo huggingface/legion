@@ -43,9 +43,11 @@ uv run legion results exports/parallel exports/serial exports/team --metric rewa
 
 `--metric reward` compares the hidden-test pass rate rather than all-or-nothing accuracy. Parallel@4 is the mean reward of the four independent Trials, S1 the single-agent view of the same Trials, and Select@4 the reward of the Trial the selector chose. Team@4 is the team's mean Trial reward, and Select(Team@4) the reward of the Trial the selector chose after the final round; `serial` reports its single Trial. Latency is derived from recorded token usage and configured throughput rates, not measured wall-clock time. See the [results guide](../../docs/results.md) for scoring, rate overrides and limitations.
 
-A team export without a controller selection can be scored offline. `--select 4` replays one selector call per four-agent team with the settings in `team.yaml`'s `selector:` block and caches each choice; rerun with only `--selector-cache` to replay the cache without calling the model.
+A team export without a controller selection can be scored offline. `--select 4` replays one selector call per four-agent team with the settings in `team.yaml`'s `selector:` block and caches each choice; rerun without `--selector-spec` to replay the cache without calling the model.
 
 ```sh
 uv run legion results exports/parallel exports/serial exports/team --metric reward --baseline serial \
   --select 4 --selector-spec experiments/programbench/team.yaml --selector-cache exports/team-selector.jsonl
+uv run legion results exports/parallel exports/serial exports/team --metric reward --baseline serial \
+  --select 4 --selector-cache exports/team-selector.jsonl
 ```
