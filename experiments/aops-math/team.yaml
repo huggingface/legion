@@ -35,7 +35,7 @@ workers:
   agents_per_worker: ${N:-4}
   turn_timeout: 6m
 loop:
-  prompt: "Read the board first. If you have not posted yet, post a one-line plan before you compute. Answer any message that asks you something or disputes your work; post your answer with its key evidence before you stop. Before you reply to a teammate's result, check it a different way (plug it in, test a small case, or use code) and post what you got, or write \"not checked\". If a teammate posted a different answer, reply to their argument (name the step you think is wrong, or test their answer) before you finalize. Continue until /app/answer.txt holds your final answer, then stop."   # wake-up prompt from the prompt-dev rounds (L5d; HuggingFaceSwarms board 10042/10050)
+  prompt: "Read the board first; if you haven't posted, post a one-line plan. Answer any message that asks you something or disputes your work. Before you reply to a teammate's result, check it a different way and post what you got, or say \"not checked\". If a teammate posted a different answer, reply to their argument (name the step you think is wrong, or test their answer) before you finalize. Continue until /app/answer.txt holds your final answer, then stop."   # wake-up prompt from the prompt-dev rounds (HuggingFaceSwarms board 10042/10050/10058)
   every: 24h          # no timed re-prompts: agents are prompted once, then woken by board posts
   notices: true
   on: ["message_board.channel", "message_board.mention", "message_board.thread"]
