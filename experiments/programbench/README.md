@@ -1,52 +1,51 @@
-# ProgramBench with repository collaboration
+# ProgramBench
 
-Two agents implement their own copies of the csview task from
-[ProgramBench](https://huggingface.co/datasets/HuggingFaceSwarms/ProgramBench)
-and exchange original source through a private HF dataset. Each agent still
-builds and submits its own solution. A merged collaboration PR is not a
-successful benchmark submission.
+The [ProgramBench dataset](https://huggingface.co/datasets/HuggingFaceSwarms/ProgramBench/tree/fdf7efadb9f42aeec6459765c1cd3172aef629b8) contains 200 cleanroom reconstruction tasks. Each task gives the agent a compiled `./executable` and its documentation in `/workspace`; the agent writes an original program and a `./compile.sh` that builds `./executable` from it. The verifier rebuilds the submission in a separate sandbox and runs the task's hidden tests: the reward is the fraction that pass. Each task carries the upstream LICENSE and ATTRIBUTION files of its tests; the programs' and images' own terms apply.
 
-## Setup
+| Spec | Evaluation |
+| --- | --- |
+| [parallel.yaml](parallel.yaml) | Four independent agents and a selector: Parallel@4, S1, Select@4 |
+| [serial.yaml](serial.yaml) | One agent with the output budget of four: `serial` |
+| [team.yaml](team.yaml) | Four agents building one program in a shared repository, with a message board and a selector: Team@4, Select(Team@4) |
 
-- Install Legion (`uv sync`) and Docker with Compose: the spec runs `compute: local` with `backend: docker` ([Local runs](../README.md#local-runs)).
-- Create a private HF dataset in your personal account with an initial README commit on `main`.
-- Set `HF_REPO_ID` to its `<your-username>/<name>`, `HF_REPO_TOKEN` to a credential with
-  write access to it, and `HF_INFERENCE_TOKEN` to a model credential with Inference Providers
-  permission for your personal billing account. Keep those credentials separate.
-- Git must be installed in the task image. Configure HF Git authentication if
-  your task dataset requires it.
+All specs use Qwen/Qwen3.5-9B with thinking off and default to local compute with Podman. Agents work for up to 2 hours (6 hours for `serial`) from their first turn, with 32,768 output tokens each and 2,048 more for the final round; `serial` gets 137,216 plus 2,048. Every arm asks for a `./compile.sh` that produces a self-contained `./executable` binary or standalone bundle rather than importing loose source files from `/workspace/<program>/`.
+
+In `team.yaml`, each agent's `/workspace` is a checkout of one repository on the worker ([shared repository](../../docs/local-repo.md)). `main` starts empty, the reference executable and documentation stay untracked, and agents sync, commit and publish small changes to `main`. Agents are prompted again every 20 minutes when idle, and sooner when a teammate posts on `#general`. [team.md](team.md) asks them to split the program into components early, keep `main` compiling, and sync from `main` in the final round, so each Trial grades the team's program. The task image needs `git` 2.9 or newer.
+
+Start an OpenAI-compatible vLLM server with tool calling enabled, reachable from the controller and Trial containers. Set `HF_TOKEN` if required for dataset access. If inference requires authentication, set `INFERENCE_API_KEY_ENV` to the name of the variable holding the key. The pinned tasks use allowlist networking; use Podman or local Docker as described in the [local guide](../../docs/local.md). Each task's `task.toml` asks for 12 CPUs and 8 GiB per Trial. Choose a task with `TASK_ID` (default `rvben--rumdl.2d75c4d`) and a team or cohort size with `N` (default 4):
 
 ```sh
-uv run legion launch experiments/programbench/team.yaml
-uv run legion status programbench-repo
-uv run legion stop programbench-repo --delete --yes
+export SERVER_URL=http://model-host:8000/v1
+TASK_ID=wfxr--csview.8ac4de0 uv run legion launch experiments/programbench/team.yaml
+uv run legion export .legion/team-4-YYYYMMDD-HHMMSS --output_dir exports/team
+uv run legion results exports/team --metric reward
 ```
 
-The example starts a local board and one worker with two agents. Both receive one
-start prompt and at most 60 model turns; the loop ends after that round. Inference
-uses the inference key's default billing account through the HF router, with no org bill-to
-header. No pricing is supplied, so displayed
-zero cost does not mean free inference. For multiple workers, use an existing shared board URL or a
-Space setup supported by the board resource; the configured repository is already
-shared across all workers.
-
-See [repository tools](../../docs/hf-repo.md) for the clone, commit, PR, review,
-merge, and sync workflow. Keep the task's reference executable and hidden tests out
-of the collaboration repository. Reuse a dataset only when you intend to retain
-its previous source and PRs.
-
-## Results
-
-The spec is `mode: team` with `selector.enabled: true`: once the round ends and the worker has synced,
-the controller asks the workers' model to choose one agent's Trial, read from its trajectory
-and final answer. `legion results` reports Team@2 (mean Trial accuracy over the two agents'
-own submissions) and Select(Team@2) (the chosen Trial's grade). Select(Team@2) latency adds the
-selector call to the team's critical path, and its tokens add the selector's. A team export
-without a controller selection can be scored offline
-([results guide](../../docs/results.md#team-selection)); the spec's `${HF_REPO_ID}` must be set,
-as for a launch:
+For all 200 tasks, configure a [Slurm profile](../../docs/slurm.md), export `VENV` and `BUCKET_ID`, and use the same profile, endpoint and output root when resuming. The parallel and team sweeps run 16 CPUs and 32G per worker, the serial sweep 8 CPUs and 16G. Run parallel and team concurrently; export team results before starting the serial sweep with per-task token budgets matched to team usage. Without `--match-tokens`, serial uses its configured budget.
 
 ```sh
-HF_REPO_ID=<your-username>/<name> uv run legion results exports/team --select 2 \
-  --selector-spec experiments/programbench/team.yaml --selector-cache exports/team-selector.jsonl
+sweep_mode() {
+  mode=$1
+  shift
+  uv run legion sweep "experiments/programbench/sweep-$mode.yaml" --profile hfc-slurm \
+    --inference.urls "$SERVER_URL" --secrets secrets.env --root "runs/programbench-$mode" "$@"
+}
+sweep_mode parallel &
+parallel_pid=$!
+sweep_mode team
+uv run legion export runs/programbench-team --output_dir exports/team
+sweep_mode serial --match-tokens exports/team
+wait "$parallel_pid"
+uv run legion export runs/programbench-parallel --output_dir exports/parallel
+uv run legion export runs/programbench-serial --output_dir exports/serial
+uv run legion results exports/parallel exports/serial exports/team --metric reward --baseline serial
+```
+
+`--metric reward` compares the hidden-test pass rate rather than all-or-nothing accuracy. Parallel@4 is the mean reward of the four independent Trials, S1 the single-agent view of the same Trials, and Select@4 the reward of the Trial the selector chose. Team@4 is the team's mean Trial reward, and Select(Team@4) the reward of the Trial the selector chose after the final round; `serial` reports its single Trial. Latency is derived from recorded token usage and configured throughput rates, not measured wall-clock time. See the [results guide](../../docs/results.md) for scoring, rate overrides and limitations.
+
+A team export without a controller selection can be scored offline. `--select 4` replays one selector call per four-agent team with the settings in `team.yaml`'s `selector:` block and caches each choice; rerun with only `--selector-cache` to replay the cache without calling the model.
+
+```sh
+uv run legion results exports/parallel exports/serial exports/team --metric reward --baseline serial \
+  --select 4 --selector-spec experiments/programbench/team.yaml --selector-cache exports/team-selector.jsonl
 ```
