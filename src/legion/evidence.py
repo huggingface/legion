@@ -518,8 +518,8 @@ def _parallel(group: list[dict], first: dict, complete: bool, scored: list[dict]
 def _parallel_reward(group: list[dict], first: dict, complete: bool, scored: list[dict], *,
                      clean: bool, single_task: bool) -> dict[str, dict]:
     """A fixed, non-race cohort's continuous-reward arms besides `Parallel@k`: `S1` (the mean
-    Trial reward at a single Trial's cost), `Best@k` (the oracle best Trial's reward) and, with
-    a selector, `Select@k` (the chosen Trial's reward)."""
+    Trial reward at a single Trial's cost) and, with a selector, `Select@k` (the chosen Trial's
+    reward)."""
     k = first.get('planned_agents') or len(group)
     complete = complete and len(scored) == k
     full_cohort = clean and single_task and len(group) == k
@@ -527,16 +527,11 @@ def _parallel_reward(group: list[dict], first: dict, complete: bool, scored: lis
     tokens = (first.get('tokens') or {}) if full_cohort else {}
     output, inp = tokens.get('output'), tokens.get('total_input')
     total = inp + output if inp is not None and output is not None else None
-    rewards = [r['reward'] for r in scored]
     clocks = [r.get('agent_latency_s') for r in group]
-    metrics = {
-        'S1': _metric(statistics.fmean(rewards) if complete else None,
-                      statistics.fmean(clocks) if complete and straggler is not None else None,
-                      output / k if complete and output is not None else None,
-                      total / k if complete and total is not None else None, metric='reward'),
-        f'Best@{k}': _metric(max(rewards) if complete else None, straggler if complete else None,
-                             output if complete else None, total if complete else None, metric='reward'),
-    }
+    metrics = {'S1': _metric(statistics.fmean(r['reward'] for r in scored) if complete else None,
+                             statistics.fmean(clocks) if complete and straggler is not None else None,
+                             output / k if complete and output is not None else None,
+                             total / k if complete and total is not None else None, metric='reward')}
     if _selects(first):
         metrics[f'Select@{k}'] = _selected(first, scored, complete=complete, full_cohort=full_cohort,
                                            output=output, total=total, metric='reward')

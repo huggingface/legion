@@ -78,7 +78,6 @@ A parallel cohort without `stop_on_success` also reports a reward breakdown next
 | Arm | Reward | Derived latency | Tokens |
 | --- | --- | --- | --- |
 | S1 | Mean Trial reward | Mean worker clock | A k-th of the cohort's |
-| Best@k | The best Trial's reward (an oracle) | Largest worker clock | The cohort's |
 | Select@k | The controller's chosen Trial's reward | Largest worker clock plus selector calls | The cohort's plus the selector's |
 
 A first-success cohort's peers are cancelled once one passes, so it reports `Parallel@k` alone.

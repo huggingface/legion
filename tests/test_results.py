@@ -807,19 +807,17 @@ def test_native_parallel_reward_compares_worker_latency_and_paired_counts(tmp_pa
     assert result.exit_code == 0, result.output
     reward = json.loads(result.output)
     assert reward['metric'] == 'reward'
-    assert set(reward['arms']) == {'serial', 'Parallel@2', 'S1', 'Best@2', 'Select@2'}
+    assert set(reward['arms']) == {'serial', 'Parallel@2', 'S1', 'Select@2'}
     parallel = reward['arms']['Parallel@2']
     assert parallel['reward']['mean'] == pytest.approx(.625)
     assert parallel['latency_s']['mean'] == 6.5
     assert parallel['tokens'] == {'output_mean': 20, 'total_mean': 30}
-    # The continuous-reward breakdown: the mean Trial at one Trial's cost, the oracle best Trial
-    # and the selector's chosen Trial (agent a, reward 1), each at its own clock and tokens.
-    s1, best, chosen = (reward['arms'][a] for a in ('S1', 'Best@2', 'Select@2'))
-    assert (s1['kind'], best['kind'], chosen['kind']) == ('solo', 'best', 'select')
+    # The continuous-reward breakdown: the mean Trial at one Trial's cost and the selector's
+    # chosen Trial (agent a, reward 1), each at its own clock and tokens.
+    s1, chosen = (reward['arms'][a] for a in ('S1', 'Select@2'))
+    assert (s1['kind'], chosen['kind']) == ('solo', 'select')
     assert s1['reward']['mean'] == pytest.approx(.625) and s1['tokens'] == {'output_mean': 10, 'total_mean': 15}
     assert s1['latency_s']['mean'] == pytest.approx((12 + 6 + 1 + .5) / 4)  # mean agent clock
-    assert best['reward']['mean'] == 1 and best['latency_s']['mean'] == 6.5
-    assert best['tokens'] == {'output_mean': 20, 'total_mean': 30}
     assert chosen['reward']['mean'] == 1 and chosen['latency_s']['mean'] == 40
     assert chosen['tokens'] == {'output_mean': 23, 'total_mean': 38}
     pair = next(p for p in reward['pairwise'] if (p['baseline'], p['arm']) == ('serial', 'Parallel@2'))
@@ -857,9 +855,9 @@ def test_named_reward_export_mixing_ordinary_and_race_parallel_runs(tmp_path, ra
     result = CliRunner().invoke(app, ['results', '--arm', f'mine={path}', '--metric', 'reward', '--json'])
     assert result.exit_code == 0, result.output
     arms = json.loads(result.output)['arms']
-    assert set(arms) == {'mine Parallel@2', 'mine S1', 'mine Best@2'}
+    assert set(arms) == {'mine Parallel@2', 'mine S1'}
     assert arms['mine Parallel@2']['reward'] == {'mean': .5, 'ci95': [.5, .5], 'tasks': 2}
-    assert arms['mine Best@2']['reward']['tasks'] == 1  # the race cohort has no Best@k
+    assert arms['mine S1']['reward']['tasks'] == 1  # the race cohort has no S1
 
 
 def test_raw_run_reward_cli_and_option_errors(tmp_path):

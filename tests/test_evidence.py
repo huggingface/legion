@@ -519,7 +519,7 @@ def test_reward_race_needs_full_grades_and_uses_full_cohort_latency(mode, arm, l
               'latency_s': 12, 'latency_complete': True, 'tokens': {'output': 20, 'total_input': 10}}
     peer = {**winner, 'agent': 'b', 'reward': .5, 'agent_latency_s': 10}
     summary = evidence.summarize([winner, peer], metric='reward')
-    assert set(summary['arms']) == {arm}  # a race censors its peers: no S1, Best@k or Select@k
+    assert set(summary['arms']) == {arm}  # a race censors its peers: no S1 or Select@k
     assert summary['per_task'][0]['arms'][arm] == {
         'reward': .75, 'latency_s': latency_s, 'output_tokens': 20, 'total_tokens': 30}
     partial = evidence.summarize([winner, {**peer, 'reward': None, 'exception_type': 'CancelledError'}],

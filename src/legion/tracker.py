@@ -221,8 +221,8 @@ def scores(rows: list[dict], head: str) -> tuple[dict | None, list[dict], int, d
                 "stderr": None}  # results gives a bootstrap ci95, not a stderr
                for name, data in (("accuracy", accuracy), ("reward", reward))
                for arm, value in data["arms"].items()]
-    # An arm's latency and tokens are the same by either metric; reward-only arms (a parallel
-    # run's Best@k and Parallel@k) add theirs.
+    # An arm's latency and tokens are the same by either metric; the reward-only arm (a parallel
+    # run's Parallel@k) adds its own.
     costs = accuracy["arms"] | {arm: v for arm, v in reward["arms"].items() if arm not in accuracy["arms"]}
     metrics += [{"score_name": name, "scorer": "legion", "reducer": arm, "name": name,
                  "value": mean, "params": params, "stderr": None}
