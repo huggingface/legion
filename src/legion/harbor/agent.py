@@ -109,6 +109,8 @@ class Channel:
     context_window: int | None = None
     max_tokens: int | None = None  # Pi's maxTokens (inference.max_tokens; None -> DEFAULT_PI_MAX_TOKENS)
     chat_template_kwargs: dict[str, bool | str] | None = None
+    # Pi's samplingParams (resolved_model's temperature, top_p, top_k): sent on every request
+    sampling: dict[str, float | int] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
     metered: bool = False  # the gateway counts each call (resources.gateway): no turn usage
     # Remaining output budget for the loop or final round; None when its cap is unset.
@@ -684,8 +686,10 @@ class LegionPi(TurnServer, Pi):
         """Harbor's models.json with the channel's endpoint: its base URL, the model's
         `contextWindow` (Pi's default is 128000, more than many servers take), `maxTokens`
         (`inference.max_tokens`, else `DEFAULT_PI_MAX_TOKENS` clamped to the known context
-        window minus `OUTPUT_MARGIN_TOKENS`; Pi also clamps each request to the room left) and
-        the provider's `headers` (behind a gateway also X-World-Token, `$NAME` like the key: Pi
+        window minus `OUTPUT_MARGIN_TOKENS`; Pi also clamps each request to the room left),
+        `samplingParams` (the resolved temperature, top_p and top_k, which Pi merges into every
+        OpenAI Chat Completions or Responses request, compaction included) and the provider's
+        `headers` (behind a gateway also X-World-Token, `$NAME` like the key: Pi
         resolves header values as it does apiKey). A copy (no secret: the key is a `$NAME`
         reference) goes to the Trial's agent dir, for the operator."""
         models = super()._build_custom_models_json(access, model_id)
@@ -712,6 +716,8 @@ class LegionPi(TurnServer, Pi):
                     )
                 if ch.context_window:
                     model["contextWindow"] = ch.context_window
+                if ch.sampling:
+                    model["samplingParams"] = dict(ch.sampling)
                 if ch.max_tokens is not None:
                     model["maxTokens"] = ch.max_tokens
                 else:

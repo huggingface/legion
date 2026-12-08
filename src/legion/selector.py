@@ -29,9 +29,10 @@ from legion.selector_config import DEFAULT_SELECTOR_TIMEOUT
 MAX_TEXT = 64000
 MAX_OBSERVATION = 4000
 DRAWS = 4
-# No temperature is sent: the server's generation config (or the provider's default) samples, as
-# it does for the workers, whose Pi requests omit it. Caches record it, so a cache made by an
-# earlier legion, which sent temperature 0, is refused rather than mixed with these choices.
+# The selector samples as the workers do: the block's temperature, top_p and top_k (the workers'
+# resolved ones when it inherits their block), else the server's generation config or the
+# provider's default. Caches record it, so a cache made by an earlier legion, which sent
+# temperature 0, is refused rather than mixed with these choices.
 SAMPLING = 'server-default'
 _OLD_CACHE = 'made with temperature 0 by an earlier legion; start a new cache'
 _CONTEXT_LENGTH = re.compile(
@@ -337,7 +338,7 @@ def cache_inference(inference: Inference, model: str = '') -> dict:
     return {'request_model': inference.request_model(model), 'api_format': inference.api_format,
             'thinking_template_kwargs': inference.thinking_template_kwargs(),
             'reasoning_effort': inference.reasoning_effort, 'max_tokens': _max_output(inference),
-            'context_window': inference.context_window}
+            'context_window': inference.context_window, 'sampling': inference.sampling_params()}
 
 def _ensure_metadata(cache: Path, model: str, inference: Inference) -> None:
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -495,7 +496,8 @@ def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, m
     correction = []
     for attempt in range(2):
         limit = min(max_output, 128) if attempt and inference.reasoning_effort == 'off' else max_output
-        payload = {'model': inference.request_model(model), 'max_tokens': limit}  # no temperature (SAMPLING)
+        payload = {'model': inference.request_model(model), 'max_tokens': limit,
+                   **inference.sampling_params()}
         if (kwargs := inference.thinking_template_kwargs()) is not None:
             payload['chat_template_kwargs'] = kwargs
         elif inference.reasoning_effort not in (None, 'off', 'on'):

@@ -46,6 +46,9 @@ inference:
   context_window: 131072           # used only when the servers report none
   max_tokens: 65536                # output cap per model call, Pi's maxTokens (default 32768)
   reasoning_effort: low            # see Reasoning below
+  temperature: 0.6                 # sampling, Pi only; unset: the model's Hub defaults (Sampling below)
+  top_p: 0.95
+  top_k: 20
   metrics: true                    # urls only: scrape each server's vLLM /metrics (docs/health.md)
   api_format: openai_chat_completions  # Pi's wire API (default)
   preflight: true                     # check the models and probe tool calling (default)
@@ -68,6 +71,7 @@ inference:
 | `context_window` | The model's context window in tokens, for servers that do not report one. |
 | `max_tokens` | The output cap per model call (request), passed to Pi as `maxTokens`. Unset: 32768, clamped to `context_window - 4096` when a smaller context window is known. Pi harness only ([below](#output-tokens)). Not `loop.while.agent_output_tokens`, the agent's budget across turns. |
 | `reasoning_effort` | Reasoning mode or effort. Unset inherits on vLLM Chat Completions. See [Reasoning](#reasoning). |
+| `temperature`, `top_p`, `top_k` | Sampling sent on every model call: `temperature >= 0`, `0 < top_p <= 1`, integer `top_k >= 1`. Unset: the model's Hub `generation_config.json`, else the server's default. Pi on OpenAI Chat Completions or Responses only. See [Sampling](#sampling). |
 | `metrics` | `urls` only: scrape each server's vLLM `/metrics` into the health snapshots. |
 | `api_format` | The endpoint's [API format](#api-format). The default is `openai_chat_completions`. |
 | `preflight` | `false`: the controller never calls the endpoints, for ones that exist only inside the Trial ([below](#endpoints-inside-the-trial)). Default `true`. |
@@ -436,15 +440,43 @@ How the key travels: `Authorization: Bearer <key>` (`x-api-key: <key>` with
 jobs. A Trial's environment is the task's plus the inference key, the
 tools and the resources; `LEGION_TOKEN` and the workers' `HF_TOKEN` stay in the worker.
 
-## Sampling defaults
+## Sampling
 
-Harbor uses the settings of the selected agent and inference backend. Any sampling values
-the agent sends can override the corresponding endpoint defaults.
+`inference.temperature`, `top_p` and `top_k` set the sampling of every model call an agent
+makes (Pi's `samplingParams` in its `models.json`, compaction calls included) and of the
+selector's calls when it inherits the workers' block. A field you set always wins.
+
+For each field left unset, the controller fills in the model's own default at apply: it reads
+`generation_config.json` from the model's Hub repo (main, with the controller's `HF_TOKEN`)
+when the role runs Pi on OpenAI Chat Completions (`hf_router`, `urls`, `hf_jobs`), `model` is
+a Hub id (`org/name`), the block keeps `preflight` on, and no URL is `api.openai.com` or
+`api.anthropic.com`. `do_sample: false` there means greedy decoding: `temperature: 0`, and no
+`top_p` or `top_k`. A `top_k` of 0 or less in the file turns top-k off, so none is sent. A
+missing repo or file, a gated repo the token cannot read, or an unreachable Hub leaves the fields
+unset, as does any other block: the server's or provider's default then samples, and legion
+sends nothing. The values are pinned in the type's `resolved_model` (`temperature`, `top_p`,
+`top_k`) like the context window, kept on a re-apply that changes neither the block nor the
+model, and recorded in the tracker's `summary.json` ([export](export.md)).
+
+```yaml
+model: Qwen/Qwen3.8-27B
+inference:
+  hf_router:
+    provider: deepinfra
+  top_p: 0.9  # yours; the others from the repo's generation_config.json, where it sets them
+```
+
+The spec refuses sampling fields a request cannot carry: any of them on a Codex, Claude Code or
+Antigravity role, or with `api_format: anthropic_messages` or `google_generate_content` (Pi
+sends `samplingParams` on the OpenAI APIs only), and `top_k` on `openai_responses` or an
+`api.openai.com` URL, which reject it. The HF router passes `top_k` to its providers.
+
+Choosing values:
 
 - **Open models you serve.** Use the settings published for the exact model revision, starting
   with its `generation_config.json`. In vLLM, `--generation-config auto` is the default and
   loads the file if it exists. Check which fields your backend version honours and leave
-  those fields unset in the agent request to inherit them. [vLLM generation config][vllm-generation]
+  those fields unset to inherit them. [vLLM generation config][vllm-generation]
 - **Hosted APIs.** Leave sampling fields unset to use the provider's defaults, unless the
   evaluation calls for an explicit setting.
 - **Open models without published settings.** If the evaluation leaves decoding up to you,

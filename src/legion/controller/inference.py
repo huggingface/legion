@@ -16,17 +16,34 @@ Pi's default without one.
 The window is the smallest over the servers or providers a request may reach, each one's own,
 or `inference.context_window` for one that reports none; without either, the apply is refused.
 A block's `max_tokens` must fit that window (minus OUTPUT_MARGIN_TOKENS for the input).
+
+The same check pins each type's sampling (docs/open-models.md "Sampling"): the block's own
+`temperature`, `top_p` and `top_k`, and for an open-weights model on Pi's Chat Completions the
+fields it leaves unset from the model's Hub `generation_config.json` (`do_sample: false` is
+greedy: temperature 0). A missing, gated or unreachable file leaves them unset.
 """
 
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
+from huggingface_hub import constants, get_token
 
-from legion.models import HF_ROUTER_URL, HFRouter, Inference, SwarmSpec, max_tokens_error
+from legion.models import (
+    HF_ROUTER_URL,
+    HFRouter,
+    Inference,
+    ResolvedModel,
+    SwarmSpec,
+    max_tokens_error,
+)
+
+log = logging.getLogger(__name__)
 
 TIMEOUT_S = 15.0
 # The `check` transport when its caller passes none (None: the network). Tests and their tiny
@@ -107,6 +124,74 @@ def _router_windows(router: HFRouter, model: str, listing: Any) -> list[tuple[st
         raise InferenceError(f"no HF router provider lists tool support for {model!r}")
     return [(f"HF router provider {p.get('provider')!r}", _window(p.get("context_length")))
             for p in tools]
+
+
+# A Hub model repo id (`org/name`), which a hosted API's names (`gpt-*`, `claude-*`) are not
+_HUB_REPO = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
+# Hosted APIs of proprietary models: their defaults are the provider's, never the Hub's
+_PROPRIETARY_HOSTS = frozenset({"api.openai.com", "api.anthropic.com"})
+
+
+def hub_defaults_apply(inference: Inference, model: str, harness: str | None) -> bool:
+    """Whether `model`'s Hub generation_config.json gives the block's sampling defaults: Pi on
+    an OpenAI Chat Completions block the controller may call, serving a Hub-shaped `org/name`
+    that no proprietary API hosts."""
+    return (harness in (None, "pi") and inference.preflight
+            and inference.api_format in ("openai_chat_completions", "vllm_chat_completions")
+            and _HUB_REPO.fullmatch(model) is not None
+            and not any((urlsplit(u).hostname or "").rstrip(".") in _PROPRIETARY_HOSTS
+                        for u in inference.urls or []))
+
+
+def generation_defaults(config: Any) -> dict[str, float | int]:
+    """The sampling a generation_config.json sets: `do_sample: false` is greedy (temperature
+    0, no top_p or top_k); otherwise its temperature, top_p and top_k where valid (a top_k of
+    0 or less turns top-k off, so it sets none)."""
+    if not isinstance(config, dict):
+        return {}
+    if config.get("do_sample") is False:
+        return {"temperature": 0.0}
+    out: dict[str, float | int] = {}
+    t, p, k = config.get("temperature"), config.get("top_p"), config.get("top_k")
+    if isinstance(t, int | float) and not isinstance(t, bool) and t >= 0:
+        out["temperature"] = float(t)
+    if isinstance(p, int | float) and not isinstance(p, bool) and 0 < p <= 1:
+        out["top_p"] = float(p)
+    if isinstance(k, int) and not isinstance(k, bool) and k >= 1:
+        out["top_k"] = k
+    return out
+
+
+def fetch_generation_config(client: httpx.Client, model: str, token: str | None) -> Any:
+    """`model`'s generation_config.json on the Hub (main), or None when the repo or file is
+    missing, gated, or the Hub cannot be reached."""
+    url = f"{constants.ENDPOINT.rstrip('/')}/{model}/resolve/main/generation_config.json"
+    try:
+        r = client.get(url, headers={"Authorization": f"Bearer {token}"} if token else {},
+                       timeout=TIMEOUT_S, follow_redirects=True)
+    except httpx.HTTPError as e:
+        log.info("generation_config.json of %s: %s: %s", model, type(e).__name__, e)
+        return None
+    if r.status_code != 200:
+        log.info("generation_config.json of %s: HTTP %s", model, r.status_code)
+        return None
+    try:
+        return r.json()
+    except ValueError:
+        return None
+
+
+def pin_sampling(r: ResolvedModel, harness: str | None, client: httpx.Client,
+                 token: str | None, configs: dict[str, Any]) -> None:
+    """Fill the sampling fields `r` leaves unset from its model's Hub generation_config.json
+    when that applies (hub_defaults_apply); `configs` caches the files by model."""
+    if not hub_defaults_apply(r.inference, r.model_id, harness):
+        return
+    if r.model_id not in configs:
+        configs[r.model_id] = fetch_generation_config(client, r.model_id, token)
+    for field, value in generation_defaults(configs[r.model_id]).items():
+        if getattr(r, field) is None:
+            setattr(r, field, value)
 
 
 ANTHROPIC_VERSION = "2023-06-01"
@@ -192,8 +277,11 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
     """Pin each type's context window into `spec`, or raise InferenceError naming the type. A
     type whose block (but `max_working`, the controller's) and model are those of `previous`
     (the applied spec) keeps its window without a call: a re-apply does not need the servers
-    up, and the window stays the one its workers' Trials hold."""
+    up, and the window stays the one its workers' Trials hold. Sampling is pinned likewise
+    (pin_sampling), and kept from `previous` with the window."""
     listings: dict[tuple[str, str, str | None, str | None], Any] = {}
+    configs: dict[str, Any] = {}  # generation_config.json by model
+    hub_token = secrets.get("HF_TOKEN") or get_token()
     with httpx.Client(transport=transport or TRANSPORT) as client:
         for name, ts in spec.types.items():
             r = ts.resolved_model
@@ -212,7 +300,11 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
             if (old is not None and old.context_window and (old.inference.held(), old.model_id)
                     == (r.inference.held(), r.model_id)):
                 r.context_window = old.context_window
+                for field, value in old.sampling_params().items():
+                    if getattr(r, field) is None:
+                        setattr(r, field, value)
                 continue
+            pin_sampling(r, harness, client, hub_token, configs)
             if not r.inference.preflight:  # endpoints the controller cannot reach
                 r.context_window = r.inference.context_window
                 continue

@@ -432,6 +432,7 @@ class HarborAdapter:
         channel.context_window = r.context_window
         channel.max_tokens = r.inference.max_tokens
         channel.chat_template_kwargs = r.inference.thinking_template_kwargs()
+        channel.sampling = r.sampling_params()
         channel.headers = r.headers
 
     async def _new_trial(self, restore: bool) -> None:

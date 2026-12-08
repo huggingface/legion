@@ -63,6 +63,44 @@ def test_max_tokens_must_leave_room_for_the_input(block, error):
 
 
 @pytest.mark.parametrize("block, error", [
+    ({"temperature": -0.1}, "greater than or equal to 0"),
+    ({"temperature": True}, "must be a number, not a boolean"),
+    ({"top_p": 0}, "greater than 0"),
+    ({"top_p": 1.5}, "less than or equal to 1"),
+    ({"top_k": 0}, "greater than or equal to 1"),
+    ({"top_k": True}, "valid integer"),  # strict: YAML `true` is no 1
+    ({"top_k": 2.5}, "valid integer"),
+    # Pi sends samplingParams on the OpenAI APIs only: refused rather than dropped
+    ({"urls": ["https://api.anthropic.com"], "api_format": "anthropic_messages", "temperature": 0.5},
+     "temperature: Pi sends sampling settings on OpenAI Chat Completions and Responses only"),
+    ({"urls": ["https://g.example"], "api_format": "google_generate_content", "top_p": 0.9},
+     "not google_generate_content"),
+    ({"urls": ["https://api.openai.com/v1"], "api_format": "openai_responses", "top_k": 20},
+     "top_k: the OpenAI API does not take it"),
+    ({"urls": ["https://api.openai.com/v1"], "top_k": 20}, "top_k: the OpenAI API does not take it"),
+])
+def test_sampling_is_refused_where_a_request_cannot_carry_it(block, error):
+    with pytest.raises(ValidationError, match=error):
+        Inference(**block)
+
+
+def test_sampling_fields_are_optional_and_pinned_with_the_model():
+    """Unset by default (`${TEMPERATURE:-}` too); what a block sets is its resolved_model's."""
+    assert Inference(temperature="", top_p="").sampling_params() == {}
+    assert Inference(urls=["https://api.openai.com/v1"], api_format="openai_responses",
+                     temperature=1.0, top_p=0.5).sampling_params() == {"temperature": 1.0, "top_p": 0.5}
+    s = spec({"a": {**HB, "model": "Qwen/Qwen3.8-27B"},
+              "b": {**HB, "model": "Qwen/Small", "inference": {"urls": ["http://gpu:8000/v1"]}}},
+             {"temperature": 0.6, "top_k": 20})
+    assert s.types["a"].resolved_model.sampling_params() == {"temperature": 0.6, "top_k": 20}
+    assert s.types["b"].resolved_model.sampling_params() == {}  # its own block replaces the run's
+    with pytest.raises(ValidationError, match="harness codex does not take sampling settings"):
+        spec({"a": {**HB, "model": "gpt-5", "harbor": {**HB["harbor"], "config": {
+            **HB["harbor"]["config"], "harness": "codex"}}}},
+             {"urls": ["https://api.openai.com/v1"], "api_key_env": "K", "temperature": 1.0})
+
+
+@pytest.mark.parametrize("block, error", [
     ({"hf_router": {}}, "hf_router requires api_format: openai_chat_completions"),
     ({"urls": ["https://api.openai.com/v1"]}, "requires a vLLM-compatible endpoint"),
     ({"urls": ["https://API.OPENAI.COM./v1"]}, "requires a vLLM-compatible endpoint"),

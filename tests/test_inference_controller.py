@@ -261,6 +261,8 @@ async def test_a_controller_only_change_keeps_the_pinned_window(store, clock, jo
     seen: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
+        if (hub := fake_models.generation_config(request, None)) is not None:
+            return hub
         seen.append(request.url.host)
         return httpx.Response(200, json=reply[request.url.host])
 
@@ -361,6 +363,8 @@ async def test_apply_checks_every_url_and_pins_the_smallest_window(store, clock)
                "b": fake_models.listing(["Qwen/Small", "Qwen/Other"], 32768)}
 
     def handle(request: httpx.Request) -> httpx.Response:
+        if (hub := fake_models.generation_config(request, None)) is not None:
+            return hub
         seen.append((request.url.host, request.headers.get("authorization")))
         return httpx.Response(200, json=replies[request.url.host])
 
@@ -383,8 +387,9 @@ async def test_apply_checks_every_url_and_pins_the_smallest_window(store, clock)
 
 
 def by_host(replies: dict[str, dict]) -> httpx.MockTransport:
-    """`GET /models` answered per host."""
-    return httpx.MockTransport(lambda request: httpx.Response(200, json=replies[request.url.host]))
+    """`GET /models` answered per host (the Hub's generation_config.json: none)."""
+    return httpx.MockTransport(lambda request: fake_models.generation_config(request, None)
+                               or httpx.Response(200, json=replies[request.url.host]))
 
 
 QWEN = fake_models.listing(["qwen3.5:2b"], None)  # Ollama's: no window
@@ -424,6 +429,93 @@ async def test_a_server_without_a_window_takes_context_window_or_is_refused(
         assert r.status_code == 200, r.text
         st = (await c.get("/swarms/p")).json()
     assert st["spec"]["types"]["worker"]["resolved_model"]["context_window"] == window_or_error
+
+
+QWEN_GENERATION = {"do_sample": True, "temperature": 0.6, "top_p": 0.95, "top_k": 20}
+
+
+async def apply_sampling(store, clock, inference: dict, model: str = "Qwen/Qwen3.8-27B",
+                         generation: dict | None = None, seen: list | None = None,
+                         previous: dict | None = None):
+    """Apply `one(inference, model)` (after `previous`, a block applied first) against the fake
+    servers and Hub; the worker type's resolved_model as stored."""
+    app = create_app(store, TOKEN, clock=clock, secret_source={"VLLM_API_KEY": "v"},
+                     inference_transport=fake_models.transport(
+                         fake_models.listing([model]), seen, generation))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
+                                 headers={"Authorization": f"Bearer {TOKEN}"}) as c:
+        if previous is not None:
+            assert (await put(c, one(previous, model))).status_code == 200
+            if seen is not None:
+                seen.clear()
+        r = await put(c, one(inference, model))
+        assert r.status_code == 200, r.text
+        return (await c.get("/swarms/p")).json()["spec"]["types"]["worker"]["resolved_model"]
+
+
+def sampling(resolved: dict) -> dict:
+    return {k: resolved[k] for k in ("temperature", "top_p", "top_k") if resolved[k] is not None}
+
+
+@pytest.mark.parametrize(("inference", "generation", "expected"), [
+    # the Hub's defaults fill what the spec leaves unset; the spec's own always win
+    (ROUTER, QWEN_GENERATION, {"temperature": 0.6, "top_p": 0.95, "top_k": 20}),
+    ({**ROUTER, "top_p": 0.8, "temperature": 0.0}, QWEN_GENERATION,
+     {"temperature": 0.0, "top_p": 0.8, "top_k": 20}),
+    (GPU1, QWEN_GENERATION, {"temperature": 0.6, "top_p": 0.95, "top_k": 20}),
+    # do_sample false is greedy; a top_k of 0 is top-k off
+    (ROUTER, {"do_sample": False, "temperature": 0.6, "top_p": 0.95}, {"temperature": 0.0}),
+    (ROUTER, {"temperature": 0.7, "top_k": 0}, {"temperature": 0.7}),
+    # no generation_config.json (404) or none of its fields: nothing is sent but the spec's
+    (ROUTER, None, {}),
+    ({**ROUTER, "top_k": 40}, None, {"top_k": 40}),
+    (ROUTER, {"max_new_tokens": 2048}, {}),
+])
+async def test_apply_pins_sampling_from_the_spec_then_the_hubs_generation_config(
+        store, clock, inference, generation, expected):
+    model = "Qwen/Small" if inference is GPU1 else "Qwen/Qwen3.8-27B"
+    resolved = await apply_sampling(store, clock, inference, model,
+                                    {model: generation} if generation else None)
+    assert sampling(resolved) == expected
+
+
+@pytest.mark.parametrize(("inference", "model"), [
+    # a proprietary API's model: its provider's defaults, never the Hub's
+    ({"urls": ["https://api.openai.com/v1"], "api_key_env": "VLLM_API_KEY"}, "Qwen/Small"),
+    ({"urls": ["http://gpu:8000/v1"], "api_key_env": "VLLM_API_KEY"}, "my-model"),  # not a Hub id
+    ({"urls": ["http://gpu:8000/v1"], "preflight": False, "context_window": 32768}, "Qwen/Small"),
+    ({"urls": ["https://api.openai.com/v1"], "api_key_env": "VLLM_API_KEY",
+      "api_format": "openai_responses"}, "gpt-5"),
+])
+async def test_no_hub_defaults_where_they_do_not_apply(store, clock, inference, model):
+    seen: list[str] = []
+    resolved = await apply_sampling(store, clock, inference, model,
+                                    {model: QWEN_GENERATION}, seen)
+    assert sampling(resolved) == {} and not any(fake_models.HUB_HOST in u for u in seen)
+
+
+async def test_an_unreachable_hub_or_a_gated_repo_leaves_the_servers_defaults(store, clock):
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.host == fake_models.HUB_HOST:
+            if "Gated" in request.url.path:
+                return httpx.Response(401, text="gated")
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(200, json=fake_models.listing(["Org/Gated", "Org/Open"]))
+
+    app = create_app(store, TOKEN, clock=clock, inference_transport=httpx.MockTransport(handle))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
+                                 headers={"Authorization": f"Bearer {TOKEN}"}) as c:
+        for model in ("Org/Gated", "Org/Open"):
+            assert (await put(c, one(GPU1, model))).status_code == 200
+            st = (await c.get("/swarms/p")).json()
+            assert sampling(st["spec"]["types"]["worker"]["resolved_model"]) == {}
+
+
+async def test_a_reapply_keeps_the_pinned_sampling_without_a_hub_call(store, clock):
+    seen: list[str] = []
+    resolved = await apply_sampling(store, clock, {**GPU1, "max_working": 5}, "Qwen/Small",
+                                    {"Qwen/Small": QWEN_GENERATION}, seen, previous=GPU1)
+    assert seen == [] and sampling(resolved) == {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
 
 
 async def test_a_server_that_wants_a_key_the_controller_lacks(store, clock):

@@ -178,6 +178,9 @@ bucket's root. Each run goes to one leaf:
   a Slurm sweep stages per cell (the folders' content hashes stay in), so a sweep's cells of
   one config share one digest and one spec in manifest.json. manifest.json's specs are
   copies with the runs' secrets redacted, so a digest may not reproduce from them.
+  `temperature`, `top_p` and `top_k` are the sampling the agents sent, as the controller
+  pinned it (`resolved_model`, the model's Hub `generation_config.json` defaults included),
+  else the spec's `inference`; null when none was sent.
   `inference_endpoint` is the spec's `{hf_router: ...}` or `{hf_jobs: ...}` block, null for
   `urls` (a Slurm run's node addresses). `context_length` is the window the model is served
   with, as the controller pins it (`resolved_model.context_window`, e.g. vLLM's `max_model_len`), else the

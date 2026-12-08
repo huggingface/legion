@@ -657,6 +657,13 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     served = {**agent, "resolved_model": {**agent["resolved_model"], "context_window": 32768}}
     assert (config["context_length"], tracker.describe({**asked, "types": {name: served}}, 1)[1][
         "context_length"]) == (8192, 32768)  # the served one, once the controller pins it
+    asked, _, config = describe("inference:\n  top_p: 0.9\n")  # the spec's sampling
+    assert (config["temperature"], config["top_p"], config["top_k"]) == (None, 0.9, None)
+    (name, agent), = asked["types"].items()  # then the controller's, the Hub's defaults included
+    served = {**agent, "resolved_model": {**agent["resolved_model"], "temperature": 0.6, "top_k": 20}}
+    config = tracker.describe({**asked, "types": {name: served}}, 1)[1]
+    meta = tracker.summary([], [], {**config, "arms": ["serial"]}, "serial")["metadata"]
+    assert (meta["temperature"], meta["top_p"], meta["top_k"]) == (0.6, 0.9, 20)
     budgets = "agents:\n  roles:\n    a: {count: 1, inference: {max_tokens: 10}}\n    b: {count: 1}\n"
     assert describe(budgets, mode="team")[2]["max_tokens"] is None  # the roles disagree
     cohort = [{"job": "j", "agent": agent, "trial": "t1", "task": "x", "mode": "parallel",

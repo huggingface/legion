@@ -262,6 +262,16 @@ def test_selector_sends_no_temperature_and_a_full_turn_budget(effort, window, fi
         assert 14000 < len(requests[0]['messages'][1]['content']) < 14500
 
 
+@respx.mock
+def test_selector_sends_its_blocks_sampling():
+    route = respx.post('http://test/v1/chat/completions').mock(return_value=httpx.Response(
+        200, json={'choices': [{'message': {'content': '<choice>2</choice>'}}]}))
+    inference = Inference(urls=['http://test/v1'], temperature=0.6, top_p=0.95, top_k=20)
+    assert choose([('a', None), ('b', None)], model='m', inference=inference, usage=[]) == 1
+    request = json.loads(route.calls[0].request.content)
+    assert (request['temperature'], request['top_p'], request['top_k']) == (0.6, 0.95, 20)
+
+
 def test_a_cache_from_before_server_sampling_is_refused(tmp_path):
     inference = Inference(urls=['http://test/v1'], max_tokens=64)
     cache = tmp_path / 'old.jsonl'  # an earlier legion's: it sent temperature 0

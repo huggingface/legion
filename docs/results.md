@@ -220,9 +220,12 @@ seconds. If the first response needs correction, the selector asks for the choic
 caps the second response at 128 tokens when thinking is disabled; a thinking model keeps its
 full budget.
 
-Selector requests send no `temperature`, as the workers' Pi requests do not: the server's
+Selector requests sample as the workers do: with the workers' block, the `temperature`, `top_p`
+and `top_k` their controller pinned ([sampling](open-models.md#sampling)); with
+`selector.inference`, that block's own. Fields left unset are not sent, and the server's
 generation config (vLLM's `generation_config.json` or `--override-generation-config`) or the
-provider's default samples, as for the agents. A selector cache records this; a cache written
+provider's default samples. A cache records the sampling with the rest of the selector's
+settings, and refuses a selector that samples differently. A selector cache records this; a cache written
 by an earlier legion, which sent `temperature: 0`, is refused with an error that says so, live
 or offline, so its choices are never mixed with these. Start a new cache.
 The selector reads agent messages, tool names, bounded arguments, and bounded tool observations

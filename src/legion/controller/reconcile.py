@@ -297,12 +297,14 @@ def rotate_worker(store: Store, swarm: str, w: Row, now: float) -> None:
 
 def inference_rev(ts: TypeSpec | None) -> str | None:
     """What a worker launched for `ts` holds of its inference block: the key (job secrets),
-    and the endpoints, Pi's config and the context window its Trials get. A worker launched
+    and the endpoints, Pi's config, the context window and sampling its Trials get. A worker launched
     with another revision restarts (`_restart_stale`)."""
     r = ts.resolved_model if ts is not None else None
     if r is None:
         return None
     held = [r.inference.held().model_dump(mode="json"), r.model_id, r.context_window, r.headers]
+    if sampling := r.sampling_params():  # only when set, so revisions without it stay the same
+        held.append(sampling)
     return hashlib.sha256(json.dumps(held, sort_keys=True).encode()).hexdigest()[:16]
 
 

@@ -5,7 +5,7 @@ gets its own task environment. A shared board or world is configured separately 
 the Legion spec.
 
 When configuring an agent to run the task, follow the
-[model sampling guidance](open-models.md#sampling-defaults).
+[model sampling guidance](open-models.md#sampling).
 
 ## Format references
 

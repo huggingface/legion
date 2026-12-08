@@ -6,7 +6,14 @@ import os
 
 import yaml
 
-from legion.models import DEFAULT_PI_MAX_TOKENS, Inference, SwarmSpec, TypeSpec, parse_duration
+from legion.models import (
+    DEFAULT_PI_MAX_TOKENS,
+    SAMPLING_FIELDS,
+    Inference,
+    SwarmSpec,
+    TypeSpec,
+    parse_duration,
+)
 
 DEFAULT_SELECTOR_TIMEOUT = 120.0
 
@@ -41,6 +48,8 @@ def from_types(spec: dict, agent_type: str | None = None) -> tuple[str, Inferenc
         block = Inference.model_validate(inference)
         if resolved.get('context_window') is not None:
             block = Inference.model_validate({**block.model_dump(), 'context_window': resolved['context_window']})
+        # the workers' sampling as the controller pinned it (the Hub's defaults included)
+        block = block.with_sampling({k: resolved.get(k) for k in SAMPLING_FIELDS})
     except ValueError:
         return None
     return model, block
@@ -69,8 +78,10 @@ def for_run(spec: SwarmSpec) -> tuple[str, Inference, float]:
     if cfg.inference is not None:
         return cfg.model or worker.model_id, cfg.inference, timeout
     inference = worker.inference
-    if cfg.model in (None, worker.model_id) and worker.context_window is not None:
-        inference = inference.model_copy(update={'context_window': worker.context_window})
+    if cfg.model in (None, worker.model_id):  # the workers' model: their window and sampling
+        if worker.context_window is not None:
+            inference = inference.model_copy(update={'context_window': worker.context_window})
+        inference = inference.with_sampling(worker.sampling_params())
     budgets = [ts.loop.while_.agent_output_tokens if ts.loop else None for ts in kinds]
     return cfg.model or worker.model_id, _budget(inference, budgets), timeout
 

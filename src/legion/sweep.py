@@ -1571,8 +1571,9 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
         if cfg.model is None and any(value[0] != model for value in live):
             raise ValueError('selector: managed solo runs disagree on resolved model')
         live = [value for value in live if value[0] == model]
-        def without_window(block):
-            return cache_inference(block.model_copy(update={'context_window': None}))
+        def without_window(block):  # nor the sampling the solo runs' controllers resolved
+            return cache_inference(block.model_copy(update={
+                'context_window': None, 'temperature': None, 'top_p': None, 'top_k': None}))
         if cfg.inference is None and any(without_window(value[1]) != without_window(inference) for value in live):
             raise ValueError('selector: managed solo runs disagree on resolved inference')
         if cfg.inference is not None:
@@ -1584,7 +1585,8 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
             windows = [block.context_window for _, block in live if block.context_window is not None]
             if inference.context_window is not None:
                 windows.append(inference.context_window)
-            resolved = live[0][1].model_copy(update={'urls': urls, 'context_window': min(windows) if windows else None})
+            resolved = live[0][1].model_copy(update={'urls': urls, 'context_window': min(windows) if windows else None,
+                                                     **inference.sampling_params()})
             options['inference'] = resolved
             calculate(options)
         else:

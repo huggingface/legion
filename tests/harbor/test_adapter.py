@@ -634,6 +634,20 @@ async def test_pi_gets_inference_max_tokens(fakes, tmp_path, max_tokens):
     await a.close()
 
 
+async def test_pi_sends_the_resolved_sampling(fakes, tmp_path):
+    """resolved_model's sampling (the spec's, then the Hub's defaults the controller pinned) is
+    Pi's samplingParams, which it merges into every request; none set, none written."""
+    ts = endpoint_spec({"hf_router": {}, "top_p": 0.8}, window=262144)
+    ts.resolved_model.temperature, ts.resolved_model.top_k = 0.6, 20  # as the apply pins them
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
+    _, events = await start(a)
+    await a.send("go")
+    await read(events, "turn_ended")
+    [model] = pi_models(fakes)["models"]
+    assert model["samplingParams"] == {"temperature": 0.6, "top_p": 0.8, "top_k": 20}
+    await a.close()
+
+
 @pytest.mark.parametrize("effort,expected", [
     (None, None),
     ("off", {"enable_thinking": False}),

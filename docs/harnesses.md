@@ -27,7 +27,8 @@ has your shell's) never change that: a Claude or Codex login, `CODEX_API_KEY`, B
 Antigravity's ADC login (`AGY_ADC_AUTH`) or a `*_BASE_URL` are masked, and the URL is always the
 role's. Anthropic URLs leave out `/v1`
 ([model endpoints](open-models.md)). Neither provider's model list gives the context window
-legion reads, so set `context_window`. `max_tokens` is Pi's alone and refused for these roles.
+legion reads, so set `context_window`. `max_tokens` and the sampling fields (`temperature`,
+`top_p`, `top_k`) are Pi's alone and refused for these roles.
 
 ```yaml
 model: moonshotai/Kimi-K2.5

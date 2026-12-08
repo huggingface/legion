@@ -642,6 +642,22 @@ def test_selector_inherits_worker_settings_and_reads_hf_login_token(tmp_path, mo
     assert latency.selector_call_latency(usage, 100, 10) == 1.8
 
 
+def test_selector_inherits_the_workers_resolved_sampling():
+    """With the workers' block the selector samples as they do (the spec's sampling and the Hub's
+    defaults the controller pinned); its own block's sampling is its own."""
+    spec = compile_spec(Spec.model_validate({**BASE, 'selector': {'enabled': True}, 'inference': {
+        'urls': [REMOTE_URL], 'top_p': 0.8}}), TASK)
+    resolved = spec.types['agent'].resolved_model
+    resolved.temperature, resolved.top_k = 0.6, 20  # as the controller's apply pins them
+    _, block, _ = selector_config.for_run(spec)
+    assert block.sampling_params() == {'temperature': 0.6, 'top_p': 0.8, 'top_k': 20}
+    assert selector_config.from_types(spec.model_dump(mode='json'))[1] == block.model_copy(
+        update={'max_tokens': None})  # a recorded run's, as a later selection reads it
+    spec.selector.inference = Inference(urls=[REMOTE_URL], temperature=1.0)
+    _, block, _ = selector_config.for_run(spec)
+    assert block.sampling_params() == {'temperature': 1.0}
+
+
 @pytest.mark.parametrize('worker_cap,selector_block,expected,sent', [
     (None, {'enabled': True}, 2048, 2048),
     (8192, {'enabled': True}, 8192, 8192),

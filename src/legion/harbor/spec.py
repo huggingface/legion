@@ -508,6 +508,9 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
         if kind != "pi" and inference.max_tokens is not None:
             raise ValueError(f"{where}.max_tokens: Pi's maxTokens; harness {kind} does "
                              "not take it")
+        if kind != "pi" and (given := inference.sampling_params()):
+            raise ValueError(f"{where}: {', '.join(given)}: harness {kind} does not take "
+                             "sampling settings (Pi only)")
         if role.inference is None:
             inherit[name] = api
         own[name] = (role.inference.model_copy(update={"api_format": api})

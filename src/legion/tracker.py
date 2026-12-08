@@ -133,7 +133,8 @@ def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
     benchmark = export.segment(name.rsplit("/", 1)[-1])
 
     def settings(t: dict) -> dict:  # one type's: null in the run's when its types disagree
-        inference = ((t.get("resolved_model") or {}).get("inference") or t.get("inference")
+        resolved = t.get("resolved_model") or {}
+        inference = (resolved.get("inference") or t.get("inference")
                      or spec.get("inference") or {})
         loop_while = (t.get("loop") or {}).get("while") or {}
         return {
@@ -145,6 +146,10 @@ def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
             "context_length": (t.get("resolved_model") or {}).get("context_window")
             or inference.get("context_window"),
             "max_tokens": inference.get("max_tokens"),
+            # the sampling Pi sent, as the controller pinned it (the Hub's defaults included),
+            # else the spec's
+            **{k: resolved[k] if resolved.get(k) is not None else inference.get(k)
+               for k in ("temperature", "top_p", "top_k")},
             "agent_output_tokens": loop_while.get("agent_output_tokens"),
             "loop_until": loop_while.get("until"),
             "loop_max_rounds": loop_while.get("max_rounds"),
@@ -269,9 +274,9 @@ def summary(scored: list[dict], times: list[tuple], config: dict, head: str) -> 
     ends = [datetime.fromisoformat(end) for _, end in times if end]
     ends = [end for end in ends if end.timestamp()]  # the epoch: an export's "not known"
     metadata = {
-        **{k: config[k] for k in ("model_id", "backend", "reasoning_effort", "context_length",
-                                  "max_tokens", "dataset_path", "dataset_revision",
-                                  "dataset_config", "task")},
+        **{k: config[k] for k in ("model_id", "backend", "reasoning_effort", "temperature",
+                                  "top_p", "top_k", "context_length", "max_tokens",
+                                  "dataset_path", "dataset_revision", "dataset_config", "task")},
         "started_at": min(starts).isoformat() if starts else None,
         "completed_at": max(ends).isoformat() if ends else None,
         # a sample is a task, as legion results weights them
