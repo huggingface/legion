@@ -840,6 +840,28 @@ def test_native_parallel_reward_compares_worker_latency_and_paired_counts(tmp_pa
     assert json.loads(standalone.output) == reward
 
 
+@pytest.mark.parametrize('race_first', [False, True])
+def test_named_reward_export_mixing_ordinary_and_race_parallel_runs(tmp_path, race_first):
+    """Ordinary and first-success parallel runs of one size share `Parallel@k`'s group in either
+    row order, so a named reward export is one arm."""
+    cohorts = []
+    for job, race, task in [('plain', False, 'x'), ('race', True, 'y')]:
+        cohorts.append([{'job': job, 'task': task, 'trial': 't1', 'agent': agent, 'reward': reward,
+                         'mode': 'parallel', 'planned_agents': 2, 'stop_on_success': race,
+                         'new_prefill': 0, 'latency_complete': True, 'latency_s': 5}
+                        for agent, reward in [('a', .75), ('b', .25)]])
+    rows = [r for cohort in (cohorts[::-1] if race_first else cohorts) for r in cohort]
+    path = tmp_path / 'mixed'
+    path.mkdir()
+    (path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    result = CliRunner().invoke(app, ['results', '--arm', f'mine={path}', '--metric', 'reward', '--json'])
+    assert result.exit_code == 0, result.output
+    arms = json.loads(result.output)['arms']
+    assert set(arms) == {'mine Parallel@2', 'mine S1', 'mine Best@2'}
+    assert arms['mine Parallel@2']['reward'] == {'mean': .5, 'ci95': [.5, .5], 'tasks': 2}
+    assert arms['mine Best@2']['reward']['tasks'] == 1  # the race cohort has no Best@k
+
+
 def test_raw_run_reward_cli_and_option_errors(tmp_path):
     run = slurm_run(tmp_path, {agent: {**DONE, 'task_name': 'x', 'verifier_result': {'rewards': {'reward': reward}}}
                               for agent, reward in [('agent-001', .35), ('agent-002', .85)]})

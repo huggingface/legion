@@ -714,8 +714,9 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
             k = planned or len(group)
             arm = str(label or ({'team': f'Team@{k}', 'parallel': f'Parallel@{k}'}.get(mode) or mode or 'default'))
             if mode:
-                # A parallel arm's metrics share its group, as `compare` names them together.
-                modes[arm] = (mode, label or mode if mode == 'parallel' and metric == 'reward' and not race else None)
+                # A parallel arm's metrics share its group, as `compare` names them together; a race
+                # cohort joins the same group, so mixed exports name it whatever the row order.
+                modes[arm] = (mode, label or mode if mode == 'parallel' and metric == 'reward' else None)
             if mode == 'parallel' and metric == 'reward' and not race:
                 for name, values in _parallel_reward(group, first, complete, scored, clean=clean,
                                                      single_task=single_task).items():
