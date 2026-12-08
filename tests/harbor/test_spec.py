@@ -568,6 +568,14 @@ def test_a_local_repo_team_is_on_one_worker(tmp_path):
         data["resources"]["local_repo"]["workspace"] = workspace  # its config holds the token
         with pytest.raises(ValueError, match="must not contain or be inside /tmp/legion-team-git"):
             compiled()
+    # no prepared seed: main starts empty on the worker, so no host path to stage on any compute
+    data["resources"]["local_repo"] = {"workspace": "/workspace"}
+    assert compiled().types["answers"].harbor.resources["local_repo"] == {
+        "workspace": "/workspace"}
+    for half in ({"seed_repository": "/seed"}, {"seed_commit": "a" * 40}):
+        data["resources"]["local_repo"] = {"workspace": "/workspace", **half}
+        with pytest.raises(ValueError, match="seed_repository and seed_commit together"):
+            compiled()
 
 
 def test_roles_sharing_the_run_loop_split_its_reserve(tmp_path):

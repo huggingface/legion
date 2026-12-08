@@ -2,6 +2,9 @@
 
 The repository is a bare repo on the worker, outside every container, cloned from a prepared
 seed whose `main` must be exactly `seed_commit` (the untouched task source, prepared model-free).
+Without `seed_repository` and `seed_commit`, `main` starts as one commit of the empty tree
+(EMPTY_SEED, the same commit on every run): attaching a task folder then tracks none of its files,
+so none shows as deleted, and the team commits the ones the program needs.
 Each agent's task folder `workspace` (an absolute container path, e.g. `/app`) is its checkout,
 with Git metadata at `/tmp/legion-team-git`, outside the folder (the `local_workspace` tools). The
 team's final `main` is its single submission. All agents of a run must be on one worker (the spec
@@ -50,7 +53,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from legion.harbor.results import write_json
 
@@ -66,13 +69,18 @@ HOOK = "#!/bin/sh\nexec {python} -I {module} {hook} {state} {quota} {export_max}
 # git archive applies these from the tree's .gitattributes; info/attributes overrides them all
 ATTRIBUTES = "* -export-ignore -export-subst -text !eol -ident !working-tree-encoding -filter\n"
 QUARANTINE = ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH")
+# main's first commit without a prepared seed: the empty tree, by a fixed author at a fixed time
+EMPTY_SEED = ("tree {tree}\nauthor legion <legion@legion.invalid> 946684800 +0000\n"
+              "committer legion <legion@legion.invalid> 946684800 +0000\n\nEmpty seed\n")
 
 
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    seed_repository: str  # host path of a prepared seed repository
-    seed_commit: str  # the exact commit its main must hold
+    # host path of a prepared seed repository and the exact commit its main must hold; both
+    # omitted, main starts as one empty-tree commit (EMPTY_SEED)
+    seed_repository: str | None = None
+    seed_commit: str | None = None
     workspace: str  # absolute container path of each agent's task folder
     quota: int = Field(128 * MIB, gt=0)  # bytes all branches may reach, history included
     export_max: int = Field(64 * MIB, gt=0)  # bytes of program.tar (main's tree)
@@ -81,9 +89,17 @@ class Options(BaseModel):
     @field_validator("seed_commit")
     @classmethod
     def _sha(cls, value):
-        if len(value) not in (40, 64) or any(c not in "0123456789abcdef" for c in value):
+        if value is not None and (len(value) not in (40, 64)
+                                  or any(c not in "0123456789abcdef" for c in value)):
             raise ValueError("seed_commit must be a full lowercase commit SHA")
         return value
+
+    @model_validator(mode="after")
+    def _seed(self):
+        if (self.seed_repository is None) != (self.seed_commit is None):
+            raise ValueError("set seed_repository and seed_commit together, or neither (main "
+                             "then starts as one empty commit)")
+        return self
 
     @field_validator("workspace")
     @classmethod
@@ -256,6 +272,14 @@ def hook(name, state, quota, export_max):
         return 1 if denied else 0
 
 
+def empty_seed(repository, write=False):
+    """The EMPTY_SEED commit in `repository`'s hash format; `write` stores it and its tree."""
+    def put(kind, data):
+        return git(repository, "hash-object", "-t", kind, *(["-w"] if write else []), "--stdin",
+                   input=data).stdout.decode().strip()
+    return put("commit", EMPTY_SEED.format(tree=put("tree", b"")).encode())
+
+
 def _check_git():
     out = subprocess.run(["git", "--version"], env=_git_env(), capture_output=True, text=True,
                          check=True).stdout
@@ -273,9 +297,10 @@ class Resource:
         self.repository = self.state_dir / "repo.git"
         self.hooks = None  # the host-only hooks directory, from start()
         self.upload_max = self.options.upload_max
+        self.seed_commit = self.options.seed_commit  # main's first commit (the empty seed: start())
         self.metadata = {"branch": "main", "mode": "shared_workspace",
                          "workspace": self.options.workspace,
-                         "seed_commit": self.options.seed_commit}
+                         "seed_commit": self.seed_commit}
         self.directory = self.lock = None
 
     @staticmethod
@@ -310,20 +335,28 @@ class Resource:
         reused = initial.is_file()
         if not reused:
             shutil.rmtree(self.repository, ignore_errors=True)
-            seed = Path(self.options.seed_repository).resolve(strict=True)
-            git(self.state_dir, "clone", "--quiet", "--bare", "--no-hardlinks", "--single-branch",
-                "--branch", "main", "--", str(seed), str(self.repository))
-            git(self.repository, "remote", "remove", "origin")  # no path back to the host seed
-            commit = git(self.repository, "rev-parse", "--verify", "refs/heads/main^{commit}",
-                         text=True).stdout.strip()
-            if commit != self.options.seed_commit:
-                raise ValueError(f"Seed main is {commit}, not the prepared seed_commit "
-                                 f"{self.options.seed_commit}")
+            if self.options.seed_repository is None:
+                git(self.state_dir, "init", "--quiet", "--bare", "--initial-branch", "main",
+                    str(self.repository))
+                commit = empty_seed(self.repository, write=True)
+                git(self.repository, "update-ref", "refs/heads/main", commit)
+            else:
+                seed = Path(self.options.seed_repository).resolve(strict=True)
+                git(self.state_dir, "clone", "--quiet", "--bare", "--no-hardlinks",
+                    "--single-branch", "--branch", "main", "--", str(seed), str(self.repository))
+                git(self.repository, "remote", "remove", "origin")  # no path back to the seed
+                commit = git(self.repository, "rev-parse", "--verify", "refs/heads/main^{commit}",
+                             text=True).stdout.strip()
+                if commit != self.seed_commit:
+                    raise ValueError(f"Seed main is {commit}, not the prepared seed_commit "
+                                     f"{self.seed_commit}")
             write_json(initial, {"initial_commit": commit})
+        if self.seed_commit is None:
+            self.seed_commit = empty_seed(self.repository)
         recorded = json.loads(initial.read_text())["initial_commit"]
-        if recorded != self.options.seed_commit:  # a reused state from another seed: never reset
+        if recorded != self.seed_commit:  # a reused state from another seed: never reset
             raise ValueError(f"State directory holds a repository started at {recorded}, "
-                             f"not seed_commit {self.options.seed_commit}")
+                             f"not seed_commit {self.seed_commit}")
         for key, value in (("receive.denyNonFastForwards", "true"),
                            ("receive.denyDeletes", "true"), ("receive.fsckObjects", "true"),
                            ("receive.maxInputSize", str(self.options.upload_max)),
@@ -344,13 +377,14 @@ class Resource:
             raise ValueError(f"main's program.tar would be {program} bytes, over "
                              f"local_repo.export_max {self.options.export_max}: raise export_max "
                              "or prepare a smaller seed")
-        self.metadata.update(reused_repository=reused, initial_commit=recorded)
+        self.metadata.update(reused_repository=reused, initial_commit=recorded,
+                             seed_commit=self.seed_commit)
 
     def bind(self, name):
         return {
             "env": {  # the gateway adds LEGION_LOCAL_REPO_URL and LEGION_LOCAL_REPO_TOKEN
                 "LEGION_LOCAL_REPO_WORKSPACE": self.options.workspace,
-                "LEGION_LOCAL_REPO_SEED": self.options.seed_commit,
+                "LEGION_LOCAL_REPO_SEED": self.seed_commit,
                 # only the local_workspace tools use it: exporting GIT_DIR/GIT_WORK_TREE
                 # agent-wide would redirect every other `git`, the task's own tests' too
                 "LEGION_LOCAL_REPO_GIT_DIR": GIT_DIR_TARGET,
@@ -384,7 +418,7 @@ class Resource:
         main = current["refs/heads/main"]
         git(self.repository, "bundle", "create", str(directory / "repository.bundle"), "--all")
         submission = {"commit": main, "branch": "main", "workspace": self.options.workspace,
-                      "seed_commit": self.options.seed_commit}
+                      "seed_commit": self.seed_commit}
         written = self._archive(main + "^{tree}", directory / "program.tar")
         if written is None:
             submission.update(export="too_large", export_max=self.options.export_max)

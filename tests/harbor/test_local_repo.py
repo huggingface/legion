@@ -53,11 +53,14 @@ async def team(tmp_path):
     started = []
 
     async def start(files, **options):
-        seed_commit = make_seed(tmp_path / "seed", files)
-        resource = local_repo.Resource(
-            {"seed_repository": str(tmp_path / "seed"), "seed_commit": seed_commit,
-             "workspace": "/app", **options}, state_dir=tmp_path / "state", agents=[], secrets=[])
+        """files: the seed's; None starts main as the empty seed."""
+        if files is not None:
+            options.update(seed_repository=str(tmp_path / "seed"),
+                           seed_commit=make_seed(tmp_path / "seed", files))
+        resource = local_repo.Resource({"workspace": "/app", **options},
+                                       state_dir=tmp_path / "state", agents=[], secrets=[])
         await resource.start()
+        seed_commit = resource.seed_commit
         gw = gateway.Resource({"port": 0}, state_dir=tmp_path / "gateway", agents=[], secrets=[])
         gw.git = resource
         started.append((resource, gw))
@@ -89,11 +92,26 @@ def old_git(tmp_path):
     """A PATH directory whose git ignores GIT_CONFIG_COUNT/KEY_<n>/VALUE_<n>, as Git before
     2.31 does (Ubuntu 20.04 ships 2.25, Debian 11 2.30.2)."""
     folder = tmp_path / "old-git"
-    folder.mkdir()
+    folder.mkdir(exist_ok=True)
     git = shutil.which("git")
     (folder / "git").write_text(f'#!/bin/sh\nunset GIT_CONFIG_COUNT\nexec {git} "$@"\n')
     (folder / "git").chmod(0o755)
     return folder
+
+
+def agent_env(tmp_path, portable, resource, url, tokens, name, files):
+    """An agent's own task folder ("/app") holding `files`, and the env its tools run with."""
+    folder = tmp_path / name / "app"
+    folder.mkdir(parents=True)
+    for file, text in files.items():
+        (folder / file).write_text(text)
+    env = {"PATH": f"{old_git(tmp_path)}:{os.environ['PATH']}",  # the token must not need 2.31
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           **resource.bind(name)["env"], "LEGION_LOCAL_REPO_WORKSPACE": str(folder),
+           "LEGION_LOCAL_REPO_GIT_DIR": str(tmp_path / name / "team-git"),
+           "LEGION_LOCAL_REPO_URL": url, "LEGION_LOCAL_REPO_TOKEN": tokens[name],
+           "LEGION_TOOLS_MANIFEST": str(portable / "manifest.json")}
+    return env, folder
 
 
 async def workspace_tool(bundle, env, name, ok=True, **args):
@@ -108,24 +126,15 @@ async def workspace_tool(bundle, env, name, ok=True, **args):
 async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, team):
     source = {"app.py": "def run(): return 0\n", "data.txt": "a\n"}
     resource, url, tokens, seed_commit, as_agent = await team(source, quota=100_000)
-    portable = portable_tools(tmp_path)
-    path = f"{old_git(tmp_path)}:{os.environ['PATH']}"  # the token must not need Git 2.31
-    envs, folders = {}, {}
     for name in AGENTS:
-        folder = tmp_path / name / "app"  # each agent's own untouched task folder ("/app")
-        folder.mkdir(parents=True)
-        for file, text in source.items():
-            (folder / file).write_text(text)
         binding = resource.bind(name)["env"]
         assert binding["LEGION_LOCAL_REPO_GIT_DIR"] == local_repo.GIT_DIR_TARGET
         assert not {"GIT_DIR", "GIT_WORK_TREE"} & binding.keys()  # plain git stays normal
-        envs[name] = {"PATH": path, "GIT_CONFIG_NOSYSTEM": "1",
-                      "GIT_CONFIG_GLOBAL": os.devnull, **binding,
-                      "LEGION_LOCAL_REPO_WORKSPACE": str(folder),
-                      "LEGION_LOCAL_REPO_GIT_DIR": str(tmp_path / name / "team-git"),
-                      "LEGION_LOCAL_REPO_URL": url, "LEGION_LOCAL_REPO_TOKEN": tokens[name],
-                      "LEGION_TOOLS_MANIFEST": str(portable / "manifest.json")}
-        folders[name] = folder
+    portable, envs, folders = portable_tools(tmp_path), {}, {}
+    for name in AGENTS:  # each agent's own untouched task folder
+        envs[name], folders[name] = agent_env(tmp_path, portable, resource, url, tokens, name,
+                                              source)
+    path = envs["agent-001"]["PATH"]
     a, b = folders["agent-001"], folders["agent-002"]
     ea, eb = envs["agent-001"], envs["agent-002"]
     git_out("-C", str(a), "init", "-q", "-b", "task")  # a task-owned .git the verifier may use
@@ -365,17 +374,25 @@ async def test_an_old_host_git_is_refused(tmp_path, monkeypatch):
 
 async def test_options_and_reused_state_are_checked(tmp_path, team):
     options = {"seed_repository": "/seed", "seed_commit": "a" * 40, "workspace": "/app"}
-    for bad in ({"workspace": "/app"}, {**options, "workspace": "app"},
-                {**options, "seed_commit": "abc"}, {**options, "quota": 0}):
+    for bad in ({}, {**options, "workspace": "app"}, {**options, "seed_commit": "abc"},
+                {**options, "quota": 0}):
         with pytest.raises(ValueError):
             local_repo.Resource(bad, state_dir=tmp_path / "bad", agents=[], secrets=[])
+    for half in ({"seed_repository": "/seed"}, {"seed_commit": "a" * 40},
+                 {"seed_repository": "/seed", "seed_commit": None}):
+        with pytest.raises(ValueError, match="seed_repository and seed_commit together"):
+            local_repo.Resource({"workspace": "/app", **half}, state_dir=tmp_path / "bad",
+                                agents=[], secrets=[])
     resource, _, _, seed_commit, _ = await team({"a.txt": "a\n"})
     other = tmp_path / "other"
     other_commit = make_seed(other, {"b.txt": "b\n"})
-    for commit, state, error in ((seed_commit[::-1], tmp_path / "wrong", "not the prepared"),
-                                 (other_commit, resource.state_dir, "not seed_commit")):
-        again = local_repo.Resource({**options, "seed_repository": str(other),
-                                     "seed_commit": commit}, state_dir=state, agents=[],
+    for seed, state, error in (
+            ({"seed_repository": str(other), "seed_commit": seed_commit[::-1]},
+             tmp_path / "wrong", "not the prepared"),
+            ({"seed_repository": str(other), "seed_commit": other_commit},
+             resource.state_dir, "not seed_commit"),
+            ({}, resource.state_dir, "not seed_commit")):  # an empty seed on a prepared one's
+        again = local_repo.Resource({"workspace": "/app", **seed}, state_dir=state, agents=[],
                                     secrets=[])
         if state == resource.state_dir:
             await resource.stop()  # the state's lock: one worker at a time
@@ -388,3 +405,63 @@ async def test_options_and_reused_state_are_checked(tmp_path, team):
     with pytest.raises(ValueError, match="10240 bytes, over local_repo.export_max 1024"):
         await small.start()  # every publish would be refused
     await small.stop()
+
+
+async def test_an_empty_seed_leaves_the_starter_files_untracked(tmp_path, team):
+    """Without a prepared seed, main starts as one empty-tree commit: a task folder that holds
+    starter files attaches with none of them deleted, and the team commits the ones it needs."""
+    resource, url, tokens, seed_commit, _ = await team(None)
+    assert git_out("-C", str(resource.repository), "ls-tree", "-r", seed_commit) == ""
+    assert git_out("-C", str(resource.repository), "rev-list", "--count", "main") == "1"
+    git_out("init", "-q", "--bare", str(tmp_path / "x.git"))
+    assert local_repo.empty_seed(tmp_path / "x.git") == seed_commit  # the same on every run
+    assert resource.metadata["seed_commit"] == resource.metadata["initial_commit"] == seed_commit
+    assert resource.bind("agent-001")["env"]["LEGION_LOCAL_REPO_SEED"] == seed_commit
+    starter = {"main.py": "print('hi')\n", ".gitignore": "build/\n", "notes.txt": "todo\n"}
+    portable = portable_tools(tmp_path)
+    (ea, a), (eb, b) = (agent_env(tmp_path, portable, resource, url, tokens, name, starter)
+                        for name in AGENTS)
+
+    attached = await workspace_tool(portable, ea, "attach")
+    assert not attached["kept"] and attached["head"] == seed_commit
+    status = (await workspace_tool(portable, ea, "status"))["status"].splitlines()
+    assert status[1:] == ["?? .gitignore", "?? main.py", "?? notes.txt"]  # nothing deleted
+    assert (await workspace_tool(portable, ea, "diff"))["diff"] == ""
+    await workspace_tool(portable, ea, "commit", files=["main.py", ".gitignore"], message="Start")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+
+    # B's identical starter files are untracked: Git will not merge over them, so B commits
+    # them first, and the identical additions merge cleanly.
+    status = (await workspace_tool(portable, eb, "status"))["status"].splitlines()
+    assert status[1:] == ["?? .gitignore", "?? main.py", "?? notes.txt"]
+    blocked = await workspace_tool(portable, eb, "sync")
+    assert not blocked["ok"] and "untracked files" in blocked["next"]
+    await workspace_tool(portable, eb, "commit", files=["main.py", ".gitignore"], message="B")
+    assert (await workspace_tool(portable, eb, "sync"))["ok"]
+    (b / "main.py").write_text("print('hello')\n")
+    await workspace_tool(portable, eb, "commit", files=["main.py"], message="Greet")
+    final = await workspace_tool(portable, eb, "publish")
+    assert final["ok"] and (await workspace_tool(portable, ea, "sync"))["ok"]
+    assert (a / "main.py").read_text() == "print('hello')\n"
+    assert (a / "notes.txt").is_file()  # never committed, never touched
+
+    files = await resource.export(tmp_path / "export")
+    assert set(files) == {"repository", "metadata", "submission", "program"}
+    commit = json.loads((tmp_path / "export/commit.json").read_text())
+    assert (commit["commit"], commit["seed_commit"]) == (final["head"], seed_commit)
+    with tarfile.open(tmp_path / "export/program.tar") as program:
+        assert sorted(program.getnames()) == [".gitignore", "main.py"]
+    metadata = json.loads((tmp_path / "export/repository.json").read_text())
+    assert metadata["seed_commit"] == metadata["initial_commit"] == seed_commit
+    assert metadata["pushes"][0]["changed"]["refs/heads/main"][0] == seed_commit
+    clone = tmp_path / "restored"
+    git_out("clone", "-q", str(tmp_path / "export/repository.bundle"), str(clone))
+    assert git_out("-C", str(clone), "rev-list", "--max-parents=0", "main") == seed_commit
+
+    await resource.stop()  # a restarted worker reuses its state: the same seed, main kept
+    again = local_repo.Resource({"workspace": "/app"}, state_dir=resource.state_dir, agents=[],
+                                secrets=[])
+    await again.start()
+    assert again.metadata["reused_repository"] and again.seed_commit == seed_commit
+    assert local_repo.refs(again.repository)["refs/heads/main"] == final["head"]
+    await again.stop()

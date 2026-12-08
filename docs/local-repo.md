@@ -1,8 +1,26 @@
 # Share one program through local Git
 
 With the `local_repo` resource, a team edits one program together. The worker keeps a bare
-Git repository that starts as the task source. Each agent's task folder is a checkout of it,
-and the team's final `main` is its single submission.
+Git repository. Each agent's task folder is a checkout of it, and the team's final `main` is
+its single submission.
+
+```yaml
+resources:
+  gateway: {}
+  local_repo:
+    workspace: /workspace   # the task folder inside each container
+  message_board: {}
+tools: [local_workspace.*, message_board.*]
+```
+
+Without a seed, `main` starts as one commit of the empty tree, the same commit on every run.
+Each agent's starter files stay in its folder, untracked: none shows as deleted, and the team
+commits the ones the program needs. Git will not merge a teammate's file over an untracked
+file of the same name, so `sync` then asks the agent to commit its own copy first. Identical
+copies merge cleanly.
+
+To start from the task source instead, set both `seed_repository` and `seed_commit` (the spec
+refuses one without the other):
 
 ```yaml
 resources:
@@ -10,14 +28,15 @@ resources:
   local_repo:
     seed_repository: /path/to/prepared/seed   # a Git repo whose main is the untouched task source
     seed_commit: 0123abcd...                   # the exact commit that main must be
-    workspace: /app                            # the task folder inside each container
-  message_board: {}
-tools: [local_workspace.*, message_board.*]
+    workspace: /app
 ```
 
-Prepare the seed model-free from the task's own environment, so it matches what agents start
-with. All agents must run on one worker, since each worker has its own repository. The spec
-refuses a run of more than one worker: a role each, `agents_per_worker` below the count, or
+Prepare that seed model-free from the task's own environment, so it matches what agents start
+with. `seed_repository` is a path on the worker's host and nothing uploads it, so on Slurm or HF
+Jobs it must already be there; the empty seed needs nothing on the host.
+
+All agents must run on one worker, since each worker has its own repository. The spec refuses
+a run of more than one worker: a role each, `agents_per_worker` below the count, or
 `workers.max_extra`. The task image needs `git` 2.9 or newer: nothing installs it yet.
 `workspace` must not contain or be inside `/tmp/legion-team-git` (so not `/tmp`), where the
 checkout's Git metadata and token live.
@@ -33,8 +52,8 @@ form fetch and push with any Git 2.9 or newer. The file stays in the agent's con
 has the token in its environment already. Nothing collects it, unless a task lists
 `/tmp/legion-team-git` among its Harbor `artifacts`.
 
-The first tool call turns the task folder into a checkout of `main` at `seed_commit`, without
-changing its files. Its Git metadata stays outside the folder (`/tmp/legion-team-git`). So the
+The first tool call turns the task folder into a checkout of `main` at its first commit
+(`seed_commit`, or the empty seed), without changing its files. Its Git metadata stays outside the folder (`/tmp/legion-team-git`). So the
 task's own `.git`, if any, is never touched, and plain `git` elsewhere in the container is
 unaffected.
 
@@ -73,7 +92,8 @@ Git and is not logged. Commit authors are chosen by the agents and prove nothing
 The export holds these files:
 - `repository.bundle`: all refs.
 - `repository.json`: the refs and the push log.
-- `commit.json`: final `main`, the seed and the export status.
+- `commit.json`: final `main`, the seed commit (the empty one without a seed) and the export
+  status.
 - `program.tar`: exactly `main`'s tree. The tree's `.gitattributes` cannot leave files out or
   rewrite them (`export-ignore`, `export-subst`, `eol`, `ident`, `working-tree-encoding` and
   filters are all off).
