@@ -167,19 +167,20 @@ bucket's root. Each run goes to one leaf:
   `team@dynamic` it is the `Team@k` of the agents the team ran. In a sweep it is the arm as
   `legion results` names the arm's runs (`ARM Pass@k`, else `ARM`). The leaf's other arms
   are only extra entries; a leaf without that arm isn't tracked. A sample is a task:
-  `total_samples` is the primary arm's task count, `scored_samples` and
-  `completed_samples` its scored tasks, and `status` is `success` when they are equal, else
-  `error` (fewer scored than total). A leaf with no scored task is not uploaded
-  ("not tracked: arm NAME (0 scored tasks of N)").
+  `total_samples` is the primary arm's task count, `scored_samples` its scored tasks, and
+  `status` is `success` when they are equal, else `error` (fewer scored than total). A leaf
+  with no scored task is not uploaded ("not tracked: arm NAME (0 scored tasks of N)").
 - **Metadata**: the leaf's arms and the settings that tell configs apart (agents, output
   budget, reasoning effort, loop limits, tools, board, `stop_on_success`, endpoint), each null
   when the leaf's runs, or a run's roles, disagree (a token-matched sweep's budgets), and so is
   the `spec_digest`, a hash of the compiled spec (infrastructure included) without the run
-  name, task selector, endpoint URLs and board Space. Fields Legion does not record
-  (`error_types`, `retried_samples`, `temperature`, ...) are null. manifest.json's specs are
+  name, task selector, endpoint URLs, board Space and the `tools_dir` / `resources_dir` paths
+  a Slurm sweep stages per cell (the folders' content hashes stay in), so a sweep's cells of
+  one config share one digest and one spec in manifest.json. manifest.json's specs are
   copies with the runs' secrets redacted, so a digest may not reproduce from them.
-  `revision` is null. `context_length` is the window the model is served with, as the
-  controller pins it (`resolved_model.context_window`, e.g. vLLM's `max_model_len`), else the
+  `inference_endpoint` is the spec's `{hf_router: ...}` or `{hf_jobs: ...}` block, null for
+  `urls` (a Slurm run's node addresses). `context_length` is the window the model is served
+  with, as the controller pins it (`resolved_model.context_window`, e.g. vLLM's `max_model_len`), else the
   spec's `inference.context_window`. A Slurm run's spec is compiled offline, so it has only the
   latter.
 - Only a sweep's selected attempts are tracked. A sweep with a cell not settled yet (`pending`,

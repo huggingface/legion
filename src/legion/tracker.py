@@ -32,7 +32,7 @@ from legion.specrender import read_env_file
 from legion.worker.sync import HubBucketStore
 
 DEFAULT = "legion-evals"  # the bucket's name under HF_TOKEN's account, without --hub-bucket-id
-REVISION = "main"  # the path's revision: a spec names no model revision (metadata: null)
+REVISION = "main"  # the path's revision: a spec names no model revision
 UNSETTLED = export.UNSETTLED | {"pending"}  # a sweep cell's status before it has an outcome
 
 
@@ -64,12 +64,16 @@ def compiled(source: export.Source) -> tuple[dict | None, str | None]:
         raise ValueError(f"{source.name} (broken spec: {str(e).splitlines()[0]})") from e
 
 
+# what differs between a config's runs: endpoint URLs, board Spaces, and the folders a Slurm
+# sweep stages per cell (their content is config: `folders`, `tools_sha256`, `tools_version`)
+VOLATILE = ("urls", "space_id", "tools_dir", "resources_dir")
+
+
 def _config(value, key: str | None = None):
-    """The spec without what differs between a config's runs: endpoint URLs, board Spaces, task
-    selectors."""
+    """The spec without what differs between a config's runs: VOLATILE keys and task selectors."""
     if isinstance(value, dict):
         return {k: _config(v, k) for k, v in value.items()
-                if k not in ("urls", "space_id") and not (key == "task" and k == "selector")}
+                if k not in VOLATILE and not (key == "task" and k == "selector")}
     if isinstance(value, list):
         return [_config(v) for v in value]
     return value
@@ -126,7 +130,9 @@ def describe(spec: dict, planned: int | None) -> tuple[tuple[str, ...], dict]:
             "agent_output_tokens": loop_while.get("agent_output_tokens"),
             "loop_until": loop_while.get("until"),
             "loop_max_rounds": loop_while.get("max_rounds"),
-            "inference_endpoint": next((inference[k] for k in ("urls", "hf_router", "hf_jobs")
+            # the router or the HF Jobs servers legion starts; null for `urls`, which on Slurm
+            # are the run's node addresses, not config
+            "inference_endpoint": next(({k: inference[k]} for k in ("hf_router", "hf_jobs")
                                         if inference.get(k) is not None), None)}
 
     config = {
@@ -217,15 +223,14 @@ def scores(rows: list[dict], head: str) -> tuple[dict | None, list[dict], int, d
     reward = evidence.summarize(rows, metric="reward", **rates)
     metrics = [{"score_name": "reward", "scorer": "verifier", "reducer": arm, "name": name,
                 "value": value[name]["mean"],
-                "params": {"ci95": value[name]["ci95"], "tasks": value[name]["tasks"]},
-                "stderr": None}  # results gives a bootstrap ci95, not a stderr
+                "params": {"ci95": value[name]["ci95"], "tasks": value[name]["tasks"]}}
                for name, data in (("accuracy", accuracy), ("reward", reward))
                for arm, value in data["arms"].items()]
     # An arm's latency and tokens are the same by either metric; the reward-only arm (a parallel
     # run's Parallel@k) adds its own.
     costs = accuracy["arms"] | {arm: v for arm, v in reward["arms"].items() if arm not in accuracy["arms"]}
     metrics += [{"score_name": name, "scorer": "legion", "reducer": arm, "name": name,
-                 "value": mean, "params": params, "stderr": None}
+                 "value": mean, "params": params}
                 for arm, v in costs.items() for name, mean, params in (
                     ("latency_s", v["latency_s"]["mean"],
                      {k: v["latency_s"][k] for k in ("median", "ci95", "tasks")}),
@@ -246,22 +251,14 @@ def summary(scored: list[dict], times: list[tuple], config: dict, head: str) -> 
     ends = [datetime.fromisoformat(end) for _, end in times if end]
     ends = [end for end in ends if end.timestamp()]  # the epoch: an export's "not known"
     metadata = {
-        "model_id": config["model_id"], "revision": None, "backend": config["backend"],
-        "reasoning_effort": config["reasoning_effort"], "temperature": None, "top_p": None,
-        "top_k": None, "context_length": config["context_length"],
-        "max_tokens": config["max_tokens"], "prompt_config": None,
-        "dataset_path": config["dataset_path"], "dataset_revision": config["dataset_revision"],
-        "dataset_config": config["dataset_config"], "grader_model": None,
-        "grader_reasoning_effort": None,
-        "task": config["task"], "task_args": {}, "task_args_passed": {},
+        **{k: config[k] for k in ("model_id", "backend", "reasoning_effort", "context_length",
+                                  "max_tokens", "dataset_path", "dataset_revision",
+                                  "dataset_config", "task")},
         "started_at": min(starts).isoformat() if starts else None,
         "completed_at": max(ends).isoformat() if ends else None,
-        # a sample is a task, as legion results weights them; a scored one is completed
+        # a sample is a task, as legion results weights them
         "status": "success" if primary and done == total else "error",
-        "total_samples": total, "scored_samples": done, "completed_samples": done,
-        "model_length_samples": None, "model_length_fraction": None, "truncated_samples": None,
-        "truncated_fraction": None, "stop_reasons": None,
-        "error_types": None, "retried_samples": None, "rates": rates,
+        "total_samples": total, "scored_samples": done, "rates": rates,
         **{k: config[k] for k in ("mode", "arms", "spec_digest", "agents", "agent_output_tokens",
                                   "loop_until", "loop_max_rounds", "tools", "message_board",
                                   "stop_on_success", "inference_endpoint")},
