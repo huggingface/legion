@@ -1208,6 +1208,27 @@ def test_a_staged_bucket_id_that_cannot_be_filled_fails_the_export(sweep, tmp_pa
     assert message in " ".join(res.output.split()) and not fetched
 
 
+@pytest.mark.parametrize(("spec", "message"), [
+    ('bucket_id: "${MISSING}"\n', "unset variables without a default: MISSING"),  # run_bucket's
+    ('bucket_id: "${PRIVATE_TOKEN}"\n', "bucket_id must be [namespace/]name"),  # resolving it
+])
+def test_bucket_discovery_errors_never_show_the_runs_secrets(sweep, tmp_path, monkeypatch, spec,
+                                                             message):
+    """A run dir named after one of its own run.env secrets, which neither the shell nor a
+    --secrets file knows: a bucket discovery error names the run but never that value."""
+    value = "run-only-secret!5678"
+    run = tmp_path / "runs" / f"run-{value}"
+    shutil.copytree(sweep / "c1/sweep-abc-c1-r0", run)
+    with (run / "run.env").open("a") as f:
+        f.write(f"PRIVATE_TOKEN={value}\n")
+    write(run / "experiment/spec.yaml", "name: r\n" + spec)
+    fetched, _, _ = fake_hub(monkeypatch)
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(tmp_path / "out")])
+    output = " ".join(res.output.split())
+    assert res.exit_code != 0 and message in output, res.output
+    assert value not in output and "[redacted]" in output and not fetched
+
+
 def test_local_runs_without_a_bucket_id_stay_offline(sweep, tmp_path, monkeypatch):
     """A local bundle, a Slurm run without BUCKET_ID and one whose spec sets `bucket_id: ""`
     over a BUCKET_ID never reach the Hub."""

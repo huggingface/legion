@@ -13,10 +13,11 @@ One Harbor job per run (a sweep attempt), one Harbor trial folder per agent Tria
 
 A run is read from its bucket folder (`hf://buckets/<ns>/<name>/<swarm>`, a glob allowed in
 <swarm>), a local copy of one, a Slurm run directory or sweep attempt (legion.results), or a sweep
-root (its rows.jsonl names every attempt and its axes). A Slurm run or sweep attempt whose run.env
-or cluster.env sets BUCKET_ID (run.env wins, as in legion.rundir) also gets its bucket side
-(sessions, trajectories, board) from that bucket (`fetch_bucket_sides`); one without BUCKET_ID,
-and a local `.legion/` bundle, is read offline. A Trial kept before workers kept Harbor's files in
+root (its rows.jsonl names every attempt and its axes). A Slurm run or sweep attempt also gets its
+bucket side (sessions, trajectories, board) from its bucket (`run_bucket`, `fetch_bucket_sides`):
+the `bucket_id` of its staged experiment/spec.yaml, `${VAR}`s filled from its cluster.env then
+run.env, else the BUCKET_ID those files set. One with neither (or `bucket_id: ""`), and a local
+`.legion/` bundle, is read offline; a `bucket_id` that cannot be filled stops the export. A Trial kept before workers kept Harbor's files in
 the bucket gets a TrialResult built from its summary and its trajectory converted from the Pi
 sessions with Harbor's own converter.
 
@@ -395,10 +396,12 @@ def run_bucket(run_dir: Path) -> tuple[str, str]:
             value = substitute(data.get(key), env)
         except ValueError as e:  # only the run's env files fill it here, not this shell
             unset = str(e).split(" (set them")[0]
-            raise ValueError(f"{run_dir}: experiment/spec.yaml {key}: {unset}; set them in the "
-                             "run's run.env") from None
+            raise run_error(Source(run_dir.name, run_dir=run_dir),
+                            f"{run_dir}: experiment/spec.yaml {key}: {unset}; set them in the "
+                            "run's run.env") from None
         if value is not None and not isinstance(value, str):
-            raise ValueError(f"{run_dir}: experiment/spec.yaml {key}: not a string")
+            raise run_error(Source(run_dir.name, run_dir=run_dir),
+                            f"{run_dir}: experiment/spec.yaml {key}: not a string")
         return value or ""
 
     bucket_id = spec_value("bucket_id") if "bucket_id" in data else env.get("BUCKET_ID", "")
@@ -423,7 +426,7 @@ def fetch_bucket_sides(sources: Sequence[Source], cache: Path, token: str | None
             try:
                 qualified[key] = resolve_bucket_id(*key, HfApi(token=token))
             except ValueError as e:
-                raise ValueError(f"{source.name}: bucket_id {source.bucket_id!r}: {e}") from None
+                raise run_error(source, f"{source.name}: bucket_id {source.bucket_id!r}: {e}") from None
         if qualified[key] not in buckets:
             buckets[qualified[key]] = Bucket(bucket_url(qualified[key]), token)
     threads = 1 if workers > 1 and len(wanted) > 1 else None
@@ -576,6 +579,13 @@ def run_secrets(source: Source, base: Secrets) -> Secrets:
             except ValueError as e:
                 log.warning("%s: %s", path, e)
     return base.with_values(found)
+
+
+def run_error(source: Source, message: str) -> ValueError:
+    """A ValueError about a run with its run dir's own secrets (run_secrets) scrubbed: the CLI's
+    error path knows only the shell's and the --secrets files' values."""
+    clean = run_secrets(source, Secrets(shell=False)).clean(message.encode())
+    return ValueError(clean.decode(errors="replace"))
 
 
 def prompts(source: Source) -> str | None:

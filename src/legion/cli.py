@@ -547,8 +547,9 @@ def export_(
         metavar="RUN...", help="A run's bucket folder (hf://buckets/NS/NAME/SWARM; a glob in "
                                "SWARM, or none for every run), a local copy of one, a Slurm run "
                                "directory or sweep attempt, or a sweep root (rows.jsonl). A Slurm "
-                               "run's bucket side is read from the BUCKET_ID its run.env or "
-                               "cluster.env sets.")],
+                               "run's bucket side is read from the bucket_id of its staged "
+                               "experiment/spec.yaml (${VAR}s filled from its cluster.env, then "
+                               "run.env), else the BUCKET_ID those files set.")],
     output_dir: Annotated[Path, typer.Option(
         "--output_dir", "--output-dir", help="The Harbor jobs folder to write.")],
     push_to_hub: bool = typer.Option(
@@ -572,7 +573,8 @@ def export_(
     and artifacts, Legion's prompts, events and board under artifacts/legion/, each run's
     derived latency (latency.json, at the default replay rates), and index.jsonl.
     Secret values and token shapes are replaced in every file. Offline unless a run names a
-    bucket (hf://, or BUCKET_ID in a Slurm run's run.env or cluster.env) or --push_to_hub."""
+    bucket (hf://, or a Slurm run's staged spec bucket_id, else BUCKET_ID in its run.env or
+    cluster.env) or --push_to_hub."""
     from legion import export  # Harbor's models and converter: only this command needs them
 
     values: set[str] = set()
