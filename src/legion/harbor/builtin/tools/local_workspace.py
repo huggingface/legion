@@ -1,7 +1,8 @@
 """Work in the task folder as a checkout of the team's shared repository (resources.local_repo).
 
-Every agent's task folder is a checkout of one team repository that started as the task source,
-and the team's final `main` is its single submission. The worker's gateway serves the repository
+Every agent's task folder is a checkout of one team repository, and the team's final `main` is
+its single submission. `main` started as the task source (a prepared seed) or as one empty commit
+(no seed): then the folder's starter files stay untracked, and only committed files are submitted. The worker's gateway serves the repository
 (LEGION_LOCAL_REPO_URL). The team's Git metadata lives outside the task folder
 (LEGION_LOCAL_REPO_GIT_DIR), so the task's own `.git` is never touched, and only these tools and
 their shell_git form point Git at it: plain `git` elsewhere behaves normally. Its config, readable
@@ -89,8 +90,10 @@ def attach() -> dict:
     """Prepare this task folder as your checkout of the team repository (the other tools do
     this themselves when needed).
 
-    Idempotent: an existing checkout is kept with its commits and edits. A new one starts at the
-    original task source on main; your files are not changed.
+    Idempotent: an existing checkout is kept with its commits and edits. A new one starts at
+    main's first commit, and your files are not changed. That commit is the task source, or empty:
+    then your starter files stay untracked (status shows them as ??), and only files committed
+    and published are in the team's submission.
     """
     kept = _attach()
     return {"attached": True, "kept": kept, "head": _out("rev-parse", "HEAD"),
