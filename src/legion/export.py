@@ -330,13 +330,14 @@ class Bucket:
               keep: Sequence[str] = ()) -> Source:
         """One run's bucket folder downloaded to `cache/<name>/` (without workdirs, nor Harbor's
         /workspace copy in its Trials but for the selector's files there: those of the compiled
-        spec, else `keep`), with its compiled spec from the controller's checkpoint."""
+        spec when the checkpoint has one, else `keep`), with its compiled spec from the
+        controller's checkpoint."""
         check_name(name)
         if name in NOT_RUNS:
             raise ValueError(f"{name}: legion's own folder, not a run")
         local, files = cache / name, []
         spec = self.checkpoint_spec(name)
-        keep = selector_workspace(spec) if (spec or {}).get("selector") else list(keep)
+        keep = selector_workspace(spec) if spec is not None else list(keep)
         for remote in self.store.list(f"{name}/"):
             rel = Path(remote)
             if rel.is_absolute() or ".." in rel.parts or not remote.startswith(f"{name}/"):
@@ -399,15 +400,47 @@ def selector_workspace(spec: Mapping | None) -> list[str]:
 
 
 def workspace_keep(source: Source) -> list[str]:
-    """selector_workspace of the run's compiled spec when it has a selector; else of a Slurm
-    run's staged experiment/spec.yaml, for a run whose controller left no checkpoint."""
-    if (source.spec or {}).get("selector") or source.run_dir is None:
+    """selector_workspace of the run's compiled spec whenever there is one, even without a
+    selector. Else, for a Slurm run whose controller left no checkpoint, of its staged
+    experiment/spec.yaml as the run resolved it: `${VAR}`s filled from its cluster.env then
+    run.env (run_env) or their `:-` defaults, nothing when its selector is not enabled (`enabled:
+    false`, also once filled), and an artifact whose variable is unset left out (logged)."""
+    if source.spec is not None or source.run_dir is None:
         return selector_workspace(source.spec)
     data: Any = None
     if (path := safe_file(source.run_dir, "experiment/spec.yaml")) is not None:
         with contextlib.suppress(OSError, yaml.YAMLError):  # legion.tracker reports it
             data = load_spec_yaml(path.read_text())
-    return selector_workspace(data if isinstance(data, dict) else None)
+    block = data.get("selector") if isinstance(data, dict) else None
+    if not isinstance(block, dict):
+        return []
+    env = run_env(source.run_dir)
+    try:
+        enabled = substitute(block.get("enabled"), env)
+    except ValueError:  # an unset `${SELECT}`: the run could not have selected
+        return []
+    names = block.get("artifact") if enabled is True else None
+    artifacts = []
+    for name in names if isinstance(names, list) else []:
+        try:
+            value = substitute(name, env)
+        except ValueError as e:
+            log.warning("%s: selector.artifact %r: %s", source.run_dir, name,
+                        str(e).split(" (set them")[0])
+            continue
+        if isinstance(value, str):
+            artifacts.append(value)
+    return selector_workspace({"selector": {"artifact": artifacts}})
+
+
+def run_env(run_dir: Path) -> dict[str, str]:
+    """A Slurm run's env files as its staged spec is read: cluster.env, then run.env (later
+    wins). Nothing is read through a link."""
+    env: dict[str, str] = {}
+    for name in ("cluster.env", "run.env"):
+        if (path := safe_file(run_dir, name)) is not None:
+            env |= parse_env(path, strict=False)
+    return env
 
 
 def run_bucket(run_dir: Path) -> tuple[str, str]:
@@ -420,10 +453,7 @@ def run_bucket(run_dir: Path) -> tuple[str, str]:
     a string, rather than export the run without its bucket side. Nothing is read through a link."""
     if safe_file(run_dir, "run.json") is not None and results._bundle(run_dir):
         return "", ""
-    env: dict[str, str] = {}
-    for name in ("cluster.env", "run.env"):  # later wins
-        if (path := safe_file(run_dir, name)) is not None:
-            env |= parse_env(path, strict=False)
+    env = run_env(run_dir)
     data: Any = None
     if (spec := safe_file(run_dir, "experiment/spec.yaml")) is not None:
         # unreadable: a failed attempt's spec, which legion.tracker reports on its own

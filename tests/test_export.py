@@ -227,12 +227,29 @@ def test_bucket_fetch_skips_trial_workspace_copies_but_the_selectors_files(tmp_p
     assert {p.relative_to(local).as_posix() for p in local.rglob("*") if p.is_file()} == set(kept)
 
 
-def test_a_slurm_run_without_a_checkpoint_keeps_its_staged_selectors_workspace_files(
-        sweep, tmp_path, monkeypatch):
-    """A Slurm run whose controller left no checkpoint in its bucket: the staged
-    experiment/spec.yaml's `selector.artifact` says which workspace files to keep, both in the
-    bucket download (agent-002's Trial) and in the run dir's files (agent-001's); the rest of
-    the workspace copies go, and a verifier folder named artifacts/workspace stays."""
+STAGED_SELECTOR = ("bucket_id: ns/runs\nselector:\n  enabled: {enabled}\n  artifact:\n"
+                   "    - /workspace/${{ANSWER_FILE}}\n"
+                   "    - steps/check/artifacts/workspace/${{PROOF:-proof.md}}\n    - {extra}\n")
+WORKSPACE_FILES = ["artifacts/workspace/answer.txt", "steps/check/artifacts/workspace/proof.md",
+                   "artifacts/workspace/target/debug/deps/librumdl.rlib",
+                   "steps/check/artifacts/workspace/target/build.log"]
+
+
+@pytest.mark.parametrize(("enabled", "checkpoint", "kept"), [
+    ("true", None, WORKSPACE_FILES[:2]),  # the staged spec's, its variables filled
+    ("false", None, []),  # a disabled selector keeps nothing, not its whole /workspace
+    ("${SELECT:-false}", None, []),  # disabled once filled
+    ("true", {"selector": None}, []),  # a checkpoint decides, even without a selector
+])
+def test_a_slurm_run_keeps_the_workspace_files_its_selector_reads(sweep, tmp_path, monkeypatch,
+                                                                  enabled, checkpoint, kept):
+    """A Slurm run's workspace files that its selector reads are kept, both in the bucket
+    download (agent-002's Trial) and in the run dir's files (agent-001's): its controller's
+    checkpoint spec says which when there is one; else its staged experiment/spec.yaml, with
+    `${VAR}`s filled from its run.env (or their defaults) and only while the selector is enabled.
+    The rest of the workspace copies go; a verifier folder named artifacts/workspace stays."""
+    import sqlite3
+
     from tests.worker_fakes import MemoryStore
 
     class Store(MemoryStore):
@@ -243,29 +260,37 @@ def test_a_slurm_run_without_a_checkpoint_keeps_its_staged_selectors_workspace_f
     requested: list[str] = []
     store = Store()
     monkeypatch.setattr(export, "HubBucketStore", lambda url, token=None: store)
+    if checkpoint is not None:
+        db = tmp_path / "state.db"
+        with sqlite3.connect(db) as connection:
+            connection.execute("CREATE TABLE swarms (name TEXT, spec TEXT)")
+            connection.execute("INSERT INTO swarms VALUES (?, ?)", ("r", json.dumps(checkpoint)))
+        connection.close()
+        store.files["controller/r/state.db"] = db.read_bytes()
     done = sweep / "c1/sweep-abc-c1-r0"
     spec = done / "experiment/spec.yaml"
-    spec.write_text(spec.read_text() + "bucket_id: ns/runs\nselector:\n  enabled: true\n  artifact:\n"
-                    "    - /workspace/answer.txt\n    - steps/check/artifacts/workspace/proof.md\n")
-    kept = ["artifacts/workspace/answer.txt", "steps/check/artifacts/workspace/proof.md",
-            "verifier/artifacts/workspace/grade.json"]
-    dropped = ["artifacts/workspace/target/debug/deps/librumdl.rlib",
-               "steps/check/artifacts/workspace/target/build.log"]
+    spec.write_text(spec.read_text() + STAGED_SELECTOR.format(enabled=enabled, extra="/workspace"
+                                                               if enabled != "true" else "/app/a"))
+    with (done / "run.env").open("a") as f:
+        f.write("ANSWER_FILE=answer.txt\n")
+    always = ["verifier/artifacts/workspace/grade.json"]
     local = done / "results/r/agent-001/trials/r-agent-001-t1"
     remote = "r/agent/agent-002/harness/results/r-agent-002-t1"  # the swarm's folder
     trial_result(tmp_path / "bucket-trial", "r-agent-002-t1")
     store.files[f"{remote}/result.json"] = (tmp_path / "bucket-trial/result.json").read_bytes()
-    for name in kept + dropped:
+    for name in WORKSPACE_FILES + always:
         write(local / name, "in the run dir")
         store.files[f"{remote}/{name}"] = b"in the bucket"
     out = tmp_path / "out"
     res = CliRunner().invoke(cli.app, ["export", str(done), "--output_dir", str(out)])
     assert res.exit_code == 0, res.output
-    assert sorted(requested) == sorted(f"{remote}/{n}" for n in ["result.json", *kept])
+    want = {"result.json", *kept, *always}
+    assert sorted(r for r in requested if r.startswith(remote)) == sorted(
+        f"{remote}/{n}" for n in want)
     for trial in ("r-agent-001-t1", "r-agent-002-t1"):
         (folder,) = out.glob(f"*/{trial}")
         files = {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
-        assert set(kept) <= files and not set(dropped) & files, trial
+        assert files & set(WORKSPACE_FILES + always) == set(kept + always), trial
 
 
 def test_secrets_must_exist(run, tmp_path):
