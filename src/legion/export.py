@@ -326,20 +326,23 @@ class Bucket:
         return [n for n in names if fnmatch.fnmatch(n, pattern) and n not in NOT_RUNS
                 and NAME.fullmatch(n)]
 
-    def fetch(self, name: str, cache: Path, *, threads: int | None = None) -> Source:
-        """One run's bucket folder downloaded to `cache/<name>/` (without workdirs, nor the
-        Trials' artifacts/workspace/ but for the selector's files there), with its compiled spec
-        from the controller's checkpoint."""
+    def fetch(self, name: str, cache: Path, *, threads: int | None = None,
+              keep: Sequence[str] = ()) -> Source:
+        """One run's bucket folder downloaded to `cache/<name>/` (without workdirs, nor Harbor's
+        /workspace copy in its Trials but for the selector's files there: those of the compiled
+        spec, else `keep`), with its compiled spec from the controller's checkpoint."""
         check_name(name)
         if name in NOT_RUNS:
             raise ValueError(f"{name}: legion's own folder, not a run")
         local, files = cache / name, []
         spec = self.checkpoint_spec(name)
-        keep = selector_workspace(spec)
+        keep = selector_workspace(spec) if (spec or {}).get("selector") else list(keep)
         for remote in self.store.list(f"{name}/"):
             rel = Path(remote)
-            if SKIP.search(remote) or workspace_dump(remote, keep) or rel.is_absolute() or (
-                    ".." in rel.parts) or not remote.startswith(f"{name}/"):
+            if rel.is_absolute() or ".." in rel.parts or not remote.startswith(f"{name}/"):
+                continue
+            if SKIP.search(remote) or (
+                    (inside := trial_path(rel)) is not None and workspace_dump(inside, keep)):
                 continue
             files.append((remote, cache / rel))
         _, failed = download_resilient(self.store, files, threads=threads)
@@ -379,13 +382,32 @@ def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = Fals
     return parallel_map(lambda name: bucket.fetch(name, cache, threads=threads), names, workers)
 
 
+def trial_path(rel: Path) -> str | None:
+    """A bucket file's path in its Trial (`<swarm>/<type>/<agent>/harness/results/<trial>/...`);
+    None for a file outside a Trial."""
+    parts = rel.parts
+    return "/".join(parts[6:]) if len(parts) > 6 and parts[3:5] == ("harness", "results") else None
+
+
 def selector_workspace(spec: Mapping | None) -> list[str]:
-    """The files in a Trial's artifacts/workspace/ the export keeps: those the compiled spec's
-    selector reads (legion.selector_config.workspace_artifacts)."""
+    """The files in Harbor's /workspace copy in a Trial that a spec's selector reads (a compiled
+    spec's or a staged one's `selector.artifact`: legion.selector_config.workspace_artifacts)."""
     selector = (spec or {}).get("selector")
     artifacts = selector.get("artifact") if isinstance(selector, Mapping) else None
     return workspace_artifacts([a for a in artifacts if isinstance(a, str)]
                                if isinstance(artifacts, list) else [])
+
+
+def workspace_keep(source: Source) -> list[str]:
+    """selector_workspace of the run's compiled spec when it has a selector; else of a Slurm
+    run's staged experiment/spec.yaml, for a run whose controller left no checkpoint."""
+    if (source.spec or {}).get("selector") or source.run_dir is None:
+        return selector_workspace(source.spec)
+    data: Any = None
+    if (path := safe_file(source.run_dir, "experiment/spec.yaml")) is not None:
+        with contextlib.suppress(OSError, yaml.YAMLError):  # legion.tracker reports it
+            data = load_spec_yaml(path.read_text())
+    return selector_workspace(data if isinstance(data, dict) else None)
 
 
 def run_bucket(run_dir: Path) -> tuple[str, str]:
@@ -450,7 +472,7 @@ def fetch_bucket_sides(sources: Sequence[Source], cache: Path, token: str | None
     threads = 1 if workers > 1 and len(wanted) > 1 else None
     fetched = parallel_map(
         lambda item: buckets[qualified[item[1].bucket_id, item[1].namespace]].fetch(
-            item[1].name, cache / str(item[0]), threads=threads),
+            item[1].name, cache / str(item[0]), threads=threads, keep=workspace_keep(item[1])),
         list(enumerate(wanted)), workers)
     for source, side in zip(wanted, fetched, strict=True):
         source.bucket, source.spec = side.bucket, side.spec
@@ -842,7 +864,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     if local_doc:
         source = replace(source, spec=local_doc["spec"])
     spec = source.spec or {}
-    keep = selector_workspace(spec)
+    keep = workspace_keep(source)
     mode = spec.get("mode") or (run.mode if run else None)
     race = bool(spec.get("stop_on_success") or (run and run.stop_on_success))
     planned = run.planned_agents if run else None

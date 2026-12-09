@@ -68,8 +68,6 @@ TRIAL_RESULTS = ("result.json", "config.json", "agent/trajectory.json", "verifie
                  "steps/*/agent/trajectory.json", "steps/*/verifier")
 # what `harbor view` shows of a Trial, kept in the agent's synced harness home (the bucket)
 TRIAL_VIEW = (*TRIAL_RESULTS, "artifacts", "steps/*/artifacts")
-# a Trial file in artifacts/workspace/ (also a step's), whatever folder holds the Trial
-_WORKSPACE_FILE = re.compile(rf"(?:^|/)({re.escape(WORKSPACE.as_posix())}(?:/.*)?)$", re.DOTALL)
 EXPORT_PUSH_TIMEOUT = 120.0  # s the resources' exports may take to reach the bucket at exit
 TEMPLATE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 # attributes of a resource provider (or of Resources) that hold credentials, and nested keys of
@@ -188,17 +186,19 @@ def provider_secrets(*objects: Any) -> set[str]:
 
 
 def workspace_dump(path: str | Path, keep: Iterable[str] = ()) -> bool:
-    """Whether `path` (a Trial's file, relative to the Trial or to any folder above it) is in
-    Harbor's copy of the task's /workspace, `artifacts/workspace/`, which neither the bucket nor
-    `legion export` keeps: a coding task's checkout with its build trees (Cargo's target/,
-    node_modules/) can be gigabytes, and the repo itself is `local_repo`'s program.tar. Not for
-    a file at or under one of `keep` (Trial-relative: the selector's artifact,
-    legion.selector_config.workspace_artifacts)."""
-    found = _WORKSPACE_FILE.search(Path(path).as_posix())
+    """Whether `path`, a file's path relative to its Trial, is in Harbor's copy of the task's
+    /workspace: the Trial's `artifacts/workspace/` or a step's
+    (`steps/<name>/artifacts/workspace/`), which neither the bucket nor `legion export` keeps. A
+    coding task's checkout there, with its build trees (Cargo's target/, node_modules/), can be
+    gigabytes, and the repo itself is `local_repo`'s program.tar. Not for a file at or under one
+    of `keep` (legion.selector_config.workspace_artifacts), compared as the selector reads it:
+    with the file's Trial path, and with its path in its step."""
+    rel = Path(path).as_posix()
+    found = WORKSPACE.fullmatch(rel)
     if found is None:
         return False
-    rel = found.group(1)
-    return not any(rel == k or rel.startswith(f"{k.rstrip('/')}/") for k in keep)
+    return not any(p == k or p.startswith(f"{k.rstrip('/')}/")
+                   for k in keep for p in (rel, found.group(2)))
 
 
 def keep_redacted(src: Path, dest: Path, names: Iterable[str],

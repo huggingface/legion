@@ -467,12 +467,13 @@ the bucket alone, without the Slurm run directory:
 <bucket>/<swarm>/_workers/<worker>/resources/<name>/  the resources' exports (board.jsonl, channels.json)
 ```
 
-Harbor's copy of the task's `/workspace` (`artifacts/workspace/`, also a step's) is not kept: a
-coding task's checkout there holds its build trees (Cargo's `target/`, `node_modules/`), often
-gigabytes, and the `local_repo` resource exports the repository itself as `program.tar` (under
-`_workers/`). A file
-there that the run's `selector.artifact` names (`/workspace/answer.txt`) is still kept, so the
-controller's selector can read it; `legion export` leaves out the same files.
+Harbor's copy of the task's `/workspace` is not kept: a Trial's `artifacts/workspace/` and a
+step's `steps/<name>/artifacts/workspace/` (a folder of that name elsewhere, such as under
+`verifier/`, is kept). A coding task's checkout there holds its build trees (Cargo's `target/`,
+`node_modules/`), often gigabytes, and the `local_repo` resource exports the repository itself as
+`program.tar` (under `_workers/`). A file there that the run's `selector.artifact` names
+(`/workspace/answer.txt`, or a step's `steps/check/artifacts/workspace/answer.txt`) is still
+kept, so the controller's selector can read it; `legion export` leaves out the same files.
 
 The worker writes a Trial's folder when it closes the Trial after its verifier ran (drain,
 unassign). A preempted or cancelled Trial, and an agent's earlier Trials that rolled over

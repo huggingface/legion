@@ -93,13 +93,14 @@ selector, `latency_complete` also requires complete selector call usage.
 evidence leaves worker metrics available. Conventional and controller-side selector prefill
 follow the same incremental rule as worker calls. Token totals use reported input and output counts.
 
-A Trial's `artifacts/workspace/`, Harbor's copy of the task's `/workspace`, is neither
-downloaded nor exported, from a bucket, a local copy of one or a Slurm run directory: a coding
-task's build trees there (Cargo's `target/`, `node_modules/`) can be gigabytes, and the
-`local_repo` resource exports the repository itself (`program.tar`, with the run's other resource
-exports in the bucket). The files there
-that the compiled spec's `selector.artifact` names are kept. Everything else in `artifacts/`
-(`app/`, `legion/`), `agent/` and `verifier/` is exported as before.
+Harbor's copy of the task's `/workspace` in a Trial (`artifacts/workspace/`, and a step's
+`steps/<name>/artifacts/workspace/`) is neither downloaded nor exported, from a bucket, a local
+copy of one or a Slurm run directory: a coding task's build trees there (Cargo's `target/`,
+`node_modules/`) can be gigabytes, and the `local_repo` resource exports the repository itself
+(`program.tar`, with the run's other resource exports in the bucket). The files there that the
+run's `selector.artifact` names are kept: its compiled spec's, else, for a Slurm run whose
+controller left no checkpoint, its staged `experiment/spec.yaml`'s. Everything else in
+`artifacts/` (`app/`, `legion/`), `agent/` and `verifier/` is exported as before.
 
 The compiled spec comes from the controller's checkpoint in the bucket
 (`controller/<swarm>/state.db`). Only its `swarms` table is read, from a private temporary folder,

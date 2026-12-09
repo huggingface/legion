@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import yaml
@@ -17,9 +18,10 @@ from legion.models import (
 )
 
 DEFAULT_SELECTOR_TIMEOUT = 120.0
-# Harbor's copy of a task's /workspace in a Trial, which workers and exports leave out
-# (legion.worker.harbor.workspace_dump) unless the selector reads a file in it
-WORKSPACE = Path("artifacts/workspace")
+# Harbor's copy of a task's /workspace, a Trial-relative path in it: the Trial's or a step's
+# (group 1: the step's folder, group 2: the path in the step). Workers and exports leave it out
+# (legion.worker.harbor.workspace_dump) but for the files the selector reads there
+WORKSPACE = re.compile(r"(steps/[^/]+/)?(artifacts/workspace(?:/.*)?)", re.DOTALL)
 
 
 def artifact_paths(artifacts: list[str]) -> tuple[Path, ...]:
@@ -35,11 +37,12 @@ def artifact_paths(artifacts: list[str]) -> tuple[Path, ...]:
 
 
 def workspace_artifacts(artifacts: list[str]) -> list[str]:
-    """The Trial paths under artifacts/workspace/ among a selector's `artifact` files: kept
-    although the rest of that folder is not (`/workspace/answer.txt` ->
-    `artifacts/workspace/answer.txt`)."""
+    """The paths among a selector's `artifact` files (artifact_paths) inside Harbor's /workspace
+    copy, the Trial's or a step's: kept although the rest of it is not
+    (`/workspace/answer.txt` -> `artifacts/workspace/answer.txt`;
+    `steps/check/artifacts/workspace/answer.txt` as written)."""
     return list(dict.fromkeys(p.as_posix() for p in artifact_paths(artifacts)
-                              if p.is_relative_to(WORKSPACE)))
+                              if WORKSPACE.fullmatch(p.as_posix())))
 
 
 def selector_timeout(turn_timeout: str | None) -> float:

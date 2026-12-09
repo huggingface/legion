@@ -214,7 +214,8 @@ def test_bucket_fetch_skips_trial_workspace_copies_but_the_selectors_files(tmp_p
     trial = f"{RUN}/agent/agent-002/harness/results/{RUN}-agent-002-t1"
     kept = ["result.json", "config.json", "agent/trajectory.json", "verifier/grade.json",
             "artifacts/app/answer.txt", "artifacts/legion/run.json",
-            "artifacts/workspace/answer.txt", "steps/check/artifacts/workspace/answer.txt"]
+            "artifacts/workspace/answer.txt", "steps/check/artifacts/workspace/answer.txt",
+            "verifier/artifacts/workspace/grade.json", "artifacts/app/artifacts/workspace/a.txt"]
     skipped = ["artifacts/workspace/target/debug/deps/librumdl.rlib",
                "artifacts/workspace/node_modules/left-pad/index.js",
                "steps/check/artifacts/workspace/target/debug/build.log"]
@@ -224,6 +225,47 @@ def test_bucket_fetch_skips_trial_workspace_copies_but_the_selectors_files(tmp_p
     assert source.spec["selector"]["artifact"] == ["/workspace/answer.txt"]
     local = source.bucket / f"agent/agent-002/harness/results/{RUN}-agent-002-t1"
     assert {p.relative_to(local).as_posix() for p in local.rglob("*") if p.is_file()} == set(kept)
+
+
+def test_a_slurm_run_without_a_checkpoint_keeps_its_staged_selectors_workspace_files(
+        sweep, tmp_path, monkeypatch):
+    """A Slurm run whose controller left no checkpoint in its bucket: the staged
+    experiment/spec.yaml's `selector.artifact` says which workspace files to keep, both in the
+    bucket download (agent-002's Trial) and in the run dir's files (agent-001's); the rest of
+    the workspace copies go, and a verifier folder named artifacts/workspace stays."""
+    from tests.worker_fakes import MemoryStore
+
+    class Store(MemoryStore):
+        def download(self, files):
+            requested.extend(r for r, _ in files)
+            super().download(files)
+
+    requested: list[str] = []
+    store = Store()
+    monkeypatch.setattr(export, "HubBucketStore", lambda url, token=None: store)
+    done = sweep / "c1/sweep-abc-c1-r0"
+    spec = done / "experiment/spec.yaml"
+    spec.write_text(spec.read_text() + "bucket_id: ns/runs\nselector:\n  enabled: true\n  artifact:\n"
+                    "    - /workspace/answer.txt\n    - steps/check/artifacts/workspace/proof.md\n")
+    kept = ["artifacts/workspace/answer.txt", "steps/check/artifacts/workspace/proof.md",
+            "verifier/artifacts/workspace/grade.json"]
+    dropped = ["artifacts/workspace/target/debug/deps/librumdl.rlib",
+               "steps/check/artifacts/workspace/target/build.log"]
+    local = done / "results/r/agent-001/trials/r-agent-001-t1"
+    remote = "r/agent/agent-002/harness/results/r-agent-002-t1"  # the swarm's folder
+    trial_result(tmp_path / "bucket-trial", "r-agent-002-t1")
+    store.files[f"{remote}/result.json"] = (tmp_path / "bucket-trial/result.json").read_bytes()
+    for name in kept + dropped:
+        write(local / name, "in the run dir")
+        store.files[f"{remote}/{name}"] = b"in the bucket"
+    out = tmp_path / "out"
+    res = CliRunner().invoke(cli.app, ["export", str(done), "--output_dir", str(out)])
+    assert res.exit_code == 0, res.output
+    assert sorted(requested) == sorted(f"{remote}/{n}" for n in ["result.json", *kept])
+    for trial in ("r-agent-001-t1", "r-agent-002-t1"):
+        (folder,) = out.glob(f"*/{trial}")
+        files = {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
+        assert set(kept) <= files and not set(dropped) & files, trial
 
 
 def test_secrets_must_exist(run, tmp_path):
@@ -1238,7 +1280,7 @@ agents:
         prefix = ''
         def __init__(self, url, token=None):
             assert url == 'hf://buckets/ns/test'
-        def fetch(self, name, cache, *, threads=None):
+        def fetch(self, name, cache, *, threads=None, keep=()):
             return export.Source(name, bucket=bucket)
     monkeypatch.setattr(export, 'Bucket', Bucket)
     out = tmp_path / 'exported'
@@ -1285,7 +1327,7 @@ def fake_hub(monkeypatch) -> tuple[dict, list, list]:
             self.url = url
             clients.append(url)
 
-        def fetch(self, name, cache, *, threads=None):
+        def fetch(self, name, cache, *, threads=None, keep=()):
             fetched[name] = self.url
             return export.Source(name)
 
@@ -1353,7 +1395,7 @@ def test_a_slurm_run_with_a_bucket_is_described_by_its_controllers_checkpoint(sw
     checkpoint = json.loads(json.dumps(offline))
     checkpoint["types"]["agent"]["resolved_model"]["temperature"] = 0.6  # as the apply pinned it
     fake_hub(monkeypatch)
-    monkeypatch.setattr(export.Bucket, "fetch", lambda self, name, cache, *, threads=None:
+    monkeypatch.setattr(export.Bucket, "fetch", lambda self, name, cache, *, threads=None, keep=():
                         export.Source(name, spec=checkpoint))
     export.fetch_bucket_sides([source], tmp_path / "cache")
     spec, origin = tracker.compiled(source)
