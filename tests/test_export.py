@@ -176,6 +176,56 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     scan(out)
 
 
+def test_export_leaves_out_trial_workspace_copies(run, tmp_path):
+    """Harbor's copy of a task's /workspace in a Trial (artifacts/workspace/: a coding task's
+    build trees) is not exported from a local bucket folder or run dir; the rest of the Trial is."""
+    trial = run / "agent/agent-002/harness/results" / f"{RUN}-agent-002-t1"
+    for name in ("artifacts/workspace/target/debug/deps/librumdl.rlib",
+                 "artifacts/workspace/node_modules/left-pad/index.js",
+                 "artifacts/workspace/answer.txt"):
+        write(trial / name, "build output")
+    out = tmp_path / "out"
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(out)])
+    assert res.exit_code == 0, res.output
+    exported = out / RUN / f"{RUN}-agent-002-t1"
+    files = {p.relative_to(exported).as_posix() for p in exported.rglob("*") if p.is_file()}
+    assert not [f for f in files if "workspace" in f]
+    assert {"result.json", "config.json", "agent/trajectory.json", "verifier/grade.json",
+            "artifacts/legion/run.json"} <= files
+
+
+def test_bucket_fetch_skips_trial_workspace_copies_but_the_selectors_files(tmp_path, monkeypatch):
+    """Exporting from a bucket never downloads a Trial's artifacts/workspace/ (a step's too),
+    except the files the run's selector reads there (its compiled spec's `selector.artifact`);
+    agent/, verifier/, artifacts/app/ and artifacts/legion/ come down as before."""
+    import sqlite3
+
+    from tests.worker_fakes import MemoryStore
+
+    store = MemoryStore()
+    monkeypatch.setattr(export, "HubBucketStore", lambda url, token=None: store)
+    db = tmp_path / "state.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE swarms (name TEXT, spec TEXT)")
+        connection.execute("INSERT INTO swarms VALUES (?, ?)", (RUN, json.dumps(
+            {"selector": {"enabled": True, "artifact": ["/workspace/answer.txt"]}})))
+    connection.close()
+    store.files[f"controller/{RUN}/state.db"] = db.read_bytes()
+    trial = f"{RUN}/agent/agent-002/harness/results/{RUN}-agent-002-t1"
+    kept = ["result.json", "config.json", "agent/trajectory.json", "verifier/grade.json",
+            "artifacts/app/answer.txt", "artifacts/legion/run.json",
+            "artifacts/workspace/answer.txt", "steps/check/artifacts/workspace/answer.txt"]
+    skipped = ["artifacts/workspace/target/debug/deps/librumdl.rlib",
+               "artifacts/workspace/node_modules/left-pad/index.js",
+               "steps/check/artifacts/workspace/target/debug/build.log"]
+    for name in kept + skipped:
+        store.files[f"{trial}/{name}"] = b"{}"
+    (source,) = export.fetch(f"hf://buckets/ns/runs/{RUN}", tmp_path / "cache")
+    assert source.spec["selector"]["artifact"] == ["/workspace/answer.txt"]
+    local = source.bucket / f"agent/agent-002/harness/results/{RUN}-agent-002-t1"
+    assert {p.relative_to(local).as_posix() for p in local.rglob("*") if p.is_file()} == set(kept)
+
+
 def test_secrets_must_exist(run, tmp_path):
     """A --secrets file that is not there stops the export: nothing is written unredacted."""
     res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(tmp_path / "out"),

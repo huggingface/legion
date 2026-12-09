@@ -57,6 +57,7 @@ from legion.redact import (
     write_scrubbed,
 )
 from legion.secrets_file import exposed, file_secrets, secret_env
+from legion.selector_config import WORKSPACE
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +68,8 @@ TRIAL_RESULTS = ("result.json", "config.json", "agent/trajectory.json", "verifie
                  "steps/*/agent/trajectory.json", "steps/*/verifier")
 # what `harbor view` shows of a Trial, kept in the agent's synced harness home (the bucket)
 TRIAL_VIEW = (*TRIAL_RESULTS, "artifacts", "steps/*/artifacts")
+# a Trial file in artifacts/workspace/ (also a step's), whatever folder holds the Trial
+_WORKSPACE_FILE = re.compile(rf"(?:^|/)({re.escape(WORKSPACE.as_posix())}(?:/.*)?)$", re.DOTALL)
 EXPORT_PUSH_TIMEOUT = 120.0  # s the resources' exports may take to reach the bucket at exit
 TEMPLATE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 # attributes of a resource provider (or of Resources) that hold credentials, and nested keys of
@@ -184,11 +187,26 @@ def provider_secrets(*objects: Any) -> set[str]:
     return {v for v in found if len(v) >= MIN_SECRET}
 
 
+def workspace_dump(path: str | Path, keep: Iterable[str] = ()) -> bool:
+    """Whether `path` (a Trial's file, relative to the Trial or to any folder above it) is in
+    Harbor's copy of the task's /workspace, `artifacts/workspace/`, which neither the bucket nor
+    `legion export` keeps: a coding task's checkout with its build trees (Cargo's target/,
+    node_modules/) can be gigabytes, and the repo itself is `local_repo`'s program.tar. Not for
+    a file at or under one of `keep` (Trial-relative: the selector's artifact,
+    legion.selector_config.workspace_artifacts)."""
+    found = _WORKSPACE_FILE.search(Path(path).as_posix())
+    if found is None:
+        return False
+    rel = found.group(1)
+    return not any(rel == k or rel.startswith(f"{k.rstrip('/')}/") for k in keep)
+
+
 def keep_redacted(src: Path, dest: Path, names: Iterable[str],
-                  secrets: Iterable[str] | list[bytes]) -> None:
+                  secrets: Iterable[str] | list[bytes],
+                  skip: Callable[[Path], bool] | None = None) -> None:
     """keep_results() for files that leave the machine: legion.redact.copy_scrubbed (no links,
-    every file scrubbed, one too large to scrub dropped)."""
-    copy_scrubbed(src, dest, names, secrets)
+    every file scrubbed, one too large to scrub dropped), without the files `skip` names."""
+    copy_scrubbed(src, dest, names, secrets, skip=skip)
 
 
 def redact_env(config: dict) -> dict:

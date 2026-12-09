@@ -1786,6 +1786,31 @@ async def test_close_keeps_the_trial_as_harbor_wrote_it_without_secrets(fakes, t
         "env: HF_TOKEN=[redacted]")
 
 
+async def test_close_leaves_out_the_workspace_copy_but_the_selectors_files(fakes, tmp_path):
+    """Harbor's copy of the task's /workspace (artifacts/workspace/, a step's too) never reaches
+    the synced harness home, so the bucket never gets a build tree; a file the selector reads
+    there (keep_artifacts) is kept, as are artifacts/app/, the trajectory and verifier/."""
+    a = adapter(tmp_path)
+    a.spec.harbor.keep_artifacts = ["artifacts/workspace/answer.txt"]
+    _, events = await start(a)
+    await a.send("a")
+    await read(events, "turn_ended")
+    trial = a.trial.config.trials_dir / a.trial.config.trial_name
+    for name in ("agent/trajectory.json", "artifacts/app/answer.txt", "artifacts/workspace.txt",
+                 "artifacts/workspace/answer.txt", "artifacts/workspace/Cargo.toml",
+                 "artifacts/workspace/target/debug/deps/librumdl.rlib",
+                 "steps/check/artifacts/out.txt",
+                 "steps/check/artifacts/workspace/node_modules/left-pad/index.js"):
+        (trial / name).parent.mkdir(parents=True, exist_ok=True)
+        (trial / name).write_text("{}")
+    await a.close()
+    kept = a.home / "results" / a.trial.config.trial_name
+    files = {p.relative_to(kept).as_posix() for p in kept.rglob("*") if p.is_file()}
+    assert files == {"result.json", "config.json", "success.json", "agent/trajectory.json",
+                     "verifier/reward.txt", "artifacts/app/answer.txt", "artifacts/workspace.txt",
+                     "artifacts/workspace/answer.txt", "steps/check/artifacts/out.txt"}
+
+
 async def test_a_config_that_is_not_an_object_falls_back_to_harbors_model(fakes, tmp_path):
     a = adapter(tmp_path)
     _, events = await start(a)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import yaml
 
@@ -16,6 +17,29 @@ from legion.models import (
 )
 
 DEFAULT_SELECTOR_TIMEOUT = 120.0
+# Harbor's copy of a task's /workspace in a Trial, which workers and exports leave out
+# (legion.worker.harbor.workspace_dump) unless the selector reads a file in it
+WORKSPACE = Path("artifacts/workspace")
+
+
+def artifact_paths(artifacts: list[str]) -> tuple[Path, ...]:
+    """Paths relative to a Trial or one of its steps, in candidate preference order."""
+    paths = []
+    for name in artifacts:
+        rel = name.lstrip('/')
+        if name.startswith('/') or rel.startswith('artifacts/'):
+            paths.append(Path(f'artifacts/{rel}' if name.startswith('/') else rel))
+        else:
+            paths.extend((Path(rel), Path(f'artifacts/{rel}')))
+    return tuple(paths)
+
+
+def workspace_artifacts(artifacts: list[str]) -> list[str]:
+    """The Trial paths under artifacts/workspace/ among a selector's `artifact` files: kept
+    although the rest of that folder is not (`/workspace/answer.txt` ->
+    `artifacts/workspace/answer.txt`)."""
+    return list(dict.fromkeys(p.as_posix() for p in artifact_paths(artifacts)
+                              if p.is_relative_to(WORKSPACE)))
 
 
 def selector_timeout(turn_timeout: str | None) -> float:

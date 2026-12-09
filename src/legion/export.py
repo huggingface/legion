@@ -5,7 +5,8 @@ One Harbor job per run (a sweep attempt), one Harbor trial folder per agent Tria
     <out>/<job>/config.json, result.json         Harbor's JobConfig and JobResult
     <out>/<job>/<trial>/result.json, config.json  Harbor's TrialResult and TrialConfig
     <out>/<job>/<trial>/agent/trajectory.json     ATIF; agent/pi/sessions/ (raw, latest Trial)
-    <out>/<job>/<trial>/verifier/, artifacts/     as Harbor wrote them (or under steps/<name>/)
+    <out>/<job>/<trial>/verifier/, artifacts/     as Harbor wrote them (or under steps/<name>/),
+                                                  without artifacts/workspace/ (workspace_dump)
     <out>/<job>/<trial>/artifacts/legion/         run.json, prompts.md, events.jsonl, board.*
     <out>/<job>/latency.json                     the run's derived latency (legion.latency)
     <out>/<job>/latency.jsonl                    every agent's summary for it, one after another
@@ -76,8 +77,9 @@ from legion.redact import (
     secret_forms,
 )
 from legion.registry import load
+from legion.selector_config import from_run, from_types, workspace_artifacts
 from legion.specrender import substitute
-from legion.worker.harbor import redact_env, secret_values
+from legion.worker.harbor import redact_env, secret_values, workspace_dump
 from legion.worker.sync import HubBucketStore, download_resilient, parse_bucket
 
 log = logging.getLogger(__name__)
@@ -217,12 +219,16 @@ def put_or_drop(path: Path, data: Path, secrets: Secrets) -> None:
         log.warning("not exported: %s", e)
 
 
-def copy_tree(src: Path, dest: Path, secrets: Secrets) -> None:
+def copy_tree(src: Path, dest: Path, secrets: Secrets,
+              skip: Callable[[Path], bool] | None = None) -> None:
     """Every regular file under `src` to the same place under `dest`, cleaned: never through a
-    symlink at any level, never from outside `src` (legion.redact.safe_files)."""
+    symlink at any level, never from outside `src` (legion.redact.safe_files), never one whose
+    path relative to `src` `skip` names."""
     if src.is_symlink() or not src.is_dir():
         return
     for path in safe_files(src, ["."]):
+        if skip is not None and skip(path.relative_to(src)):
+            continue
         try:
             put(dest / path.relative_to(src), path, secrets)
         except TooLarge as e:  # dropped from the export
@@ -321,23 +327,26 @@ class Bucket:
                 and NAME.fullmatch(n)]
 
     def fetch(self, name: str, cache: Path, *, threads: int | None = None) -> Source:
-        """One run's bucket folder downloaded to `cache/<name>/` (without workdirs), with its
-        compiled spec from the controller's checkpoint."""
+        """One run's bucket folder downloaded to `cache/<name>/` (without workdirs, nor the
+        Trials' artifacts/workspace/ but for the selector's files there), with its compiled spec
+        from the controller's checkpoint."""
         check_name(name)
         if name in NOT_RUNS:
             raise ValueError(f"{name}: legion's own folder, not a run")
         local, files = cache / name, []
+        spec = self.checkpoint_spec(name)
+        keep = selector_workspace(spec)
         for remote in self.store.list(f"{name}/"):
             rel = Path(remote)
-            if SKIP.search(remote) or rel.is_absolute() or ".." in rel.parts or not remote.startswith(
-                    f"{name}/"):
+            if SKIP.search(remote) or workspace_dump(remote, keep) or rel.is_absolute() or (
+                    ".." in rel.parts) or not remote.startswith(f"{name}/"):
                 continue
             files.append((remote, cache / rel))
         _, failed = download_resilient(self.store, files, threads=threads)
         if failed:
             log.warning("%s: %d files not downloaded", name, len(failed))
         return Source(name, bucket=local if local.is_dir() else None,
-                      spec=self.checkpoint_spec(name) if files else None)
+                      spec=spec if files else None)
 
     def checkpoint_spec(self, name: str) -> dict | None:
         """The run's compiled spec, from `controller/<name>/state.db` (its `swarms` table only:
@@ -368,6 +377,15 @@ def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = Fals
     names = [pattern] if exact or not any(c in pattern for c in "*?[") else bucket.runs(pattern)
     threads = 1 if workers > 1 and len(names) > 1 else None
     return parallel_map(lambda name: bucket.fetch(name, cache, threads=threads), names, workers)
+
+
+def selector_workspace(spec: Mapping | None) -> list[str]:
+    """The files in a Trial's artifacts/workspace/ the export keeps: those the compiled spec's
+    selector reads (legion.selector_config.workspace_artifacts)."""
+    selector = (spec or {}).get("selector")
+    artifacts = selector.get("artifact") if isinstance(selector, Mapping) else None
+    return workspace_artifacts([a for a in artifacts if isinstance(a, str)]
+                               if isinstance(artifacts, list) else [])
 
 
 def run_bucket(run_dir: Path) -> tuple[str, str]:
@@ -820,13 +838,11 @@ def _export_run(source: Source, out: Path, secrets: Secrets, *,
 def build_job(source: Source, run: results.RunResult | None, job: Path, name: str,
               secrets: Secrets, *, parallel_latency: bool = True,
               prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE) -> list[dict]:
-    # Imported here to avoid loading selector metadata when no export is requested.
-    from legion.selector_config import from_run, from_types
-
     local_doc = results._bundle(run.root) if run and run.compute == "local" else None
     if local_doc:
         source = replace(source, spec=local_doc["spec"])
     spec = source.spec or {}
+    keep = selector_workspace(spec)
     mode = spec.get("mode") or (run.mode if run else None)
     race = bool(spec.get("stop_on_success") or (run and run.stop_on_success))
     planned = run.planned_agents if run else None
@@ -887,7 +903,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         for trial in sorted(names, key=trial_order):
             dest = job / trial
             for folder in agent.trials[trial]:
-                copy_tree(folder, dest, secrets)
+                copy_tree(folder, dest, secrets, skip=lambda rel: workspace_dump(rel, keep))
             result = harbor_result(dest, harness, model)
             if result is None:  # nothing Harbor can show: no half-written trial folder
                 shutil.rmtree(dest, ignore_errors=True)
