@@ -57,16 +57,16 @@ agents read `done`, and exits.
 the transcript (`episode.jsonl`) in `$BUCKET_ID` under `antbench/<run name>/`; `python3
 ant_service.py replay episode.jsonl` in the dataset's `world/antbench` re-scores it offline.
 
-**Reporting a game.** `result.json` also records `clock_started_utc`, the seats the world readied
-at the deadline (`deadline_readied_seats`) and, per ant (lists by seat), `commands_applied` and
-`last_command_tick`.
+**Reporting a game.** `result.json` also records `clock_started_utc`, the seats that had not
+called `ready` at the deadline, which the world then tried to ready (`deadline_readied_seats`),
+and, per seat, `commands_applied` and `last_command_tick` (`null`: no command applied).
 
-- Report per ant, as separate facts: whether the world readied it at the deadline (its agent
-  missed the start; one with commands applied joined late), and the time since its last command
-  (`ticks` minus `last_command_tick`). A command holds until replaced, and an agent may run a
-  control program that keeps one command for long, so few commands alone are not inactivity.
-  Call an ant inactive only when its agent's logs show it: its control program stopped, or its
-  new commands no longer reach `observe.command.active_seq`.
+- Report deadline readiness on its own: it says nothing about when a seat played (an agent can
+  queue a command before calling `ready`; it applies at the clock's first tick). When a seat
+  took part, and whether it stopped, comes from the transcript and its agent's logs.
+- Give the time since a seat's last command (`ticks` minus `last_command_tick`) only for a
+  recorded tick. A command holds until replaced, and a control program may hold one for long:
+  few commands are not inactivity.
 - The task text states the level's cap; if you override `ANT_STOP_AFTER_S`, the text no longer
   matches. Count board and agent times from `clock_started_utc`, and report what agents did
   before it (pre-start coordination) separately.
@@ -214,9 +214,10 @@ job first so it is up by the time the sandboxes are.
 **Watch**
 
 - `uv run legion --run "$PWD/runs/antbench-1" status antbench-1`: agents, turns, cost.
-- `hf jobs logs <world job id>`: `deadline: readied seats [...]` names the ants whose agents
-  missed the start (ant `i` is agent `i+1`); `result: {...}` is the game's result, also saved
-  as `result.json` (with `deadline_readied_seats` and each ant's `commands_applied`).
+- `hf jobs logs <world job id>`: `deadline: readied seats [...]` names the ants that had not
+  called `ready` at the deadline (ant `i` is agent `i+1`); `result: {...}` is the game's
+  result, also saved as `result.json` (with `deadline_readied_seats` and each ant's
+  `commands_applied`).
 
 **Stop**
 

@@ -13,6 +13,7 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+import yaml
 from harbor.models.task.id import GitTaskId
 from typer.testing import CliRunner
 
@@ -210,24 +211,31 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
 
 
 def test_the_antbench_spec_compiles(tmp_path, monkeypatch, pins):
-    """The launcher compiles it; the world job's env launcher reads its block and roster."""
-    rev = load_spec_yaml((EXPERIMENTS / "antbench" / "team.yaml").read_text())["task"]["revision"]
+    """The launcher compiles it with each of README.md's levels; the world job's env launcher
+    reads its block and roster, and README.md's binary advertise route."""
+    folder = EXPERIMENTS / "antbench"
+    spec_file, readme = folder / "team.yaml", (folder / "README.md").read_text()
+    rev = load_spec_yaml(spec_file.read_text())["task"]["revision"]
     swarm = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, {"BUCKET_ID": "ns/runs"})
-    level3 = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK": "antbench-ant-gates-spread-881",
-              "ANTBENCH_GOAL": "carry a load past two walls", "LOOP_UNTIL": "105m",
-              "RUN_TIMEOUT": "7800", "TRIAL_HOURS": "2", "BUDGET_USD": "50"}  # README.md's levels
-    s3 = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, level3)
-    h = s3.types["agent"].harbor
-    assert h.task["task"]["path"] == "antbench-ant-gates-spread-881"
-    assert h.resources["world"]["env"]["description"].endswith("past two walls together.")
-    assert (s3.types["agent"].loop.while_.until, h.config["limits"]["trial_hours"],
-            s3.limits.budget_usd) == ("105m", 2, 50)
-    # the compile checked it outlasts the loop; the launcher sizes the jobs from it
-    assert Spec.load(EXPERIMENTS / "antbench" / "team.yaml", env=level3
-                     ).limits.run_timeout_seconds == 7800
+    cells = [[c.strip(" `") for c in line.strip("|").split("|")] for line in readme.splitlines()
+             if re.match(r"\| [123] \|", line) or "(the spec's)" in line]
+    budgets, levels = cells[3][1:], cells[:3]  # the level table, then the spec model's budgets
+    for (_, task, _, goal, until, timeout, hours), budget in zip(levels, budgets, strict=True):
+        env = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK": task.replace("<seed>", "881"),
+               "ANTBENCH_GOAL": goal, "LOOP_UNTIL": until, "RUN_TIMEOUT": timeout,
+               "TRIAL_HOURS": hours, "BUDGET_USD": budget}
+        s = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, env)
+        h = s.types["agent"].harbor
+        assert h.task["task"]["path"] == env["ANTBENCH_TASK"]
+        assert h.resources["world"]["env"]["description"] == (
+            f"You control one ant of a team that must {goal} together.")
+        assert (s.types["agent"].loop.while_.until, h.config["limits"]["trial_hours"],
+                s.limits.budget_usd) == (until, float(hours), float(budget))
+        # the compile checked it outlasts the loop; the launcher sizes the jobs from it
+        assert Spec.load(spec_file, env=env).limits.run_timeout_seconds == float(timeout)
     ts = swarm.types["agent"]
     assert "ANTBENCH_ENV_SECRET" in ts.secrets
-    config, _ = env_world.load(EXPERIMENTS / "antbench" / "team.yaml", {})
+    config, _ = env_world.load(spec_file, {})
     # the worker expands the prefix: HF Jobs sets it only inside the network group
     assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}antbench:8000"
     # comms none: AntBench's three tools (text or binary add advertise, README.md)
@@ -236,21 +244,23 @@ def test_the_antbench_spec_compiles(tmp_path, monkeypatch, pins):
     move = {"run_id": "r", "action_seq": 1, "direction": [1, 0], "mode": "lift"}
     assert check_args(action, move) is None
     assert "must be one of" in check_args(action, {**move, "direction": [2, 0]})
-    # binary comms as README.md says: its advertise route pasted under the tools, its binary
-    # advertisement schema in place of the text one
-    readme = (EXPERIMENTS / "antbench" / "README.md").read_text()
-    route, binary = [b.split("\n", 1)[1]  # past each block's comment line
-                     for b in re.findall(r"```yaml\n(.*?)```", readme, re.DOTALL)[:2]]
-    route = re.sub(r" +advertisement:.*?maxLength: 256\n", binary, route.split("# a board")[0],
-                   flags=re.DOTALL)
-    spec = tmp_path / "spec.yaml"
-    spec.write_text((EXPERIMENTS / "antbench" / "team.yaml").read_text().replace(
-        "        # comms none", route + "        # comms none"))
-    experiment_spec(monkeypatch, pins, spec, rev, {"BUCKET_ID": "ns/runs"})
-    advertise = env_world.load(spec, {})[0].tools["advertise"].parameters
-    signal = {"run_id": "r", "signal_seq": 1, "advertisement": 1}
-    assert check_args(advertise, signal) is None
-    assert "must be one of" in check_args(advertise, {**signal, "advertisement": 2})
+    # binary comms as README.md says: its snippets, named by their first comment line
+    snippets = dict(part.split("\n", 1) for fence in re.findall(r"```yaml\n(.*?)```", readme,
+                                                                re.DOTALL)
+                    for part in re.split(r"^# ", fence, flags=re.MULTILINE)[1:])
+    route = load_spec_yaml(snippets["text or binary: under resources.world.env.tools"])
+    route["advertise"]["parameters"]["properties"].update(
+        load_spec_yaml(snippets["binary: advertise's advertisement"]))
+    data = load_spec_yaml(spec_file.read_text())
+    data["resources"]["world"]["env"]["tools"].update(route)
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data, sort_keys=False))
+    experiment_spec(monkeypatch, pins, tmp_path / "spec.yaml", rev, {"BUCKET_ID": "ns/runs"})
+    advertise = env_world.load(tmp_path / "spec.yaml", {})[0].tools["advertise"]
+    assert (advertise.method, advertise.path) == ("POST", "/v1/advertise")
+    signal = {"run_id": "r", "signal_seq": 1, "advertisement": 0}
+    assert check_args(advertise.parameters, signal) is None
+    assert check_args(advertise.parameters, {**signal, "advertisement": 1}) is None
+    assert "must be one of" in check_args(advertise.parameters, {**signal, "advertisement": 2})
 
 
 def test_links_in_the_shipped_folders_and_init(tmp_path, pins):
