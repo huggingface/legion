@@ -22,7 +22,7 @@ inference:
 task:
   repo: HuggingFaceSwarms/antbench          # tasks/<task> and world/
   selector: ${ANTBENCH_TASK:-antbench-ant}    # the world job plays the same task (README.md)
-  revision: 'ca754cb322011632a855a493a3913751c6be1be8'   # the only pin (README.md, the test read it)
+  revision: 'ea0fb7dd88373916309fad06233c1a2afffe6406'   # the only pin (README.md, the test read it)
 agents:
   count: 10                                   # the world gets one ant per agent; half of them lift
 resources:
