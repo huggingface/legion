@@ -199,5 +199,8 @@ LEGION_NETWORK_GROUP=antbench-1 uv run legion --run "$PWD/runs/antbench-1" stop 
 hf jobs cancel <world job id>   # if it has not exited itself after the game and its drain
 ```
 
+`legion stop --release` ends only the controller: the world job is yours. A world whose game never
+started (no agent called `ready`) does not exit until its `--timeout`.
+
 Another game needs a new world job (a new `ANTBENCH_ENV_SECRET`) and a new run: a fresh run name,
 directory and network group, and that name in the world job's `ANTBENCH_OUT`.
