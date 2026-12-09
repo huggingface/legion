@@ -10,10 +10,11 @@ spec (`task.revision`): the world (`world/`: AntBench's service and `entrypoint.
 tasks (`tasks/<task>/`): the gates `antbench-ant`, the tunnel `antbench-ant-tunnel`, the boulder
 `antbench-ant-boulder`, and five seeded variants of each (`antbench-ant-gates-spread-<seed>`,
 `antbench-ant-tunnel-spread-<seed>`, `antbench-ant-boulder-random-<seed>`, seeds 881, 3834, 4065,
-6751 and 9378). Each also has a `-solo` twin for a one-ant `harbor run`, which this experiment does not use. `ANTBENCH_TASK` (`task.selector`) picks the task; each task's `world.env` holds
-the game's settings (layout, seed, comms), which the world reads: agents never read the file
-(`observe` shows some settings, not the seed). The task text names no harness: legion adds how
-to call the tools.
+6751 and 9378). Each also has a `-solo` twin for a one-ant `harbor run` (the gates' is
+`antbench-ant-gates-solo`), which this experiment does not use. `ANTBENCH_TASK`
+(`task.selector`) picks the task; each task's `world.env` holds the game's settings (layout, seed,
+comms), which the world reads: agents never read the file (`observe` shows some settings, not
+the seed). The task text names no harness: legion adds how to call the tools.
 
 The seeded variants make three levels. A run plays one task; set the level's values in
 `run.env` (quote `ANTBENCH_GOAL`). The task's `world.env` ends a level 1 or 2 game early, at `ANT_STOP_AFTER_S` of game
@@ -57,12 +58,15 @@ the transcript (`episode.jsonl`) in `$BUCKET_ID` under `antbench/<run name>/`; `
 ant_service.py replay episode.jsonl` in the dataset's `world/antbench` re-scores it offline.
 
 **Reporting a game.** `result.json` also records `clock_started_utc`, the seats the world readied
-at the deadline (`deadline_readied_seats`) and, per ant, `commands_applied` and
+at the deadline (`deadline_readied_seats`) and, per ant (lists by seat), `commands_applied` and
 `last_command_tick`.
 
-- Report an ant readied at the deadline, with no command applied, or whose commands stop long
-  before the end as missing or inactive, not as playing. Check in the agents' own logs that each
-  agent's control program stays alive and that its new commands reach `observe.command.active_seq`.
+- Report per ant, as separate facts: whether the world readied it at the deadline (its agent
+  missed the start; one with commands applied joined late), and the time since its last command
+  (`ticks` minus `last_command_tick`). A command holds until replaced, and an agent may run a
+  control program that keeps one command for long, so few commands alone are not inactivity.
+  Call an ant inactive only when its agent's logs show it: its control program stopped, or its
+  new commands no longer reach `observe.command.active_seq`.
 - The task text states the level's cap; if you override `ANT_STOP_AFTER_S`, the text no longer
   matches. Count board and agent times from `clock_started_utc`, and report what agents did
   before it (pre-start coordination) separately.
@@ -75,8 +79,8 @@ their ants sense. For the other modes, change the spec (in the run folder) and t
 
 - **Text** signals nearby ants see: add the route below under `resources.world.env.tools`, and
   `-e ANT_COMMS=text` to the world job.
-- **Binary** signals (`0` or `1`): the same route with `advertisement: {type: integer, enum: [0,
-  1]}`, and `-e ANT_COMMS=binary`.
+- **Binary** signals (`0` or `1`): the same route with `advertisement`'s schema replaced by the
+  one below, and `-e ANT_COMMS=binary`.
 - **A message board** (comms stay `none` in the world): add the board resource and its tools
   below, and a new public board Space per run to `run.env`: `BOARD_SPACE=<your-username>/<run name>-board`.
   The worker deploys it at start (one worker per run) and the Space keeps running afterwards.
@@ -98,7 +102,7 @@ their ants sense. For the other modes, change the spec (in the run folder) and t
               signal_seq:
                 type: integer
                 minimum: 1
-              advertisement:            # binary: {type: integer, enum: [0, 1]}
+              advertisement:            # binary: the schema below
                 type: string
                 maxLength: 256
             required: [run_id, signal_seq, advertisement]
@@ -110,6 +114,13 @@ their ants sense. For the other modes, change the spec (in the run folder) and t
 tools:
   - world.*
   - message_board.*
+```
+
+```yaml
+# binary: advertise's advertisement
+              advertisement:
+                type: integer
+                enum: [0, 1]
 ```
 
 **Gemini through Antigravity.** The spec plays Pi on DeepSeek V4.1 Flash. For Gemini 4 Hydrogen
@@ -157,9 +168,9 @@ spec sets one): a network group belongs to one namespace.
 **Launch**
 
 Use an `hf` CLI whose `hf jobs run` has `--network-group` and `--network-alias`
-(huggingface_hub 2.5 has both).
+(huggingface_hub 2.5 has both). The commands need bash (they use arrays).
 
-```sh
+```bash
 # 1. legion's wheel from this checkout, and the run folder; fill in run.env
 W=$(uv run scripts/publish-wheel.sh "hf://buckets/<your-username>/legion/dist")
 mkdir -p runs
@@ -170,7 +181,9 @@ uv run legion init $PWD/runs/antbench-1 --from runs/antbench-source --name antbe
 . runs/antbench-1/run.env
 export HF_TOKEN HF_INFERENCE_TOKEN ANTBENCH_ENV_SECRET
 hf buckets create "$BUCKET_ID" --private --exist-ok   # the world job mounts it before launch
-REV=$(awk -F"'" '/^  revision:/ {print $2}' runs/antbench-1/experiment/spec.yaml)   # task.revision
+REV=$(uv run python -c 'import sys; from legion.models import load_spec_yaml
+print(load_spec_yaml(open(sys.argv[1]).read())["task"].get("revision") or "")' runs/antbench-1/experiment/spec.yaml)
+: "${REV:?no task.revision in the run spec}"   # the world mounts the dataset at the spec's pin
 WORLD=()   # extra ANT_* for the world, e.g. (-e ANT_STOP_AFTER_S=120 -e ANT_COMMS=text)
 # 2. the world, in the run's network group as `antbench` (the spec's upstream); nothing public.
 #    Legion's launcher gets a venv of its own; AntBench needs only the image's Python.
@@ -212,8 +225,9 @@ LEGION_NETWORK_GROUP=antbench-1 uv run legion --run "$PWD/runs/antbench-1" stop 
 hf jobs cancel <world job id>   # if it has not exited itself after the game and its drain
 ```
 
-`legion stop --release` ends only the controller: the world job is yours. A world whose game never
-started (no agent called `ready`) does not exit until its `--timeout`.
+`legion stop --release` drains the workers and stops the controller; the world job is separate
+(`hf jobs cancel`). A world whose game never started (no agent called `ready`) does not exit
+until its `--timeout`.
 
 Another game needs a new world job (a new `ANTBENCH_ENV_SECRET`) and a new run: a fresh run name,
 directory and network group, and that name in the world job's `ANTBENCH_OUT`.

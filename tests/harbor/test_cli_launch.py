@@ -5,6 +5,7 @@ folders are refused, and `legion init` warns of them and writes the compiled sec
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -70,7 +71,7 @@ def pins(monkeypatch):
 
     async def resolve(settings):
         task = GitTaskId(git_url="https://example.com/tasks.git",
-                         git_commit_id=pins[settings.revision], path="regex-log")
+                         git_commit_id=pins[settings.revision], path=settings.selector)
         return sources.ResolvedTask(task, "d" * 40, "terminal-bench-2.1@2.1.0")
 
     monkeypatch.setattr(sources, "resolve_task", resolve)
@@ -208,14 +209,22 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
     assert names[0] == "agent-001" and len(names) == 10
 
 
-def test_the_antbench_spec_compiles(monkeypatch, pins):
+def test_the_antbench_spec_compiles(tmp_path, monkeypatch, pins):
     """The launcher compiles it; the world job's env launcher reads its block and roster."""
     rev = load_spec_yaml((EXPERIMENTS / "antbench" / "team.yaml").read_text())["task"]["revision"]
     swarm = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, {"BUCKET_ID": "ns/runs"})
-    level3 = {"BUCKET_ID": "ns/runs", "LOOP_UNTIL": "105m", "RUN_TIMEOUT": "7800",
-              "TRIAL_HOURS": "2", "BUDGET_USD": "150"}  # README.md's levels
-    h = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, level3).types["agent"].harbor
-    assert h.config["limits"]["trial_hours"] == 2
+    level3 = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK": "antbench-ant-gates-spread-881",
+              "ANTBENCH_GOAL": "carry a load past two walls", "LOOP_UNTIL": "105m",
+              "RUN_TIMEOUT": "7800", "TRIAL_HOURS": "2", "BUDGET_USD": "50"}  # README.md's levels
+    s3 = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, level3)
+    h = s3.types["agent"].harbor
+    assert h.task["task"]["path"] == "antbench-ant-gates-spread-881"
+    assert h.resources["world"]["env"]["description"].endswith("past two walls together.")
+    assert (s3.types["agent"].loop.while_.until, h.config["limits"]["trial_hours"],
+            s3.limits.budget_usd) == ("105m", 2, 50)
+    # the compile checked it outlasts the loop; the launcher sizes the jobs from it
+    assert Spec.load(EXPERIMENTS / "antbench" / "team.yaml", env=level3
+                     ).limits.run_timeout_seconds == 7800
     ts = swarm.types["agent"]
     assert "ANTBENCH_ENV_SECRET" in ts.secrets
     config, _ = env_world.load(EXPERIMENTS / "antbench" / "team.yaml", {})
@@ -227,8 +236,21 @@ def test_the_antbench_spec_compiles(monkeypatch, pins):
     move = {"run_id": "r", "action_seq": 1, "direction": [1, 0], "mode": "lift"}
     assert check_args(action, move) is None
     assert "must be one of" in check_args(action, {**move, "direction": [2, 0]})
-    binary = {"properties": {"advertisement": {"type": "integer", "enum": [0, 1]}}}
-    assert check_args(binary, {"advertisement": 1}) is None
+    # binary comms as README.md says: its advertise route pasted under the tools, its binary
+    # advertisement schema in place of the text one
+    readme = (EXPERIMENTS / "antbench" / "README.md").read_text()
+    route, binary = [b.split("\n", 1)[1]  # past each block's comment line
+                     for b in re.findall(r"```yaml\n(.*?)```", readme, re.DOTALL)[:2]]
+    route = re.sub(r" +advertisement:.*?maxLength: 256\n", binary, route.split("# a board")[0],
+                   flags=re.DOTALL)
+    spec = tmp_path / "spec.yaml"
+    spec.write_text((EXPERIMENTS / "antbench" / "team.yaml").read_text().replace(
+        "        # comms none", route + "        # comms none"))
+    experiment_spec(monkeypatch, pins, spec, rev, {"BUCKET_ID": "ns/runs"})
+    advertise = env_world.load(spec, {})[0].tools["advertise"].parameters
+    signal = {"run_id": "r", "signal_seq": 1, "advertisement": 1}
+    assert check_args(advertise, signal) is None
+    assert "must be one of" in check_args(advertise, {**signal, "advertisement": 2})
 
 
 def test_links_in_the_shipped_folders_and_init(tmp_path, pins):
