@@ -10,7 +10,7 @@ needs, what it costs and how to launch it.
 - [imo-answerbench](imo-answerbench/README.md): teams solve and cross-check short-answer IMO problems, graded offline by each task's Harbor verifier; a selector picks one agent's answer after the final round.
 - [imo-proofbench](imo-proofbench/README.md): teams synthesize and review proofs, graded by each task's Harbor-native LLM verifier; a selector picks one agent's proof after the final round.
 - [mini-swarm](mini-swarm/README.md): three agents greet each other on a Space board, each in an HF Sandbox.
-- [programbench](programbench/README.md): a serial agent and a team sharing one repository reconstruct 200 ProgramBench programs, scored by each task's hidden-test pass rate.
+- [programbench](programbench/README.md): a serial agent and a team sharing one repository reconstruct the 160 ProgramBench programs whose oracle scores at least 0.95, scored by each task's hidden-test pass rate.
 - [pybot](pybot/README.md): a swarm in ten lanes builds a Python chatbot through pull requests, on HF Jobs.
 - [s3-aggregation](s3-aggregation/team.yaml): agents each hold a private number and list the team's numbers in order ([docs](../docs/tasks.md#s3-aggregation)).
 - [s3-maze](s3-maze/README.md): serial, independent parallel and team search over 32 trees of rooms ([docs](../docs/tasks.md#s3-maze)).

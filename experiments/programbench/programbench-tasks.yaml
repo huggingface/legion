@@ -1,4 +1,5 @@
-# ProgramBench task selectors at the revision pinned by the experiment specs, labelled <repo>-<commit>.
+# The 160 ProgramBench tasks, at the revision pinned by the experiment specs, whose Harbor oracle
+# scores at least 0.95 within a 30-minute verifier timeout on Podman. Labels are <repo>-<commit>.
 cmatrix-5c082c6:
   task:
     selector: abishekvashok--cmatrix.5c082c6
@@ -26,9 +27,6 @@ shellharden-6a6ffd4:
 fx-86d0d34:
   task:
     selector: antonmedv--fx.86d0d34
-walk-bf802ef:
-  task:
-    selector: antonmedv--walk.bf802ef
 atlas-6d81150:
   task:
     selector: ariga--atlas.6d81150
@@ -41,15 +39,9 @@ json-tui-17a22b6:
 ast-grep-dde0fe0:
   task:
     selector: ast-grep--ast-grep.dde0fe0
-bat-17d1080:
-  task:
-    selector: astaxie--bat.17d1080
 deadnix-d590041:
   task:
     selector: astro--deadnix.d590041
-oranda-27d60c7:
-  task:
-    selector: axodotdev--oranda.27d60c7
 quickjs-d7ae12a:
   task:
     selector: bellard--quickjs.d7ae12a
@@ -62,9 +54,6 @@ hwatch-edfcb62:
 blake3-15e83a5:
   task:
     selector: blake3-team--blake3.15e83a5
-dust-62bf1e1:
-  task:
-    selector: bootandy--dust.62bf1e1
 scc-515f91c:
   task:
     selector: boyter--scc.515f91c
@@ -80,12 +69,6 @@ xsv-f430466:
 dua-cli-8570c15:
   task:
     selector: byron--dua-cli.8570c15
-broot-d6c798e:
-  task:
-    selector: canop--broot.d6c798e
-rhit-ae90bcb:
-  task:
-    selector: canop--rhit.ae90bcb
 cheat-b8098dc:
   task:
     selector: cheat--cheat.b8098dc
@@ -161,9 +144,6 @@ pipr-fae0b17:
 treemd-825c6dd:
   task:
     selector: epistates--treemd.825c6dd
-entr-8e2e8b4:
-  task:
-    selector: eradman--entr.8e2e8b4
 run-0fb9dec:
   task:
     selector: esubaalew--run.0fb9dec
@@ -176,12 +156,6 @@ zstd-1168da0:
 fasttext-1142dc4:
   task:
     selector: facebookresearch--fasttext.1142dc4
-ffmpeg-360a402:
-  task:
-    selector: ffmpeg--ffmpeg.360a402
-age-706dfc1:
-  task:
-    selector: filosottile--age.706dfc1
 git-trim-07c2f50:
   task:
     selector: foriequal0--git-trim.07c2f50
@@ -212,18 +186,9 @@ gomplate-05eb3aa:
 halite-822cfb6:
   task:
     selector: halitechallenge--halite.822cfb6
-oha-8dc6349:
-  task:
-    selector: hatoo--oha.8dc6349
 gowsdl-2a06cec:
   task:
     selector: hooklift--gowsdl.2a06cec
-chafa-dd4d4c1:
-  task:
-    selector: hpjansson--chafa.dd4d4c1
-htop-523600b:
-  task:
-    selector: htop-dev--htop.523600b
 hush-560c33a:
   task:
     selector: hush-shell--hush.560c33a
@@ -242,27 +207,15 @@ dirble-e2dea9f:
 svgbob-6d00ad9:
   task:
     selector: ivanceras--svgbob.6d00ad9
-nnn-cb2c535:
-  task:
-    selector: jarun--nnn.cb2c535
 lazygit-1d0db51:
   task:
     selector: jesseduffield--lazygit.1d0db51
-pandoc-5caad90:
-  task:
-    selector: jgm--pandoc.5caad90
 fselect-c3559ca:
   task:
     selector: jhspetersson--fselect.c3559ca
 html-to-markdown-3006818:
   task:
     selector: johanneskaufmann--html-to-markdown.3006818
-miller-8d85b46:
-  task:
-    selector: johnkerl--miller.8d85b46
-tig-8334123:
-  task:
-    selector: jonas--tig.8334123
 jq-b33a763:
   task:
     selector: jqlang--jq.b33a763
@@ -272,27 +225,12 @@ thokr-09375ef:
 fzf-b56d614:
   task:
     selector: junegunn--fzf.b56d614
-parqeye-8072121:
-  task:
-    selector: kaushiksrini--parqeye.8072121
 errcheck-dacab89:
   task:
     selector: kisielk--errcheck.dacab89
-igrep-aa75630:
-  task:
-    selector: konradsz--igrep.aa75630
-parallel-disk-usage-96978ed:
-  task:
-    selector: ksxgithub--parallel-disk-usage.96978ed
 richgo-313114f:
   task:
     selector: kyoh86--richgo.313114f
-felix-95df390:
-  task:
-    selector: kyoheiu--felix.95df390
-calcurse-49180d5:
-  task:
-    selector: lfos--calcurse.49180d5
 seqtk-94e7070:
   task:
     selector: lh3--seqtk.94e7070
@@ -311,9 +249,6 @@ lz4-1519f46:
 pigz-fe4894f:
   task:
     selector: madler--pigz.fe4894f
-tparse-2416b4b:
-  task:
-    selector: mfridman--tparse.2416b4b
 htmlq-6e31bc8:
   task:
     selector: mgdm--htmlq.6e31bc8
@@ -335,12 +270,6 @@ dropbear-75f699b:
 diffr-2152742:
   task:
     selector: mookid--diffr.2152742
-dsq-c3ae0ba:
-  task:
-    selector: multiprocessio--dsq.c3ae0ba
-dutree-44e877d:
-  task:
-    selector: nachoparker--dutree.44e877d
 dstask-ff57396:
   task:
     selector: naggie--dstask.ff57396
@@ -374,12 +303,6 @@ dog-721440b:
 eva-41ae245:
   task:
     selector: oppiliappan--eva.41ae245
-statix-e9df54c:
-  task:
-    selector: oppiliappan--statix.e9df54c
-gping-26eb5b9:
-  task:
-    selector: orf--gping.26eb5b9
 gdal-0847f12:
   task:
     selector: osgeo--gdal.0847f12
@@ -392,9 +315,6 @@ solar-5190d0e:
 lightningcss-aa2ed1e:
   task:
     selector: parcel-bundler--lightningcss.aa2ed1e
-peco-4e58dad:
-  task:
-    selector: peco--peco.4e58dad
 grex-fa3e8ed:
   task:
     selector: pemistahl--grex.fa3e8ed
@@ -410,9 +330,6 @@ pls-4e1ae50:
 go-mod-outdated-bb79367:
   task:
     selector: psampaz--go-mod-outdated.bb79367
-quinn-bb359cc:
-  task:
-    selector: quinn-rs--quinn.bb359cc
 muffet-a882908:
   task:
     selector: raviqqe--muffet.a882908
@@ -455,24 +372,15 @@ rumdl-2d75c4d:
 samtools-aa823b5:
   task:
     selector: samtools--samtools.aa823b5
-xplr-1751065:
-  task:
-    selector: sayanarijit--xplr.1751065
 yj-8016400:
   task:
     selector: sclevine--yj.8016400
-chamber-5f93f5f:
-  task:
-    selector: segmentio--chamber.5f93f5f
 bat-f822bd0:
   task:
     selector: sharkdp--bat.f822bd0
 fd-40d8eb3:
   task:
     selector: sharkdp--fd.40d8eb3
-hexyl-2e26437:
-  task:
-    selector: sharkdp--hexyl.2e26437
 hyperfine-327d5f4:
   task:
     selector: sharkdp--hyperfine.327d5f4
@@ -482,9 +390,6 @@ pastel-b60e899:
 jot-a92aad8:
   task:
     selector: shashwatah--jot.a92aad8
-pingu-926d475:
-  task:
-    selector: sheepla--pingu.926d475
 xq-b89f681:
   task:
     selector: sibprogrammer--xq.b89f681
@@ -500,9 +405,6 @@ ripsecrets-34c9e03:
 hex-61ae69b:
   task:
     selector: sitkevij--hex.61ae69b
-skeema-6a76243:
-  task:
-    selector: skeema--skeema.6a76243
 sqlite-839433d:
   task:
     selector: sqlite--sqlite.839433d
@@ -524,9 +426,6 @@ genact-16f96e3:
 miniserve-8449e8b:
   task:
     selector: svenstaro--miniserve.8449e8b
-xcp-5e5b448:
-  task:
-    selector: tarka--xcp.5e5b448
 ascii-image-converter-d05a757:
   task:
     selector: thezoraiz--ascii-image-converter.d05a757
@@ -539,9 +438,6 @@ wrapcheck-c058da1:
 gron-88a6234:
   task:
     selector: tomnomnom--gron.88a6234
-keifu-3331426:
-  task:
-    selector: trasta298--keifu.3331426
 tree-sitter-5e23cca:
   task:
     selector: tree-sitter--tree-sitter.5e23cca
@@ -554,9 +450,6 @@ xz-1007bf0:
 typst-88356d0:
   task:
     selector: typst--typst.88356d0
-gittype-34b72d0:
-  task:
-    selector: unhappychoice--gittype.34b72d0
 ctags-243595e:
   task:
     selector: universal-ctags--ctags.243595e
@@ -569,30 +462,18 @@ csview-8ac4de0:
 tex-fmt-3f1aef6:
   task:
     selector: wgunderwood--tex-fmt.3f1aef6
-ngrrram-8ea13c3:
-  task:
-    selector: wintermute-cell--ngrrram.8ea13c3
 tokei-505d648:
   task:
     selector: xampprocky--tokei.505d648
-tty-clock-f2f847c:
-  task:
-    selector: xorg62--tty-clock.f2f847c
 monolith-8702e66:
   task:
     selector: y2z--monolith.8702e66
 nomino-f892499:
   task:
     selector: yaa110--nomino.f892499
-serpl-c48a9d7:
-  task:
-    selector: yassinebridi--serpl.c48a9d7
 melody-f4af9b4:
   task:
     selector: yoav-lavi--melody.f4af9b4
-flamelens-0b4dc33:
-  task:
-    selector: ys-l--flamelens.0b4dc33
 duc-a58fa4e:
   task:
     selector: zevv--duc.a58fa4e
