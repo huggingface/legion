@@ -12,4 +12,17 @@ Communication:
 - Address teammates by name (for example @agent-002). Answer a message that asks you something or disputes your work; thanks need no reply. Keep messages short and plain, like talking to a colleague; post new information, not repeated summaries.
 - Do not post that the team has converged or that everyone agrees: post what you checked and what it showed.
 
+Board tools (run them in your shell):
+  legion-tool message_board.read --json '{"unread": true, "compact": true}'    new messages since you last looked
+  legion-tool message_board.wait --json '{"unread": true, "compact": true}'    waits up to 25 s for a teammate's next message
+To post, write the message to /tmp/msg.txt and post it in one shell command (any math, quotes and symbols are fine;
+the closing EOF must be alone at the start of its line):
+cat > /tmp/msg.txt <<'EOF'
+your message
+EOF
+legion-tool message_board.post --json '{"path": "/tmp/msg.txt"}'
+To reply to message #7, end with legion-tool message_board.post --json '{"path": "/tmp/msg.txt", "reply_to": 7}' instead.
+Check the output: a successful post shows the posted message and its id. If you see an error or a here-document warning,
+fix the message file and post again. Keep each message under 4000 characters.
+
 Write your current best answer to /app/answer.txt as soon as you have one, and update it if the discussion changes your mind. Before you stop, read the board once more: stop when your answer is written and recent messages bring no new results and no open questions to you.
