@@ -61,6 +61,7 @@ def environment_config(config):
         # delete=True kills the sandbox (an HF Job) when the trial ends.
         return EnvironmentConfig(
             type=backend,
+            import_path=ENVIRONMENTS[backend],
             kwargs={
                 "flavor": config.environment.flavor,
                 "job_timeout": math.ceil(config.limits.run_timeout_seconds) + 60,
@@ -71,6 +72,7 @@ def environment_config(config):
         # E2B's timeout is the sandbox's whole lifetime; stop kills it when the trial ends.
         return EnvironmentConfig(
             type=backend,
+            import_path=ENVIRONMENTS[backend],
             kwargs={"sandbox_timeout_secs": math.ceil(config.limits.run_timeout_seconds) + 60},
             delete=True,
         )

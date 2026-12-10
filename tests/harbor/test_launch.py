@@ -14,6 +14,7 @@ from harbor.utils.redaction import scrub_file_text
 from msgboard.client import Client
 
 from legion.harbor import launch
+from legion.harbor.artifacts import CheckedArtifacts
 from legion.harbor.config import AgentSettings, Config
 from legion.harbor.sources import ResolvedTask
 from legion.harbor.spec import Spec
@@ -174,7 +175,8 @@ def prepared(monkeypatch, tmp_path, message_board_provider):
 class FakeTrial:
     def __init__(self, config, events, mode="cooperate", expected_count=2):
         self.config, self.events, self.mode = config, events, mode
-        self._artifact_handler = ArtifactHandler(artifacts=[], logger=logging.getLogger(__name__))
+        self.handler_logger = logging.getLogger(__name__)
+        self._artifact_handler = ArtifactHandler(artifacts=["/workspace"], logger=self.handler_logger)
         self.expected_count = expected_count
         self.hooks = {}
         self.result = TrialResult(
@@ -235,6 +237,7 @@ async def test_concurrent_participants_and_separate_artifacts(
     prepared, monkeypatch, tmp_path, instructions
 ):
     events = []
+    trials = []
     participant_instructions = []
     prepared.team_file = None
     if instructions is not None:
@@ -245,13 +248,18 @@ async def test_concurrent_participants_and_separate_artifacts(
         participant_instructions.append(config.extra_instructions[0])
         if prepared.team_file is not None:
             prepared.team_file.write_text("Changed after startup")
-        return FakeTrial(config, events)
+        trial = FakeTrial(config, events)
+        trials.append(trial)
+        return trial
 
     monkeypatch.setattr(launch.Trial, "create", factory)
 
     directory, code = await launch.run_experiment(prepared)
     data = json.loads((directory / "run.json").read_text())
     assert code == 0
+    assert all(isinstance(t._artifact_handler, CheckedArtifacts)
+               and t._artifact_handler.artifacts == ["/workspace"]
+               and t._artifact_handler.logger is t.handler_logger for t in trials)
     assert len(set(events)) == 2
     assert all(p["rewards"] == {"reward": 1.0} for p in data["participants"])
     assert len({p["result_path"] for p in data["participants"]}) == 2
@@ -396,7 +404,7 @@ async def test_role_without_extra_text_or_board(prepared, monkeypatch):
         async def run(self):
             assert "Your role: explorer." in self.config.extra_instructions[0]
             assert "## Tools" not in self.config.extra_instructions[0]
-            assert set(self.hooks) == {TrialEvent.AGENT_START}  # the command timeout's
+            assert set(self.hooks) == {TrialEvent.AGENT_START, TrialEvent.AGENT_END}
             from harbor.models.verifier.result import VerifierResult
 
             self.result.verifier_result = VerifierResult(rewards={"reward": 0})
@@ -658,7 +666,7 @@ async def test_no_resources_or_tools_runs_independently(
 
     class IndependentTrial(FakeTrial):
         async def run(self):
-            assert set(self.hooks) == {TrialEvent.AGENT_START}  # the command timeout's
+            assert set(self.hooks) == {TrialEvent.AGENT_START, TrialEvent.AGENT_END}
             assert set(self.config.agent.env) == {"HF_TOKEN", "LEGION_TOOLS_MANIFEST"}
             assert not self.config.environment.mounts
             from harbor.models.verifier.result import VerifierResult
