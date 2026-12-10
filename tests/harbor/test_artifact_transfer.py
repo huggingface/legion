@@ -147,7 +147,10 @@ async def test_absent_verifier_only_file_does_not_block_upload(tmp_path):
 
 @pytest.mark.parametrize("backend,mode", [("docker", "separate"), ("podman", "separate"),
                                            ("docker", "shared"), ("hf-sandbox", "separate")])
-async def test_agent_end_quiesces_only_last_separate_container_phase(tmp_path, monkeypatch, backend, mode):
+@pytest.mark.parametrize("compose", [None, "services:\n  main:\n    pid: host\n",
+                                     'services:\n  helper:\n    pid: "service:main"\n',
+                                     "include: [external.yaml]\n"])
+async def test_collect_hooks_run_before_quiesce_and_download(tmp_path, monkeypatch, backend, mode, compose):
     from harbor.models.task.config import StepConfig
     from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
     from harbor.models.trial.result import StepResult
@@ -162,34 +165,54 @@ async def test_agent_end_quiesces_only_last_separate_container_phase(tmp_path, m
     (task / "instruction.md").write_text("Do the task")
     (task / "tests/test.sh").write_text("exit 0")
     (task / "task.toml").write_text(
-        f'[environment]\ndocker_image = "python:3.12"\n[verifier]\nenvironment_mode = "{mode}"\n')
+        f'artifacts = ["/workspace"]\n[environment]\ndocker_image = "python:3.12"\n'
+        f'[verifier]\nenvironment_mode = "{mode}"\n'
+        '[[verifier.collect]]\ncommand = "snapshot"\n')
+    if compose:
+        (task / "environment/docker-compose.yaml").write_text(compose)
     cfg = TrialConfig(task=TaskConfig(path=task), trial_name="trial", trials_dir=tmp_path / "trials",
                       agent=AgentConfig(name="nop"),
                       environment=TrialEnvironmentConfig(type=backend, import_path=envs.ENVIRONMENTS[backend]))
     trial = await Trial.create(cfg)
     trial._init_result()
     check_trial_artifacts(trial)
-    commands = []
+    events = []
 
     async def execute(command, **kwargs):
-        commands.append((command, kwargs))
+        events.append("snapshot" if command == "snapshot" else "quiesce")
         return ExecResult(return_code=0, stdout="", stderr="")
 
+    async def is_dir(path, **kwargs):
+        return True
+
+    async def download(source_dir, target_dir, **kwargs):
+        events.append("download")
+
     monkeypatch.setattr(trial.agent_environment, "service_exec", execute)
+    monkeypatch.setattr(trial.agent_environment, "service_is_dir", is_dir)
+    monkeypatch.setattr(trial.agent_environment, "service_download_dir", download)
     await trial._emit(TrialEvent.AGENT_END)
-    expected = backend in ("docker", "podman") and mode == "separate"
-    assert bool(commands) == expected
-    commands.clear()
-    # Harbor adds one StepResult immediately before each agent phase; earlier steps must stay live.
+    assert not events  # no processes stopped at AGENT_END
+    await trial._collect_artifacts_phased(artifacts_dir=trial.paths.artifacts_dir)
+    expected = backend in ("docker", "podman") and mode == "separate" and compose is None
+    assert events[0] == "snapshot"
+    assert ("quiesce" in events) == expected
+    if expected:
+        assert events.index("snapshot") < events.index("quiesce") < events.index("download")
+    # The flag is consumed; a later collection must not stop processes again.
+    events.clear()
+    await trial._collect_artifacts_phased(artifacts_dir=trial.paths.artifacts_dir)
+    assert "quiesce" not in events
+
+    # Harbor adds one StepResult before each agent phase; earlier steps must stay live.
+    events.clear()
     trial.task.config.steps = [StepConfig(name="first"), StepConfig(name="last")]
     trial.result.step_results = [StepResult(step_name="first")]
     await trial._emit(TrialEvent.AGENT_END)
-    assert not commands
+    await trial._collect_artifacts_phased(artifacts_dir=trial.paths.artifacts_dir)
+    assert "quiesce" not in events
+    events.clear()
     trial.result.step_results.append(StepResult(step_name="last"))
     await trial._emit(TrialEvent.AGENT_END)
-    if expected:
-        assert len(commands) == 1
-        assert 'kill -STOP "$p"' in commands[0][0]
-        assert commands[0][1]["service"] == "main"
-    else:
-        assert not commands
+    await trial._collect_artifacts_phased(artifacts_dir=trial.paths.artifacts_dir)
+    assert ("quiesce" in events) == expected

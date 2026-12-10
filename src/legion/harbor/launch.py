@@ -51,9 +51,8 @@ from .verifier import VERIFIER, scrub_trial, secret_values, shielded
 
 
 def environment_config(config):
-    """The Trial's environment. Docker's and podman's are legion's (`ENVIRONMENTS`), so a
-    standalone Trial too keeps the verifier's secrets off argv and sends podman-compose `-T`,
-    not Harbor's `--no-TTY`; the sandboxes' are Harbor's own."""
+    """Use legion's environments for standalone Trials, as the worker does: Docker and Podman
+    keep secrets off argv and fix Podman TTY flags; the sandboxes include legion's overrides."""
     backend = config.environment.backend
     if backend == "hf-sandbox":
         # The sandbox's idle timeout doesn't count a running foreground command as

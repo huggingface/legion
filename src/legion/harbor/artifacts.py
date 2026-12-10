@@ -4,6 +4,8 @@ import asyncio
 import shlex
 from pathlib import PurePosixPath
 
+import yaml
+from harbor.constants import MAIN_SERVICE_NAME
 from harbor.models.task.verifier_mode import (
     VerifierEnvironmentMode,
     resolve_step_verifier_mode,
@@ -22,10 +24,21 @@ class CheckedArtifacts(ArtifactHandler):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.failed_directories = []
+        self.quiesce_trial = None
 
     def begin_collection(self):
         super().begin_collection()
         self.failed_directories = []
+
+    async def download_artifacts(self, source_env, artifacts_dir, *, source_artifacts_dir,
+                                 artifacts=None, services=None):
+        if self.quiesce_trial is not None and (services is None or MAIN_SERVICE_NAME in services):
+            trial, self.quiesce_trial = self.quiesce_trial, None
+            if not asyncio.current_task().cancelling():
+                await quiesce_final_agent(trial)
+        return await super().download_artifacts(
+            source_env, artifacts_dir, source_artifacts_dir=source_artifacts_dir,
+            artifacts=artifacts, services=services)
 
     async def _download_artifact(self, *, source_env, artifacts_dir, artifact, convention_source):
         entry = await super()._download_artifact(
@@ -52,8 +65,9 @@ class CheckedArtifacts(ArtifactHandler):
         await super().upload_artifacts(*args, **kwargs)
 
 
-async def quiesce_final_agent(trial):
-    """Stop leftover processes only after the last agent phase of a separate verifier."""
+def arm_quiesce(trial):
+    """Arm the next main download only for the last separate-verifier agent phase."""
+    trial._artifact_handler.quiesce_trial = None
     if asyncio.current_task().cancelling() or trial.config.verifier.disable:
         return
     task_config = trial.task.config
@@ -69,7 +83,34 @@ async def quiesce_final_agent(trial):
     # Remote sandbox exec can depend on non-PID-1 provider daemons; don't stop those.
     if trial.config.environment.type not in ("docker", "podman"):
         return
-    command = ('for p in /proc/[0-9]*; do p=${p##*/}; '
+    trial._artifact_handler.quiesce_trial = trial
+
+
+def private_pid_namespace(environment):
+    """Fail closed if a user compose file could share any service's PID namespace."""
+    try:
+        for path in environment._user_compose_paths():
+            document = yaml.safe_load(path.read_text()) or {}
+            if not isinstance(document, dict) or "include" in document:
+                return False
+            services = document.get("services", {})
+            if not isinstance(services, dict):
+                return False
+            for config in services.values():
+                if not isinstance(config, dict) or "pid" in config or "extends" in config:
+                    return False
+        return True
+    except (OSError, yaml.YAMLError, AttributeError, TypeError):
+        return False
+
+
+async def quiesce_final_agent(trial):
+    """Stop leftover processes after main collect hooks and before the main download."""
+    if not private_pid_namespace(trial.agent_environment):
+        trial.logger.warning("Skipping process quiescence: PID namespace may be shared")
+        return
+    command = ('case "$(cat /proc/1/comm 2>/dev/null)" in systemd|init) exit 1;; esac; '
+               'for p in /proc/[0-9]*; do p=${p##*/}; '
                '[ "$p" = 1 ] || [ "$p" = $$ ] || kill -STOP "$p" 2>/dev/null || :; done')
     try:
         result = await trial.agent_environment.service_exec(command, service="main", user="root", timeout_sec=10)
@@ -85,6 +126,6 @@ def check_trial_artifacts(trial):
     trial._artifact_handler = CheckedArtifacts(artifacts=handler.artifacts, logger=handler.logger)
 
     async def on_agent_end(event):
-        await quiesce_final_agent(trial)
+        arm_quiesce(trial)
 
     trial.add_hook(TrialEvent.AGENT_END, on_agent_end)
