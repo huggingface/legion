@@ -888,9 +888,40 @@ async def test_an_early_final_round_has_its_own_final_timeout(sim):
     assert list(fin) == [A1] and fin[A1]["loop"]["why"] == "final: quiet"
 
 
-@pytest.mark.parametrize("how", ["stop", "reapply"])
+async def test_a_deferred_early_final_still_expires_at_its_final_timeout(sim):
+    # its worker deferred it (final back to None): past final.timeout from its first send it is
+    # skipped, never sent again, while its teammate works on
+    await sim.apply({"prompt": "p", "every": "5s", "while": {"agent_output_tokens": 25_000},
+                     "final": {"prompt": "fin", "timeout": "60s"}})
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    for a in (A0, A1):
+        await sim.turn(a, got[a])
+    sim.cost[A0] = 25_000
+    await sim.heartbeat()
+    sim.tick(5)
+    got = prompts(await sim.commands())
+    assert got[A0]["loop"]["kind"] == "final"
+    await sim.events(A0, ("loop_prompt", {"kind": "final", "round": 1,
+                                          "why": "final: agent_output_tokens"}),
+                     ("prompt_deferred", {"prompt_id": got[A0]["prompt_id"], "reason": "draining",
+                                          "loop": {"kind": "final", "round": 1}}))
+    await sim.events(A1, ("loop_prompt", {"kind": "loop", "round": 2, "why": "every 5s"}),
+                     ("turn_started", {}))
+    sim.clock.advance(61)
+    await sim.heartbeat(working=(A1,))
+    sim.tick()
+    assert A0 not in prompts(await sim.commands())
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "running" and st["per_agent"][A0]["final"] == "skipped"
+    (ev,) = [d for k, d in sim.swarm_events() if k == "final_timeout"]
+    assert ev["agent"] == A0
+
+@pytest.mark.parametrize("how", ["stop", "reapply", "remove_loop"])
 async def test_an_undelivered_early_final_goes_with_the_final_round(sim, how):
-    # `stop` with final: false, or `final` removed by a re-apply: no final round to come
+    # `stop` with final: false, or `final` (or the whole `loop`) removed by a re-apply: no final
+    # round to come
     loop = {"prompt": "p", "every": "5s", "while": {"agent_output_tokens": 25_000},
             "final": {"prompt": "fin"}}
     await sim.apply(loop)
@@ -907,15 +938,20 @@ async def test_an_undelivered_early_final_goes_with_the_final_round(sim, how):
                                                         "final": False})
         assert r.status_code == 200 and r.json()["state"] == "done", r.text
     else:
+        kept = {k: v for k, v in loop.items() if k != "final"}
         spec = make_spec(researcher={"replicas": 2, "agents_per_worker": 2,
-                                     "loop": {k: v for k, v in loop.items() if k != "final"}})
+                                     **({"loop": kept} if how == "reapply" else {})})
         r = await sim.c.put("/swarms/demo", json=spec.model_dump(mode="json"))
         assert r.status_code == 200, r.text
         sim.tick()
     cmds = await sim.commands()
     assert not [c for c in cmds if c["kind"] == "prompt" and c["loop"]["kind"] == "final"]
-    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
-    assert st["per_agent"][A0]["final"] is None  # taken back, as any dropped prompt
+    if how == "remove_loop":  # its loop prompts go too, and its state
+        assert not [c for c in cmds if c["kind"] == "prompt"]
+        assert (await sim.c.get("/swarms/demo/loop")).json() == []
+    else:
+        st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+        assert st["per_agent"][A0]["final"] is None  # taken back, as any dropped prompt
     assert (A0, "dropped") in [(e["agent"], e["data"]["reason"]) for e in
                                sim.store.read_events("_swarm.demo", 0) if e["type"] == "prompt_deferred"]
 

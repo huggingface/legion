@@ -775,6 +775,8 @@ class LoopEngine:
                     if L["state"] in ("running", "final"):
                         self._event(spec.swarm, "loop_stopped", {"type": type_name, "reason": "loop_removed"})
                         self._stop_workers(spec.swarm, type_name, L, "loop_removed", now)
+                    # its undelivered loop and (early) final prompts go before its state does
+                    self._drop(spec.swarm, type_name, kinds=("loop", "final"))
                     self.store.delete_loop(spec.swarm, type_name)
                 continue
             if L is None:
@@ -1442,11 +1444,13 @@ class LoopEngine:
                       changed: set[str]) -> None:
         """`final.timeout` for each early final round, from its first send: an agent still in it
         gets `stop`, its undelivered final prompt is dropped and its final round is `skipped`;
-        its teammates go on."""
+        its teammates go on. A round whose prompt was deferred or dropped (`final` back to None)
+        is still running on that clock: it expires before any resend."""
         limit = _final_timeout(ts)
         for a in agents:
             name, st = a["name"], states.get(a["name"])
-            if (st is None or not st.get("final_early") or st["final"] not in ("sent", "delivered")
+            if (st is None or not st.get("final_early")
+                    or st["final"] not in (None, "sent", "delivered")
                     or now - (st.get("final_early_at") or now) < limit):
                 continue
             if a["worker"] and self.turn_state(a, workers.get(a["worker"]), now) == AgentState.working:
