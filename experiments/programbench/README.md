@@ -6,10 +6,10 @@ The sweeps run the 160 tasks listed in [programbench-tasks.yaml](programbench-ta
 
 | Spec | Evaluation |
 | --- | --- |
-| [serial.yaml](serial.yaml) | One agent with the output budget of four: `serial` |
+| [serial.yaml](serial.yaml) | One agent on its own: `serial` |
 | [team.yaml](team.yaml) | Four agents building one program in a shared repository, with a message board: Team@4 |
 
-All specs use Qwen/Qwen3.5-9B with thinking off and default to local compute with Podman. Team agents work for up to 2 hours (`serial` for 6 hours) from their first turn, with 32,768 output tokens each and 2,048 more for the final round; `serial` gets 137,216 plus 2,048. Both arms ask for a `./compile.sh` that produces a self-contained `./executable` binary or standalone bundle rather than importing loose source files from `/workspace/<program>/`.
+All specs use Qwen/Qwen3.5-9B with thinking off and default to local compute with Podman. Runs are bounded by wall-clock time, not output tokens: team agents work for up to 2 hours (`serial` for 6 hours) from their first turn, then get a final round of at most 20 minutes. Turns time out after 30 minutes and each agent may take up to 1,000 turns. `limits.run_timeout_seconds` is 3.5 hours for the team and 7.5 hours for `serial`, which leaves room for the final round and the verifier. Both arms ask for a `./compile.sh` that produces a self-contained `./executable` binary or standalone bundle rather than importing loose source files from `/workspace/<program>/`.
 
 In `team.yaml`, each agent's `/workspace` is a checkout of one repository on the worker ([shared repository](../../docs/local-repo.md)). `main` starts empty, the reference executable and documentation stay untracked, and agents sync, commit and publish small changes to `main`. Agents are prompted again every 20 minutes when idle, and sooner when a teammate posts on `#general`. [team.md](team.md) asks them to split the program into components early, run `./compile.sh` and check that it succeeds before every push to `main`, and in the final round stop pushing and sync from `main`, so each Trial grades the team's program. The task image needs `git` 2.9 or newer.
 
@@ -22,7 +22,7 @@ uv run legion export .legion/team-4-YYYYMMDD-HHMMSS --output_dir exports/team
 uv run legion results exports/team --metric reward
 ```
 
-For the 160 tasks, configure a [Slurm profile](../../docs/slurm.md), export `VENV` and `BUCKET_ID`, and use the same profile, endpoint and output root when resuming. The team sweep runs 16 CPUs and 32G per worker, the serial sweep 8 CPUs and 16G. Export team results before starting the serial sweep with per-task token budgets matched to team usage. Without `--match-tokens`, serial uses its configured budget.
+For the 160 tasks, configure a [Slurm profile](../../docs/slurm.md), export `VENV` and `BUCKET_ID`, and use the same profile, endpoint and output root when resuming. The team sweep runs 16 CPUs and 32G per worker, the serial sweep 8 CPUs and 16G. Each sweep's `run_timeout` (4 hours for the team, 8 hours for `serial`) leaves 30 minutes past `run_timeout_seconds` for startup and grading. Export the team results before starting the serial sweep: `--match-tokens` caps each serial task's output tokens at the team's total output tokens on that task, with the 6-hour limit still in force. Without `--match-tokens`, only the 6-hour limit bounds `serial`.
 
 ```sh
 sweep_mode() {

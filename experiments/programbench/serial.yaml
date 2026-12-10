@@ -1,4 +1,4 @@
-# One agent on one ProgramBench task with the output budget of four. What it needs and how to launch: README.md.
+# One agent on one ProgramBench task. What it needs and how to launch: README.md.
 name: serial
 mode: serial
 model: Qwen/Qwen3.5-9B
@@ -22,7 +22,7 @@ environment:
   backend: podman
 workers:
   agents_per_worker: 1
-  turn_timeout: 20m
+  turn_timeout: 30m
 loop:
   start_prompt: >-
     Implement the program described in the task. `./compile.sh` should produce a self-contained
@@ -37,12 +37,11 @@ loop:
   while:
     until: 6h
     until_from: first_turn
-    agent_output_tokens: 137216  # 4 × (32768 + 2048) less the final 2048 below
   final:
-    agent_output_tokens: 2048
+    timeout: 20m
     prompt: >-
       The run is ending. Stop adding features, make sure `./compile.sh` builds `./executable`
       cleanly from your source, and commit your changes.
 limits:
-  run_timeout_seconds: 23400
-  agent_max_turns: 150
+  run_timeout_seconds: 27000
+  agent_max_turns: 1000

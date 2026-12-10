@@ -2,7 +2,7 @@ spec: serial.yaml
 max_runs: 8
 max_agents: 32
 infrastructure_retries: 1
-run_timeout: 7h
+run_timeout: 8h
 overrides:
   compute:
     kind: slurm

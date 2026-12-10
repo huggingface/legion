@@ -36,7 +36,7 @@ environment:
   backend: podman
 workers:
   agents_per_worker: ${N:-4}
-  turn_timeout: 20m
+  turn_timeout: 30m
 loop:
   prompt: >-
     Continue building the team's program: sync from main, pick up the next missing or broken
@@ -50,12 +50,11 @@ loop:
   while:
     until: 2h
     until_from: first_turn
-    agent_output_tokens: 32768   # per agent, reasoning tokens included
   final:
-    agent_output_tokens: 2048
+    timeout: 20m
     prompt: >-
       The run is ending. Do not publish to main again. Sync your workspace from main, run
       `./compile.sh`, check that it exits with status 0 and builds `./executable`, then stop.
 limits:
-  run_timeout_seconds: 9000
-  agent_max_turns: 150
+  run_timeout_seconds: 12600
+  agent_max_turns: 1000
