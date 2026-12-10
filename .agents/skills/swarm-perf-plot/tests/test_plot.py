@@ -14,7 +14,7 @@ import matplotlib
 
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib.collections import PathCollection
+from matplotlib.collections import LineCollection, PathCollection, PolyCollection
 from typer.testing import CliRunner
 
 from legion import comparison, evidence
@@ -161,19 +161,23 @@ def test_serial_pool_uses_real_results_votes(tmp_path):
 def test_render_hero_and_endpoint_labels(document, pass_score, vote_score):
     for arm in document['arms'].values():
         arm['accuracy']['mean'] = .5
-        arm['accuracy']['ci95'] = [-100, 100]  # Intervals must not affect the plot or its limits.
+        arm['accuracy']['ci95'] = [.45, .55]
     document['arms']['A Pass@8']['accuracy']['mean'] = pass_score
     document['arms']['A Vote@8']['accuracy']['mean'] = vote_score
+    for name, value in [('A Pass@8', pass_score), ('A Vote@8', vote_score)]:
+        document['arms'][name]['accuracy']['ci95'] = [value - .05, min(1, value + .05)]
     fig = plot.make_figure(document, title='A measured comparison', subtitle='Same checkpoint',
                            serial_label='Serial solo S4')
     ax, bx = fig.axes
     fig.canvas.draw()
-    assert all(isinstance(collection, PathCollection) for collection in ax.collections)
-    assert len(ax.collections) == 4
-    assert 0 < ax.get_ylim()[0] < ax.get_ylim()[1] < 110
+    assert sum(isinstance(c, PathCollection) for c in ax.collections) == 4
+    assert sum(isinstance(c, LineCollection) for c in ax.collections) == 4
+    assert sum(isinstance(c, PolyCollection) for c in ax.collections) == 2
+    assert ax.get_ylim()[0] < 45 and ax.get_ylim()[1] > 100 * pass_score
     top = ax.child_axes[0]
     assert top.get_xlabel() == 'Compute budget (× S1)'
-    assert '1×' in [tick.get_text() for tick in top.get_xticklabels()]
+    ticks = [tick.get_text() for tick in top.get_xticklabels()]
+    assert ticks[:5] == ['1×', '2×', '4×', '6×', '8×']
     pass_label = next(t for t in ax.texts if t.get_text() == 'Pass@8')
     vote_label = next(t for t in ax.texts if t.get_text() == 'Vote@8')
     pass_box, vote_box = pass_label.get_window_extent(), vote_label.get_window_extent()
@@ -187,6 +191,25 @@ def test_render_hero_and_endpoint_labels(document, pass_score, vote_score):
     assert 'Serial solo S4' in [text.get_text() for text in fig.legends[0].texts]
     plt.close(fig)
 
+
+
+@pytest.mark.parametrize(('point_score', 'curve_score', 'expect_top'), [(.2, .95, True), (.8, .05, False)])
+def test_labels_choose_band_away_from_points(document, point_score, curve_score, expect_top):
+    for arm in document['arms'].values():
+        arm['accuracy']['mean'] = point_score
+        arm['accuracy']['ci95'] = None
+    document['arms']['A Pass@8']['accuracy']['mean'] = curve_score
+    fig = plot.make_figure(document, title='Comparison', subtitle='Benchmark')
+    labels = [t for t in fig.axes[1].texts if hasattr(t, 'xyann')]
+    assert len(labels) == 4
+    assert all((t.xyann[1] > .5) == expect_top for t in labels)
+    plt.close(fig)
+
+
+def test_invalid_score_interval_is_rejected(document):
+    document['arms']['A S1']['accuracy']['ci95'] = [.8, .2]
+    with pytest.raises(ValueError, match='invalid score confidence interval'):
+        plot.select_data(document)
 
 def test_reward_cli_file_and_stdin_without_legion(tmp_path):
     paths = [export_summary(tmp_path / mode, rows(mode, size, 400, reward=.63), metric='reward')
