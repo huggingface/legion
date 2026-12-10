@@ -22,6 +22,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+plot = ["matplotlib>=3.8"]
 controller = []  # compatibility: existing deployments install `[controller]`
 worker = []  # kept: Dockerfile.worker installs `[worker]`
 openenv = ["openenv>=1.0.0,<2"]  # build and publish prebuilt Harbor task images (`openenv harbor build-images`)
