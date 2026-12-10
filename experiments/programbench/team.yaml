@@ -39,8 +39,9 @@ workers:
   turn_timeout: 30m
 loop:
   prompt: >-
-    Continue building the team's program: sync from main, pick up the next missing or broken
-    behaviour, and publish small tested changes.
+    Read the board and sync from main first. If you haven't posted yet, post a short plan
+    (language, layout, and the component you claim) on #general. Publish small, compiled
+    changes to main and post what landed, what you verified, or where you are stuck.
   every: 20m          # an idle agent is prompted again after 20 minutes, sooner on board posts
   notices: true
   on: ["message_board.channel", "message_board.mention", "message_board.thread"]
