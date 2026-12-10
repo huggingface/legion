@@ -3,13 +3,18 @@
 import json
 from pathlib import Path
 
+import httpx
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from legion.cli import app
 from legion.controller.hf_jobs_servers import vllm_command
+from legion.controller.inference import pin_sampling
 from legion.harbor.spec import Spec, compile_spec
 from legion.models import max_tokens_error, parse_duration
+from legion.selector_config import for_run
+from legion.sweep import make_plan
 from legion.worker.agents import VERIFY_WAIT
 
 ROOT = Path(__file__).resolve().parents[2] / "experiments"
@@ -202,3 +207,74 @@ def test_agent_output_tokens_override_and_no_custom_scorers(name):
     readme = (ROOT / name / "README.md").read_text(encoding="utf-8")
     assert "score.py" not in readme
     assert "math_eval_common.py" not in readme
+
+
+def test_aops_smallmath_parity_and_full_task_list():
+    aops, small = ROOT / "aops-math", ROOT / "smallmath"
+    assert (aops / "team.md").read_text() == (small / "team.md").read_text()
+    for mode, budget in (("team", 49152), ("parallel", 49152), ("serial", 202752)):
+        a = Spec.load(aops / f"{mode}.yaml")
+        b = Spec.load(small / f"{mode}.yaml")
+        assert a.loop.prompt == b.loop.prompt
+        assert a.loop.while_.agent_output_tokens == b.loop.while_.agent_output_tokens == budget
+        for spec in (a, b):
+            assert spec.compute.kind == "local"
+            assert (spec.inference.temperature, spec.inference.top_p, spec.inference.top_k,
+                    spec.inference.reasoning_effort) == (1.0, 1.0, 40, "off")
+        first = yaml.safe_load((aops / f"sweep-{mode}.yaml").read_text())
+        second = yaml.safe_load((small / f"sweep-{mode}.yaml").read_text())
+        first["matrix"] = second["matrix"]
+        assert first == second
+    numeric = yaml.safe_load((aops / "numeric-tasks.yaml").read_text())
+    full = yaml.safe_load((aops / "all-tasks.yaml").read_text())
+    assert len(numeric) == 200 and len(full) == 400
+    assert numeric.items() <= full.items()
+    assert len({entry["task"]["selector"] for entry in full.values()}) == 400
+    assert all(set(entry) == {"task"} and set(entry["task"]) == {"selector"}
+               for entry in full.values())
+
+
+@pytest.mark.parametrize("benchmark", ["aops-math", "smallmath"])
+@pytest.mark.parametrize("mode", ["team", "parallel", "serial"])
+def test_math_cli_model_overrides(benchmark, mode, monkeypatch):
+    monkeypatch.setenv("BUCKET_ID", "example/evals")
+    path = ROOT / benchmark
+    flags = ["--model", "Example/Checkpoint", "--inference.revision", "sft-step-96"]
+    spec = load_with_flags(path / f"{mode}.yaml", {}, *flags)
+    assert spec.model == "Example/Checkpoint" and spec.inference.revision == "sft-step-96"
+    result = CliRunner().invoke(app, ["sweep", str(path / f"sweep-{mode}.yaml"), "--plan", *flags])
+    assert result.exit_code == 0, result.output
+    cells = json.loads(result.stdout)
+    assert len(cells) == (200 if benchmark == "aops-math" else 600)
+    plan = make_plan(path / f"sweep-{mode}.yaml", overrides={"model": "Example/Checkpoint",
+                     "inference": {"revision": "sft-step-96"}})
+    assert all(cell.spec.model == "Example/Checkpoint" and
+               cell.spec.inference.revision == "sft-step-96" for cell in plan.cells)
+
+
+def test_math_sampling_overrides_hub_generation_config():
+    spec = Spec.load(ROOT / "aops-math/team.yaml")
+    swarm = compile_spec(spec, {"repo": "example", "selector": "example", "revision": spec.task.revision})
+    resolved = swarm.types["agent"].resolved_model
+    requests = []
+
+    def hub(request):
+        requests.append(request)
+        return httpx.Response(200, json={"temperature": 0.2, "top_p": 0.7, "top_k": 5})
+
+    with httpx.Client(transport=httpx.MockTransport(hub)) as client:
+        pin_sampling(resolved, "pi", client, None, {})
+    assert requests
+    assert resolved.sampling_params() == {"temperature": 1.0, "top_p": 1.0, "top_k": 40}
+    assert resolved.inference.reasoning_effort == "off"
+    model, inference, _ = for_run(swarm)
+    assert model == spec.model
+    assert (inference.temperature, inference.top_p, inference.top_k, inference.reasoning_effort) == (1.0, 1.0, 40, "off")
+
+
+@pytest.mark.parametrize("mode", ["team", "parallel", "serial"])
+def test_full_aops_sweep(mode, monkeypatch):
+    monkeypatch.setenv("BUCKET_ID", "example/evals")
+    plan = make_plan(ROOT / "aops-math" / f"sweep-{mode}-all.yaml")
+    assert len(plan.cells) == 400
+    assert all(cell.spec.task.secrets == ["JUDGE_API_KEY"] for cell in plan.cells)

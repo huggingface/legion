@@ -314,3 +314,32 @@ def test_controller_sbatch_no_requeue_skips_scontrol_requeue_on_usr1():
     # Ensure the no-requeue branch returns before calling scontrol requeue.
     usr1 = script.split("on_usr1()", 1)[1].split("on_term()", 1)[0]
     assert usr1.index("CTL_NO_REQUEUE") < usr1.index("return") < usr1.index('\n  scontrol requeue "$SLURM_JOB_ID"')
+
+
+def test_vllm_revision_alias_and_token_forwarding(tmp_path):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    captured = tmp_path / "args"
+    for name, body in {
+        "srun": f'printf "%s\\n" "$@" > "{captured}"\n/bin/sleep 1',
+        "curl": "printf '%s' '{\"data\":[{\"id\":\"cli-alias\"}]}'",
+        "sleep": "/bin/sleep 0.1",
+        "mkdir": "exit 0",
+    }.items():
+        stub = stubs / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    r = subprocess.run(["bash", str(GENERIC / "serve-vllm.sbatch"), "local-model",
+                        "--served-model-name", "cli-alias", "--revision", "cli-rev"],
+                       env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
+                            "PORT": str(port), "USER": "test", "HF_TOKEN": "fake-test-token",
+                            "REVISION": "env-rev", "SERVED_MODEL_NAME": "env-alias"},
+                       capture_output=True, text=True, timeout=10, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    args = captured.read_text().splitlines()
+    assert "--container-env=HF_HOME,HF_TOKEN" in args
+    assert args[-8:] == ["--revision", "env-rev", "--served-model-name", "env-alias",
+                         "--served-model-name", "cli-alias", "--revision", "cli-rev"]

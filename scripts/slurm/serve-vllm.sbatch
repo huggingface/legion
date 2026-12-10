@@ -30,7 +30,10 @@ QWEN_PARSERS="--enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoni
 read -ra PARSER_ARGS <<< "${VLLM_PARSER_ARGS-$QWEN_PARSERS}"  # set but empty: none
 # vLLM accepts underscores in option names and the last occurrence wins.
 SERVED_MODEL=$MODEL
-args=("${PARSER_ARGS[@]}" "$@")
+EXTRA_ARGS=()
+[[ -z ${REVISION:-} ]] || EXTRA_ARGS+=(--revision "$REVISION")
+[[ -z ${SERVED_MODEL_NAME:-} ]] || EXTRA_ARGS+=(--served-model-name "$SERVED_MODEL_NAME")
+args=("${PARSER_ARGS[@]}" "${EXTRA_ARGS[@]}" "$@")
 for ((i=0; i<${#args[@]}; i++)); do
   option=${args[i]%%=*}
   option=${option//_/-}
@@ -57,9 +60,11 @@ except OSError as exc:
 PYPORT
 export HF_HOME=/hf
 mkdir -p "/scratch/$USER/hf"  # the weights, on the node's own disk
+CONTAINER_ENV=HF_HOME
+[[ -z ${HF_TOKEN:-} ]] || CONTAINER_ENV+=,HF_TOKEN
 srun --overlap --container-image="$IMAGE" --no-container-mount-home \
-  --container-mounts="/scratch/$USER/hf:/hf" --container-env=HF_HOME \
-  vllm serve "$MODEL" --port "$PORT" ${PARSER_ARGS[@]+"${PARSER_ARGS[@]}"} "$@" &
+  --container-mounts="/scratch/$USER/hf:/hf" --container-env="$CONTAINER_ENV" \
+  vllm serve "$MODEL" --port "$PORT" ${PARSER_ARGS[@]+"${PARSER_ARGS[@]}"} "${EXTRA_ARGS[@]}" "$@" &
 SRUN_PID=$!
 while :; do
   kill -0 "$SRUN_PID" 2>/dev/null || { echo "vLLM exited during startup (srun PID $SRUN_PID)" >&2; exit 1; }

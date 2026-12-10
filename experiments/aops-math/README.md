@@ -68,3 +68,27 @@ uv run legion results exports/parallel exports/serial exports/team --baseline S1
 
 See the [export guide](../../docs/export.md) for replay and the [results guide](../../docs/results.md)
 for scoring and rate overrides.
+
+## Full AoPS suite and checkpoint reuse
+
+The numeric sweeps above contain 200 tasks. For all 400, use
+`sweep-team-all.yaml`, `sweep-parallel-all.yaml`, or `sweep-serial-all.yaml` in
+place of the corresponding numeric sweep. These declare `task.secrets: [JUDGE_API_KEY]`;
+put `JUDGE_API_KEY` in the mode-600 `secrets.env` passed with `--secrets`. The
+structured verifier needs access to its judge. Plan before running:
+
+```sh
+uv run legion sweep experiments/aops-math/sweep-team-all.yaml --profile hfc-slurm --plan \
+  --model "$MODEL_ID" --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL"
+uv run legion sweep experiments/aops-math/sweep-team-all.yaml --profile hfc-slurm \
+  --model "$MODEL_ID" --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL" \
+  --secrets secrets.env --root runs/aops-team-all
+uv run legion export runs/aops-team-all --output_dir exports/aops-team-all \
+  --secrets secrets.env --push_to_hub --hub_bucket_id HuggingFaceSwarms/swarm-evals
+```
+
+For the bucket checkpoint and server setup, see [SmallMath checkpoint reuse](../smallmath/README.md#checkpoint-reuse).
+Use the same model ID, revision and sampling for the other modes. Legion's explicit
+`temperature: 1.0`, `top_p: 1.0`, `top_k: 40` and `reasoning_effort: 'off'` take
+precedence over model generation defaults; the selector inherits these settings.
+The export path uses model ID, revision, benchmark, mode and run identifier.
