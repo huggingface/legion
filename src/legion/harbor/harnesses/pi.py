@@ -15,6 +15,11 @@ PI_CONFIG_DIR = "/tmp/harbor-pi-agent"
 OUTPUT_BUDGET_EXTENSION_PATH = f"{PI_CONFIG_DIR}/extensions/legion-output-budget.js"
 COMMAND_TIMEOUT_EXTENSION_PATH = f"{PI_CONFIG_DIR}/extensions/legion-command-timeout.js"
 COMPACTION_BUDGET_EVENT = "legion_compaction_budget"
+# What the model reads instead of Pi's "Re-issue the tool call with complete arguments" when its
+# last call was cut at the output budget (not at the per-call max_tokens): the turn ends there,
+# and the final prompt that may follow asks for the answer, so it must not start over.
+BUDGET_CUT_TOOL_RESULT = ("Not executed: your output budget is used up. Do not run more code. "
+                          "Write your current best final answer now, as your task asks, then stop.")
 HF_CHAT_EXTENSION = """export default function (pi) {
   pi.on("before_provider_request", (event) => {
     const payload = event.payload;
@@ -33,12 +38,18 @@ HF_CHAT_EXTENSION = """export default function (pi) {
 def build_output_budget_extension(budget: int) -> str:
     """Pi extension that enforces a remaining per-agent output token budget within one turn:
     clamps each provider call (including automatic/manual context compaction) to the remaining
-    room and aborts the turn once cumulative output tokens reach `budget`."""
+    room and aborts the turn once cumulative output tokens reach `budget`. When that last call
+    stops at `length` with tool calls, Pi fails them with "...was not executed... Re-issue the
+    tool call..."; that tool result is replaced (message_end, in place: the model's context,
+    the session and Pi's JSON output) by BUDGET_CUT_TOOL_RESULT. A cut at the per-call
+    max_tokens (budget left) keeps Pi's text."""
     return f"""export default function (pi) {{
   const budget = {int(budget)};
+  const budgetCutText = {json.dumps(BUDGET_CUT_TOOL_RESULT)};
   let spent = 0;
   let pendingCompactionCap = 0;
   let cancelledByBudget = false;
+  let budgetCut = false;  // the last assistant message stopped at `length` on the budget
 
   const addUsage = (usage) => {{
     const out = Number(usage?.output ?? 0);
@@ -67,11 +78,24 @@ def build_output_budget_extension(budget: int) -> str:
     return next;
   }});
 
+  const notExecuted = (message) => {{
+    if (!message?.isError || !Array.isArray(message.content)) return false;
+    const text = message.content.map((part) => (part?.type === "text" ? part.text : "")).join("");
+    return text.startsWith('Tool call "') && text.includes("was not executed");
+  }};
+
   pi.on("message_end", (event, ctx) => {{
     const message = event?.message;
     if (!message || (message.role !== "assistant" && message.role !== "toolResult")) return;
     addUsage(message.usage);
     clampModel(ctx, budget - spent);
+    if (message.role === "assistant") {{
+      budgetCut = message.stopReason === "length" && spent >= budget;
+      return;
+    }}
+    if (budgetCut && notExecuted(message)) {{
+      return {{ message: {{ ...message, content: [{{ type: "text", text: budgetCutText }}] }} }};
+    }}
   }});
 
   // Automatic and manual compaction call streamFn without onPayload/before_provider_request,
@@ -139,6 +163,7 @@ def build_output_budget_extension(budget: int) -> str:
   }});
 
   pi.on("turn_end", (_event, ctx) => {{
+    budgetCut = false;  // every tool result of the cut message has had its message_end
     if (spent >= budget) ctx?.abort?.();
   }});
 }}

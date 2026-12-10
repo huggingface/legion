@@ -12,6 +12,7 @@ from harbor.trial.hooks import TrialEvent
 
 from legion.harbor.agent import read_turn as read_pi_turn
 from legion.harbor.harnesses.pi import (
+    BUDGET_CUT_TOOL_RESULT,
     COMMAND_TIMEOUT_EXTENSION_PATH,
     COMPACTION_BUDGET_EVENT,
     HF_CHAT_EXTENSION,
@@ -399,6 +400,126 @@ console.log("OK");
         "exhausted": True,
     }]
 
+
+PI_NOT_EXECUTED = ('Tool call "bash" was not executed: the response hit the output token limit, '
+                   "so its arguments may be truncated. Re-issue the tool call with complete arguments.")
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_output_budget_extension_replaces_the_reissue_text_after_a_budget_cut(tmp_path):
+    """Pi's "Re-issue the tool call" result for a call cut at the budget becomes
+    BUDGET_CUT_TOOL_RESULT; a cut at the per-call max_tokens (budget left) and other tool
+    results keep their text, and the flag does not outlive its turn."""
+    ext = tmp_path / "ext.mjs"
+    ext.write_text(build_output_budget_extension(500))
+    driver = tmp_path / "driver.mjs"
+    driver.write_text(f"""
+import init from {json.dumps(str(ext))};
+const h = {{}};
+init({{ on(name, fn) {{ h[name] = fn; }} }});
+const ctx = {{ model: {{ maxTokens: 16384 }}, abort() {{}} }};
+const cut = (output) => h.message_end({{ message: {{ role: "assistant", stopReason: "length",
+  usage: {{ output }}, content: [{{ type: "toolCall", name: "bash", arguments: {{}} }}] }} }}, ctx);
+const result = (text, isError = true) => h.message_end({{ message: {{ role: "toolResult",
+  toolCallId: "c1", toolName: "bash", isError, content: [{{ type: "text", text }}] }} }}, ctx);
+const out = {{}};
+cut(300);  // the per-call max_tokens: 200 left
+out.perCall = result({json.dumps(PI_NOT_EXECUTED)});
+h.turn_end({{}}, ctx);
+cut(200);  // the budget: 500 spent
+out.other = result("command failed");
+out.budget = result({json.dumps(PI_NOT_EXECUTED)});
+out.second = result({json.dumps(PI_NOT_EXECUTED.replace('"bash"', '"write"'))});
+out.ok = result({json.dumps(PI_NOT_EXECUTED)}, false);
+h.turn_end({{}}, ctx);
+out.after = result({json.dumps(PI_NOT_EXECUTED)});
+console.log(JSON.stringify(out));
+""")
+    proc = subprocess.run(["node", str(driver)], check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    out = json.loads(proc.stdout)
+    for key in ("perCall", "other", "ok", "after"):
+        assert key not in out, key  # undefined: the message is kept as Pi made it
+    for key in ("budget", "second"):
+        message = out[key]["message"]
+        assert message["content"] == [{"type": "text", "text": BUDGET_CUT_TOOL_RESULT}]
+        assert (message["role"], message["toolCallId"], message["isError"]) == ("toolResult", "c1", True)
+
+
+@pytest.mark.skipif(not shutil.which("pi"), reason="needs pinned pi CLI")
+@pytest.mark.parametrize("cap, replaced", [(500, True), (300, False)])
+def test_a_budget_cut_tool_call_reads_the_budget_text_against_pi_sdk(tmp_path, cap, replaced):
+    """The real Pi SDK, budget 500: a tool call cut at `length` by the budget (models.json
+    maxTokens 500) shows BUDGET_CUT_TOOL_RESULT in Pi's JSON output, its session and
+    read_turn; cut at a per-call maxTokens of 300 (200 left) it keeps Pi's own text."""
+    reqs: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            reqs.append(body)
+            limit = body.get("max_completion_tokens") or body.get("max_tokens")
+            if len(reqs) == 1:  # a tool call cut mid-arguments
+                chunks = [
+                    {"id": "c1", "object": "chat.completion.chunk", "model": "test-model",
+                     "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
+                         {"index": 0, "id": "call_1", "type": "function",
+                          "function": {"name": "bash", "arguments": "{\"command\":\"python3 -c 'pri"}}
+                     ]}, "finish_reason": None}]},
+                    {"id": "c1", "object": "chat.completion.chunk", "model": "test-model",
+                     "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                     "usage": {"prompt_tokens": 100, "completion_tokens": limit,
+                               "total_tokens": 100 + limit}},
+                ]
+            else:
+                chunks = [
+                    {"id": "c2", "object": "chat.completion.chunk", "model": "test-model",
+                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": "done"},
+                                  "finish_reason": None}]},
+                    {"id": "c2", "object": "chat.completion.chunk", "model": "test-model",
+                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105}},
+                ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for ch in chunks:
+                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        (tmp_path / "extensions").mkdir()
+        (tmp_path / "extensions" / "legion-output-budget.js").write_text(build_output_budget_extension(500))
+        (tmp_path / "models.json").write_text(json.dumps({"providers": {"custom": {
+            "baseUrl": f"http://127.0.0.1:{srv.server_address[1]}/v1",
+            "api": "openai-completions", "apiKey": "FAKE_KEY",
+            "models": [{"id": "test-model", "name": "test-model", "reasoning": False,
+                        "input": ["text"],
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                        "contextWindow": 100000, "maxTokens": cap}]}}}))
+        env = {**os.environ, "PI_CODING_AGENT_DIR": str(tmp_path), "FAKE_KEY": "sk-test"}
+        proc = subprocess.run(
+            ["pi", "--print", "--mode", "json", "--provider", "custom", "--model", "test-model",
+             "--session-dir", str(tmp_path / "sessions"), "solve it"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False)
+    finally:
+        srv.shutdown()
+    out = tmp_path / "pi.txt"
+    out.write_text(proc.stdout + proc.stderr)
+    messages, _ = read_pi_turn(out, max_output_tokens=500)
+    (result,) = [m for m in messages if m.get("role") == "toolResult"]
+    text = result["content"][0]["text"]
+    assert text == (BUDGET_CUT_TOOL_RESULT if replaced else PI_NOT_EXECUTED)
+    assert len(reqs) == (1 if replaced else 2)  # the budget cut ends the turn
+    (session,) = (tmp_path / "sessions").glob("*.jsonl")
+    saved = [json.loads(line) for line in session.read_text().splitlines()]
+    assert [e["message"]["content"][0]["text"] for e in saved
+            if e.get("type") == "message" and e["message"].get("role") == "toolResult"] == [text]
 
 @pytest.mark.skipif(not shutil.which("pi"), reason="needs pinned pi CLI")
 def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
