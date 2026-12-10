@@ -1,4 +1,5 @@
-"""Regression checks using comparison output built from exported evidence."""
+"""Test plotting against Legion's actual comparison and evidence summaries."""
+import copy
 import importlib.util
 import json
 import os
@@ -13,8 +14,10 @@ import matplotlib
 
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from typer.testing import CliRunner
 
 from legion import comparison, evidence
+from legion.cli import app
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'plot.py'
 SPEC = importlib.util.spec_from_file_location('swarm_plot', SCRIPT)
@@ -22,61 +25,76 @@ plot = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(plot)
 
 
-def summary(mode, size, budget, *, reward=1, latency=True, metric='accuracy'):
-    rows = []
-    for task in ('first', 'second', 'third'):
-        for index in range(size):
-            rows.append({'job': f'{mode}-{task}', 'task': task, 'trial': 't1', 'agent': f'a{index}',
-                         'mode': mode, 'planned_agents': size, 'reward': reward, 'answer': '1',
-                         'tokens': {'output': budget, 'total_input': 5}, 'latency_complete': latency,
-                         'latency_s': 120 if latency else None, 'agent_latency_s': 90 if latency else None,
-                         'worker_latency_complete': latency, 'selector_configured': mode == 'parallel',
-                         'selection': {'agent': 'a0', 'trial': 't1'},
-                         'selector_output_tokens': 10, 'selector_input_tokens': 2})
-    return evidence.summarize(rows, metric=metric)
+def rows(mode, size, budget, *, label=None, reward=1, metric_latency=True, jobs=1):
+    result = []
+    for task in ('first',):
+        for job in range(jobs):
+            for index in range(size):
+                result.append({'job': f'{label}-{mode}-{size}-{task}-{job}', 'task': task,
+                               'trial': 't1', 'agent': f'a{index}', 'mode': mode, 'planned_agents': size,
+                               'axes': {'arm': label} if label else {}, 'reward': reward, 'answer': '1',
+                               'tokens': {'output': budget, 'total_input': 5},
+                               'latency_complete': metric_latency, 'new_prefill': 5, 'latency_s': 120 if metric_latency else None,
+                               'agent_latency_s': 90 if metric_latency else None,
+                               'worker_latency_complete': metric_latency, 'selector_configured': mode == 'parallel',
+                               'selection': {'agent': 'a0', 'trial': 't1'},
+                               'selector_output_tokens': 10, 'selector_input_tokens': 2})
+    return result
+
+
+def export_summary(path, entries, *, metric='accuracy'):
+    path.mkdir()
+    (path / 'summary.json').write_text(json.dumps(evidence.summarize(entries, metric=metric)))
+    return path
+
+
+@pytest.fixture(scope='module')
+def base_document(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp('pooled')
+    # Each condition is one pooled export: all arms come from a single real summary.
+    entries = [row for label in ('A', 'B') for k in (1, 2, 4, 8)
+               for row in rows('parallel', k, k * 100, label=label)]
+    pooled = export_summary(tmp_path / 'pooled', entries)
+    team = export_summary(tmp_path / 'team', rows('team', 4, 410))
+    short = export_summary(tmp_path / 'short', rows('serial', 1, 405))
+    long = export_summary(tmp_path / 'long', rows('serial', 1, 800))
+    return comparison.compare([pooled, team], named={'A short': short, 'B short': short, 'A long': long},
+                              baseline='A S1')
 
 
 @pytest.fixture
-def document(tmp_path):
-    paths = {}
-    for name, value in [('p4', summary('parallel', 4, 400)), ('team', summary('team', 4, 410)),
-                        ('serial', summary('serial', 1, 405)), ('serial2', summary('serial', 1, 800))]:
-        path = tmp_path / name
-        path.mkdir()
-        (path / 'summary.json').write_text(json.dumps(value))
-        paths[name] = path
-    data = comparison.compare([paths['team']], named={'A': paths['p4'], 'B': paths['p4'],
-                                                       'short': paths['serial'], 'long': paths['serial2']},
-                              baseline='A S1')
-    # Add genuine independent cohort summaries at other sizes as if pooled by results.
-    for size, budget in [(2, 200), (8, 800)]:
-        other = summary('parallel', size, budget, latency=size != 8)
-        for kind in ('Vote', 'Pass', 'Select'):
-            name = f'{kind}@{size}'
-            data['arms'][f'A {name}'] = other['arms'][name]
-    return data
+def document(base_document):
+    return copy.deepcopy(base_document)
 
 
-def test_condition_selection_and_multi_arm_defaults(document):
+def test_condition_selection_and_defaults(document, capsys):
     metric, solo, team, optional, curves = plot.select_data(document)
-    assert metric == 'accuracy' and solo['name'] == 'A S1' and team['kind'] == 'team'
-    assert [p['name'] for p in optional] == ['A Select@4', 'short']
+    assert metric == 'accuracy' and solo['name'] == 'A S1' and team['name'] == 'Team@4'
+    assert [p['name'] for p in optional] == ['A Select@4', 'A short']
     assert [p['name'] for p in curves['vote']] == ['A Vote@2', 'A Vote@4', 'A Vote@8']
-    assert curves['vote'][-1]['latency'] is None
-    assert [p['name'] for p in plot.select_data(document, select='A Select@2', serial='long')[3]] == [
-        'A Select@2', 'long']
+    assert 'solo=A S1; team=Team@4; select=A Select@4; serial=A short' in capsys.readouterr().err
+    assert [p['name'] for p in plot.select_data(document, select='A Select@2', serial='A long')[3]] == [
+        'A Select@2', 'A long']
     with pytest.raises(ValueError, match='not a selector for solo condition'):
         plot.select_data(document, select='B Select@4')
     del document['arms']['A Select@4']
-    # The missing-clock selector cannot be plotted; an explicit lower k remains available.
-    with pytest.raises(ValueError, match='latency'):
+    with pytest.raises(ValueError, match='choose a selector with --select'):
         plot.select_data(document)
-    assert plot.select_data(document, select='A Select@2')[3][0]['name'] == 'A Select@2'
-    document['arms']['A Select@8']['latency_s'] = document['arms']['A Select@2']['latency_s']
-    assert plot.select_data(document)[3][0]['name'] == 'A Select@8'
 
 
-def test_reject_ambiguous_curve_data(document):
+def test_k1_jitter_missing_latency_and_incomplete_curves(document, capsys):
+    # k=1 is never another origin; other curve points don't require clocks.
+    for kind in ('Vote', 'Pass'):
+        document['arms'][f'A {kind}@1']['tokens']['output_mean'] = 1
+        document['arms'][f'A {kind}@8']['latency_s']['mean'] = None
+    document['arms']['A Vote@2']['accuracy'] = {'mean': None, 'ci95': None, 'tasks': 0}
+    curves = plot.select_data(document)[4]
+    assert [p['k'] for p in curves['vote']] == [4, 8]
+    assert [p['k'] for p in curves['pass']] == [2, 4, 8]
+    assert 'skipping incomplete curve arm A Vote@2' in capsys.readouterr().err
+
+
+def test_reject_duplicate_and_nonmonotonic_curve_data(document):
     document['arms']['A Vote@04'] = document['arms']['A Vote@4'].copy()
     with pytest.raises(ValueError, match='duplicate vote k'):
         plot.select_data(document)
@@ -84,29 +102,76 @@ def test_reject_ambiguous_curve_data(document):
     document['arms']['A Vote@2']['tokens']['output_mean'] = document['arms']['A Vote@4']['tokens']['output_mean']
     with pytest.raises(ValueError, match='duplicate vote output tokens'):
         plot.select_data(document)
+    document['arms']['A Vote@2']['tokens']['output_mean'] = 200
+    document['arms']['A Pass@8']['tokens']['output_mean'] = 300
+    with pytest.raises(ValueError, match='pass output tokens must increase with k'):
+        plot.select_data(document)
 
 
-def test_solo_fallback_and_bad_baseline(document):
+def test_solo_fallback_ambiguity_and_invalid_arms(document):
     assert plot.select_data(document)[1]['name'] == 'A S1'
     document['baseline'] = 'Team@4'
-    with pytest.raises(ValueError, match='--solo'):
+    with pytest.raises(ValueError, match='A S1.*B S1'):
         plot.select_data(document)
-    document['arms'] = {k: v for k, v in document['arms'].items() if not k.startswith('B ')}
-    assert plot.select_data(document)[1]['name'] == 'A S1'
+    with pytest.raises(ValueError, match='Team@4'):
+        plot.select_data(document, solo='A S1', team='unknown')
+    document['arms']['broken'] = [1]
+    with pytest.raises(ValueError, match='object value'):
+        plot.select_data(document)
 
 
-def test_render_hero_high_end_label_and_footer(document):
-    for name, arm in document['arms'].items():
-        if name != 'A Pass@8':
-            arm['accuracy']['mean'] = .5
-            arm['accuracy']['ci95'] = None
+def test_ambiguous_serial_and_selector(document):
+    only_other = copy.deepcopy(document)
+    del only_other['arms']['A short'], only_other['arms']['A long']
+    with pytest.raises(ValueError, match='--serial'):
+        plot.select_data(only_other)
+    document['arms']['A short']['tokens']['output_mean'] = 300
+    document['arms']['A long']['tokens']['output_mean'] = 520
+    with pytest.raises(ValueError, match='--serial'):
+        plot.select_data(document)
+    assert plot.select_data(document, serial='A short')[3][-1]['name'] == 'A short'
+    document['arms']['candidate'] = document['arms'].pop('Team@4')
+    with pytest.raises(ValueError, match='--select'):
+        plot.select_data(document, team='candidate', serial='A short')
+
+
+def test_serial_pool_uses_real_results_votes(tmp_path):
+    serial = tmp_path / 'serial'
+    serial.mkdir()
+    (serial / 'index.jsonl').write_text(''.join(json.dumps(row) + '\n'
+                                                for row in rows('serial', 1, 100, jobs=8)))
+    team_rows = rows('team', 4, 410)
+    team = export_summary(tmp_path / 'team', team_rows)
+    (team / 'index.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in team_rows))
+    result = CliRunner().invoke(app, ['results', str(serial), str(team), '--baseline', 'serial',
+                                      '--vote', '2', '--vote', '4', '--vote', '8', '--json'])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    _, solo, _, optional, curves = plot.select_data(data, solo='serial')
+    assert solo['name'] == 'serial' and solo['kind'] == 'solo'
+    assert [p['name'] for p in curves['vote']] == ['serial Vote@2', 'serial Vote@4', 'serial Vote@8']
+    assert optional == []
+    fig = plot.make_figure(data, title='Solo pool', subtitle='Same weights')
+    assert len(fig.axes[1].collections) == 2
+    plt.close(fig)
+
+
+@pytest.mark.parametrize(('pass_score', 'vote_score'), [(0.86, 0.85), (1.0, 1.0)])
+def test_render_hero_and_endpoint_labels(document, pass_score, vote_score):
+    for arm in document['arms'].values():
+        arm['accuracy']['mean'] = .5
+        arm['accuracy']['ci95'] = None
+    document['arms']['A Pass@8']['accuracy']['mean'] = pass_score
+    document['arms']['A Vote@8']['accuracy']['mean'] = vote_score
     fig = plot.make_figure(document, title='A measured comparison', subtitle='Same checkpoint; 95% bootstrap CI',
                            serial_label='Serial solo S4')
     ax, bx = fig.axes
     fig.canvas.draw()
-    label = next(t for t in ax.texts if t.get_text() == 'Pass@8')
-    assert label.xyann[1] < 0
-    assert label.get_window_extent().y1 <= ax.get_window_extent().y1
+    pass_label = next(t for t in ax.texts if t.get_text() == 'Pass@8')
+    vote_label = next(t for t in ax.texts if t.get_text() == 'Vote@8')
+    pass_box, vote_box = pass_label.get_window_extent(), vote_label.get_window_extent()
+    assert pass_box.y0 > vote_box.y1
+    assert pass_box.y1 <= ax.get_window_extent().y1
     team_rays = [line for line in bx.lines if line.get_color() == plot.COLORS['team']]
     assert team_rays and team_rays[0].get_zorder() > max(line.get_zorder() for line in bx.lines
                                                          if line.get_color() != plot.COLORS['team'])
@@ -116,13 +181,9 @@ def test_render_hero_high_end_label_and_footer(document):
     plt.close(fig)
 
 
-def test_reward_and_real_json_cli_file_and_stdin(tmp_path):
-    paths = []
-    for mode, size in [('parallel', 4), ('team', 4), ('serial', 1)]:
-        path = tmp_path / mode
-        path.mkdir()
-        (path / 'summary.json').write_text(json.dumps(summary(mode, size, 400, reward=.63, metric='reward')))
-        paths.append(path)
+def test_reward_cli_file_and_stdin_without_legion(tmp_path):
+    paths = [export_summary(tmp_path / mode, rows(mode, size, 400, reward=.63), metric='reward')
+             for mode, size in [('parallel', 4), ('team', 4), ('serial', 1)]]
     document = comparison.compare(paths, metric='reward', baseline='S1')
     payload = json.dumps(document)
     source = tmp_path / 'comparison.json'
@@ -130,13 +191,23 @@ def test_reward_and_real_json_cli_file_and_stdin(tmp_path):
     env = {**os.environ, 'MPLBACKEND': 'Agg', 'PYTHONDONTWRITEBYTECODE': '1'}
     for input_name in (str(source), '-'):
         out = tmp_path / ('file.png' if input_name != '-' else 'stdin.png')
-        args = [sys.executable, str(SCRIPT), input_name, '--out', str(out), '--title', 'Reward comparison',
-                '--subtitle', 'Same weights; 95% CI', '--select', 'Select@4', '--serial', 'serial',
-                '--serial-label', 'Serial solo S4']
+        launcher = "import runpy,sys; sys.modules['legion']=None; sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')"
+        args = [sys.executable, '-c', launcher, str(SCRIPT), input_name, '--out', str(out),
+                '--title', 'Reward comparison', '--subtitle', 'Same weights; 95% CI',
+                '--select', 'Select@4', '--serial', 'serial', '--serial-label', 'Serial solo S4']
         result = subprocess.run(args, check=False, input=payload if input_name == '-' else None,
                                 text=True, capture_output=True, env=env)
         assert result.returncode == 0, result.stderr
+        assert 'arms: solo=S1; team=Team@4; select=Select@4; serial=serial' in result.stderr
         assert out.read_bytes().startswith(b'\x89PNG')
     fig = plot.make_figure(document, title='Reward comparison', subtitle='Same weights')
     assert fig.axes[0].get_ylabel() == 'Reward'
     plt.close(fig)
+
+
+def test_invalid_arms_cli_fails_cleanly(tmp_path):
+    source = tmp_path / 'broken.json'
+    source.write_text(json.dumps({'format': 'legion-summary/1', 'arms': {'S1': [1]}}))
+    result = subprocess.run([sys.executable, str(SCRIPT), str(source), '--out', str(tmp_path / 'x.png'),
+                             '--title', 'Title', '--subtitle', 'Subtitle'], check=False, text=True, capture_output=True)
+    assert result.returncode == 2 and 'each arm' in result.stderr and 'Traceback' not in result.stderr

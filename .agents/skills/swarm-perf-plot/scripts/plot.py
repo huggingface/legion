@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.12"
 # dependencies = ["matplotlib"]
 # ///
 """Plot a saved legion results comparison without importing Legion."""
@@ -55,21 +55,26 @@ def select_data(data: dict, *, solo: str | None = None, team: str | None = None,
     if metric not in ('accuracy', 'reward'):
         raise ValueError(f'unsupported metric: {metric}')
     arms = data['arms']
-    solos = [name for name, arm in arms.items() if arm.get('kind') == 'solo']
+    if any(not isinstance(name, str) or not isinstance(arm, dict) for name, arm in arms.items()):
+        raise ValueError('each arm must have a string name and an object value')
+    def pooled(name):
+        return any((m := SERIES.fullmatch(other)) and m.group(1) == name for other in arms)
+    solos = [name for name, arm in arms.items()
+             if arm.get('kind') == 'solo' or (arm.get('kind') == 'serial' and pooled(name))]
     if solo is None:
         baseline = data.get('baseline')
         solo = baseline if baseline in solos else solos[0] if len(solos) == 1 else None
     if solo not in solos:
-        raise ValueError('choose a solo baseline with --solo')
+        raise ValueError(f"choose a solo baseline with --solo; candidates: {', '.join(solos) or '(none)'}")
     match = SOLO.fullmatch(solo)
-    # Some pooled solo exports use the arm name itself as their series prefix.
     prefix = (match.group(1) or '') if match else solo
     teams = [name for name, arm in arms.items() if arm.get('kind') == 'team']
     if team is None:
         team = teams[0] if len(teams) == 1 else None
     if team not in teams:
-        raise ValueError('choose a team arm with --team')
-    origin, focal = _point(solo, arms[solo], metric), _point(team, arms[team], metric)
+        raise ValueError(f"choose a team arm with --team; candidates: {', '.join(teams) or '(none)'}")
+    origin = _point(solo, arms[solo], metric) | {'kind': 'solo'}
+    focal = _point(team, arms[team], metric)
     groups = {'vote': [], 'pass': [], 'select': []}
     for name, arm in arms.items():
         parsed = SERIES.fullmatch(name)
@@ -81,18 +86,27 @@ def select_data(data: dict, *, solo: str | None = None, team: str | None = None,
         groups[kind].append((int(parsed.group(3)), name))
     curves = {}
     for kind in ('vote', 'pass'):
-        sizes = [k for k, _ in groups[kind]]
+        # S1 is the origin even when pooled k=1 token means differ slightly.
+        candidates = [(k, name) for k, name in groups[kind] if k != 1]
+        sizes = [k for k, _ in candidates]
         if len(sizes) != len(set(sizes)):
             raise ValueError(f'duplicate {kind} k in condition {prefix!r}')
-        entries = [_point(name, arms[name], metric, latency=False) | {'k': k} for k, name in groups[kind]]
+        entries = []
+        for k, name in sorted(candidates):
+            score = arms[name].get(metric) or {}
+            if score.get('mean') is None or score.get('tasks') == 0:
+                print(f'warning: skipping incomplete curve arm {name}', file=sys.stderr)
+                continue
+            entries.append(_point(name, arms[name], metric, latency=False) | {'k': k})
         tokens = [p['tokens'] for p in entries]
         if len(tokens) != len(set(tokens)):
             raise ValueError(f'duplicate {kind} output tokens in condition {prefix!r}')
-        entries.sort(key=lambda p: p['tokens'])
-        # Vote@1 and Pass@1 repeat the origin rather than making a zero-width segment.
-        entries = [p for p in entries if not (p['k'] == 1 and p['tokens'] == origin['tokens'])]
-        if any(p['tokens'] <= origin['tokens'] for p in entries):
-            raise ValueError(f'{kind} output tokens must exceed the solo budget')
+        previous = origin
+        for point in entries:
+            if point['tokens'] <= previous['tokens']:
+                raise ValueError(f"{kind} output tokens must increase with k: {point['name']} "
+                                 f"does not exceed {previous['name']}")
+            previous = point
         curves[kind] = entries
     candidates = groups['select']
     if select is not None and select not in [name for _, name in candidates]:
@@ -100,18 +114,32 @@ def select_data(data: dict, *, solo: str | None = None, team: str | None = None,
     if select is None and candidates:
         team_size = TEAM.search(team)
         matching = [item for item in candidates if team_size and item[0] == int(team_size.group(1))]
-        select = max(matching or candidates)[1]
-    serials = [name for name, arm in arms.items() if arm.get('kind') == 'serial']
+        choices = matching or candidates
+        if len(choices) != 1:
+            raise ValueError(f"choose a selector with --select; candidates: {', '.join(name for _, name in choices)}")
+        select = choices[0][1]
+    serials = [name for name, arm in arms.items() if arm.get('kind') == 'serial' and name != solo]
     if serial is not None and serial not in serials:
-        raise ValueError(f'{serial!r} is not a serial arm')
+        raise ValueError(f'{serial!r} is not a serial arm distinct from the solo')
     if serial is None and serials:
-        # An unrelated serial arm need not have complete score or latency evidence.
-        budgets = [(name, (arms[name].get('tokens') or {}).get('output_mean')) for name in serials]
+        matching = [name for name in serials if (name == prefix or name.startswith(prefix + ' '))] if prefix else [
+            name for name in serials if name == 'serial']
+        choices = matching or serials
+        if not matching and (len(choices) > 1 or (prefix and any(' ' in name for name in choices))):
+            raise ValueError(f"choose a serial arm with --serial; candidates: {', '.join(choices)}")
+        budgets = [(name, (arms[name].get('tokens') or {}).get('output_mean')) for name in choices]
         budgets = [(name, n) for name, n in budgets if _number(n) and n > 0]
         if not budgets:
             raise ValueError('no serial arm has a positive finite output budget; select one with --serial')
-        serial = min(budgets, key=lambda p: (abs(p[1] - focal['tokens']), p[0]))[0]
+        distances = [(abs(n - focal['tokens']), name) for name, n in budgets]
+        nearest = min(d for d, _ in distances)
+        choices = [name for distance, name in distances if distance == nearest]
+        if len(choices) != 1:
+            raise ValueError(f"choose a serial arm with --serial; candidates: {', '.join(choices)}")
+        serial = choices[0]
     optional = [_point(name, arms[name], metric) for name in (select, serial) if name is not None]
+    print(f"arms: solo={solo}; team={team}; select={select or '(none)'}; serial={serial or '(none)'}",
+          file=sys.stderr)
     return metric, origin, focal, optional, curves
 
 
@@ -229,14 +257,31 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
         bx.annotate(label(p), xy=(p['latency'] / 60, y), xytext=(.05 + lane * .235, .10 + (lane % 2) * .09),
                     textcoords='axes fraction', fontsize=8, color=c, weight='bold',
                     arrowprops={'arrowstyle': '-', 'color': c, 'alpha': .5, 'lw': .7})
-    # Settle y-limits before choosing label offsets, keeping labels inside the panel.
+    # Place endpoint labels together in display coordinates, bounded inside the axes.
     ax.autoscale_view(scalex=False, scaley=True)
-    low, high = ax.get_ylim()
-    for kind, p in endpoints:
-        y = p['score'] * scale
-        offset = (-14 if kind == 'pass' else -27) if y > low + .85 * (high - low) else (8 if kind == 'pass' else -12)
-        ax.annotate(label(p), (p['tokens'], y), xytext=(7, offset), textcoords='offset points',
-                    color=COLORS[kind], fontsize=9, weight='bold', annotation_clip=True)
+    fig.canvas.draw()
+    bounds = ax.get_window_extent()
+    margin = 8 * fig.dpi / 72
+    gap = 13 * fig.dpi / 72
+    locations = []
+    for kind, point in endpoints:
+        y = point['score'] * scale
+        pixel_y = ax.transData.transform((point['tokens'], y))[1]
+        locations.append([pixel_y, kind, point, pixel_y])
+    locations.sort(key=lambda item: item[0])
+    for i, item in enumerate(locations):
+        item[0] = max(bounds.y0 + margin, min(bounds.y1 - margin, item[0]))
+        if i:
+            item[0] = max(item[0], locations[i-1][0] + gap)
+    if locations and locations[-1][0] > bounds.y1 - margin:
+        locations[-1][0] = bounds.y1 - margin
+        for i in range(len(locations)-2, -1, -1):
+            locations[i][0] = min(locations[i][0], locations[i+1][0] - gap)
+    for pixel_y, kind, point, actual_y in locations:
+        offset = (pixel_y - actual_y) * 72 / fig.dpi
+        ax.annotate(label(point), (point['tokens'], point['score'] * scale), xytext=(7, offset),
+                    textcoords='offset points', va='center', color=COLORS[kind], fontsize=9,
+                    weight='bold', annotation_clip=True)
     handles = [Line2D([], [], marker=MARKERS[p['kind']], color=COLORS[p['kind']], label=label(p),
                       linestyle='-' if p is not origin else '', markeredgecolor='white')
                for p in [origin, focal, *optional]]
@@ -255,8 +300,8 @@ def main(argv=None):
     parser.add_argument('--subtitle', required=True, help='One-line model, experiment and CI context')
     parser.add_argument('--solo', help='Solo arm (default: solo baseline, else unique solo)')
     parser.add_argument('--team', help='Team arm (default: unique team)')
-    parser.add_argument('--select', help='Parallel selector arm (default: team size, else highest k)')
-    parser.add_argument('--serial', help='Serial arm (default: closest token budget to team)')
+    parser.add_argument('--select', help='Parallel selector arm (default: unique match to team size)')
+    parser.add_argument('--serial', help='Serial arm (default: closest budget within the solo condition)')
     parser.add_argument('--serial-label', default='Serial solo', help='Display label, e.g. Serial solo S4')
     args = parser.parse_args(argv)
     try:
