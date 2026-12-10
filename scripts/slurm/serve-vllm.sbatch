@@ -10,7 +10,8 @@
 # (default 8000) and IMAGE (a vLLM .sqsh) likewise. The weights go to the node's own disk.
 # VLLM_PARSER_ARGS: the tool-call and reasoning flags, by default Qwen's (below); set your
 # model's, or empty (VLLM_PARSER_ARGS= sbatch ...) for none. sbatch passes the environment.
-# VLLM_REVISION selects a Hub model revision; a command-line --revision takes precedence.
+# VLLM_REVISION selects a Hub model revision and, unless specified, the tokenizer revision;
+# a command-line --revision takes precedence for the model.
 # HF_TOKEN is forwarded to the container when set, for private models.
 # If --config sets served-model-name, set READINESS_MODEL_ID to the effective API model ID
 # (including any command-line override); the config file is read inside the container.
@@ -32,6 +33,7 @@ QWEN_PARSERS="--enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoni
 read -ra PARSER_ARGS <<< "${VLLM_PARSER_ARGS-$QWEN_PARSERS}"  # set but empty: none
 # vLLM accepts underscores in option names and the last occurrence wins.
 SERVED_MODEL=$MODEL
+TOKENIZER_GIVEN=0
 EXTRA_ARGS=()
 [[ -z ${VLLM_REVISION:-} ]] || EXTRA_ARGS+=(--revision "$VLLM_REVISION")
 # Keep this array nonempty even when both option arrays and "$@" are empty (bash <4.4, set -u).
@@ -39,6 +41,9 @@ args=("" ${PARSER_ARGS[@]+"${PARSER_ARGS[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}
 for ((i=0; i<${#args[@]}; i++)); do
   option=${args[i]%%=*}
   option=${option//_/-}
+  if [[ $option == --tokenizer || $option == --tokenizer-revision ]]; then
+    TOKENIZER_GIVEN=1
+  fi
   if [[ $option == --served-model-name ]]; then
     if [[ ${args[i]} == *=* ]]; then
       SERVED_MODEL=${args[i]#*=}
@@ -48,6 +53,9 @@ for ((i=0; i<${#args[@]}; i++)); do
     fi
   fi
 done
+if [[ -n ${VLLM_REVISION:-} && $TOKENIZER_GIVEN == 0 ]]; then
+  EXTRA_ARGS+=(--tokenizer-revision "$VLLM_REVISION")
+fi
 SERVED_MODEL=${READINESS_MODEL_ID:-$SERVED_MODEL}
 # Do not mistake a pre-existing server for this job's server, even when it serves the same ID.
 python3 - "$PORT" <<'PYPORT' || exit 1

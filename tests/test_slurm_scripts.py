@@ -342,8 +342,8 @@ def test_vllm_revision_and_token_forwarding(tmp_path):
     args = captured.read_text().splitlines()
     assert "--container-env=HF_HOME,HF_TOKEN" in args
     assert "fake-test-token" not in args
-    assert args[-6:] == ["--revision", "env-rev", "--served-model-name", "cli-alias",
-                         "--revision", "cli-rev"]
+    assert args[-8:] == ["--revision", "env-rev", "--tokenizer-revision", "env-rev",
+                         "--served-model-name", "cli-alias", "--revision", "cli-rev"]
 
 
 @pytest.mark.parametrize("empty_parsers", [False, True])
@@ -375,6 +375,44 @@ def test_vllm_defaults(tmp_path, empty_parsers):
     args = captured.read_text().splitlines()
     assert "--container-env=HF_HOME" in args
     assert "--revision" not in args
+    assert "--tokenizer-revision" not in args
     if empty_parsers:
         assert "--enable-auto-tool-choice" not in args
     assert "--served-model-name" not in args
+
+
+@pytest.mark.parametrize("extra,parser,expected", [
+    ([], "", ["--tokenizer-revision", "env-rev"]),
+    (["--tokenizer", "org/tokenizer"], "", ["--tokenizer", "org/tokenizer"]),
+    (["--tokenizer=org/tokenizer"], "", ["--tokenizer=org/tokenizer"]),
+    (["--tokenizer-revision", "other"], "", ["--tokenizer-revision", "other"]),
+    (["--tokenizer_revision=other"], "", ["--tokenizer_revision=other"]),
+    ([], "--tokenizer org/tokenizer", ["--tokenizer", "org/tokenizer"]),
+])
+def test_vllm_revision_tokenizer_overrides(tmp_path, extra, parser, expected):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    captured = tmp_path / "args"
+    for name, body in {
+        "srun": f'printf "%s\\n" "$@" > "{captured}"\n/bin/sleep 1',
+        "curl": "printf '%s' '{\"data\":[{\"id\":\"requested\"}]}'",
+        "sleep": "/bin/sleep 0.1",
+        "mkdir": "exit 0",
+    }.items():
+        stub = stubs / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    result = subprocess.run(["bash", str(GENERIC / "serve-vllm.sbatch"), "requested", *extra],
+                            env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
+                                 "PORT": str(port), "USER": "test", "VLLM_REVISION": "env-rev",
+                                 "VLLM_PARSER_ARGS": parser, "READINESS_MODEL_ID": ""},
+                            capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = captured.read_text().splitlines()
+    tokenizer_args = [arg for arg in args if arg.startswith("--tokenizer")]
+    assert len(tokenizer_args) == 1
+    index = args.index(expected[0])
+    assert args[index:index + len(expected)] == expected

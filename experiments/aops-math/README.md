@@ -72,30 +72,3 @@ uv run legion results exports/parallel exports/serial exports/team --baseline S1
 
 See the [export guide](../../docs/export.md) for replay and the [results guide](../../docs/results.md)
 for scoring and rate overrides.
-
-## Checkpoint reuse
-
-Plan the 400-task sweep with the private checkpoint before running:
-
-```sh
-export MODEL_ID=HuggingFaceSwarms/Qwen3.5-9B-SwarmMath
-export MODEL_REVISION=v02.01-step-096
-uv run legion sweep experiments/aops-math/sweep-team.yaml --profile hfc-slurm --plan \
-  --model HuggingFaceSwarms/Qwen3.5-9B-SwarmMath --inference.revision v02.01-step-096 --inference.urls "$SERVER_URL"
-uv run legion sweep experiments/aops-math/sweep-team.yaml --profile hfc-slurm \
-  --model "$MODEL_ID" --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL" \
-  --secrets secrets.env --root runs/aops-team-sft
-uv run legion export runs/aops-team-sft --output_dir exports/aops-team-sft \
-  --secrets secrets.env --push_to_hub --hub_bucket_id HuggingFaceSwarms/swarm-evals
-```
-
-For the private Hub checkpoint and server setup, see [SmallMath checkpoint reuse](../smallmath/README.md#checkpoint-reuse).
-Use the same model ID, revision and sampling for the other modes. Legion's explicit
-`temperature: 1.0`, `top_p: 1.0`, `top_k: 40` and `reasoning_effort: 'off'` take
-precedence over model generation defaults; the selector inherits these settings.
-Offline `legion results --select 4 --selector-spec` reads the model from the spec directly;
-use a selector spec naming the checkpoint model and revision for SFT replay.
-
-The `swarm-evals` bucket has one leaf per arm:
-`<org>/<name>/<revision>/<benchmark>/<mode>/<timestamp>_<digest>/`. The timestamp is
-from the newest run and the digest identifies its runs.
