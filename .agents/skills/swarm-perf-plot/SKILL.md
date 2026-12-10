@@ -1,12 +1,21 @@
 ---
 name: swarm-perf-plot
-description: Plot a Legion comparison on equal-budget and derived-latency axes.
+description: Plot swarm versus solo performance against output tokens and derived latency.
 ---
 
 # Swarm performance plot
 
-Use `legion results EXPORTS... --baseline S1 --plot figure.png --plot-title 'TAKEAWAY' --plot-subtitle 'CONTEXT'` after installing `legion[plot]`. The command reads the same comparison as `--json`; use `--plot-solo` and `--plot-team` to select arms when necessary. See `docs/results.md` for input and CLI details.
+Use this skill for a multi-agent comparison with a solo baseline. Create the comparison with Legion and render the saved JSON (or pipe it to the script with `-`):
 
-Compare the exact same weights and checkpoint by default. Label cross-weights ablations explicitly. Verify the underlying model, benchmark, task set, decoding settings, token budget and latency rates before plotting: comparison JSON does not contain all of this metadata. Write a truthful takeaway title and a single-line subtitle containing those settings, sample counts and the confidence interval definition. Do not claim a win or matched budget without evidence.
+```sh
+legion results exports/parallel exports/serial exports/team --baseline S1 --json > comparison.json
+MPLBACKEND=Agg uv run .agents/skills/swarm-perf-plot/scripts/plot.py comparison.json \
+  --out comparison.png --title 'A specific, supported takeaway' \
+  --subtitle 'Model and checkpoint; benchmark, N, decoding and token cap; 95% bootstrap CI'
+```
 
-Panel A shows output tokens, the solo-equivalent `n_B` axis, vote and pass series where available, and score intervals. Panel B shows derived critical-path latency rays from S1 only to the team, parallel selector and serial solo. Do not show a vote point on Panel B. Use S1, Team of N, Select@k, Serial solo S4 only when its budget justifies S4, Vote@n and Pass@n consistently. Inspect the image for legibility, overlap and clipping. Keep provenance, run IDs, paths and methods in surrounding text, never in a bottom-of-image footer.
+The script reads `legion-summary/1` output, including `--metric reward` comparisons. It takes score intervals and mean output tokens and derived latency from the summary; it does not infer missing latency. `--solo` selects a solo arm (otherwise use the solo baseline, or the only solo); `--team` selects the team when several exist. `--select` selects a parallel selector with the same condition prefix as the solo; otherwise it prefers the team's k or the largest k. `--serial` selects a serial arm; otherwise the closest token budget to the team is used. Use `--serial-label 'Serial solo S4'` only when the budget supports that label. Vote, pass and parallel selector arms are restricted to the solo's condition prefix; duplicate curve sizes or token budgets are rejected. Use `--help` for all options.
+
+Compare the **exact same weights and checkpoint** by default, including selector/serial baselines. Verify model, checkpoint, task set, decoding settings, budgets and latency rates from the underlying runs: the comparison JSON does not establish them. Explicitly label cross-weights ablations. Use a truthful takeaway title and one-line subtitle with model/checkpoint, benchmark, N, settings and CI definition; mention optional arms that are pending. Never claim an unsupported win or budget match.
+
+Panel A shows accuracy (%) or reward against mean output tokens, a top solo-equivalent budget axis `n_B = k / c1`, score intervals, and available Vote@n and Pass@n curves with CI bands. Panel B shows only derived critical-path latency rays from S1 to the team, parallel selector and serial solo, on a log axis. Do not plot Vote@n in Panel B. Use consistent labels and colors: S1 black, Team of N crimson, Select@k blue, serial solo ochre, Vote@n teal and Pass@n dashed slate; emphasize the team. Inspect the output for readable typography, non-overlapping labels and leader lines, and no clipping. Keep source paths, run IDs, method notes and other provenance in surrounding text, **never as a bottom-of-image footer**. Do not upload private results to a public host.

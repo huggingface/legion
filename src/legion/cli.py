@@ -453,11 +453,6 @@ def results_(
     prefill_rate: float | None = typer.Option(None, "--prefill-rate", help="Replay prefill tokens per second."),
     decode_rate: float | None = typer.Option(None, "--decode-rate", help="Replay decode tokens per second."),
     json_output: bool = typer.Option(False, "--json", help="Emit aligned comparison JSON."),
-    plot: Annotated[Path | None, typer.Option("--plot", help="Save a two-panel comparison figure (install legion[plot]).")] = None,
-    plot_title: str | None = typer.Option(None, "--plot-title", help="Takeaway title for the figure."),
-    plot_subtitle: str | None = typer.Option(None, "--plot-subtitle", help="Model, benchmark, settings and CI context."),
-    plot_solo: str = typer.Option("S1", "--plot-solo", help="Solo baseline arm for the figure."),
-    plot_team: str | None = typer.Option(None, "--plot-team", help="Team arm for the figure."),
 ) -> None:
     """Inspect runs or compare arms by score and derived latency."""
     paths = [Path(p) for p in (run_dirs or [])]
@@ -485,17 +480,6 @@ def results_(
                                       select=select, selector_cache=selector_cache, selector_spec=selector_spec,
                                       selector_draws=selector_draws, selector_artifacts=selector_artifact,
                                       seed=selector_seed)
-            if plot is not None:
-                if not plot_title or not plot_subtitle:
-                    raise ValueError('--plot requires --plot-title and --plot-subtitle')
-                # Optional plotting dependencies are loaded only when requested.
-                from legion.plot import plot_comparison
-                try:
-                    plot_comparison(data, plot, title=plot_title, subtitle=plot_subtitle, solo=plot_solo, team=plot_team)
-                except ImportError as exc:
-                    raise ValueError(str(exc)) from exc
-            elif plot_title or plot_subtitle or plot_solo != 'S1' or plot_team:
-                raise ValueError('--plot-title, --plot-subtitle, --plot-solo and --plot-team require --plot')
             if json_output:
                 typer.echo(json.dumps(data, indent=2))
             else:
@@ -521,8 +505,6 @@ def results_(
                                f"unmatched {pair['arm']} {pair['arm_only_tasks']}, "
                                f"{pair['baseline']} {pair['baseline_only_tasks']}")
             return
-        if plot is not None or plot_title or plot_subtitle or plot_solo != 'S1' or plot_team:
-            raise ValueError('plotting requires exported comparisons')
         if not paths:
             raise ValueError('at least one run directory is required')
         if (baseline is not None or group_by != 'arm' or select or selector_cache is not None or selector_spec is not None

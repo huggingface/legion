@@ -506,21 +506,3 @@ are reported as `preempted` or `worker_replaced` rather than scored.
 
 Compare exported arms with `legion results <export1> <export2> --baseline <arm>`. Add
 `--json` for task-aligned accuracy, derived latency, token and paired comparison data.
-
-## Plot a comparison
-
-Install `legion[plot]` to add matplotlib, then supply a takeaway and experimental context:
-
-```sh
-legion results exports/parallel exports/serial exports/team --baseline S1 \
-  --plot comparison.png --plot-title 'Team comparison on the benchmark' \
-  --plot-subtitle 'Same checkpoint; benchmark and decoding settings; bars and bands: 95% bootstrap CI'
-```
-
-The optional `--plot-solo` and `--plot-team` select arms. The plot uses recorded score,
-output-token and derived-latency means and intervals, and accepts `--metric reward`.
-It connects available vote and pass points; it cannot reconstruct unmeasured sizes.
-The comparison does not carry model revision and decoding settings, so check that runs
-use the same weights and describe those settings in the subtitle. Label cross-weights
-comparisons explicitly. Keep provenance in the surrounding text. Missing or nonpositive
-token/latency values are rejected instead of substituted.
