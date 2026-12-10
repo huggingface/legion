@@ -44,8 +44,9 @@ casually: controller, worker and CLI all import it.
   `.legion/` readers. It must run and grade with plain `harbor run`, no legion installed.
 - Grading, LLM judges included, lives in the task's Harbor verifier (`tests/`), not in post-hoc
   scripts. See docs/tasks.md ("Grade in the verifier", "Check it runs without Legion").
-- For single-container Harbor tasks, publish and digest-pin prebuilt `cr.hf.co` images (required
-  for `hf-sandbox` and used directly by Podman/Docker without rebuilding at Trial time) using
+- For single-container Harbor tasks, publish and digest-pin a prebuilt public image (required
+  for `hf-sandbox` and used directly by Podman/Docker without rebuilding at Trial time; any
+  public OCI registry works, or publish to `cr.hf.co` with `--public`) using
   `openenv harbor build-images` via the `images` extra (`uv sync --extra images`). Keep
   `environment/Dockerfile` self-contained (no Compose stack, local mounts, or verifier secrets),
   verify with `harbor run` (`oracle` and `nop`), and pin the resulting dataset commit in

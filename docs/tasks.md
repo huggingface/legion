@@ -62,11 +62,11 @@ Commit the task to the dataset and record the full commit SHA.
 
 ## Publish prebuilt task images
 
-[OpenEnv](https://pypi.org/project/openenv/)'s `openenv harbor build-images` (`openenv>=1.0.0`)
+[OpenEnv](https://pypi.org/project/openenv/)'s `openenv harbor build-images` (`openenv>=1.0.0,<2`)
 publishes task environments to the [Hub container registry](https://huggingface.co/docs/hub/containers).
-Install Legion's optional `images` extra (`uv sync --extra images`, or `pip install 'legion[images]'`
-/ `uv tool install 'openenv>=1.0.0'` outside a Legion checkout), and use a Hub token with write
-access to the container repository and dataset alongside a local checkout of the Harbor dataset.
+Install Legion's optional `images` extra (`uv sync --extra images`, or `pip install -e '.[images]'`
+in a Legion checkout; `uv tool install 'openenv>=1.0.0,<2'` outside one), and use a Hub token with
+write access to the container repository and dataset alongside a local checkout of the Harbor dataset.
 For example:
 
 ```sh
@@ -88,9 +88,12 @@ Replace the paths, task and lowercase registry namespace and repository with you
 for `cr.hf.co` authentication and can create the container repository. `--public` applies
 when creating a repository; check the visibility of an existing one. Container publishing
 must be enabled for the namespace. `--registry` must be a lowercase OCI reference
-(`cr.hf.co/<namespace>/<name>`); for mixed-case Hub organizations, OpenEnv automatically
-resolves the canonical organization casing from `/api/whoami-v2` when creating the container
-repository. For a Docker Buildx
+(`cr.hf.co/<namespace>/<name>`). If container-repository creation returns HTTP 403 for a
+non-existent repo under a mixed-case namespace, OpenEnv looks up the token's user and
+organizations via `/api/whoami-v2` and retries once with the matching canonical casing; if
+auto-creation still fails, pre-create the repository with
+`POST https://huggingface.co/api/containers/<Org>/<repo>` and then pass the lowercase
+`--registry` reference to OpenEnv. For a Docker Buildx
 build, install Docker with a running daemon and Buildx. Alternatively, `--builder kaniko
 --namespace your-org` runs builds that need `RUN` on HF Jobs and incurs job costs. It
 uses a private Hub bucket (`your-org/openenv-kaniko-builds` by default) for temporary
