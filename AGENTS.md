@@ -11,11 +11,16 @@ casually: controller, worker and CLI all import it.
 - `src/legion/harbor/` — the Harbor task path: spec compile, Trials, Pi, and the `message_board`, `world`, `spawn` resources and tools (builtin/).
 - `src/legion/comms/` — the controller's msgboard client and the board rules the board resource applies (docs/comms.md).
 - `src/legion/cli.py` — `legion` CLI (typer) over the controller API.
+- `.agents/skills/` — repo-local agent skills and their self-contained helpers.
 - `experiments/` — one folder per experiment (experiments/README.md lists them); see "Experiments and datasets".
 - `tests/` — pytest; no network, no real jobs. Fake the Hub client and Harbor; tiny real runs use tests/tinyrun.py.
 
 ## Conventions
 - Python 3.12+, pydantic v2, httpx, typer, FastAPI. Keep it small; no new frameworks.
+- Keep `.agents/skills/<name>/` standalone: put helper scripts and extra dependencies in the
+  skill folder (for example, PEP-723 `uv run` scripts under `scripts/`). Consume Legion's
+  CLI/JSON outputs instead of adding skill-specific plotting or reporting code or dependencies
+  to `src/legion/` or `pyproject.toml`.
 - Keep imports at module scope by default. Use function-local imports only for a concrete reason,
   such as avoiding a circular dependency, keeping optional dependencies optional, or deferring
   expensive initialization. Add a short comment explaining the reason.
@@ -91,6 +96,7 @@ Be conservative about adding tests.
 - **Scratch tests are fine while developing:** keep them in `scratch/` or `tmp/` and do not commit them.
 - **Run what you touched:** `pytest tests/test_<area>.py` (or `-k`) while iterating, and the full suite once
   before pushing.
+- **Repo-local skill tests:** `MPLBACKEND=Agg uv run --locked --with matplotlib pytest -q .agents/skills`.
 - **Full suite in parallel:** `pytest -n auto` (pytest-xdist, as CI runs it); tests must not share fixed
   ports, files or global state.
 - **Documentation-only changes need no tests:** run `git diff --check` instead.
