@@ -644,7 +644,8 @@ class LoopEngine:
                         known_final_pids.add(legacy_pid)
                     ev_pids = _prompt_ids(d)
                     matched_pid = bool(known_final_pids & ev_pids)
-                    if (
+                    # the worker says whether the turn was the final round's (an older one: unsaid)
+                    if d.get("final") is not False and (
                         (st["final"] == "delivered" and (not known_final_pids or not ev_pids or matched_pid))
                         or (st["final"] == "sent" and matched_pid)
                     ):
@@ -947,6 +948,8 @@ class LoopEngine:
         old, new = L.get("mode"), self._mode(spec, type_name, ts.loop)
         L["hash"], L["hv"], L["mode"], L["every"] = _spec_hash(ts.loop), 1, new, ts.loop.every
         self.store.put_loop(spec.swarm, type_name, L)
+        if ts.loop.final is None and L["state"] == "running":  # `final` removed: none to come
+            self._drop(spec.swarm, type_name, kinds=("final",))
         self._event(spec.swarm, "loop_updated", {"type": type_name, "mode": new,
                                                  "every": ts.loop.every, "previous_mode": old})
         if L["state"] != "running":
@@ -1015,12 +1018,14 @@ class LoopEngine:
     def _stop(self, swarm: str, type_name: str, ts: TypeSpec, L: dict, reason: str, *,
               final: bool, now: float) -> None:
         L["stopped_at"], L["reason"] = now, reason
-        dropped = self._drop(swarm, type_name)
+        # no final round to come: undelivered early final prompts go too
+        to_final = final and ts.loop is not None and ts.loop.final is not None
+        dropped = self._drop(swarm, type_name, kinds=LOOP_KINDS if to_final else ("loop", "final"))
         rounds = [st["rounds"] for st in self.store.loop_agents(swarm, type_name).values()]
         self._event(swarm, "loop_stopped", {"type": type_name, "reason": reason,
                                             "rounds_total": sum(rounds), "dropped": dropped})
         self._stop_workers(swarm, type_name, L, reason, now)
-        if final and ts.loop is not None and ts.loop.final is not None:
+        if to_final:
             L["state"], L["final_at"] = "final", now
             L["final_agents"] = sorted(a["name"] for a in self.store.list_agents(swarm, type_name)
                                        if not a["removing"])
@@ -1326,6 +1331,7 @@ class LoopEngine:
         if lp.final is not None and not all_done:
             # out on `agent_output_tokens` while teammates loop on: its final round now, not at
             # the run's end (once every agent is out, the run's final round reaches the rest)
+            self._expire_early(spec.swarm, type_name, ts, agents, states, workers, now, changed)
             capped = [a for a in agents if states[a["name"]]["phase"] == "done"
                       and states[a["name"]]["done_reason"] == "agent_output_tokens"
                       and states[a["name"]]["final"] in (None, "sent")]
@@ -1423,12 +1429,35 @@ class LoopEngine:
             self._finish(spec.swarm, type_name, L, now, f"final timeout after {int(limit)}s")
             return
         changed: set[str] = set()
+        self._expire_early(spec.swarm, type_name, ts, agents, states, workers, now, changed)
         self._send_finals(spec, type_name, ts, L, agents, states, workers, now, changed)
         for name in changed:
             self.store.put_loop_agent(name, spec.swarm, type_name, states[name])
         live = [states[a["name"]] for a in agents]
         if all(st["final"] in ("done", "skipped") for st in live):
             self._finish(spec.swarm, type_name, L, now)
+
+    def _expire_early(self, swarm: str, type_name: str, ts: TypeSpec, agents: list[Row],
+                      states: dict[str, dict], workers: dict[str, Row], now: float,
+                      changed: set[str]) -> None:
+        """`final.timeout` for each early final round, from its first send: an agent still in it
+        gets `stop`, its undelivered final prompt is dropped and its final round is `skipped`;
+        its teammates go on."""
+        limit = _final_timeout(ts)
+        for a in agents:
+            name, st = a["name"], states.get(a["name"])
+            if (st is None or not st.get("final_early") or st["final"] not in ("sent", "delivered")
+                    or now - (st.get("final_early_at") or now) < limit):
+                continue
+            if a["worker"] and self.turn_state(a, workers.get(a["worker"]), now) == AgentState.working:
+                self.store.enqueue_command(a["worker"], StopCommand(agent=name).model_dump_json())
+                self._stops[name] = now
+            self.store.drop_prompts(swarm, keep=lambda b: not _is_loop_body(b, ("final",)), agent=name)
+            st["final"], st["final_prompt_ids"] = "skipped", []
+            changed.add(name)
+            self._event(swarm, "final_timeout", {"type": type_name, "agent": name,
+                                                 "after_s": round(now - st["final_early_at"], 3)},
+                        agent=name)
 
     def _send_finals(self, spec: SwarmSpec, type_name: str, ts: TypeSpec, L: dict,
                      agents: list[Row], states: dict[str, dict], workers: dict[str, Row],
@@ -1472,8 +1501,8 @@ class LoopEngine:
             st = states[name]
             again = st["final"] == "sent"
             st["final"], st["final_sent"] = "sent", now
-            if early:
-                st["final_early"] = True
+            if early and not st.get("final_early"):
+                st["final_early"], st["final_early_at"] = True, now
             pids = list(st.get("final_prompt_ids") or ())
             if due[name].prompt_id not in pids:
                 pids.append(due[name].prompt_id)

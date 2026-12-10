@@ -846,6 +846,105 @@ async def test_an_agent_at_agent_output_tokens_gets_its_final_round_at_once(sim)
     st = (await sim.c.get("/swarms/demo/loop")).json()[0]
     assert st["state"] == "done" and st["per_agent"][A0]["final"] == "done"
 
+
+async def test_an_early_final_round_has_its_own_final_timeout(sim):
+    # final.timeout from its first send: the agent still in it is stopped, the others go on, and
+    # a quiet loop still settles; the loop's final round skips it
+    await sim.apply({"prompt": "p", "every": "24h",
+                     "while": {"until": "1h", "quiet": "45s", "agent_output_tokens": 1000},
+                     "final": {"prompt": "fin", "timeout": "60s"}})
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    await sim.turn(A1, got[A1])
+    sim.cost[A0] = 1000
+    await sim.turn(A0, got[A0])
+    await sim.heartbeat()
+    sim.tick()
+    early = prompts(await sim.commands())
+    assert list(early) == [A0] and early[A0]["loop"]["kind"] == "final"
+    await sim.events(A0, ("loop_prompt", {"kind": "final", "round": 1,
+                                          "why": "final: agent_output_tokens"}),
+                     ("turn_started", {}))
+    await sim.heartbeat(working=(A0,))
+    sim.tick(30)
+    assert await sim.commands() == []
+    sim.clock.advance(30)
+    await sim.heartbeat(working=(A0,))
+    sim.tick()
+    assert [(c["kind"], c["agent"]) for c in await sim.commands()] == [("stop", A0)]
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "running" and st["per_agent"][A0]["final"] == "skipped"
+    (ev,) = [d for k, d in sim.swarm_events() if k == "final_timeout"]
+    assert (ev["agent"], ev["after_s"]) == (A0, 60)
+    await sim.events(A0, ("turn_interrupted", {"reason": "stop", "final": True}))
+    await sim.heartbeat()
+    sim.tick()
+    sim.tick(1)
+    await sim.heartbeat()
+    sim.tick(44)
+    sim.tick(1)
+    fin = prompts(await sim.commands())
+    assert list(fin) == [A1] and fin[A1]["loop"]["why"] == "final: quiet"
+
+
+@pytest.mark.parametrize("how", ["stop", "reapply"])
+async def test_an_undelivered_early_final_goes_with_the_final_round(sim, how):
+    # `stop` with final: false, or `final` removed by a re-apply: no final round to come
+    loop = {"prompt": "p", "every": "5s", "while": {"agent_output_tokens": 25_000},
+            "final": {"prompt": "fin"}}
+    await sim.apply(loop)
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    for a in (A0, A1):
+        await sim.turn(a, got[a])
+    sim.cost[A0] = 25_000
+    await sim.heartbeat()
+    sim.tick(5)  # A0's early final is queued, not fetched
+    if how == "stop":
+        r = await sim.c.post("/swarms/demo/loop", json={"type": "researcher", "action": "stop",
+                                                        "final": False})
+        assert r.status_code == 200 and r.json()["state"] == "done", r.text
+    else:
+        spec = make_spec(researcher={"replicas": 2, "agents_per_worker": 2,
+                                     "loop": {k: v for k, v in loop.items() if k != "final"}})
+        r = await sim.c.put("/swarms/demo", json=spec.model_dump(mode="json"))
+        assert r.status_code == 200, r.text
+        sim.tick()
+    cmds = await sim.commands()
+    assert not [c for c in cmds if c["kind"] == "prompt" and c["loop"]["kind"] == "final"]
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["per_agent"][A0]["final"] is None  # taken back, as any dropped prompt
+    assert (A0, "dropped") in [(e["agent"], e["data"]["reason"]) for e in
+                               sim.store.read_events("_swarm.demo", 0) if e["type"] == "prompt_deferred"]
+
+
+@pytest.mark.parametrize("final", [{"prompt": "fin"}, {"prompt": "fin", "agent_output_tokens": 2048}])
+async def test_a_lone_agent_at_agent_output_tokens_gets_one_final_round(sim, final):
+    # a solo spec (`legion sweep --match-tokens` sets its agent_output_tokens): the loop ends with
+    # its only agent, and the loop's final round is its one final turn (final cap set or not)
+    await sim.apply({"prompt": "p", "every": "5s", "while": {"agent_output_tokens": 25_000},
+                     "final": final}, replicas=1, agents_per_worker=1)
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    assert list(got) == [A0]
+    await sim.turn(A0, got[A0])
+    sim.cost[A0] = 25_000
+    await sim.heartbeat()
+    sim.tick(5)
+    fin = prompts(await sim.commands())
+    assert list(fin) == [A0] and fin[A0]["loop"]["why"] == "final: agent_output_tokens"
+    assert ":cap:" not in fin[A0]["loop"]["final_id"]  # the loop's own final round
+    await sim.turn(A0, fin[A0])
+    await sim.heartbeat()
+    sim.tick(40)
+    assert prompts(await sim.commands()) == {}
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "done" and st["per_agent"][A0]["final"] == "done"
+    assert len([k for k, _ in sim.swarm_events() if k == "final_round"]) == 1
+
 async def test_budget_thresholds_final_reserve_then_hard_stop(sim):
     # $1 budget, $0.20 held for the final round: loops stop at $0.80, everything at $1
     await sim.apply({"prompt": "p", "every": "5s", "final": {"prompt": "fin", "reserve_usd": 0.2}},

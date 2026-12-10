@@ -129,7 +129,8 @@ count.
 budget threshold), when every agent has left it (`max_rounds`, `agent_usd`, `agent_output_tokens`,
 `errors`, `egress_probe_failed`; the reason is theirs if they agree, else `agents_done`), on `legion stop --final`, or
 when `loop:` is removed from the spec (no final round then). Stopping drops the type's
-undelivered loop prompts and sends `loop_stop` to worker-side loops.
+undelivered loop prompts (and early final prompts, when no final round follows) and sends
+`loop_stop` to worker-side loops.
 
 `until` is a duration since the loop started (`2h`) or an ISO-8601 clock time
 (`until: 2026-10-28T20:00Z`, or with an offset like `+02:00`; no zone means UTC). A clock time
@@ -194,10 +195,20 @@ other agents of its type are still looping gets the final prompt at once, under 
 within 30 s), with the `final.agent_output_tokens` allowance. It is its own final round
 (`why: final: agent_output_tokens`, `final_id` `<run>:cap:<agent>`, the agent its only
 participant), so the round at the loop's stop skips that agent; a dead agent is left for that
-round to decide. When the last looping agents stop together (every agent out of the loop),
-the loop's final round reaches them as before. A loop without `final` is unchanged: the capped
-agent just stays idle. A worker that takes a wake and the final prompt before its next turn
-joins them into one turn, which is the final round's whatever order they came in.
+round to decide. `final.timeout` bounds it from its first send: past it the agent gets `stop`,
+its undelivered final prompt is dropped and its final round is `skipped` (event
+`final_timeout {type, agent, after_s}`), while the others go on. A stop with no final round to
+come (`final: false`, the hard budget stop) and a re-apply that removes `final` drop undelivered
+early final prompts like loop prompts. When the last looping agents stop together (every agent
+out of the loop), the loop's final round reaches them as before. A loop without `final` is
+unchanged: the capped agent just stays idle.
+
+Which prompts make a turn is decided where the harness takes them: the turn server takes every
+queued prompt for its next turn and only then reads that turn's budget, and the worker binds
+the prompt IDs and loop kind sent so far to that turn; a prompt that comes after is the next
+turn's. A turn that joins a wake and the final prompt is the final round's, whatever order they
+came in. `turn_ended` and `turn_interrupted` say whether the turn was a final round's (`final`),
+so the empty turn of a spent wake never settles a final round.
 
 **Budget stop** (`limits.budget_usd`, swarm-wide, removed agents included; also checked at
 spawn):
@@ -324,6 +335,7 @@ every, restart}`, `loop_tick {type, prompted, rounds}` (only on ticks that sent
 something), `loop_updated {type}`, `loop_stopped {type, reason, rounds_total, dropped}`,
 `final_round {type, agent, reason, agents, prompt_id, final_id}` (`reason: agent_output_tokens`
 for an early final round), `final_done {type, sent, done, skipped}`,
+`final_timeout {type, agent, after_s}` (an early final round cut at `final.timeout`; also in the agent's stream),
 `budget_stop {phase, cost_usd, budget_usd, threshold_usd?}`, `budget_cleared`,
 `loop_wake {type, agent, reason, events, coalesced, round, counted, wakes, prompt_id, message_ids?}` (a wake prompt was
 sent: `reason` the wake sources, `events` the wakes folded into it, `coalesced = events - 1`,
@@ -334,7 +346,7 @@ sent: `reason` the wake sources, `events` the wakes folded into it, `coalesced =
 
 Agent stream (from the worker): `loop_prompt {kind: loop|final, round, why}`
 right before the turn it starts, `loop_stopped {reason, round, active}` when a worker-side loop
-ends, and `turn_ended` carries `tool_calls` (tool calls in the turn). A wake
+ends, and `turn_ended` carries `tool_calls` (tool calls in the turn) and `final` (a final round's turn). A wake
 prompt outside the round count has `counted: false` in its `loop_prompt`. Prompts that carry board
 messages also record their IDs. Final prompts carry their round ID and participant list. The
 controller also writes `final_round` into the agent's stream.
