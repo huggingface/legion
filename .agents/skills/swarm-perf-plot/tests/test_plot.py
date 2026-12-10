@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,8 @@ import matplotlib
 
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib.collections import LineCollection, PathCollection, PolyCollection
+from matplotlib.collections import PolyCollection
+from matplotlib.container import ErrorbarContainer
 from typer.testing import CliRunner
 
 from legion import comparison, evidence
@@ -72,7 +74,7 @@ def test_condition_selection_and_defaults(document, capsys):
     metric, solo, team, optional, curves = plot.select_data(document)
     assert metric == 'accuracy' and solo['name'] == 'A S1' and team['name'] == 'Team@4'
     assert [p['name'] for p in optional] == ['A Select@4', 'A short']
-    assert [p['name'] for p in curves['vote']] == ['A Vote@2', 'A Vote@4', 'A Vote@8']
+    assert [p['name'] for p in curves['vote']] == ['A Vote@1', 'A Vote@2', 'A Vote@4', 'A Vote@8']
     assert 'solo=A S1; team=Team@4; select=A Select@4; serial=A short' in capsys.readouterr().err
     assert [p['name'] for p in plot.select_data(document, select='A Select@2', serial='A long')[3]] == [
         'A Select@2', 'A long']
@@ -84,30 +86,40 @@ def test_condition_selection_and_defaults(document, capsys):
 
 
 def test_k1_jitter_missing_latency_and_incomplete_curves(document, capsys):
-    # k=1 is never another origin; other curve points don't require clocks.
+    # Individual measurements can differ at k=1; vote/pass points do not require clocks.
     for kind in ('Vote', 'Pass'):
         document['arms'][f'A {kind}@1']['tokens']['output_mean'] = 1
         document['arms'][f'A {kind}@8']['latency_s']['mean'] = None
     document['arms']['A Vote@2']['accuracy'] = {'mean': None, 'ci95': None, 'tasks': 0}
     curves = plot.select_data(document)[4]
-    assert [p['k'] for p in curves['vote']] == [4, 8]
-    assert [p['k'] for p in curves['pass']] == [2, 4, 8]
+    assert [p['k'] for p in curves['vote']] == [1, 4, 8]
+    assert [p['k'] for p in curves['pass']] == [1, 2, 4, 8]
     assert 'skipping incomplete curve arm A Vote@2' in capsys.readouterr().err
 
 
-def test_reject_duplicate_and_nonmonotonic_curve_data(document):
+def test_duplicate_k_rejected_but_nonmonotonic_budgets_are_measured(document):
     document['arms']['A Vote@04'] = document['arms']['A Vote@4'].copy()
     with pytest.raises(ValueError, match='duplicate vote k'):
         plot.select_data(document)
     del document['arms']['A Vote@04']
     document['arms']['A Vote@2']['tokens']['output_mean'] = document['arms']['A Vote@4']['tokens']['output_mean']
-    with pytest.raises(ValueError, match='duplicate vote output tokens'):
-        plot.select_data(document)
-    document['arms']['A Vote@2']['tokens']['output_mean'] = 200
-    document['arms']['A Pass@8']['tokens']['output_mean'] = 300
-    with pytest.raises(ValueError, match='pass output tokens must increase with k'):
-        plot.select_data(document)
+    document['arms']['A Pass@8']['tokens']['output_mean'] = 150
+    curves = plot.select_data(document)[4]
+    assert [p['tokens'] for p in curves['vote']] == [100, 400, 400, 800]
+    assert curves['pass'][-1]['tokens'] == 150
+    fig = plot.make_figure(document, title='Nonmonotonic budgets', subtitle='Benchmark')
+    assert 'Pass@8' in [t.get_text() for t in fig.axes[0].texts]
+    plt.close(fig)
 
+
+
+def test_dodge_merges_nearby_groups_without_moving_data():
+    points = [{'name': str(i), 'tokens': x} for i, x in enumerate((100, 101, 102, 130, 131, 132))]
+    offsets = plot._dodge(points, 1000, 500)
+    display = [p['tokens'] * .5 + offsets[p['name']] for p in points]
+    assert all(b - a >= 12 for a, b in pairwise(display))
+    assert sum(offsets.values()) == 0
+    assert [p['tokens'] for p in points] == [100, 101, 102, 130, 131, 132]
 
 def test_solo_fallback_ambiguity_and_invalid_arms(document):
     assert plot.select_data(document)[1]['name'] == 'A S1'
@@ -170,9 +182,20 @@ def test_render_hero_and_endpoint_labels(document, pass_score, vote_score):
                            serial_label='Serial solo S4')
     ax, bx = fig.axes
     fig.canvas.draw()
-    assert sum(isinstance(c, PathCollection) for c in ax.collections) == 4
-    assert sum(isinstance(c, LineCollection) for c in ax.collections) == 4
-    assert sum(isinstance(c, PolyCollection) for c in ax.collections) == 2
+    measurements = [c for c in ax.containers if isinstance(c, ErrorbarContainer)]
+    assert len(measurements) == 12
+    assert all(c.has_yerr for c in measurements)
+    assert not any(isinstance(c, PolyCollection) for c in ax.collections)
+    # Vote@4 and Pass@4 retain their measured x while rendering at distinct positions.
+    vote, best = measurements[3].lines[0], measurements[7].lines[0]
+    assert vote.get_xdata()[0] == best.get_xdata()[0] == 400
+    assert vote.get_transform().transform((400, vote_score * 100))[0] != best.get_transform().transform((400, pass_score * 100))[0]
+    assert all(line.get_linestyle() in ('None', '--') for line in ax.lines)
+    assert len(ax.texts) == 12
+    boxes = [text.get_window_extent() for text in ax.texts]
+    assert not any(a.overlaps(b) for i, a in enumerate(boxes) for b in boxes[i + 1:])
+    reference = next(line for line in ax.lines if line.get_linestyle() == '--')
+    assert list(reference.get_xdata()) == [410, 410]
     assert ax.get_ylim()[0] < 45 and ax.get_ylim()[1] > 100 * pass_score
     top = ax.child_axes[0]
     assert top.get_xlabel() == 'Compute budget (× S1)'
@@ -181,7 +204,7 @@ def test_render_hero_and_endpoint_labels(document, pass_score, vote_score):
     pass_label = next(t for t in ax.texts if t.get_text() == 'Pass@8')
     vote_label = next(t for t in ax.texts if t.get_text() == 'Vote@8')
     pass_box, vote_box = pass_label.get_window_extent(), vote_label.get_window_extent()
-    assert pass_box.y0 > vote_box.y1
+    assert not pass_box.overlaps(vote_box)
     assert pass_box.y1 <= ax.get_window_extent().y1
     team_rays = [line for line in bx.lines if line.get_color() == plot.COLORS['team']]
     assert team_rays and team_rays[0].get_zorder() > max(line.get_zorder() for line in bx.lines
@@ -189,6 +212,10 @@ def test_render_hero_and_endpoint_labels(document, pass_score, vote_score):
     assert len(bx.collections) == 4
     assert all(t.get_position()[1] > .8 for t in fig.texts)
     assert 'Serial solo S4' in [text.get_text() for text in fig.legends[0].texts]
+    legend = dict(zip((t.get_text() for t in fig.legends[0].texts), fig.legends[0].legend_handles, strict=True))
+    assert legend['Majority vote (Vote@k)'].get_marker() == '^'
+    assert legend['Best of n (Pass@k)'].get_marker() == 's'
+    assert legend['Best of n (Pass@k)'].get_markerfacecolor() == 'white'
     plt.close(fig)
 
 
@@ -205,6 +232,16 @@ def test_labels_choose_band_away_from_points(document, point_score, curve_score,
     assert all((t.xyann[1] > .5) == expect_top for t in labels)
     plt.close(fig)
 
+
+
+def test_interval_can_exclude_estimate(document):
+    document['arms']['A S1']['accuracy']['mean'] = .5
+    document['arms']['A S1']['accuracy']['ci95'] = [.6, .7]
+    fig = plot.make_figure(document, title='Comparison', subtitle='Benchmark')
+    containers = [c for c in fig.axes[0].containers if isinstance(c, ErrorbarContainer)]
+    assert any(c.has_yerr and c.lines[0] is None for c in containers)
+    assert any(c.lines[0] is not None and c.lines[0].get_ydata()[0] == 50 for c in containers)
+    plt.close(fig)
 
 def test_invalid_score_interval_is_rejected(document):
     document['arms']['A S1']['accuracy']['ci95'] = [.8, .2]

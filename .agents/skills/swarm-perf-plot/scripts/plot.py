@@ -13,13 +13,13 @@ import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import numpy as np
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
+from matplotlib.transforms import Bbox, ScaledTranslation
 
 COLORS = {'solo': '#1C1817', 'team': '#963022', 'select': '#3366AD',
           'serial': '#CB9232', 'vote': '#2A7B6F', 'pass': '#5B6B70'}
-MARKERS = {'solo': 'o', 'team': 'o', 'select': 's', 'serial': 'D'}
+MARKERS = {'solo': 'o', 'team': 'o', 'select': 's', 'serial': 'D', 'vote': '^', 'pass': 's'}
 SERIES = re.compile(r'^(?:(.*) )?(Vote|Pass|Select)@(\d+)$')
 SOLO = re.compile(r'^(?:(.*) )?S1$')
 TEAM = re.compile(r'(?:^| )Team@(\d+)$')
@@ -86,8 +86,7 @@ def select_data(data: dict, *, solo: str | None = None, team: str | None = None,
         groups[kind].append((int(parsed.group(3)), name))
     curves = {}
     for kind in ('vote', 'pass'):
-        # S1 is the origin even when pooled k=1 token means differ slightly.
-        candidates = [(k, name) for k, name in groups[kind] if k != 1]
+        candidates = groups[kind]
         sizes = [k for k, _ in candidates]
         if len(sizes) != len(set(sizes)):
             raise ValueError(f'duplicate {kind} k in condition {prefix!r}')
@@ -98,15 +97,6 @@ def select_data(data: dict, *, solo: str | None = None, team: str | None = None,
                 print(f'warning: skipping incomplete curve arm {name}', file=sys.stderr)
                 continue
             entries.append(_point(name, arms[name], metric, latency=False) | {'k': k})
-        tokens = [p['tokens'] for p in entries]
-        if len(tokens) != len(set(tokens)):
-            raise ValueError(f'duplicate {kind} output tokens in condition {prefix!r}')
-        previous = origin
-        for point in entries:
-            if point['tokens'] <= previous['tokens']:
-                raise ValueError(f"{kind} output tokens must increase with k: {point['name']} "
-                                 f"does not exceed {previous['name']}")
-            previous = point
         curves[kind] = entries
     candidates = groups['select']
     if select is not None and select not in [name for _, name in candidates]:
@@ -143,32 +133,29 @@ def select_data(data: dict, *, solo: str | None = None, team: str | None = None,
     return metric, origin, focal, optional, curves
 
 
-def _pchip(x, y):
-    """Shape-preserving cubic interpolation; two points form a straight segment."""
-    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-    if len(x) == 2:
-        return x, y
-    h = np.diff(x)
-    d = np.diff(y) / h
-    slopes = np.zeros(len(x))
-    for i in range(1, len(x) - 1):
-        if d[i - 1] * d[i] > 0:
-            w1, w2 = 2 * h[i] + h[i - 1], h[i] + 2 * h[i - 1]
-            slopes[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
-    for index, first, second, a, b in [(0, d[0], d[1], h[0], h[1]),
-                                       (-1, d[-1], d[-2], h[-1], h[-2])]:
-        slope = ((2 * a + b) * first - a * second) / (a + b)
-        if np.sign(slope) != np.sign(first):
-            slope = 0
-        elif np.sign(first) != np.sign(second) and abs(slope) > abs(3 * first):
-            slope = 3 * first
-        slopes[index] = slope
-    xx = np.linspace(x[0], x[-1], 240)
-    idx = np.clip(np.searchsorted(x, xx) - 1, 0, len(x) - 2)
-    t = (xx - x[idx]) / h[idx]
-    yy = ((2*t**3 - 3*t**2 + 1)*y[idx] + (t**3 - 2*t**2 + t)*h[idx]*slopes[idx]
-          + (-2*t**3 + 3*t**2)*y[idx + 1] + (t**3 - t**2)*h[idx]*slopes[idx + 1])
-    return xx, yy
+
+def _dodge(points, width, axis_width_points):
+    """Return display offsets in points for measurements with nearby budgets."""
+    ordered = sorted(points, key=lambda p: (p['tokens'], p['name']))
+    groups = []
+    for p in ordered:
+        if not groups or p['tokens'] - groups[-1][-1]['tokens'] > width * .025:
+            groups.append([p])
+        else:
+            groups[-1].append(p)
+    # Merge neighboring groups if their offsets would bring their bars together.
+    index = 0
+    while index < len(groups) - 1:
+        left, right = groups[index:index + 2]
+        gap = ((right[0]['tokens'] - left[-1]['tokens']) * axis_width_points / width
+               - (len(left) + len(right) - 2) * 6)
+        if gap < 12:
+            groups[index:index + 2] = [left + right]
+            index = max(0, index - 1)
+        else:
+            index += 1
+    return {p['name']: (i - (len(group) - 1) / 2) * 12
+            for group in groups for i, p in enumerate(group)}
 
 
 def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = None, team: str | None = None,
@@ -215,19 +202,34 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
     step = next(n * magnitude for n in (1, 2, 5, 10) if n * magnitude >= raw_step)
     top.set_xticks([1, *range(max(2, step), math.floor(budget_max) + 1, step)])
     top.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f'{x:g}×'))
-    endpoints = []
-    for kind, entries in curves.items():
-        if not entries:
-            continue
-        series = [origin, *entries]
-        xs = [p['tokens'] for p in series]
-        xx, yy = _pchip(xs, [p['score'] * scale for p in series])
-        ax.plot(xx, yy, color=COLORS[kind], linestyle='--' if kind == 'pass' else '-', lw=2)
-        if all(p['ci'] is not None for p in series):
-            _, lo = _pchip(xs, [p['ci'][0] * scale for p in series])
-            _, hi = _pchip(xs, [p['ci'][1] * scale for p in series])
-            ax.fill_between(xx, np.minimum(lo, hi), np.maximum(lo, hi), color=COLORS[kind], alpha=.1)
-        endpoints.append((kind, entries[-1]))
+    measured = [origin, *curves['vote'], *curves['pass'], *optional, focal]
+    axis_width_points = ax.get_position().width * fig.get_figwidth() * 72
+    offsets = _dodge(measured, ax.get_xlim()[1] - ax.get_xlim()[0], axis_width_points)
+    # Offsets are display-only; every artist retains the measured token coordinate.
+    transforms = {p['name']: ax.transData + ScaledTranslation(offsets[p['name']] / 72, 0, fig.dpi_scale_trans)
+                  for p in measured}
+    for p in measured:
+        kind, y, ci = p['kind'], p['score'] * scale, p['ci']
+        color, marker = COLORS[kind], MARKERS[kind]
+        # Display-offset transforms do not update data limits automatically.
+        bounds = (ci[0] * scale, ci[1] * scale) if ci is not None else (y, y)
+        ax.update_datalim([(p['tokens'], y), (p['tokens'], bounds[0]), (p['tokens'], bounds[1])])
+        hero = p is focal
+        style = {'fmt': marker, 'color': color, 'markerfacecolor': 'white' if kind == 'pass' else color,
+                 'markeredgecolor': color if kind == 'pass' else 'white', 'markersize': 9 if hero else 7,
+                 'elinewidth': 1.8 if hero else 1.2, 'capsize': 3, 'zorder': 10 if hero else 5,
+                 'transform': transforms[p['name']]}
+        if ci is None:
+            ax.errorbar(p['tokens'], y, **style)
+        else:
+            lo, hi = ci[0] * scale, ci[1] * scale
+            if lo <= y <= hi:
+                ax.errorbar(p['tokens'], y, yerr=[[y - lo], [hi - y]], **style)
+            else:
+                # A percentile interval may exclude the point estimate.
+                ax.errorbar(p['tokens'], (lo + hi) / 2, yerr=(hi - lo) / 2, fmt='none',
+                            color=color, capsize=3, zorder=style['zorder'], transform=transforms[p['name']])
+                ax.errorbar(p['tokens'], y, **style)
     ax.axvline(focal['tokens'], color='#A8B6B7', linestyle='--', lw=1)
     bx.set_xscale('log')
     bx.xaxis.set_minor_locator(NullLocator())
@@ -247,12 +249,6 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
         c, m, y = COLORS[p['kind']], MARKERS[p['kind']], p['score'] * scale
         hero = p is focal
         z = 10 if hero else 5
-        if p['ci'] is not None:
-            low, high = (v * scale for v in p['ci'])
-            ax.vlines(p['tokens'], low, high, color=c, lw=1.8 if hero else 1.1, zorder=z)
-            ax.plot([p['tokens']], [low], marker='_', color=c, zorder=z)
-            ax.plot([p['tokens']], [high], marker='_', color=c, zorder=z)
-        ax.scatter([p['tokens']], [y], marker=m, color=c, edgecolor='white', s=100 if hero else 60, zorder=z+1)
         if p is not origin:
             bx.plot([origin['latency'] / 60, p['latency'] / 60], [origin['score'] * scale, y],
                     color=c, lw=2.8 if hero else 2, zorder=z)
@@ -271,36 +267,45 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
         bx.annotate(label(p), xy=(p['latency'] / 60, p['score'] * scale), xytext=(.05 + lane * .235, y_text),
                     textcoords='axes fraction', fontsize=8, color=COLORS[p['kind']], weight='bold',
                     arrowprops={'arrowstyle': '-', 'color': COLORS[p['kind']], 'alpha': .5, 'lw': .7})
-    # Place endpoint labels together in display coordinates, bounded inside the axes.
-    ax.autoscale_view(scalex=False, scaley=True)
+    # Place measurement labels clear of the markers, confidence bars and other labels.
     fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
     bounds = ax.get_window_extent()
-    margin = 8 * fig.dpi / 72
-    gap = 13 * fig.dpi / 72
-    locations = []
-    for kind, point in endpoints:
-        y = point['score'] * scale
-        pixel_y = ax.transData.transform((point['tokens'], y))[1]
-        locations.append([pixel_y, kind, point, pixel_y])
-    locations.sort(key=lambda item: item[0])
-    for i, item in enumerate(locations):
-        item[0] = max(bounds.y0 + margin, min(bounds.y1 - margin, item[0]))
-        if i:
-            item[0] = max(item[0], locations[i-1][0] + gap)
-    if locations and locations[-1][0] > bounds.y1 - margin:
-        locations[-1][0] = bounds.y1 - margin
-        for i in range(len(locations)-2, -1, -1):
-            locations[i][0] = min(locations[i][0], locations[i+1][0] - gap)
-    for pixel_y, kind, point, actual_y in locations:
-        offset = (pixel_y - actual_y) * 72 / fig.dpi
-        ax.annotate(label(point), (point['tokens'], point['score'] * scale), xytext=(7, offset),
-                    textcoords='offset points', va='center', color=COLORS[kind], fontsize=9,
-                    weight='bold', annotation_clip=True)
+    obstacles = []
+    for p in measured:
+        transform = transforms[p['name']]
+        x, y = transform.transform((p['tokens'], p['score'] * scale))
+        lo, hi = p['ci'] if p['ci'] is not None else (p['score'], p['score'])
+        ylo = transform.transform((p['tokens'], lo * scale))[1]
+        yhi = transform.transform((p['tokens'], hi * scale))[1]
+        obstacles.append(Bbox.from_extents(x - 6, min(y, ylo) - 6, x + 6, max(y, yhi) + 6))
+    labels = []
+    for p in measured:
+        text = ax.annotate(label(p), (p['tokens'], p['score'] * scale), xycoords=transforms[p['name']],
+                           xytext=(12, 0), textcoords='offset points', va='center', color=COLORS[p['kind']],
+                           fontsize=9, weight='bold', annotation_clip=True)
+        placed = False
+        for dy in (0, 14, -14, 28, -28, 42, -42, 56, -56, 70, -70):
+            for dx in (12, -12, 25, -25, 45, -45, 70, -70, 100, -100):
+                text.set_position((dx, dy))
+                text.set_horizontalalignment('left' if dx > 0 else 'right')
+                box = text.get_window_extent(renderer=renderer).expanded(1.05, 1.12)
+                if (bounds.contains(box.x0, box.y0) and bounds.contains(box.x1, box.y1)
+                        and not any(box.overlaps(other) for other in obstacles + labels)):
+                    labels.append(box)
+                    placed = True
+                    break
+            if placed:
+                break
+        if not placed:
+            plt.close(fig)
+            raise ValueError('not enough space for measurement labels; use fewer arms or a larger figure')
     handles = [Line2D([], [], marker=MARKERS[p['kind']], color=COLORS[p['kind']], label=label(p),
                       linestyle='-' if p is not origin else '', markeredgecolor='white')
                for p in [origin, focal, *optional]]
-    handles += [Line2D([], [], color=COLORS[k], linestyle='--' if k == 'pass' else '-',
-                       label='Best of n (Pass@n)' if k == 'pass' else 'Majority vote (Vote@n)')
+    handles += [Line2D([], [], color=COLORS[k], marker=MARKERS[k], linestyle='',
+                       markerfacecolor='white' if k == 'pass' else COLORS[k],
+                       label='Best of n (Pass@k)' if k == 'pass' else 'Majority vote (Vote@k)')
                 for k in ('vote', 'pass') if curves[k]]
     fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(.5, .045), ncol=len(handles), fontsize=9, frameon=False)
     return fig
