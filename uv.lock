@@ -1752,7 +1752,7 @@ dev = [
     { name = "respx" },
     { name = "ruff" },
 ]
-images = [
+openenv = [
     { name = "openenv" },
 ]
 
@@ -1765,7 +1765,7 @@ requires-dist = [
     { name = "huggingface-hub", specifier = ">=2.2" },
     { name = "jinja2", specifier = ">=3.1" },
     { name = "msgboard", extras = ["hf"], git = "https://github.com/huggingface/msgboard.git?rev=563911d586e3435f2aadb25d7a8f565cce828406" },
-    { name = "openenv", marker = "extra == 'images'", specifier = ">=1.0.0,<2" },
+    { name = "openenv", marker = "extra == 'openenv'", specifier = ">=1.0.0,<2" },
     { name = "packaging", specifier = ">=24" },
     { name = "podman-compose", specifier = "==1.5.0" },
     { name = "pydantic", specifier = ">=2.7" },
@@ -1779,7 +1779,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.12" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
 ]
-provides-extras = ["controller", "worker", "images", "dev"]
+provides-extras = ["controller", "worker", "openenv", "dev"]
 
 [[package]]
 name = "litellm"

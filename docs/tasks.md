@@ -64,13 +64,13 @@ Commit the task to the dataset and record the full commit SHA.
 
 [OpenEnv](https://pypi.org/project/openenv/)'s `openenv harbor build-images` (`openenv>=1.0.0,<2`)
 publishes task environments to the [Hub container registry](https://huggingface.co/docs/hub/containers).
-Install Legion's optional `images` extra (`uv sync --extra images`, or `pip install -e '.[images]'`
+Install Legion's optional `openenv` extra (`uv sync --extra openenv`, or `pip install -e '.[openenv]'`
 in a Legion checkout; `uv tool install 'openenv>=1.0.0,<2'` outside one), and use a Hub token with
 write access to the container repository and dataset alongside a local checkout of the Harbor dataset.
 For example:
 
 ```sh
-uv sync --extra images
+uv sync --extra openenv
 hf auth login --add-to-git-credential
 uv run openenv harbor build-images /path/to/dataset-checkout --registry cr.hf.co/your-org/your-images --task my-task --plan
 uv run openenv harbor build-images /path/to/dataset-checkout --registry cr.hf.co/your-org/your-images --task my-task --public --builder docker --in-place
