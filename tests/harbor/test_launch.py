@@ -1,11 +1,13 @@
 import asyncio
 import json
+import logging
 import signal
 from pathlib import Path
 
 import pytest
 from harbor.models.task.id import GitTaskId
 from harbor.models.trial.result import AgentInfo, TrialResult
+from harbor.trial.artifact_handler import ArtifactHandler
 from harbor.trial.hooks import TrialEvent
 from harbor.utils.env import is_bool_env_value
 from harbor.utils.redaction import scrub_file_text
@@ -172,6 +174,7 @@ def prepared(monkeypatch, tmp_path, message_board_provider):
 class FakeTrial:
     def __init__(self, config, events, mode="cooperate", expected_count=2):
         self.config, self.events, self.mode = config, events, mode
+        self._artifact_handler = ArtifactHandler(artifacts=[], logger=logging.getLogger(__name__))
         self.expected_count = expected_count
         self.hooks = {}
         self.result = TrialResult(

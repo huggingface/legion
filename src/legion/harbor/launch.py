@@ -28,6 +28,7 @@ from legion.models import NO_KEY_ENV, loopback_url, wire_api_format
 from legion.registry import load
 from legion.world.protocol import TOKEN_HEADER
 
+from .artifacts import check_trial_artifacts
 from .config import (
     HARNESSES,
     HOST_ALIASES,
@@ -276,6 +277,7 @@ async def _run_experiment(config: Config):
         trial_dir = trial_config.trials_dir / trial_config.trial_name
         try:
             trial = await Trial.create(trial_config)
+            check_trial_artifacts(trial)
             if config.harness == "pi":
                 attach_pi_setup(trial, config.inference, config.limits.command_timeout_seconds)
             if config.tools:

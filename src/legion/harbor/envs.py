@@ -274,7 +274,23 @@ async def pull_probe_image(backend: str) -> bool:
     return False
 
 
-class Docker(EgressProbe, _EnvOffArgv, DockerEnvironment):
+class _RetryTransfer:
+    """Retry Harbor's excluded-directory tar when the source changes during the read."""
+
+    async def _download_dir_with_exclusions_impl(self, *, source_dir, target_dir, exclude, service):
+        for attempt in range(3):
+            try:
+                return await super()._download_dir_with_exclusions_impl(
+                    source_dir=source_dir, target_dir=target_dir, exclude=exclude, service=service)
+            except RuntimeError as exc:
+                if (attempt == 2 or not str(exc).startswith(
+                        f"Failed to create transfer archive for {source_dir!r} with code 1:")):
+                    raise
+                log.warning("%s changed during artifact transfer; retrying (%d/2)", source_dir, attempt + 1)
+                await asyncio.sleep(0.2 * (attempt + 1))
+
+
+class Docker(_RetryTransfer, EgressProbe, _EnvOffArgv, DockerEnvironment):
     """With `host_alias` (resources.gateway), `host.docker.internal` names this machine in the
     Trial, as podman's own host.containers.internal does (config.HOST_ALIASES). It goes on the
     service that owns `main`'s network: docker refuses extra_hosts on a container that shares
@@ -303,7 +319,7 @@ class Docker(EgressProbe, _EnvOffArgv, DockerEnvironment):
         return [*super()._docker_compose_paths, self._host_alias]
 
 
-class Podman(EgressProbe, _EnvOffArgv, PodmanEnvironment):
+class Podman(_RetryTransfer, EgressProbe, _EnvOffArgv, PodmanEnvironment):
     """Harbor 0.25's docker environment runs `compose exec` with no TTY flag (every agent and
     verifier command) and expects no pseudo-TTY, as docker compose does when its stdin is not a
     terminal; podman-compose 1.5 allocates one unless it gets `-T`, and the TTY's CRLF line ends
