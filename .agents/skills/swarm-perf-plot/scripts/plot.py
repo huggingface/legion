@@ -39,11 +39,7 @@ def _point(name: str, arm: dict, metric: str, *, latency: bool = True) -> dict:
             raise ValueError(f'{name}: missing or non-finite {label}')
     if tokens <= 0 or (latency and seconds <= 0):
         raise ValueError(f'{name}: output tokens and latency must be positive')
-    ci = score.get('ci95')
-    if ci is not None and (not isinstance(ci, (tuple, list)) or len(ci) != 2
-                           or not all(_number(x) for x in ci) or ci[0] > ci[1]):
-        raise ValueError(f'{name}: invalid score confidence interval')
-    return {'name': name, 'kind': arm.get('kind'), 'score': value, 'ci': ci, 'tokens': tokens, 'latency': seconds}
+    return {'name': name, 'kind': arm.get('kind'), 'score': value, 'tokens': tokens, 'latency': seconds}
 
 
 def select_data(data: dict, *, solo: str | None = None, team: str | None = None,
@@ -208,7 +204,11 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
     max_tokens = max(p['tokens'] for p in points + curves['vote'] + curves['pass'])
     ax.set_xlim(0, max_tokens * 1.35)
     top = ax.secondary_xaxis('top', functions=(lambda x: x / origin['tokens'], lambda x: x * origin['tokens']))
-    top.set_xlabel(r'Solo-equivalent budget  $n_B = k / c_1$', fontsize=9)
+    top.set_xlabel('Compute budget (× S1)', fontsize=9)
+    budget_max = max_tokens * 1.35 / origin['tokens']
+    step = max(1, math.ceil(budget_max / 8))
+    top.set_xticks(range(1, math.floor(budget_max) + 1, step))
+    top.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f'{x:g}×'))
     endpoints = []
     for kind, entries in curves.items():
         if not entries:
@@ -217,10 +217,6 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
         xs = [p['tokens'] for p in series]
         xx, yy = _pchip(xs, [p['score'] * scale for p in series])
         ax.plot(xx, yy, color=COLORS[kind], linestyle='--' if kind == 'pass' else '-', lw=2)
-        if all(p['ci'] is not None for p in series):
-            _, lo = _pchip(xs, [p['ci'][0] * scale for p in series])
-            _, hi = _pchip(xs, [p['ci'][1] * scale for p in series])
-            ax.fill_between(xx, np.minimum(lo, hi), np.maximum(lo, hi), color=COLORS[kind], alpha=.1)
         endpoints.append((kind, entries[-1]))
     ax.axvline(focal['tokens'], color='#A8B6B7', linestyle='--', lw=1)
     bx.set_xscale('log')
@@ -241,12 +237,6 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
         c, m, y = COLORS[p['kind']], MARKERS[p['kind']], p['score'] * scale
         hero = p is focal
         z = 10 if hero else 5
-        # Drawing the team last and above peers preserves its confidence bar at matched budgets.
-        if p['ci'] is not None:
-            low, high = (v * scale for v in p['ci'])
-            ax.vlines(p['tokens'], low, high, color=c, lw=1.8 if hero else 1.1, zorder=z)
-            ax.plot([p['tokens']], [low], marker='_', color=c, zorder=z)
-            ax.plot([p['tokens']], [high], marker='_', color=c, zorder=z)
         ax.scatter([p['tokens']], [y], marker=m, color=c, edgecolor='white', s=100 if hero else 60, zorder=z+1)
         if p is not origin:
             bx.plot([origin['latency'] / 60, p['latency'] / 60], [origin['score'] * scale, y],
@@ -254,7 +244,7 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
         bx.scatter([p['latency'] / 60], [y], color=c, marker=m, edgecolor='white', s=115 if hero else 70,
                    zorder=10.5 if p is origin else z+1)
         lane = label_order.index(p)
-        bx.annotate(label(p), xy=(p['latency'] / 60, y), xytext=(.05 + lane * .235, .10 + (lane % 2) * .09),
+        bx.annotate(label(p), xy=(p['latency'] / 60, y), xytext=(.05 + lane * .235, .74 + (lane % 2) * .10),
                     textcoords='axes fraction', fontsize=8, color=c, weight='bold',
                     arrowprops={'arrowstyle': '-', 'color': c, 'alpha': .5, 'lw': .7})
     # Place endpoint labels together in display coordinates, bounded inside the axes.
@@ -297,7 +287,7 @@ def main(argv=None):
     parser.add_argument('input', help='Saved legion results --json comparison, or - for stdin')
     parser.add_argument('--out', type=Path, required=True, help='Output image path')
     parser.add_argument('--title', required=True, help='One-line takeaway')
-    parser.add_argument('--subtitle', required=True, help='One-line model, experiment and CI context')
+    parser.add_argument('--subtitle', required=True, help='One-line model and experiment context')
     parser.add_argument('--solo', help='Solo arm (default: solo baseline, else unique solo)')
     parser.add_argument('--team', help='Team arm (default: unique team)')
     parser.add_argument('--select', help='Parallel selector arm (default: unique match to team size)')
