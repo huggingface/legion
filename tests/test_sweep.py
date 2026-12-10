@@ -2094,7 +2094,7 @@ def test_aops_profile_preserves_sweep_resources(tmp_path, monkeypatch, profile_c
     experiment = tmp_path / 'aops'
     experiment.mkdir()
     (experiment / 'serial.yaml').write_text((source / 'serial.yaml').read_text())
-    (experiment / 'numeric-tasks.yaml').write_text((source / 'numeric-tasks.yaml').read_text())
+    (experiment / 'aops-math-tasks.yaml').write_text((source / 'aops-math-tasks.yaml').read_text())
     config = yaml.safe_load((source / 'sweep-serial.yaml').read_text())
     config['overrides']['compute']['time'] = '2:00:00'
     path = experiment / 'sweep-serial.yaml'
@@ -2102,7 +2102,7 @@ def test_aops_profile_preserves_sweep_resources(tmp_path, monkeypatch, profile_c
     profile = tmp_path / 'profile.yaml'
     profile.write_text(profile_compute + '\n')
     plan = make_plan(path, profile=profile)
-    assert len(plan.cells) == 200
+    assert len(plan.cells) == 400
     for cell in plan.cells:
         compute = cell.spec.compute
         assert (compute.kind, compute.partition, compute.cpus, compute.mem, compute.time) == (
@@ -2213,7 +2213,7 @@ def test_sweep_aops_overrides_unset_env_and_legacy_env_profile(tmp_path, monkeyp
     result = CliRunner().invoke(app, ['sweep', str(path), '--profile', str(profile), '--plan', '--json', *flags])
     assert result.exit_code == 0, result.output
     rows = json.loads(result.stdout)
-    assert len(rows) == 200 and all(row['bucket_id'] == 'example/results' for row in rows)
+    assert len(rows) == 400 and all(row['bucket_id'] == 'example/results' for row in rows)
     assert all(row['inference']['urls'] == ['http://model.example/v1'] for row in rows)
     planned = make_plan(path, profile=profile, overrides={'inference': {'urls': ['http://model.example/v1']}})
     assert all(cell.spec.compute.partition == 'cpu' for cell in planned.cells)

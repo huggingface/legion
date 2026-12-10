@@ -179,6 +179,26 @@ model family; `qwen3_coder` for Qwen3.5 and Qwen3.8).
 - **Cost.** $0 unless the spec sets `pricing`; the real cost is the GPUs' time, which legion does
   not count.
 
+### Reuse an experiment with another model
+
+Set `MODEL_ID` to a Hub model ID (`org/model`), `MODEL_REVISION` to its branch, tag or
+commit, and `EXPERIMENT_SPEC` to the spec to reuse. For an external Slurm server, use the
+same model and revision in vLLM and Legion:
+
+```sh
+VLLM_REVISION="$MODEL_REVISION" sbatch -p "$GPU_PARTITION" \
+  scripts/slurm/serve-vllm.sbatch "$MODEL_ID"
+uv run legion launch "$EXPERIMENT_SPEC" --model "$MODEL_ID" \
+  --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL"
+```
+
+The same model and revision overrides work with `legion sweep SWEEP_YAML`. For an external
+server, the revision records what it serves; Legion does not verify the server's weights.
+Explicit sampling values in the experiment YAML take precedence over the model revision's
+`generation_config.json` ([Sampling](#sampling)). An in-run selector inherits the overridden
+model and sampling; offline `legion results --select 4 --selector-spec` reads its model and
+revision from the selector spec, so use a spec naming the desired model for replay.
+
 ### Your own machine
 
 Serve the model, then run experiments/mini-swarm/urls.yaml: mini-swarm's three agents in

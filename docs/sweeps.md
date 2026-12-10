@@ -98,7 +98,7 @@ Each Trial's score is its Harbor verifier's reward; aggregate rewards across cel
 
 Give each sweep its own base spec and output root. A matrix axis can point to a YAML
 mapping of choices relative to the sweep file. The
-[AoPS sweeps](../experiments/aops-math/README.md) share `numeric-tasks.yaml` on the problem
+[AoPS sweeps](../experiments/aops-math/README.md) share `aops-math-tasks.yaml` on the problem
 axis and use `parallel.yaml`, `serial.yaml` and `team.yaml` as their respective specs.
 
 A parallel or team spec can set `selector.enabled: true` to use the workers' model and inference settings

@@ -1,6 +1,8 @@
 # A team on one SmallMath problem, sharing a message board. What it needs and how to launch: README.md.
 name: team-${N:-4}
 mode: team
+compute:
+  kind: local
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:
@@ -37,7 +39,7 @@ workers:
   agents_per_worker: ${N:-4}
   turn_timeout: 6m
 loop:
-  prompt: "Continue until /app/answer.txt holds your final answer, then stop."
+  prompt: "Read the board first; if you haven't posted, post a one-line plan. Before you agree with a result, check it another way or say \"not checked\". If a teammate posted a different answer, test it or name the wrong step. Continue until /app/answer.txt holds your final answer, then stop."
   every: 24h          # no timed re-prompts: agents are prompted once, then woken by board posts
   notices: true
   on: ["message_board.channel", "message_board.mention", "message_board.thread"]
@@ -49,8 +51,8 @@ loop:
     until_from: first_turn
     quiet: 45s        # stop once every agent has been idle 45 s, then the final round
     max_rounds: 1000
-    agent_output_tokens: 32768   # per agent, reasoning tokens included
-  final:
+    agent_output_tokens: 49152   # per agent, reasoning tokens included
+  final:              # sent to an agent as soon as it reaches 49152, else when the loop stops
     agent_output_tokens: 2048
     prompt: "Wrap up now: make sure /app/answer.txt holds just your final answer (the value only), then stop."
 limits:

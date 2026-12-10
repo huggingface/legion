@@ -1,5 +1,7 @@
 name: parallel-${N:-4}
 mode: parallel
+compute:
+  kind: local
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:
@@ -31,7 +33,7 @@ loop:
     until: 30m
     until_from: first_turn
     max_rounds: 1
-    agent_output_tokens: 32768
+    agent_output_tokens: 49152
   final:
     agent_output_tokens: 2048
     prompt: Review your solution and leave just your final answer in /app/answer.txt.

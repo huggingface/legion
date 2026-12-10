@@ -3,7 +3,7 @@
 Each Harbor Trial solves one AoPS competition problem and writes to `/app/answer.txt`.
 The pinned [AoPS task dataset](https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench)
 has 200 numeric tasks graded by an offline exact verifier and 200 structured tasks that
-can also use an LLM judge. The sweeps use the same 200 numeric tasks.
+can also use an LLM judge. All sweeps cover the full set of 400 tasks.
 
 | Spec | Agents | Scoring |
 | --- | --- | --- |
@@ -15,7 +15,11 @@ Every spec defaults to Qwen/Qwen3.5-9B with thinking off. Start an OpenAI-compat
 server with tool calling enabled and use an address reachable from the controller and
 Trial containers. Set `HF_TOKEN` with access to the private dataset. If inference requires
 authentication, set `INFERENCE_API_KEY_ENV` to the name of the variable holding the key.
-For structured tasks, pass `JUDGE_API_KEY` to the verifier through [task secrets](../../docs/tasks.md#pass-values-to-a-task-workersenv).
+For structured tasks, pass an OpenAI `JUDGE_API_KEY` for the default judge endpoint through
+[task secrets](../../docs/tasks.md#pass-values-to-a-task-workersenv). The sweeps declare this
+secret: put it in the mode-600 `secrets.env` passed with `--secrets`. A missing key can
+surface as verifier errors on structured tasks that need the judge; saved answers can be
+re-graded with the verifier.
 
 Run a single parallel task and export its finished local bundle.
 

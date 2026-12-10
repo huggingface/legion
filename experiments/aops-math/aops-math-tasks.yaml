@@ -1,0 +1,1201 @@
+# AoPS task selectors at the revision pinned by the experiment specs.
+008d3c8967c2778b:  # hard
+  task:
+    selector: math-008d3c8967c2778b
+0150ad90977268c0:  # hard
+  task:
+    selector: math-0150ad90977268c0
+037b6060ac8b3ad0:  # sometimes
+  task:
+    selector: math-037b6060ac8b3ad0
+0449505ca1df8892:  # sometimes
+  task:
+    selector: math-0449505ca1df8892
+047764a79a24a2c6:  # sometimes
+  task:
+    selector: math-047764a79a24a2c6
+06367cabd7896914:  # sometimes
+  task:
+    selector: math-06367cabd7896914
+0644d1f41df90280:  # easy
+  task:
+    selector: math-0644d1f41df90280
+078d166162d6e29e:  # sometimes
+  task:
+    selector: math-078d166162d6e29e
+09553135b39563f9:  # hard
+  task:
+    selector: math-09553135b39563f9
+09a784bc447b5c61:  # hard
+  task:
+    selector: math-09a784bc447b5c61
+09e1f86ee82b46fc:  # sometimes
+  task:
+    selector: math-09e1f86ee82b46fc
+0a0a3441f0618813:  # sometimes
+  task:
+    selector: math-0a0a3441f0618813
+0a1258b3d1ca62a4:  # hard
+  task:
+    selector: math-0a1258b3d1ca62a4
+0ab00f7f717763c1:  # easy
+  task:
+    selector: math-0ab00f7f717763c1
+0ab0d1949b9b0640:  # sometimes
+  task:
+    selector: math-0ab0d1949b9b0640
+0b890eda4ea1ac49:  # hard
+  task:
+    selector: math-0b890eda4ea1ac49
+0d1bed2cea9797b5:  # hard
+  task:
+    selector: math-0d1bed2cea9797b5
+0d233c843522cd3b:  # easy
+  task:
+    selector: math-0d233c843522cd3b
+0d84273053e5722f:  # sometimes
+  task:
+    selector: math-0d84273053e5722f
+0e71a2a152166581:  # easy
+  task:
+    selector: math-0e71a2a152166581
+0f6235666b119c87:  # hard
+  task:
+    selector: math-0f6235666b119c87
+0f90141c345092b7:  # sometimes
+  task:
+    selector: math-0f90141c345092b7
+115db29dc4219aea:  # sometimes
+  task:
+    selector: math-115db29dc4219aea
+11ba3f1ccf4a6cb0:  # easy
+  task:
+    selector: math-11ba3f1ccf4a6cb0
+129e33c636b50577:  # sometimes
+  task:
+    selector: math-129e33c636b50577
+12f05f9e622a641c:  # sometimes
+  task:
+    selector: math-12f05f9e622a641c
+12f630e5208fae70:  # easy
+  task:
+    selector: math-12f630e5208fae70
+13231da4245eafca:  # sometimes
+  task:
+    selector: math-13231da4245eafca
+13326e2556228447:  # hard
+  task:
+    selector: math-13326e2556228447
+134a3ab2b70e5c6e:  # easy
+  task:
+    selector: math-134a3ab2b70e5c6e
+146a39089782c53f:  # sometimes
+  task:
+    selector: math-146a39089782c53f
+155ff6962ed27251:  # hard
+  task:
+    selector: math-155ff6962ed27251
+15ee3c42610d6930:  # sometimes
+  task:
+    selector: math-15ee3c42610d6930
+16ec0a6700efdb47:  # sometimes
+  task:
+    selector: math-16ec0a6700efdb47
+17f116c1a2946176:  # sometimes
+  task:
+    selector: math-17f116c1a2946176
+18101f96041422ba:  # easy
+  task:
+    selector: math-18101f96041422ba
+182aed76e34cc226:  # hard
+  task:
+    selector: math-182aed76e34cc226
+187a7d800fce45e7:  # hard
+  task:
+    selector: math-187a7d800fce45e7
+1909be802b47b4f1:  # easy
+  task:
+    selector: math-1909be802b47b4f1
+1a4863c904b16fba:  # sometimes
+  task:
+    selector: math-1a4863c904b16fba
+1ac1c29fab9b42b6:  # easy
+  task:
+    selector: math-1ac1c29fab9b42b6
+1ae120a4e5b7cfbe:  # sometimes
+  task:
+    selector: math-1ae120a4e5b7cfbe
+1c239a9d5cc8b3f0:  # easy
+  task:
+    selector: math-1c239a9d5cc8b3f0
+1c8743186d0ff6f5:  # sometimes
+  task:
+    selector: math-1c8743186d0ff6f5
+1e0343305ee32740:  # easy
+  task:
+    selector: math-1e0343305ee32740
+1e0f5b785c687e40:  # sometimes
+  task:
+    selector: math-1e0f5b785c687e40
+1e330d62f372f778:  # hard
+  task:
+    selector: math-1e330d62f372f778
+1e88d9440d69d3da:  # sometimes
+  task:
+    selector: math-1e88d9440d69d3da
+1f590d020dca6e41:  # sometimes
+  task:
+    selector: math-1f590d020dca6e41
+1f5d5eef90118d9c:  # sometimes
+  task:
+    selector: math-1f5d5eef90118d9c
+1fd14bfb4c344d4a:  # sometimes
+  task:
+    selector: math-1fd14bfb4c344d4a
+2079796671268d71:  # sometimes
+  task:
+    selector: math-2079796671268d71
+208b21f27bd1bf4e:  # sometimes
+  task:
+    selector: math-208b21f27bd1bf4e
+218b2fd19ba538ad:  # easy
+  task:
+    selector: math-218b2fd19ba538ad
+2194a0c3fa14018e:  # sometimes
+  task:
+    selector: math-2194a0c3fa14018e
+21a380793dc96319:  # hard
+  task:
+    selector: math-21a380793dc96319
+22e952a141ae759d:  # hard
+  task:
+    selector: math-22e952a141ae759d
+23459be7540b4078:  # easy
+  task:
+    selector: math-23459be7540b4078
+238a632ecd834fc7:  # sometimes
+  task:
+    selector: math-238a632ecd834fc7
+240fbb9f937aa61c:  # hard
+  task:
+    selector: math-240fbb9f937aa61c
+24b1f908c8bda0c9:  # easy
+  task:
+    selector: math-24b1f908c8bda0c9
+2591d34baae0d721:  # sometimes
+  task:
+    selector: math-2591d34baae0d721
+25d2240d63c0a448:  # easy
+  task:
+    selector: math-25d2240d63c0a448
+2780c3cfde29f55e:  # easy
+  task:
+    selector: math-2780c3cfde29f55e
+27dbed384e01546d:  # easy
+  task:
+    selector: math-27dbed384e01546d
+2846de63096fb84c:  # hard
+  task:
+    selector: math-2846de63096fb84c
+29f2d731229bdc93:  # sometimes
+  task:
+    selector: math-29f2d731229bdc93
+2aa78c875979e8ed:  # easy
+  task:
+    selector: math-2aa78c875979e8ed
+2c049b722c9869db:  # easy
+  task:
+    selector: math-2c049b722c9869db
+2c7e6c84a5c3cd10:  # sometimes
+  task:
+    selector: math-2c7e6c84a5c3cd10
+2d4323c76567291b:  # sometimes
+  task:
+    selector: math-2d4323c76567291b
+2d8b8550b80fd4dd:  # sometimes
+  task:
+    selector: math-2d8b8550b80fd4dd
+2e018895a4483a61:  # easy
+  task:
+    selector: math-2e018895a4483a61
+2f49f7db5a558d17:  # easy
+  task:
+    selector: math-2f49f7db5a558d17
+31d3d9c161935e01:  # sometimes
+  task:
+    selector: math-31d3d9c161935e01
+32e6cd7182620bdb:  # hard
+  task:
+    selector: math-32e6cd7182620bdb
+32ebb008abb3ddd5:  # easy
+  task:
+    selector: math-32ebb008abb3ddd5
+332cb72076decc2e:  # sometimes
+  task:
+    selector: math-332cb72076decc2e
+33d6034adc7dd8bf:  # easy
+  task:
+    selector: math-33d6034adc7dd8bf
+342047369a7648e0:  # sometimes
+  task:
+    selector: math-342047369a7648e0
+3494543ae791b87f:  # sometimes
+  task:
+    selector: math-3494543ae791b87f
+34bc99dacfd63808:  # sometimes
+  task:
+    selector: math-34bc99dacfd63808
+34dd2ab61eb95aec:  # sometimes
+  task:
+    selector: math-34dd2ab61eb95aec
+34f8530c46db6ad0:  # easy
+  task:
+    selector: math-34f8530c46db6ad0
+35748b93890d5acd:  # sometimes
+  task:
+    selector: math-35748b93890d5acd
+35abf436def2bc21:  # hard
+  task:
+    selector: math-35abf436def2bc21
+35e6aa46e31df0f8:  # hard
+  task:
+    selector: math-35e6aa46e31df0f8
+36087714a6af630f:  # easy
+  task:
+    selector: math-36087714a6af630f
+369a6cee2ca18043:  # easy
+  task:
+    selector: math-369a6cee2ca18043
+36fd0351d07fe516:  # sometimes
+  task:
+    selector: math-36fd0351d07fe516
+373ebd453fd0642e:  # sometimes
+  task:
+    selector: math-373ebd453fd0642e
+37bb25c1179d068e:  # sometimes
+  task:
+    selector: math-37bb25c1179d068e
+37eb47f5a0e2f1eb:  # sometimes
+  task:
+    selector: math-37eb47f5a0e2f1eb
+380806a8f5e5c1dd:  # hard
+  task:
+    selector: math-380806a8f5e5c1dd
+39a41dcf4644923a:  # sometimes
+  task:
+    selector: math-39a41dcf4644923a
+3a53872fbfaaa4c5:  # sometimes
+  task:
+    selector: math-3a53872fbfaaa4c5
+3aa51d3e8a9d6f1c:  # sometimes
+  task:
+    selector: math-3aa51d3e8a9d6f1c
+3aa83cd4de881573:  # sometimes
+  task:
+    selector: math-3aa83cd4de881573
+3b16d5fa93f4a746:  # sometimes
+  task:
+    selector: math-3b16d5fa93f4a746
+3bbd14f98b8fcfcf:  # sometimes
+  task:
+    selector: math-3bbd14f98b8fcfcf
+3bded964eb87f8b4:  # hard
+  task:
+    selector: math-3bded964eb87f8b4
+3c19def621c65ab4:  # sometimes
+  task:
+    selector: math-3c19def621c65ab4
+3d0521c6c3e7024e:  # sometimes
+  task:
+    selector: math-3d0521c6c3e7024e
+3d40c91a6f9ed617:  # hard
+  task:
+    selector: math-3d40c91a6f9ed617
+3d82676e79dc1c92:  # easy
+  task:
+    selector: math-3d82676e79dc1c92
+3dc273ff0d6b87fa:  # hard
+  task:
+    selector: math-3dc273ff0d6b87fa
+3de30c2cacac4859:  # hard
+  task:
+    selector: math-3de30c2cacac4859
+3f31afb1ce03d385:  # sometimes
+  task:
+    selector: math-3f31afb1ce03d385
+3f754a8321c46120:  # easy
+  task:
+    selector: math-3f754a8321c46120
+3fa9df00a998ee40:  # sometimes
+  task:
+    selector: math-3fa9df00a998ee40
+42931d25cd1ba25a:  # hard
+  task:
+    selector: math-42931d25cd1ba25a
+42d3b83b133384ba:  # hard
+  task:
+    selector: math-42d3b83b133384ba
+42ee2c74cd42bd8f:  # easy
+  task:
+    selector: math-42ee2c74cd42bd8f
+442c88a3bbb1ab2a:  # sometimes
+  task:
+    selector: math-442c88a3bbb1ab2a
+444461921c5c2e44:  # sometimes
+  task:
+    selector: math-444461921c5c2e44
+45021122fe6a0d59:  # sometimes
+  task:
+    selector: math-45021122fe6a0d59
+47877bad53fcc849:  # hard
+  task:
+    selector: math-47877bad53fcc849
+4812efe90354efd7:  # sometimes
+  task:
+    selector: math-4812efe90354efd7
+482e37f455802ffa:  # sometimes
+  task:
+    selector: math-482e37f455802ffa
+49907ac6f266b5d4:  # sometimes
+  task:
+    selector: math-49907ac6f266b5d4
+49c7db98ad7ab9b2:  # sometimes
+  task:
+    selector: math-49c7db98ad7ab9b2
+49faa34e8826c7de:  # sometimes
+  task:
+    selector: math-49faa34e8826c7de
+4a0c472a375601ff:  # hard
+  task:
+    selector: math-4a0c472a375601ff
+4bab2bb961faf578:  # sometimes
+  task:
+    selector: math-4bab2bb961faf578
+4bd1965270834e1d:  # sometimes
+  task:
+    selector: math-4bd1965270834e1d
+4c9fa1d494d1e1b9:  # sometimes
+  task:
+    selector: math-4c9fa1d494d1e1b9
+4ca7261213febbd9:  # easy
+  task:
+    selector: math-4ca7261213febbd9
+4d3b22d203f61c7b:  # sometimes
+  task:
+    selector: math-4d3b22d203f61c7b
+4ed58f64dfa4b051:  # sometimes
+  task:
+    selector: math-4ed58f64dfa4b051
+4ff3e0445afbda44:  # sometimes
+  task:
+    selector: math-4ff3e0445afbda44
+50374739418d67fb:  # easy
+  task:
+    selector: math-50374739418d67fb
+504867af3508e375:  # hard
+  task:
+    selector: math-504867af3508e375
+512b74ac33542b55:  # hard
+  task:
+    selector: math-512b74ac33542b55
+521e8c48e886c763:  # sometimes
+  task:
+    selector: math-521e8c48e886c763
+52c6098f9a1f637d:  # easy
+  task:
+    selector: math-52c6098f9a1f637d
+533765f67a8970ac:  # easy
+  task:
+    selector: math-533765f67a8970ac
+53af47e05a8f56ea:  # sometimes
+  task:
+    selector: math-53af47e05a8f56ea
+54a1f0097b5ed0b7:  # easy
+  task:
+    selector: math-54a1f0097b5ed0b7
+563ee1243332e339:  # sometimes
+  task:
+    selector: math-563ee1243332e339
+568b5c2cee5d8eea:  # easy
+  task:
+    selector: math-568b5c2cee5d8eea
+5692c55e803b7b99:  # hard
+  task:
+    selector: math-5692c55e803b7b99
+576bd6259eb87197:  # hard
+  task:
+    selector: math-576bd6259eb87197
+584f72656bc7d986:  # sometimes
+  task:
+    selector: math-584f72656bc7d986
+58b3f50fb5bcb005:  # easy
+  task:
+    selector: math-58b3f50fb5bcb005
+5a216e7ead371537:  # hard
+  task:
+    selector: math-5a216e7ead371537
+5a48dc8a976c538f:  # easy
+  task:
+    selector: math-5a48dc8a976c538f
+5a4c09d9903bac31:  # sometimes
+  task:
+    selector: math-5a4c09d9903bac31
+5cc1c77af9ffd61a:  # easy
+  task:
+    selector: math-5cc1c77af9ffd61a
+5d0b4b786d70682c:  # easy
+  task:
+    selector: math-5d0b4b786d70682c
+5d89f6934c274a1b:  # sometimes
+  task:
+    selector: math-5d89f6934c274a1b
+5de85507b4c59156:  # sometimes
+  task:
+    selector: math-5de85507b4c59156
+5f3605273fe53bd0:  # sometimes
+  task:
+    selector: math-5f3605273fe53bd0
+5f7087c504c12a3d:  # sometimes
+  task:
+    selector: math-5f7087c504c12a3d
+5f7ce5bd3bb041f3:  # sometimes
+  task:
+    selector: math-5f7ce5bd3bb041f3
+60d3dc9f3a02efaa:  # hard
+  task:
+    selector: math-60d3dc9f3a02efaa
+60e91751ad62fdfc:  # hard
+  task:
+    selector: math-60e91751ad62fdfc
+662b68319743e02c:  # hard
+  task:
+    selector: math-662b68319743e02c
+667294c1e2c251f1:  # easy
+  task:
+    selector: math-667294c1e2c251f1
+6791be861d5266aa:  # hard
+  task:
+    selector: math-6791be861d5266aa
+67a39ecbf84d8020:  # sometimes
+  task:
+    selector: math-67a39ecbf84d8020
+67fec91bfa0d6b34:  # sometimes
+  task:
+    selector: math-67fec91bfa0d6b34
+6958f1c4e1f90d3c:  # sometimes
+  task:
+    selector: math-6958f1c4e1f90d3c
+6997f2959b8e4b9e:  # sometimes
+  task:
+    selector: math-6997f2959b8e4b9e
+6a06259742d3cd4b:  # sometimes
+  task:
+    selector: math-6a06259742d3cd4b
+6d7f955017b7bbec:  # hard
+  task:
+    selector: math-6d7f955017b7bbec
+6e00a2354b19dbaa:  # easy
+  task:
+    selector: math-6e00a2354b19dbaa
+6e5f17d2985ee253:  # sometimes
+  task:
+    selector: math-6e5f17d2985ee253
+6f3e53785bcf99d4:  # easy
+  task:
+    selector: math-6f3e53785bcf99d4
+7017078ed32009ae:  # sometimes
+  task:
+    selector: math-7017078ed32009ae
+7035ac63997116fa:  # easy
+  task:
+    selector: math-7035ac63997116fa
+7166913a3332b1ed:  # sometimes
+  task:
+    selector: math-7166913a3332b1ed
+717800d36d42ca38:  # hard
+  task:
+    selector: math-717800d36d42ca38
+719504b102919c97:  # sometimes
+  task:
+    selector: math-719504b102919c97
+7335df33cf84c269:  # sometimes
+  task:
+    selector: math-7335df33cf84c269
+73d0653ec9801dbd:  # sometimes
+  task:
+    selector: math-73d0653ec9801dbd
+749246e3bcbd876d:  # sometimes
+  task:
+    selector: math-749246e3bcbd876d
+764489ad6fe426e6:  # hard
+  task:
+    selector: math-764489ad6fe426e6
+768af106d23eec4a:  # sometimes
+  task:
+    selector: math-768af106d23eec4a
+76a5259fc043c2ee:  # easy
+  task:
+    selector: math-76a5259fc043c2ee
+76c46fb8581c9901:  # easy
+  task:
+    selector: math-76c46fb8581c9901
+796ef314f2c084b8:  # hard
+  task:
+    selector: math-796ef314f2c084b8
+797ef21d6b681a95:  # sometimes
+  task:
+    selector: math-797ef21d6b681a95
+7aa5e1ee99cb0e42:  # hard
+  task:
+    selector: math-7aa5e1ee99cb0e42
+7d0b75a348ad6b52:  # sometimes
+  task:
+    selector: math-7d0b75a348ad6b52
+7d1bfbae32404777:  # sometimes
+  task:
+    selector: math-7d1bfbae32404777
+7dd7f527ecdbdc52:  # easy
+  task:
+    selector: math-7dd7f527ecdbdc52
+7efdced0a9cc8cf7:  # easy
+  task:
+    selector: math-7efdced0a9cc8cf7
+7f703cab7ea03568:  # hard
+  task:
+    selector: math-7f703cab7ea03568
+800576805dbcddf1:  # sometimes
+  task:
+    selector: math-800576805dbcddf1
+80a05b5d4ddbd597:  # hard
+  task:
+    selector: math-80a05b5d4ddbd597
+80f14807b799272a:  # hard
+  task:
+    selector: math-80f14807b799272a
+81b7f7f3d657fedc:  # sometimes
+  task:
+    selector: math-81b7f7f3d657fedc
+834ddc5f1ef619fe:  # easy
+  task:
+    selector: math-834ddc5f1ef619fe
+835154d1235b015e:  # hard
+  task:
+    selector: math-835154d1235b015e
+8428ee108775d823:  # easy
+  task:
+    selector: math-8428ee108775d823
+84fe0ec96f2b12ec:  # easy
+  task:
+    selector: math-84fe0ec96f2b12ec
+87204fab7dcf72e6:  # sometimes
+  task:
+    selector: math-87204fab7dcf72e6
+87b1408e66d29e19:  # hard
+  task:
+    selector: math-87b1408e66d29e19
+87baaef53e6db965:  # sometimes
+  task:
+    selector: math-87baaef53e6db965
+881e9980d973245c:  # hard
+  task:
+    selector: math-881e9980d973245c
+8a61e5f943d496b0:  # easy
+  task:
+    selector: math-8a61e5f943d496b0
+8a6265b782c8c459:  # hard
+  task:
+    selector: math-8a6265b782c8c459
+8abf1e666c65657d:  # hard
+  task:
+    selector: math-8abf1e666c65657d
+8aed61195ba080db:  # sometimes
+  task:
+    selector: math-8aed61195ba080db
+8b07d639f161af7c:  # sometimes
+  task:
+    selector: math-8b07d639f161af7c
+8b61edc75d2a1ae8:  # hard
+  task:
+    selector: math-8b61edc75d2a1ae8
+8b8871f6bf7fcecd:  # hard
+  task:
+    selector: math-8b8871f6bf7fcecd
+8c2ab5f26abac977:  # sometimes
+  task:
+    selector: math-8c2ab5f26abac977
+8d20175f7402057a:  # hard
+  task:
+    selector: math-8d20175f7402057a
+8d2f0e4a7fc28e24:  # sometimes
+  task:
+    selector: math-8d2f0e4a7fc28e24
+8dce8c361781bdd4:  # easy
+  task:
+    selector: math-8dce8c361781bdd4
+8f071895a42d23c1:  # hard
+  task:
+    selector: math-8f071895a42d23c1
+8f7511b55b8b7ebe:  # sometimes
+  task:
+    selector: math-8f7511b55b8b7ebe
+8fc209663d161fe0:  # sometimes
+  task:
+    selector: math-8fc209663d161fe0
+90008a5085309f73:  # hard
+  task:
+    selector: math-90008a5085309f73
+905ab2d3bafe4dfe:  # easy
+  task:
+    selector: math-905ab2d3bafe4dfe
+90c05702f75cde48:  # sometimes
+  task:
+    selector: math-90c05702f75cde48
+918e850e5206be28:  # sometimes
+  task:
+    selector: math-918e850e5206be28
+919baf1e514c2502:  # sometimes
+  task:
+    selector: math-919baf1e514c2502
+91b8cddaee57ba3b:  # hard
+  task:
+    selector: math-91b8cddaee57ba3b
+9200e1fe3411ce8e:  # hard
+  task:
+    selector: math-9200e1fe3411ce8e
+92a8965a1d843995:  # sometimes
+  task:
+    selector: math-92a8965a1d843995
+92fd67e02ea82991:  # sometimes
+  task:
+    selector: math-92fd67e02ea82991
+93710e8f21da1ba6:  # sometimes
+  task:
+    selector: math-93710e8f21da1ba6
+93ed017836fbf928:  # hard
+  task:
+    selector: math-93ed017836fbf928
+94121826f4a04a46:  # sometimes
+  task:
+    selector: math-94121826f4a04a46
+941a07b664cc9d61:  # easy
+  task:
+    selector: math-941a07b664cc9d61
+945ee3d4c8f1fc84:  # hard
+  task:
+    selector: math-945ee3d4c8f1fc84
+949cde5868a6ffc0:  # sometimes
+  task:
+    selector: math-949cde5868a6ffc0
+95a2db92f8be9912:  # sometimes
+  task:
+    selector: math-95a2db92f8be9912
+95a86fb18a1d70cb:  # sometimes
+  task:
+    selector: math-95a86fb18a1d70cb
+95c619243fdd446f:  # hard
+  task:
+    selector: math-95c619243fdd446f
+97e2c7c5faf74ac6:  # easy
+  task:
+    selector: math-97e2c7c5faf74ac6
+9986e50be2d8c38a:  # sometimes
+  task:
+    selector: math-9986e50be2d8c38a
+9a49a91c9a1fba02:  # easy
+  task:
+    selector: math-9a49a91c9a1fba02
+9a830f8bba727de6:  # hard
+  task:
+    selector: math-9a830f8bba727de6
+9b4ab9d12606c5e6:  # easy
+  task:
+    selector: math-9b4ab9d12606c5e6
+9b4c05aeddaf67ce:  # sometimes
+  task:
+    selector: math-9b4c05aeddaf67ce
+9d340647441c2380:  # sometimes
+  task:
+    selector: math-9d340647441c2380
+9d358806ce894e18:  # hard
+  task:
+    selector: math-9d358806ce894e18
+9d50cd0882e2920f:  # easy
+  task:
+    selector: math-9d50cd0882e2920f
+9d54f1533632e71e:  # sometimes
+  task:
+    selector: math-9d54f1533632e71e
+9d5e5a62fabfd900:  # hard
+  task:
+    selector: math-9d5e5a62fabfd900
+9f77daa861522a36:  # easy
+  task:
+    selector: math-9f77daa861522a36
+a0d253893a438300:  # easy
+  task:
+    selector: math-a0d253893a438300
+a11d5dcf9328fdf5:  # sometimes
+  task:
+    selector: math-a11d5dcf9328fdf5
+a151ee08edfe88ae:  # sometimes
+  task:
+    selector: math-a151ee08edfe88ae
+a20275f8528d62c5:  # easy
+  task:
+    selector: math-a20275f8528d62c5
+a23b7863643840c6:  # sometimes
+  task:
+    selector: math-a23b7863643840c6
+a2484852b4a5be7c:  # easy
+  task:
+    selector: math-a2484852b4a5be7c
+a269977dd18bb083:  # sometimes
+  task:
+    selector: math-a269977dd18bb083
+a2c75ac3ac6f20b7:  # sometimes
+  task:
+    selector: math-a2c75ac3ac6f20b7
+a2daaca0a4b2c49a:  # easy
+  task:
+    selector: math-a2daaca0a4b2c49a
+a3013d0a0fd56abc:  # sometimes
+  task:
+    selector: math-a3013d0a0fd56abc
+a3254a072f74d008:  # easy
+  task:
+    selector: math-a3254a072f74d008
+a36aff2186a411d4:  # easy
+  task:
+    selector: math-a36aff2186a411d4
+a49f3ce246dbb2e6:  # sometimes
+  task:
+    selector: math-a49f3ce246dbb2e6
+a5848760ba65fff8:  # sometimes
+  task:
+    selector: math-a5848760ba65fff8
+a6a706e2e700c46e:  # sometimes
+  task:
+    selector: math-a6a706e2e700c46e
+a6e21ea8cb954b60:  # sometimes
+  task:
+    selector: math-a6e21ea8cb954b60
+a6e2653fe7781d6a:  # easy
+  task:
+    selector: math-a6e2653fe7781d6a
+a7ebf6841b4b2b2f:  # easy
+  task:
+    selector: math-a7ebf6841b4b2b2f
+a89ac8896563f10f:  # easy
+  task:
+    selector: math-a89ac8896563f10f
+a8aa9940a0972f25:  # sometimes
+  task:
+    selector: math-a8aa9940a0972f25
+a9642daca8d7c453:  # sometimes
+  task:
+    selector: math-a9642daca8d7c453
+ac84ec6f6e039e6d:  # sometimes
+  task:
+    selector: math-ac84ec6f6e039e6d
+ad07e085eaf25111:  # hard
+  task:
+    selector: math-ad07e085eaf25111
+ad6918291b27187c:  # hard
+  task:
+    selector: math-ad6918291b27187c
+adc56931308f077e:  # hard
+  task:
+    selector: math-adc56931308f077e
+add409d307bdd5c3:  # hard
+  task:
+    selector: math-add409d307bdd5c3
+adeaae571fa03dbd:  # easy
+  task:
+    selector: math-adeaae571fa03dbd
+adf14912ed35fcbb:  # sometimes
+  task:
+    selector: math-adf14912ed35fcbb
+adf8e81c9930c60d:  # sometimes
+  task:
+    selector: math-adf8e81c9930c60d
+af776e40ce8261c9:  # hard
+  task:
+    selector: math-af776e40ce8261c9
+af927feb48d6aadd:  # easy
+  task:
+    selector: math-af927feb48d6aadd
+b0e54b5d0d396566:  # sometimes
+  task:
+    selector: math-b0e54b5d0d396566
+b1edd1ab225931ec:  # sometimes
+  task:
+    selector: math-b1edd1ab225931ec
+b21a792a6134858c:  # easy
+  task:
+    selector: math-b21a792a6134858c
+b47f4e5d010f8b91:  # easy
+  task:
+    selector: math-b47f4e5d010f8b91
+b4919c89dd97503a:  # sometimes
+  task:
+    selector: math-b4919c89dd97503a
+b5354f5dfb9f86b7:  # sometimes
+  task:
+    selector: math-b5354f5dfb9f86b7
+b68050430f11f3c6:  # sometimes
+  task:
+    selector: math-b68050430f11f3c6
+b6984f8516ac5256:  # easy
+  task:
+    selector: math-b6984f8516ac5256
+b72c428877a9ee8c:  # easy
+  task:
+    selector: math-b72c428877a9ee8c
+b74cc128dbf03f84:  # easy
+  task:
+    selector: math-b74cc128dbf03f84
+b8341866eecddbc1:  # easy
+  task:
+    selector: math-b8341866eecddbc1
+b883d3389e0a7e43:  # sometimes
+  task:
+    selector: math-b883d3389e0a7e43
+b91200086f991880:  # sometimes
+  task:
+    selector: math-b91200086f991880
+b935b5bfdddc520e:  # sometimes
+  task:
+    selector: math-b935b5bfdddc520e
+b942e866cad0f132:  # sometimes
+  task:
+    selector: math-b942e866cad0f132
+b9bcf01211324b8c:  # sometimes
+  task:
+    selector: math-b9bcf01211324b8c
+bbd1a285c1c4bf00:  # easy
+  task:
+    selector: math-bbd1a285c1c4bf00
+bc03e7fba9616551:  # hard
+  task:
+    selector: math-bc03e7fba9616551
+bce56d12efe73ed1:  # hard
+  task:
+    selector: math-bce56d12efe73ed1
+bd2e6d0b5c33f6ed:  # sometimes
+  task:
+    selector: math-bd2e6d0b5c33f6ed
+bd5040fa333954a5:  # sometimes
+  task:
+    selector: math-bd5040fa333954a5
+bde78486fe7ced52:  # sometimes
+  task:
+    selector: math-bde78486fe7ced52
+be375325efa7b6a4:  # hard
+  task:
+    selector: math-be375325efa7b6a4
+beb29d6cbbba5e69:  # sometimes
+  task:
+    selector: math-beb29d6cbbba5e69
+bfd431b0e7ed6506:  # sometimes
+  task:
+    selector: math-bfd431b0e7ed6506
+c0093b1b7408a204:  # sometimes
+  task:
+    selector: math-c0093b1b7408a204
+c0c8bf34e2817728:  # hard
+  task:
+    selector: math-c0c8bf34e2817728
+c1cd6f9254349048:  # sometimes
+  task:
+    selector: math-c1cd6f9254349048
+c22b2f104cd8009d:  # sometimes
+  task:
+    selector: math-c22b2f104cd8009d
+c2f4c5a5bb1364a2:  # easy
+  task:
+    selector: math-c2f4c5a5bb1364a2
+c328a07ffbdca742:  # hard
+  task:
+    selector: math-c328a07ffbdca742
+c341ad84b5b7b5a0:  # sometimes
+  task:
+    selector: math-c341ad84b5b7b5a0
+c342c68968f9eaf4:  # easy
+  task:
+    selector: math-c342c68968f9eaf4
+c428f6dfcfa5549f:  # sometimes
+  task:
+    selector: math-c428f6dfcfa5549f
+c462cec7785abe3c:  # sometimes
+  task:
+    selector: math-c462cec7785abe3c
+c5bdd49cdbc6067b:  # hard
+  task:
+    selector: math-c5bdd49cdbc6067b
+c67457cbca64774d:  # sometimes
+  task:
+    selector: math-c67457cbca64774d
+c6aa603aea7b54ff:  # sometimes
+  task:
+    selector: math-c6aa603aea7b54ff
+c77f5b03e7856e04:  # sometimes
+  task:
+    selector: math-c77f5b03e7856e04
+c878a87a70dfda0a:  # hard
+  task:
+    selector: math-c878a87a70dfda0a
+c87ffd559014dc39:  # sometimes
+  task:
+    selector: math-c87ffd559014dc39
+c8cc4db203d8df06:  # sometimes
+  task:
+    selector: math-c8cc4db203d8df06
+c96dff880443b15e:  # sometimes
+  task:
+    selector: math-c96dff880443b15e
+c9efa3b54c5fcd33:  # hard
+  task:
+    selector: math-c9efa3b54c5fcd33
+ca2ca73f8ffe8865:  # hard
+  task:
+    selector: math-ca2ca73f8ffe8865
+caf00a78f7a90267:  # easy
+  task:
+    selector: math-caf00a78f7a90267
+cba48709302698fe:  # sometimes
+  task:
+    selector: math-cba48709302698fe
+cc11e6d281aaf446:  # sometimes
+  task:
+    selector: math-cc11e6d281aaf446
+cc813e48b63063e1:  # hard
+  task:
+    selector: math-cc813e48b63063e1
+cde3ba9bdd3d35ee:  # sometimes
+  task:
+    selector: math-cde3ba9bdd3d35ee
+ce68b6107ff70489:  # easy
+  task:
+    selector: math-ce68b6107ff70489
+ce75ebcdcab0ce8a:  # sometimes
+  task:
+    selector: math-ce75ebcdcab0ce8a
+ce8ce450dbf16688:  # hard
+  task:
+    selector: math-ce8ce450dbf16688
+cf3b23194d18e880:  # hard
+  task:
+    selector: math-cf3b23194d18e880
+cf7e18442572a1ce:  # hard
+  task:
+    selector: math-cf7e18442572a1ce
+d054304e42b67e0d:  # sometimes
+  task:
+    selector: math-d054304e42b67e0d
+d0aed9dcde7329bf:  # sometimes
+  task:
+    selector: math-d0aed9dcde7329bf
+d3c9840129e3fe02:  # easy
+  task:
+    selector: math-d3c9840129e3fe02
+d5cad40c700948dc:  # easy
+  task:
+    selector: math-d5cad40c700948dc
+d74f8092036de5b5:  # easy
+  task:
+    selector: math-d74f8092036de5b5
+d835062cd5649f5f:  # sometimes
+  task:
+    selector: math-d835062cd5649f5f
+d8ad2f40e9fbda2d:  # hard
+  task:
+    selector: math-d8ad2f40e9fbda2d
+d98f5bcede2669c0:  # hard
+  task:
+    selector: math-d98f5bcede2669c0
+d9ab2ab8b8898345:  # hard
+  task:
+    selector: math-d9ab2ab8b8898345
+d9b2d336e908746e:  # hard
+  task:
+    selector: math-d9b2d336e908746e
+d9cb57c96d81eb93:  # easy
+  task:
+    selector: math-d9cb57c96d81eb93
+da301cc2b60346da:  # easy
+  task:
+    selector: math-da301cc2b60346da
+da32a1109c62cd49:  # hard
+  task:
+    selector: math-da32a1109c62cd49
+da95f1897d44b96f:  # hard
+  task:
+    selector: math-da95f1897d44b96f
+da96d457f370a6d2:  # easy
+  task:
+    selector: math-da96d457f370a6d2
+db706d97945196cf:  # hard
+  task:
+    selector: math-db706d97945196cf
+dc6e5a0f269b9373:  # sometimes
+  task:
+    selector: math-dc6e5a0f269b9373
+dca413afef87cc41:  # sometimes
+  task:
+    selector: math-dca413afef87cc41
+dcd3e09806347d60:  # sometimes
+  task:
+    selector: math-dcd3e09806347d60
+dcfbf2a9ebf41939:  # sometimes
+  task:
+    selector: math-dcfbf2a9ebf41939
+deadf0eeeef081cd:  # sometimes
+  task:
+    selector: math-deadf0eeeef081cd
+deb0275e62771ead:  # hard
+  task:
+    selector: math-deb0275e62771ead
+debbb79e85d632bc:  # easy
+  task:
+    selector: math-debbb79e85d632bc
+e078b83b6f9d8489:  # easy
+  task:
+    selector: math-e078b83b6f9d8489
+e12530c23ec45a74:  # sometimes
+  task:
+    selector: math-e12530c23ec45a74
+e172c3404192f434:  # sometimes
+  task:
+    selector: math-e172c3404192f434
+e1b1fbe9b746dd38:  # hard
+  task:
+    selector: math-e1b1fbe9b746dd38
+e1cc4f0dc86c71ad:  # sometimes
+  task:
+    selector: math-e1cc4f0dc86c71ad
+e1d11f5721fef96d:  # sometimes
+  task:
+    selector: math-e1d11f5721fef96d
+e35b3f738e401740:  # sometimes
+  task:
+    selector: math-e35b3f738e401740
+e35c0827cb41aacd:  # easy
+  task:
+    selector: math-e35c0827cb41aacd
+e47b03cac625e4e9:  # hard
+  task:
+    selector: math-e47b03cac625e4e9
+e4beba37fceb3bdb:  # hard
+  task:
+    selector: math-e4beba37fceb3bdb
+e4d4fd12bb11eb9a:  # sometimes
+  task:
+    selector: math-e4d4fd12bb11eb9a
+e62d2b825ff26505:  # sometimes
+  task:
+    selector: math-e62d2b825ff26505
+e6f4799fac1fd9a0:  # sometimes
+  task:
+    selector: math-e6f4799fac1fd9a0
+e703c3f9c54a49d7:  # hard
+  task:
+    selector: math-e703c3f9c54a49d7
+e76117cfaa19647e:  # hard
+  task:
+    selector: math-e76117cfaa19647e
+e81fb48319ca85a8:  # easy
+  task:
+    selector: math-e81fb48319ca85a8
+e8f0820d1814ad01:  # sometimes
+  task:
+    selector: math-e8f0820d1814ad01
+ebc52432eac8681f:  # sometimes
+  task:
+    selector: math-ebc52432eac8681f
+ec8722921394e1c3:  # hard
+  task:
+    selector: math-ec8722921394e1c3
+eca2b2305d8de1c1:  # sometimes
+  task:
+    selector: math-eca2b2305d8de1c1
+ee00bec594204e80:  # sometimes
+  task:
+    selector: math-ee00bec594204e80
+eea5a6e1d28fd113:  # easy
+  task:
+    selector: math-eea5a6e1d28fd113
+ef197e5534674777:  # hard
+  task:
+    selector: math-ef197e5534674777
+ef6b563915429ec8:  # easy
+  task:
+    selector: math-ef6b563915429ec8
+efac7f7dd5ef3c47:  # sometimes
+  task:
+    selector: math-efac7f7dd5ef3c47
+efbae3ddd291e622:  # hard
+  task:
+    selector: math-efbae3ddd291e622
+efbfb75cb2382d94:  # easy
+  task:
+    selector: math-efbfb75cb2382d94
+f011b1fa18b3ed7d:  # sometimes
+  task:
+    selector: math-f011b1fa18b3ed7d
+f0fbd4ea2ff0dc45:  # sometimes
+  task:
+    selector: math-f0fbd4ea2ff0dc45
+f218dda49559324c:  # sometimes
+  task:
+    selector: math-f218dda49559324c
+f2b365089d83a546:  # easy
+  task:
+    selector: math-f2b365089d83a546
+f3aec32386c064a4:  # easy
+  task:
+    selector: math-f3aec32386c064a4
+f41a02c1cb9e3ee7:  # sometimes
+  task:
+    selector: math-f41a02c1cb9e3ee7
+f4c93f5e66f688c5:  # sometimes
+  task:
+    selector: math-f4c93f5e66f688c5
+f4d97dbecfb5a76d:  # sometimes
+  task:
+    selector: math-f4d97dbecfb5a76d
+f701828268061525:  # hard
+  task:
+    selector: math-f701828268061525
+f784ec1dc130170d:  # hard
+  task:
+    selector: math-f784ec1dc130170d
+f98b3b690e891e46:  # sometimes
+  task:
+    selector: math-f98b3b690e891e46
+f9a52e9f5625f9a4:  # sometimes
+  task:
+    selector: math-f9a52e9f5625f9a4
+fa21d6729bd54fe9:  # sometimes
+  task:
+    selector: math-fa21d6729bd54fe9
+fb4b9ab3e1b47ac9:  # easy
+  task:
+    selector: math-fb4b9ab3e1b47ac9
+fc6334d8f9ca6868:  # easy
+  task:
+    selector: math-fc6334d8f9ca6868
+fca6145699ee4166:  # sometimes
+  task:
+    selector: math-fca6145699ee4166
+fd7136a54e5a3d18:  # easy
+  task:
+    selector: math-fd7136a54e5a3d18
+fe5cdc5b8b129e33:  # sometimes
+  task:
+    selector: math-fe5cdc5b8b129e33
+fe77649dad3fdffd:  # sometimes
+  task:
+    selector: math-fe77649dad3fdffd
+ff5dba016ebf4928:  # sometimes
+  task:
+    selector: math-ff5dba016ebf4928
