@@ -45,3 +45,5 @@ loop:
 limits:
   run_timeout_seconds: 27000
   agent_max_turns: 1000
+  # Pi stops a bash command after 120 s by default; Rust and C++ `./compile.sh` builds take longer
+  command_timeout_seconds: 600
