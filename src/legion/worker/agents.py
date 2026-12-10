@@ -644,7 +644,10 @@ class AgentRuntime:
         elif meta.kind == "final":
             if self.loop is not None:
                 self._loop_end("final")
-        self._loop_inflight = meta
+        # Prompts taken before a turn starts are joined into it: with a final prompt among
+        # them the turn is the final round's (its allowance), whatever order they came in.
+        if meta.kind == "final" or getattr(self._loop_inflight, "kind", None) != "final":
+            self._loop_inflight = meta
         evidence = {}
         if meta.message_ids:
             evidence["message_ids"] = meta.message_ids

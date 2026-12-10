@@ -555,13 +555,16 @@ async def test_a_wake_queued_for_an_agent_leaving_the_loop_does_not_block_quiet(
     sim.tick(3)
     st = (await sim.c.get("/swarms/demo/loop")).json()[0]
     assert st["per_agent"][A0]["done_reason"] == "agent_output_tokens"
-    assert await sim.commands() == []  # no wake prompt for an agent out of the loop
+    early = prompts(await sim.commands())  # no wake prompt for an agent out of the loop:
+    assert list(early) == [A0] and early[A0]["loop"]["kind"] == "final"  # its final round
+    await sim.turn(A0, early[A0])
     sim.tick(1)  # the next tick sees both settled (old code: A0's wake blocked it for good)
     await sim.heartbeat()
     sim.tick(44)
     assert await sim.commands() == []
     sim.tick(1)
-    assert prompts(await sim.commands())[A1]["loop"]["why"] == "final: quiet"
+    assert list(fin := prompts(await sim.commands())) == [A1]  # A0 had its final round
+    assert fin[A1]["loop"]["why"] == "final: quiet"
 
 
 async def test_quiet_waits_for_worker_loops_and_their_queued_loop_start(sim):
@@ -657,13 +660,17 @@ async def test_notices_of_an_agent_leaving_the_loop_do_not_block_quiet(sim):
     sim.tick(3)
     st = (await sim.c.get("/swarms/demo/loop")).json()[0]
     assert st["per_agent"][A0]["done_reason"] == "agent_output_tokens"
-    assert await sim.commands() == []
+    early = prompts(await sim.commands())  # its final round, not the mention
+    assert list(early) == [A0] and early[A0]["loop"]["kind"] == "final"
+    assert early[A0]["text"] == "fin"
+    await sim.turn(A0, early[A0])
     sim.tick(1)
     await sim.heartbeat()
     sim.tick(44)
     assert await sim.commands() == []
     sim.tick(1)
-    assert prompts(await sim.commands())[A1]["loop"]["why"] == "final: quiet"
+    assert list(fin := prompts(await sim.commands())) == [A1]
+    assert fin[A1]["loop"]["why"] == "final: quiet"
 
 
 async def test_first_turn_refresh_spares_a_worker_loop_that_ended_in_the_same_batch(sim):
@@ -792,6 +799,52 @@ async def test_agent_output_tokens_takes_an_agent_out(sim):
     st = (await sim.c.get("/swarms/demo/loop")).json()[0]
     assert st["per_agent"][A0]["done_reason"] == "agent_output_tokens" and st["state"] == "running"
 
+
+
+async def test_an_agent_at_agent_output_tokens_gets_its_final_round_at_once(sim):
+    # its teammates loop on; it gets `final` once (its own round), never again at the run end
+    await sim.apply({"prompt": "p", "every": "5s", "while": {"agent_output_tokens": 25_000},
+                     "final": {"prompt": "fin", "agent_output_tokens": 2048}})
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    for a in (A0, A1):
+        await sim.turn(a, got[a])
+    sim.cost[A0] = 25_000
+    await sim.heartbeat()
+    sim.tick(5)
+    got = prompts(await sim.commands())
+    assert got[A1]["loop"]["kind"] == "loop"
+    early = got[A0]
+    assert (early["text"], early["loop"]["kind"], early["loop"]["why"]) == (
+        "fin", "final", "final: agent_output_tokens")
+    assert early["loop"]["final_id"].endswith(f":cap:{A0}") and early["loop"]["final_agents"] == [A0]
+    (ev,) = [d for k, d in sim.swarm_events() if k == "final_round"]
+    assert (ev["agent"], ev["reason"], ev["agents"]) == (A0, "agent_output_tokens", [A0])
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "running" and st["per_agent"][A0]["final"] == "sent"
+    sim.clock.advance(31)  # no worker took it: sent again, the same round
+    await sim.heartbeat()
+    sim.tick()
+    again = prompts(await sim.commands())
+    assert again[A0]["loop"]["final_id"] == early["loop"]["final_id"]
+    await sim.turn(A1, got[A1])
+    await sim.turn(A0, again[A0])
+    sim.clock.advance(40)
+    await sim.heartbeat()
+    sim.tick()
+    got = prompts(await sim.commands())
+    assert list(got) == [A1]  # A0's final round is done
+    await sim.turn(A1, got[A1])
+    r = await sim.c.post("/swarms/demo/loop", json={"type": "researcher", "action": "stop"})
+    assert r.status_code == 200, r.text
+    sim.tick()
+    fin = prompts(await sim.commands())
+    assert list(fin) == [A1] and fin[A1]["loop"]["final_id"] != early["loop"]["final_id"]
+    await sim.turn(A1, fin[A1])
+    sim.tick()
+    st = (await sim.c.get("/swarms/demo/loop")).json()[0]
+    assert st["state"] == "done" and st["per_agent"][A0]["final"] == "done"
 
 async def test_budget_thresholds_final_reserve_then_hard_stop(sim):
     # $1 budget, $0.20 held for the final round: loops stop at $0.80, everything at $1
@@ -1497,12 +1550,14 @@ async def test_turn_ended_usage_blocks_board_wake_before_next_heartbeat(sim):
     assert (await sim.c.get(f"/agents/{A0}")).json()["tokens"]["test/model"]["output"] == 1000
     await sim.turn(A1, got[A1])
     sim.tick(3)
-    assert await sim.commands() == []  # no wake prompt ever reaches A0
+    # no wake prompt ever reaches A0: its exempt final prompt comes at once, A1's at the run end
+    early = prompts(await sim.commands())
+    assert list(early) == [A0] and early[A0]["loop"]["kind"] == "final"
+    await sim.turn(A0, early[A0])
     await sim.heartbeat()
     sim.tick(45)
-    # Both A0 (capped) and A1 get the exempt final prompt once.
     final = prompts(await sim.commands())
-    assert set(final) == {A0, A1}
+    assert set(final) == {A1}
     assert all(p["loop"]["kind"] == "final" for p in final.values())
 
 
