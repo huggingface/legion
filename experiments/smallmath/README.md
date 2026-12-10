@@ -52,34 +52,24 @@ uv run legion results exports/parallel exports/serial exports/team --baseline S1
 
 ## Checkpoint reuse
 
-Legion sends the model ID to the server; `inference.revision` records the model revision
-in results and identifies the Hub revision for generation defaults. For an externally
-served model, it does not load or verify the server's weights. Legion's explicit
-`temperature: 1.0`, `top_p: 1.0`, `top_k: 40` and `reasoning_effort: 'off'` take
-precedence over `generation_config.json`, including for the selector.
-
-The SFT checkpoint is a bucket directory, not a Hub model revision. Stage it on the
-GPU node under the script's `/scratch/$USER/hf` mount and serve that directory with
-an alias. Run the following inside an allocation on that node (the sync downloads the
-weights); alternatively pre-stage the same directory there before starting the server:
+Use the private [SFT model repository](https://huggingface.co/HuggingFaceSwarms/Qwen3.5-9B-SwarmMath)
+at branch `v02.01-step-096`. Set `HF_TOKEN` to a token with access to the model,
+and start the vLLM server on the GPU partition:
 
 ```sh
-hf buckets sync hf://buckets/HuggingFaceSwarms/swarm-sft-checkpoints/Qwen3.5-9B-SwarmMath/sft/v02.01/step-96 \
-  "/scratch/$USER/hf/swarm-sft-step-96"
 export MODEL_ID=HuggingFaceSwarms/Qwen3.5-9B-SwarmMath
-export MODEL_REVISION=sft-v02.01-step-96
-SERVED_MODEL_NAME="$MODEL_ID" sbatch --nodelist "$(hostname)" scripts/slurm/serve-vllm.sbatch /hf/swarm-sft-step-96
+export MODEL_REVISION=v02.01-step-096
+VLLM_REVISION=v02.01-step-096 sbatch -p "$GPU_PARTITION" \
+  scripts/slurm/serve-vllm.sbatch HuggingFaceSwarms/Qwen3.5-9B-SwarmMath
 ```
 
-`MODEL_ID` is the vLLM served alias and `MODEL_REVISION` is an identifying label,
-not a claimed Hub revision. Set `SERVER_URL` to the running server, export both
-variables on the sweep host, then reuse any of the configs:
+Set `SERVER_URL` to the running server and reuse any of the configs:
 
 ```sh
 uv run legion launch experiments/smallmath/team.yaml --dry-run \
   --model "$MODEL_ID" --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL"
 uv run legion sweep experiments/smallmath/sweep-team.yaml --profile hfc-slurm --plan \
-  --model "$MODEL_ID" --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL"
+  --model HuggingFaceSwarms/Qwen3.5-9B-SwarmMath --inference.revision v02.01-step-096 --inference.urls "$SERVER_URL"
 uv run legion sweep experiments/smallmath/sweep-team.yaml --profile hfc-slurm \
   --model "$MODEL_ID" --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL" \
   --secrets secrets.env --root runs/smallmath-team-sft
@@ -87,6 +77,13 @@ uv run legion export runs/smallmath-team-sft --output_dir exports/smallmath-team
   --secrets secrets.env --push_to_hub --hub_bucket_id HuggingFaceSwarms/swarm-evals
 ```
 
-Use distinct output roots for each model and mode. Export leaves are grouped by model
-ID, revision, benchmark, mode and run identifier. For a real Hub model revision,
-`REVISION` can be passed to the Slurm server script; `HF_TOKEN` is forwarded when set.
+`inference.revision` records the Hub revision and identifies it for generation defaults;
+for an external server it does not load or verify the server's weights. Legion's explicit
+`temperature: 1.0`, `top_p: 1.0`, `top_k: 40` and `reasoning_effort: 'off'` take precedence
+over `generation_config.json`. The in-run selector inherits the overridden model and sampling.
+Offline `legion results --select 4 --selector-spec` reads the model directly from the selector
+spec: use a spec naming the checkpoint model and revision when replaying SFT results.
+
+Use distinct output roots for each model and mode. The `swarm-evals` bucket has one leaf per arm:
+`<org>/<name>/<revision>/<benchmark>/<mode>/<timestamp>_<digest>/`, where the timestamp is
+from the newest run and the digest identifies its runs.

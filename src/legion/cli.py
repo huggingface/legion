@@ -726,7 +726,8 @@ def sweep(
                                          overrides=spec_overrides, match_tokens=match_tokens)
         if plan:
             cells = [{**cell.describe(), "bucket_id": cell.spec.bucket_id,
-                      "inference": {"urls": cell.spec.inference.urls}} for cell in planned.cells]
+                      "inference": {"urls": cell.spec.inference.urls,
+                                    "revision": cell.spec.inference.revision}} for cell in planned.cells]
             output = ({"cells": cells, "selector": planned.config.selector.model_dump(mode="json")}
                       if planned.config.selector else cells)
             # Plan data may include values supplied through --secrets, including in URLs.

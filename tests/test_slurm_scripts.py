@@ -336,10 +336,51 @@ def test_vllm_revision_alias_and_token_forwarding(tmp_path):
                         "--served-model-name", "cli-alias", "--revision", "cli-rev"],
                        env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
                             "PORT": str(port), "USER": "test", "HF_TOKEN": "fake-test-token",
-                            "REVISION": "env-rev", "SERVED_MODEL_NAME": "env-alias"},
+                            "VLLM_REVISION": "env-rev", "VLLM_SERVED_MODEL_NAME": "env-alias"},
                        capture_output=True, text=True, timeout=10, check=False)
     assert r.returncode == 0, r.stdout + r.stderr
     args = captured.read_text().splitlines()
     assert "--container-env=HF_HOME,HF_TOKEN" in args
+    assert "fake-test-token" not in args
     assert args[-8:] == ["--revision", "env-rev", "--served-model-name", "env-alias",
                          "--served-model-name", "cli-alias", "--revision", "cli-rev"]
+
+
+@pytest.mark.parametrize("alias,empty_parsers", [(None, False), ("env-alias", False), (None, True)])
+def test_vllm_default_and_environment_alias(tmp_path, alias, empty_parsers):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    captured = tmp_path / "args"
+    model = alias or "requested"
+    for name, body in {
+        "srun": f'printf "%s\\n" "$@" > "{captured}"\n/bin/sleep 1',
+        "curl": f"printf '%s' '{{\"data\":[{{\"id\":\"{model}\"}}]}}'",
+        "sleep": "/bin/sleep 0.1",
+        "mkdir": "exit 0",
+    }.items():
+        stub = stubs / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    env = {key: value for key, value in os.environ.items() if key not in
+           {"HF_TOKEN", "VLLM_REVISION", "VLLM_SERVED_MODEL_NAME", "VLLM_PARSER_ARGS",
+            "READINESS_MODEL_ID", "REVISION", "SERVED_MODEL_NAME"}}
+    env.update({"PATH": f"{stubs}:{os.environ['PATH']}", "PORT": str(port), "USER": "test"})
+    if alias:
+        env["VLLM_SERVED_MODEL_NAME"] = alias
+    if empty_parsers:
+        env["VLLM_PARSER_ARGS"] = ""
+    result = subprocess.run(["bash", str(GENERIC / "serve-vllm.sbatch"), "requested"],
+                            env=env, capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = captured.read_text().splitlines()
+    assert "--container-env=HF_HOME" in args
+    assert "--revision" not in args
+    if empty_parsers:
+        assert "--enable-auto-tool-choice" not in args
+    if alias:
+        assert args[-2:] == ["--served-model-name", alias]
+    else:
+        assert "--served-model-name" not in args

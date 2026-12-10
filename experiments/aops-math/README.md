@@ -3,7 +3,8 @@
 Each Harbor Trial solves one AoPS competition problem and writes to `/app/answer.txt`.
 The pinned [AoPS task dataset](https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench)
 has 200 numeric tasks graded by an offline exact verifier and 200 structured tasks that
-can also use an LLM judge. The sweeps use the same 200 numeric tasks.
+can also use an LLM judge. The numeric sweeps use the same 200 numeric tasks;
+the full sweeps include all 400.
 
 | Spec | Agents | Scoring |
 | --- | --- | --- |
@@ -74,12 +75,16 @@ for scoring and rate overrides.
 The numeric sweeps above contain 200 tasks. For all 400, use
 `sweep-team-all.yaml`, `sweep-parallel-all.yaml`, or `sweep-serial-all.yaml` in
 place of the corresponding numeric sweep. These declare `task.secrets: [JUDGE_API_KEY]`;
-put `JUDGE_API_KEY` in the mode-600 `secrets.env` passed with `--secrets`. The
-structured verifier needs access to its judge. Plan before running:
+put an OpenAI `JUDGE_API_KEY` for the task's default judge endpoint in the mode-600
+`secrets.env` passed with `--secrets`. A missing key can surface as verifier errors on
+structured tasks that need the judge; saved answers can be re-graded with the verifier.
+Plan before running:
 
 ```sh
+export MODEL_ID=HuggingFaceSwarms/Qwen3.5-9B-SwarmMath
+export MODEL_REVISION=v02.01-step-096
 uv run legion sweep experiments/aops-math/sweep-team-all.yaml --profile hfc-slurm --plan \
-  --model "$MODEL_ID" --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL"
+  --model HuggingFaceSwarms/Qwen3.5-9B-SwarmMath --inference.revision v02.01-step-096 --inference.urls "$SERVER_URL"
 uv run legion sweep experiments/aops-math/sweep-team-all.yaml --profile hfc-slurm \
   --model "$MODEL_ID" --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL" \
   --secrets secrets.env --root runs/aops-team-all
@@ -87,8 +92,13 @@ uv run legion export runs/aops-team-all --output_dir exports/aops-team-all \
   --secrets secrets.env --push_to_hub --hub_bucket_id HuggingFaceSwarms/swarm-evals
 ```
 
-For the bucket checkpoint and server setup, see [SmallMath checkpoint reuse](../smallmath/README.md#checkpoint-reuse).
+For the private Hub checkpoint and server setup, see [SmallMath checkpoint reuse](../smallmath/README.md#checkpoint-reuse).
 Use the same model ID, revision and sampling for the other modes. Legion's explicit
 `temperature: 1.0`, `top_p: 1.0`, `top_k: 40` and `reasoning_effort: 'off'` take
 precedence over model generation defaults; the selector inherits these settings.
-The export path uses model ID, revision, benchmark, mode and run identifier.
+Offline `legion results --select 4 --selector-spec` reads the model from the spec directly;
+use a selector spec naming the checkpoint model and revision for SFT replay.
+
+The `swarm-evals` bucket has one leaf per arm:
+`<org>/<name>/<revision>/<benchmark>/<mode>/<timestamp>_<digest>/`. The timestamp is
+from the newest run and the digest identifies its runs.

@@ -246,6 +246,8 @@ def test_math_cli_model_overrides(benchmark, mode, monkeypatch):
     assert result.exit_code == 0, result.output
     cells = json.loads(result.stdout)
     assert len(cells) == (200 if benchmark == "aops-math" else 600)
+    assert all(cell["model"] == "Example/Checkpoint" and
+               cell["inference"]["revision"] == "sft-step-96" for cell in cells)
     plan = make_plan(path / f"sweep-{mode}.yaml", overrides={"model": "Example/Checkpoint",
                      "inference": {"revision": "sft-step-96"}})
     assert all(cell.spec.model == "Example/Checkpoint" and
