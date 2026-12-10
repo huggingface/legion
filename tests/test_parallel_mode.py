@@ -467,7 +467,7 @@ def test_single_mode_experiment_specs(experiment, filenames):
     assert (specs[2].selector == specs[0].selector) == (experiment == 'aops-math')
 
 
-@pytest.mark.parametrize('experiment,count', [('aops-math', 200), ('s3-maze', 32)])
+@pytest.mark.parametrize('experiment,count', [('aops-math', 400), ('s3-maze', 32)])
 def test_single_mode_sweeps_share_the_same_tasks(monkeypatch, experiment, count):
     root = Path(__file__).resolve().parents[1] / 'experiments' / experiment
     for env in ('SERVER_URL', 'INFERENCE_API_KEY_ENV', 'N'):

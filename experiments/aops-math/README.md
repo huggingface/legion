@@ -3,8 +3,7 @@
 Each Harbor Trial solves one AoPS competition problem and writes to `/app/answer.txt`.
 The pinned [AoPS task dataset](https://huggingface.co/datasets/HuggingFaceSwarms/aops-math-bench)
 has 200 numeric tasks graded by an offline exact verifier and 200 structured tasks that
-can also use an LLM judge. The numeric sweeps use the same 200 numeric tasks;
-the full sweeps include all 400.
+can also use an LLM judge. All sweeps cover the full set of 400 tasks.
 
 | Spec | Agents | Scoring |
 | --- | --- | --- |
@@ -16,7 +15,11 @@ Every spec defaults to Qwen/Qwen3.5-9B with thinking off. Start an OpenAI-compat
 server with tool calling enabled and use an address reachable from the controller and
 Trial containers. Set `HF_TOKEN` with access to the private dataset. If inference requires
 authentication, set `INFERENCE_API_KEY_ENV` to the name of the variable holding the key.
-For structured tasks, pass `JUDGE_API_KEY` to the verifier through [task secrets](../../docs/tasks.md#pass-values-to-a-task-workersenv).
+For structured tasks, pass an OpenAI `JUDGE_API_KEY` for the default judge endpoint through
+[task secrets](../../docs/tasks.md#pass-values-to-a-task-workersenv). The sweeps declare this
+secret: put it in the mode-600 `secrets.env` passed with `--secrets`. A missing key can
+surface as verifier errors on structured tasks that need the judge; saved answers can be
+re-graded with the verifier.
 
 Run a single parallel task and export its finished local bundle.
 
@@ -70,25 +73,19 @@ uv run legion results exports/parallel exports/serial exports/team --baseline S1
 See the [export guide](../../docs/export.md) for replay and the [results guide](../../docs/results.md)
 for scoring and rate overrides.
 
-## Full AoPS suite and checkpoint reuse
+## Checkpoint reuse
 
-The numeric sweeps above contain 200 tasks. For all 400, use
-`sweep-team-all.yaml`, `sweep-parallel-all.yaml`, or `sweep-serial-all.yaml` in
-place of the corresponding numeric sweep. These declare `task.secrets: [JUDGE_API_KEY]`;
-put an OpenAI `JUDGE_API_KEY` for the task's default judge endpoint in the mode-600
-`secrets.env` passed with `--secrets`. A missing key can surface as verifier errors on
-structured tasks that need the judge; saved answers can be re-graded with the verifier.
-Plan before running:
+Plan the 400-task sweep with the private checkpoint before running:
 
 ```sh
 export MODEL_ID=HuggingFaceSwarms/Qwen3.5-9B-SwarmMath
 export MODEL_REVISION=v02.01-step-096
-uv run legion sweep experiments/aops-math/sweep-team-all.yaml --profile hfc-slurm --plan \
+uv run legion sweep experiments/aops-math/sweep-team.yaml --profile hfc-slurm --plan \
   --model HuggingFaceSwarms/Qwen3.5-9B-SwarmMath --inference.revision v02.01-step-096 --inference.urls "$SERVER_URL"
-uv run legion sweep experiments/aops-math/sweep-team-all.yaml --profile hfc-slurm \
+uv run legion sweep experiments/aops-math/sweep-team.yaml --profile hfc-slurm \
   --model "$MODEL_ID" --inference.revision "$MODEL_REVISION" --inference.urls "$SERVER_URL" \
-  --secrets secrets.env --root runs/aops-team-all
-uv run legion export runs/aops-team-all --output_dir exports/aops-team-all \
+  --secrets secrets.env --root runs/aops-team-sft
+uv run legion export runs/aops-team-sft --output_dir exports/aops-team-sft \
   --secrets secrets.env --push_to_hub --hub_bucket_id HuggingFaceSwarms/swarm-evals
 ```
 

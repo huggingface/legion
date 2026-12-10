@@ -224,11 +224,10 @@ def test_aops_smallmath_parity_and_full_task_list():
         first = yaml.safe_load((aops / f"sweep-{mode}.yaml").read_text())
         second = yaml.safe_load((small / f"sweep-{mode}.yaml").read_text())
         first["matrix"] = second["matrix"]
+        assert first["overrides"].pop("task") == {"secrets": ["JUDGE_API_KEY"]}
         assert first == second
-    numeric = yaml.safe_load((aops / "numeric-tasks.yaml").read_text())
-    full = yaml.safe_load((aops / "all-tasks.yaml").read_text())
-    assert len(numeric) == 200 and len(full) == 400
-    assert numeric.items() <= full.items()
+    full = yaml.safe_load((aops / "aops-math-tasks.yaml").read_text())
+    assert len(full) == 400
     assert len({entry["task"]["selector"] for entry in full.values()}) == 400
     assert all(set(entry) == {"task"} and set(entry["task"]) == {"selector"}
                for entry in full.values())
@@ -245,7 +244,7 @@ def test_math_cli_model_overrides(benchmark, mode, monkeypatch):
     result = CliRunner().invoke(app, ["sweep", str(path / f"sweep-{mode}.yaml"), "--plan", *flags])
     assert result.exit_code == 0, result.output
     cells = json.loads(result.stdout)
-    assert len(cells) == (200 if benchmark == "aops-math" else 600)
+    assert len(cells) == (400 if benchmark == "aops-math" else 600)
     assert all(cell["model"] == "Example/Checkpoint" and
                cell["inference"]["revision"] == "sft-step-96" for cell in cells)
     plan = make_plan(path / f"sweep-{mode}.yaml", overrides={"model": "Example/Checkpoint",
@@ -277,6 +276,6 @@ def test_math_sampling_overrides_hub_generation_config():
 @pytest.mark.parametrize("mode", ["team", "parallel", "serial"])
 def test_full_aops_sweep(mode, monkeypatch):
     monkeypatch.setenv("BUCKET_ID", "example/evals")
-    plan = make_plan(ROOT / "aops-math" / f"sweep-{mode}-all.yaml")
+    plan = make_plan(ROOT / "aops-math" / f"sweep-{mode}.yaml")
     assert len(plan.cells) == 400
     assert all(cell.spec.task.secrets == ["JUDGE_API_KEY"] for cell in plan.cells)

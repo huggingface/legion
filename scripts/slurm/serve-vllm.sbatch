@@ -10,9 +10,8 @@
 # (default 8000) and IMAGE (a vLLM .sqsh) likewise. The weights go to the node's own disk.
 # VLLM_PARSER_ARGS: the tool-call and reasoning flags, by default Qwen's (below); set your
 # model's, or empty (VLLM_PARSER_ARGS= sbatch ...) for none. sbatch passes the environment.
-# VLLM_REVISION selects a Hub model revision; VLLM_SERVED_MODEL_NAME sets the API model ID.
-# Extra command-line arguments take precedence over these settings. HF_TOKEN is forwarded
-# to the container when set, for private models.
+# VLLM_REVISION selects a Hub model revision; a command-line --revision takes precedence.
+# HF_TOKEN is forwarded to the container when set, for private models.
 # If --config sets served-model-name, set READINESS_MODEL_ID to the effective API model ID
 # (including any command-line override); the config file is read inside the container.
 # The log is vllm-<job id>.log (%x-%j.log: -J renames it) in the directory sbatch ran from,
@@ -35,7 +34,6 @@ read -ra PARSER_ARGS <<< "${VLLM_PARSER_ARGS-$QWEN_PARSERS}"  # set but empty: n
 SERVED_MODEL=$MODEL
 EXTRA_ARGS=()
 [[ -z ${VLLM_REVISION:-} ]] || EXTRA_ARGS+=(--revision "$VLLM_REVISION")
-[[ -z ${VLLM_SERVED_MODEL_NAME:-} ]] || EXTRA_ARGS+=(--served-model-name "$VLLM_SERVED_MODEL_NAME")
 # Keep this array nonempty even when both option arrays and "$@" are empty (bash <4.4, set -u).
 args=("" ${PARSER_ARGS[@]+"${PARSER_ARGS[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@")
 for ((i=0; i<${#args[@]}; i++)); do
