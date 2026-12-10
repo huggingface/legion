@@ -293,6 +293,18 @@ def test_output_budget_extension_and_terminal_pi_error(tmp_path):
     assert terminal_pi_error(path, max_output_tokens=1001) == "This operation was aborted"
     assert pi_output_capped(path, max_output_tokens=1001) is False
 
+    # A text-only cut at the budget: no aborted call follows, the output reaching the budget
+    # is the cap (as the extension leaves it: stopReason "stop", rawStopReason "length").
+    text_cut = tmp_path / "pi_text_cut.txt"
+    text_cut.write_text("\n".join(map(json.dumps, [
+        {"type": "message_end", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": "half an argu"}],
+            "stopReason": "stop", "rawStopReason": "length", "usage": {"output": 1000}}},
+        {"type": "turn_end"}, {"type": "agent_end"}])))
+    assert terminal_pi_error(text_cut, max_output_tokens=1000) is None
+    assert pi_output_capped(text_cut, max_output_tokens=1000) is True
+    assert pi_output_capped(text_cut, max_output_tokens=1001) is False
+
     # Failed compaction (any non-aborted failure, e.g. content_filter or length) drops
     # result.usage: structured legion_compaction_budget carries the exact reservation, and
     # stdout-only fallback conservatively charges the remaining turn budget.
@@ -409,7 +421,8 @@ PI_NOT_EXECUTED = ('Tool call "bash" was not executed: the response hit the outp
 def test_output_budget_extension_replaces_the_reissue_text_after_a_budget_cut(tmp_path):
     """Pi's "Re-issue the tool call" result for a call cut at the budget becomes
     BUDGET_CUT_TOOL_RESULT; a cut at the per-call max_tokens (budget left) and other tool
-    results keep their text, and the flag does not outlive its turn."""
+    results keep their text, and the flag does not outlive its turn. A text-only message cut
+    at the budget becomes a `stop` (rawStopReason `length`); a tool-call cut stays `length`."""
     ext = tmp_path / "ext.mjs"
     ext.write_text(build_output_budget_extension(500))
     driver = tmp_path / "driver.mjs"
@@ -423,23 +436,33 @@ const cut = (output) => h.message_end({{ message: {{ role: "assistant", stopReas
 const result = (text, isError = true) => h.message_end({{ message: {{ role: "toolResult",
   toolCallId: "c1", toolName: "bash", isError, content: [{{ type: "text", text }}] }} }}, ctx);
 const out = {{}};
+const text = (output) => h.message_end({{ message: {{ role: "assistant", stopReason: "length",
+  usage: {{ output }}, content: [{{ type: "text", text: "half" }}] }} }}, ctx);
 cut(300);  // the per-call max_tokens: 200 left
 out.perCall = result({json.dumps(PI_NOT_EXECUTED)});
 h.turn_end({{}}, ctx);
-cut(200);  // the budget: 500 spent
+out.toolCut = cut(200);  // the budget: 500 spent; a tool-call cut keeps "length"
 out.other = result("command failed");
 out.budget = result({json.dumps(PI_NOT_EXECUTED)});
 out.second = result({json.dumps(PI_NOT_EXECUTED.replace('"bash"', '"write"'))});
 out.ok = result({json.dumps(PI_NOT_EXECUTED)}, false);
 h.turn_end({{}}, ctx);
 out.after = result({json.dumps(PI_NOT_EXECUTED)});
+out.textCut = text(0);  // text-only, at the budget: kept, as a stop
+const h2 = {{}};
+init({{ on(name, fn) {{ h2[name] = fn; }} }});
+out.textPerCall = h2.message_end({{ message: {{ role: "assistant", stopReason: "length",
+  usage: {{ output: 300 }}, content: [{{ type: "text", text: "half" }}] }} }}, ctx);
 console.log(JSON.stringify(out));
 """)
     proc = subprocess.run(["node", str(driver)], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     out = json.loads(proc.stdout)
-    for key in ("perCall", "other", "ok", "after"):
+    for key in ("perCall", "other", "ok", "after", "toolCut", "textPerCall"):
         assert key not in out, key  # undefined: the message is kept as Pi made it
+    cut = out["textCut"]["message"]
+    assert (cut["stopReason"], cut["rawStopReason"], cut["content"]) == (
+        "stop", "length", [{"type": "text", "text": "half"}])
     for key in ("budget", "second"):
         message = out[key]["message"]
         assert message["content"] == [{"type": "text", "text": BUDGET_CUT_TOOL_RESULT}]
@@ -520,6 +543,76 @@ def test_a_budget_cut_tool_call_reads_the_budget_text_against_pi_sdk(tmp_path, c
     saved = [json.loads(line) for line in session.read_text().splitlines()]
     assert [e["message"]["content"][0]["text"] for e in saved
             if e.get("type") == "message" and e["message"].get("role") == "toolResult"] == [text]
+
+@pytest.mark.skipif(not shutil.which("pi"), reason="needs pinned pi CLI")
+def test_a_text_cut_at_the_budget_does_not_compact_the_final_turn_against_pi_sdk(tmp_path):
+    """The real Pi SDK: a loop turn (budget 500, maxTokens 500) cut while writing text, then a
+    final turn (allowance 2048, maxTokens 2048) on the same session. Pi would take the cut
+    (`length`, 500 < 2048) for a recoverable truncation and compact first; with the extension
+    the final turn runs on the cut text at once, and the trace keeps rawStopReason `length`."""
+    reqs: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            reqs.append(body)
+            limit = body.get("max_completion_tokens") or body.get("max_tokens")
+            first = len(reqs) == 1
+            text, finish, out = ("so the answer is pro", "length", limit) if first else ("42", "stop", 3)
+            chunks = [
+                {"id": "c", "object": "chat.completion.chunk", "model": "test-model",
+                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": text},
+                              "finish_reason": None}]},
+                {"id": "c", "object": "chat.completion.chunk", "model": "test-model",
+                 "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                 "usage": {"prompt_tokens": 100, "completion_tokens": out, "total_tokens": 100 + out}},
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for ch in chunks:
+                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def turn(budget: int, prompt: str, *flags: str):
+        (tmp_path / "extensions").mkdir(exist_ok=True)
+        (tmp_path / "extensions" / "legion-output-budget.js").write_text(
+            build_output_budget_extension(budget))
+        (tmp_path / "models.json").write_text(json.dumps({"providers": {"custom": {
+            "baseUrl": f"http://127.0.0.1:{srv.server_address[1]}/v1",
+            "api": "openai-completions", "apiKey": "FAKE_KEY",
+            "models": [{"id": "test-model", "name": "test-model", "reasoning": False,
+                        "input": ["text"],
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                        "contextWindow": 100000, "maxTokens": budget}]}}}))
+        env = {**os.environ, "PI_CODING_AGENT_DIR": str(tmp_path), "FAKE_KEY": "sk-test"}
+        proc = subprocess.run(
+            ["pi", "--print", "--mode", "json", "--provider", "custom", "--model", "test-model",
+             "--session-dir", str(tmp_path / "sessions"), *flags, prompt],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False)
+        assert proc.returncode == 0, proc.stderr
+        out = tmp_path / f"{prompt}.txt"
+        out.write_text(proc.stdout + proc.stderr)
+        return out, [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+
+    try:
+        loop_out, _ = turn(500, "solve")
+        final_out, final_events = turn(2048, "wrap", "--continue")
+    finally:
+        srv.shutdown()
+    (cut,) = [m for m in read_pi_turn(loop_out, max_output_tokens=500)[0] if m["role"] == "assistant"]
+    assert (cut["stopReason"], cut["rawStopReason"]) == ("stop", "length")
+    assert pi_output_capped(loop_out, max_output_tokens=500) is True
+    assert not [e for e in final_events if e["type"].startswith("compaction")]
+    assert len(reqs) == 2 and reqs[1]["max_completion_tokens"] == 2048
+    assert any("so the answer is pro" in json.dumps(m) for m in reqs[1]["messages"])
+    assert pi_output_capped(final_out, max_output_tokens=2048) is False
 
 @pytest.mark.skipif(not shutil.which("pi"), reason="needs pinned pi CLI")
 def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):

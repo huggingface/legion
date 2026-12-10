@@ -42,7 +42,10 @@ def build_output_budget_extension(budget: int) -> str:
     stops at `length` with tool calls, Pi fails them with "...was not executed... Re-issue the
     tool call..."; that tool result is replaced (message_end, in place: the model's context,
     the session and Pi's JSON output) by BUDGET_CUT_TOOL_RESULT. A cut at the per-call
-    max_tokens (budget left) keeps Pi's text."""
+    max_tokens (budget left) keeps Pi's text. A text-only message cut at the budget is kept
+    with `stopReason: "stop"` (`rawStopReason` stays "length"): Pi would otherwise take it for
+    a recoverable truncation (`length` below the next turn's smaller maxTokens) and compact
+    at the start of the next (final) turn, out of that turn's allowance."""
     return f"""export default function (pi) {{
   const budget = {int(budget)};
   const budgetCutText = {json.dumps(BUDGET_CUT_TOOL_RESULT)};
@@ -91,6 +94,12 @@ def build_output_budget_extension(budget: int) -> str:
     clampModel(ctx, budget - spent);
     if (message.role === "assistant") {{
       budgetCut = message.stopReason === "length" && spent >= budget;
+      const calls = Array.isArray(message.content)
+        && message.content.some((part) => part?.type === "toolCall");
+      if (budgetCut && !calls) {{  // tool calls keep "length": Pi must refuse truncated ones
+        return {{ message: {{ ...message, stopReason: "stop",
+                             rawStopReason: message.rawStopReason ?? "length" }} }};
+      }}
       return;
     }}
     if (budgetCut && notExecuted(message)) {{
@@ -240,8 +249,15 @@ def terminal_pi_error(
 ) -> str | None:
     """Read native Pi events without treating recovered errors or expected budget aborts
     (Harbor's max_turns or Legion's output-budget extension) as failures."""
+    return _pi_turn_end(path, max_turns, max_output_tokens)[0]
+
+
+def _pi_turn_end(
+    path: Path, max_turns: int | None = None, max_output_tokens: int | None = None
+) -> tuple[str | None, int]:
+    """terminal_pi_error's result, and the turn's output tokens (compactions included)."""
     if (text := read_agent_text(path)) is None:  # never a link the agent planted (mounted)
-        return None
+        return None, 0
     last = None
     completed_turns = 0
     turns_before_last = 0
@@ -312,16 +328,16 @@ def terminal_pi_error(
             )
         )
     ):
-        return None
+        return None, output_tokens
     if last and (last.get("errorMessage") or last.get("stopReason") == "error"):
-        return str(last.get("errorMessage") or "Pi ended with a provider error")
-    return None
+        return str(last.get("errorMessage") or "Pi ended with a provider error"), output_tokens
+    return None, output_tokens
 
 
 def pi_output_capped(path: Path, max_output_tokens: int | None) -> bool:
-    """The Pi turn aborted cleanly at Legion's per-turn output token budget."""
-    return (
-        max_output_tokens is not None
-        and terminal_pi_error(path, max_output_tokens=max_output_tokens) is None
-        and terminal_pi_error(path) is not None
-    )
+    """The Pi turn ended at Legion's per-turn output token budget: aborted cleanly at it, or
+    its output reached it (a text-only cut ends the turn with no aborted call after it)."""
+    if max_output_tokens is None:
+        return False
+    error, output = _pi_turn_end(path, max_output_tokens=max_output_tokens)
+    return error is None and (terminal_pi_error(path) is not None or output >= max_output_tokens)
