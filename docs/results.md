@@ -125,9 +125,35 @@ win using the earliest winning Trial's derived clock and the recorded usage of s
 that ran. A winning clock requires its own session and any peer evidence it depends on.
 A fully graded race with no winner uses the largest worker clock.
 Incomplete evidence leaves the affected task metrics unscored. Each task has equal weight
-in the arm summary. A selector response without a parseable choice leaves Select@k accuracy
-unscored. Complete selector usage still contributes to latency and token totals. Both rate
-flags replay the recorded calls, including those from the selector.
+in the arm summary. After two replies without a valid choice, the selector picks the first
+candidate in prompt order and records `selection.fallback: first_candidate`. Both attempts
+use the same resolved `max_output` budget, regardless of reasoning effort. An invalid first
+reply gets one corrective retry. Prompt order is deterministic and does not use verifier
+grades. Select summary counters count tasks after
+alignment across repeated cohorts; tasks with an incomplete repeat do not contribute counters.
+`fallback` counts scored tasks with at least one fallback choice. `unscored` counts completed
+tasks whose selector ran (`selector_called: true`) but recorded no choice: these legacy parse
+failures count as zero accuracy, while their reward remains unknown. A completed task whose
+selector never ran and has no recorded choice is excluded from both accuracy and reward under
+`selector_missing`. An unmatched recorded choice is excluded, without counting as `unscored`.
+
+`--select K` can replay a team's missing selector even if `selector_configured` is true. Recorded
+attempts, including legacy null picks, are preserved. Pre-existing Select summaries without
+the selection counters are recomputed from `index.jsonl`; if the index is absent, comparison
+warns that the old denominator cannot be recomputed. Incomplete cohorts stay excluded from scores. Complete
+selector usage still contributes to latency and token totals. Both rate flags replay the
+recorded calls, including selector calls.
+
+Derived solo `Select@k` arms use the same task-level `fallback` counter and additionally expose
+`fallback_draws`, the number of fallback draws across their scored tasks. The raw
+`legion.selector.select()` per-task and per-size counters count draws, since a task can have
+several draws. Its `unscored` is zero for completed selections, including explicit fallbacks.
+
+Selector latency headers include `attempts`: bounded, secret-scrubbed reply excerpts, their
+original character counts, parse status (`exact`, `loose`, or `invalid`), and parsed index (one
+based, or null). Offline selector caches retain the same diagnostics and fallback marker in
+call usage. Selector cache identity includes the parsing and retry policy; fill a new cache
+when the policy changes.
 
 ### Team selection
 
@@ -146,15 +172,20 @@ reports the same `selector_configured`, `selection` and selector token fields.
 The team selector reads exactly what a parallel selector reads, one candidate per agent from
 its latest Trial: the first `selector.artifact` file found, else its ATIF trajectory or Pi
 session (agent messages, tool calls with bounded arguments, bounded tool observations) followed
-by its final answer, else the answer alone. Board traffic appears only as the agent's own
-`message_board` calls and their observations; the board export is not read. Candidates are
+by its final answer, else the answer alone. The agent's own tool calls are retained;
+`message_board.read` and `message_board.wait` observations are omitted, including standalone
+polls through Pi/Claude `bash`/`Bash`, Codex `exec_command`, and `shell` argument lists.
+JSON-string arguments and a trailing `2>&1` are supported. Compound commands and unlabelled
+observations mixing polls with other tools are retained. Post observations, other tool results, and agent reasoning
+are retained; the board export is not read. Candidates are
 ordered by agent name, rotated by a hash of the run's name, and share one prompt budget.
 
 The selected team arm is `Select(Team@k)` (`<label> Select(Team@k)` for a labelled arm), next
 to `Team@k`, which keeps the team's mean Trial accuracy. Following Avalon-M1 App. C.2:
 
-- **Accuracy**: the chosen Trial's verifier passes. It is unscored when the team is incomplete
-  or the selector gave no parseable choice.
+- **Accuracy**: the chosen Trial's verifier passes, including an explicitly recorded fallback.
+  A completed recorded null attempt scores zero and increments `unscored`; never-run selectors
+  increment `selector_missing` and are excluded, as are incomplete teams.
 - **Latency**: `team_critical_path_latency + selector_call_latency`. The team's critical path
   is its latest agent clock, message dependencies included; Team@k reports it alone.
 - **Tokens**: `team_tokens + selector_tokens`: the team's output plus the selector's
@@ -214,15 +245,14 @@ itself may be one (`enabled: ${SELECT:-false}`).
 `--selector-spec` resolves an enabled block as the controller does; a spec without one falls
 back to the workers' model and inference.
 
-With `selector.enabled: true` and no `model` or `inference`, the first call uses the workers' explicit `inference.max_tokens` when
+With `selector.enabled: true` and no `model` or `inference`, each attempt uses the workers' explicit `inference.max_tokens` when
 set. The fallback is the loop's per-agent output budget or 32,768 tokens, capped at half the
 known context window. A selector with its own `inference` but no `max_tokens`, and an offline
 `--select` replay whose inference sets none, get a worker's single-turn default the same way:
 32,768 tokens, at most half a known window, so a thinking model is not cut short and the
 candidates keep the other half. Selector requests use the worker turn timeout, with a minimum of 120
-seconds. If the first response needs correction, the selector asks for the choice alone and
-caps the second response at 128 tokens when thinking is disabled; a thinking model keeps its
-full budget.
+seconds. If the first response needs correction, the selector asks once more for the choice
+alone. Both attempts keep the same resolved output budget, including when thinking is disabled.
 
 Selector requests sample as the workers do: with the workers' block, the `temperature`, `top_p`
 and `top_k` their controller pinned ([sampling](open-models.md#sampling)); with

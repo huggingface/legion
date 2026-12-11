@@ -14,7 +14,7 @@ from legion.cli import app
 from legion.evidence import load_paths
 from legion.harbor.results import safe_error
 from legion.models import DEFAULT_PI_MAX_TOKENS, Inference
-from legion.selector import _prompt_budget, cache_config, choose, extract, select
+from legion.selector import _prompt_budget, cache_config, choose, extract, select, select_cohorts
 from legion.selector_config import from_run, from_spec, selector_timeout
 from tests.conftest import make_spec
 from tests.evidence_helpers import row
@@ -244,7 +244,7 @@ def test_small_selector_context_leaves_room_for_candidate_text():
 
 @respx.mock
 @pytest.mark.parametrize('effort,window,first,retry', [
-    ('off', 16384, 8192, 128),  # a corrective retry asks only for the choice
+    ('off', 16384, 8192, 8192),  # both attempts keep the resolved output budget
     (None, 16384, 8192, 8192),  # a thinking model keeps its full budget on the retry too
     (None, None, DEFAULT_PI_MAX_TOKENS, DEFAULT_PI_MAX_TOKENS),
 ])
@@ -306,7 +306,7 @@ def test_selector_halves_context_without_spending_a_choice_attempt():
     usage = []
     assert choose(candidates, model='m', inference=inference, usage=usage) == 1
     requests = [json.loads(call.request.content) for call in route.calls]
-    assert [r['max_tokens'] for r in requests] == [2048, 2048, 2048, 128, 128]
+    assert [r['max_tokens'] for r in requests] == [2048, 2048, 2048, 2048, 2048]
     main = [r['messages'][1]['content'] for r in requests]
     assert all(2 * len(new) == pytest.approx(len(old), abs=50) for old, new in zip(
         main[:3], [*main[1:3], main[4]], strict=True))
@@ -460,11 +460,13 @@ def test_selector_retries_and_counts_both_calls(monkeypatch):
 
 @pytest.mark.parametrize('reply', ['0', '3', '١', '9' * 5000, '', None])
 @respx.mock
-def test_selector_invalid_choices_are_unscored(reply):
+def test_selector_invalid_choices_use_auditable_fallback(reply):
     route = respx.post('http://test/v1/chat/completions').mock(return_value=httpx.Response(200, json={
         'choices': [{'message': {'content': reply}}], 'usage': {}}))
     result = select(_solo_pool(), sizes=[2], model='m', url='http://test/v1', draws=1)
-    assert result['sizes'][2]['accuracy']['mean'] is None
+    assert result['sizes'][2]['accuracy']['tasks'] == 1
+    assert result['sizes'][2]['unscored'] == 0
+    assert result['sizes'][2]['fallback'] == 1
     assert route.call_count == 2
 
 
@@ -712,3 +714,216 @@ def test_reward_metric_scores_solo_selection_by_the_chosen_runs_reward(tmp_path)
                                       '--selector-cache', str(cache)])
     assert result.exit_code == 0, result.output
     assert 'Reward (95% CI)' in result.output and 'solo Select@2' in result.output
+
+
+@pytest.mark.parametrize('reply', [
+    '<choice>2</choice>', '2', '<choice>2</choice><choice>2</choice>',
+    'Format: <choice>k</choice>\n<choice>2</choice>',
+    '<choice>all</choice><choice>Candidate 2</choice>', '<choice>Candidate 2</choice>', '<choice>#2</choice>',
+    '<choice>2.</choice>', 'Candidate 2', 'I choose Candidate 2.', 'The best candidate is 2.',
+    '<think>Candidate 1</think>Candidate 2',
+])
+@respx.mock
+def test_selector_accepts_one_unambiguous_pick(reply):
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': reply}}]})
+    usage = []
+    assert choose([('one', None), ('two', None)], model='m',
+                  inference=Inference(urls=['http://test/v1']), usage=usage) == 1
+    assert route.call_count == 1
+    assert usage[0]['diagnostic']['index'] == 2
+    assert usage[0]['diagnostic']['parse'] in ('exact', 'loose')
+    assert 'fallback' not in usage[0]
+
+
+@pytest.mark.parametrize('reply', [
+    '<choice>k</choice>', '<choice>all</choice>', '<choice>0</choice>',
+    '<choice>1, 2</choice>', '<choice>3</choice>', '<choice>1</choice><choice>2</choice>',
+    'Candidate 1 or Candidate 2', 'Candidate 2 is wrong', '1.5', '-1', '2 candidates',
+    '<choice>2', '<think>Candidate 2', 'I do not choose Candidate 2.',
+    '<choice>1</choice> <choice>2', '<choice>2</choice><choice',
+    '<choice>0</choice><choice>2</choice>', '<choice>3</choice><choice>2</choice>',
+    '<choice>1, 2</choice><choice>2</choice>', '<choice>-1</choice><choice>2</choice>',
+    '<choice>all</choice><choice>Candidate 2</choice><choice>0</choice>',
+])
+@respx.mock
+def test_selector_rejects_ambiguous_or_invalid_picks(reply):
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': reply}}]})
+    usage = []
+    assert choose([('one', None), ('two', None)], model='m',
+                  inference=Inference(urls=['http://test/v1']), usage=usage) == 0
+    assert route.call_count == 2
+    assert all(u['diagnostic']['parse'] == 'invalid' and u['diagnostic']['index'] is None
+               for u in usage)
+    assert usage[-1]['fallback'] == 'first_candidate'
+
+
+@pytest.mark.parametrize('secret', ['selector-secret-value-1234', 'short'])
+@respx.mock
+def test_selector_fallback_cache_and_reply_diagnostics_are_bounded_and_scrubbed(tmp_path, monkeypatch, secret):
+    monkeypatch.setenv('SELECTOR_TEST_KEY', secret)
+    other_secret = 'unrelated-service-credential-54321'
+    monkeypatch.setenv('OTHER_SERVICE_TOKEN', other_secret)
+    reply = secret + other_secret + 'x' * 10000 + other_secret + secret
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': reply}}],
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 3}})
+    cache = tmp_path / 'selector.jsonl'
+    live = select(_solo_pool(), sizes=[2], model='m', url='http://test/v1', draws=1,
+                  cache=cache, api_key_env='SELECTOR_TEST_KEY')
+    assert select(_solo_pool(), sizes=[2], draws=1, cache=cache, offline=True) == live
+    assert live['sizes'][2]['fallback'] == 1
+    assert secret not in cache.read_text()
+    assert other_secret not in cache.read_text()
+    record = json.loads(cache.read_text().splitlines()[-1])['value']
+    for attempt in record['usage']:
+        diagnostic = attempt['diagnostic']
+        assert len(diagnostic['reply']) <= 4000
+        assert diagnostic['reply_chars'] == len(reply)
+        assert '[redacted]' in diagnostic['reply']
+    assert route.call_count == 2
+
+
+@pytest.mark.parametrize('pi', [False, True])
+@pytest.mark.parametrize('name,args', [
+    ('message_board.read', {}), ('message_board.wait', {}),
+    ('bash', {'command': 'legion-tool message_board.read --json \'{"channel": "general"}\''}),
+    ('Bash', {'command': 'legion-tool message_board.read\n'}),
+    ('exec_command', {'cmd': 'legion-tool message_board.wait 2>&1'}),
+    ('shell', ['bash', '-lc', 'legion-tool message_board.read']),
+    ('shell', ['sh', '-c', 'legion-tool message_board.read']),
+    ('shell', ['zsh', '-lc', 'legion-tool message_board.read']),
+    ('shell', ['/bin/bash', '-c', 'legion-tool message_board.read']),
+    ('shell', ['legion-tool', 'message_board.read', '--json', '{"channel": "general"}']),
+    ('shell', {'command': ['bash', '-lc', 'legion-tool message_board.read']}),
+    ('Bash', json.dumps({'command': 'legion-tool message_board.read'})),
+    ('exec_command', json.dumps({'cmd': 'legion-tool message_board.wait'})),
+    ('shell', json.dumps(['bash', '-lc', 'legion-tool message_board.read'])),
+    ('bash', {'command': 'legion-tool message_board.wait'}),
+])
+def test_extraction_omits_board_poll_observations_but_preserves_own_work(tmp_path, pi, name, args):
+    calls = [(name, args, 'board transcript ' * 1000),
+             ('message_board.post', {'body': 'my finding'}, 'posted 7'),
+             ('bash', {'command': 'legion-tool message_board.read && cat proof.txt'}, 'PROOF-OUT-1'),
+             ('bash', {'command': 'legion-tool message_board.read\ncat proof.txt'}, 'PROOF-OUT-2'),
+             ('calculate', {}, '42')]
+    if pi:
+        messages = [{'role': 'user', 'content': 'Problem'}]
+        for tool, arguments, result in calls:
+            messages += [
+                {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Own reasoning'},
+                    {'type': 'toolCall', 'id': 'reused', 'name': tool, 'arguments': arguments}]},
+                {'role': 'toolResult', 'toolCallId': 'reused', 'toolName': tool, 'content': result}]
+        write(tmp_path / 'agent/pi/sessions/s.jsonl',
+              '\n'.join(json.dumps({'message': message}) for message in messages))
+    else:
+        steps = [{'source': 'user', 'message': 'Problem'}]
+        for i, (tool, arguments, result) in enumerate(calls):
+            steps.append({'source': 'agent', 'message': 'Own reasoning', 'tool_calls': [
+                {'tool_call_id': str(i), 'function_name': tool, 'arguments': arguments}],
+                'observation': {'results': [{'source_call_id': str(i), 'content': result}]}})
+        write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': steps}))
+    candidate, problem = extract(tmp_path, '42', [])
+    assert problem == 'Problem'
+    assert 'board transcript' not in candidate
+    assert 'Own reasoning' in candidate and 'my finding' in candidate and 'posted 7' in candidate
+    assert 'Tool observation bash: PROOF-OUT-1' in candidate
+    assert 'Tool observation bash: PROOF-OUT-2' in candidate
+    assert 'Tool observation calculate: 42' in candidate
+    assert candidate.endswith('Final answer: 42')
+
+
+@pytest.mark.parametrize('body', [{}, {'choices': None}, {'choices': []},
+                                 {'choices': [{}]}, {'choices': [{'message': None}]}])
+@respx.mock
+def test_selector_rejects_malformed_success_instead_of_using_fallback(body):
+    route = respx.post('http://test/v1/chat/completions').respond(200, json=body)
+    with pytest.raises(ValueError, match=r'choices\[0\].message'):
+        choose([('one', None), ('two', None)], model='m',
+               inference=Inference(urls=['http://test/v1']), usage=[])
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('plain', [False, True])
+def test_atif_poll_only_and_mixed_observations(tmp_path, mixed, plain):
+    calls = [{'tool_call_id': 'poll', 'function_name': 'Bash',
+              'arguments': {'command': 'legion-tool message_board.read'}}]
+    results = [{'source_call_id': 'poll', 'content': 'BOARD-ONLY'}]
+    if mixed:
+        calls.append({'tool_call_id': 'work', 'function_name': 'exec_command',
+                      'arguments': {'cmd': 'cat work.txt'}})
+        results.append({'source_call_id': 'work', 'content': 'OWN-WORK-OUTPUT'})
+    observation = ('BOARD-ONLY OWN-WORK-OUTPUT' if mixed else 'BOARD-ONLY') if plain else {'results': results}
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'agent', 'message': 'My reasoning', 'tool_calls': calls,
+         'observation': observation}]}))
+    candidate, _ = extract(tmp_path, 'final', [])
+    assert ('OWN-WORK-OUTPUT' in candidate) == mixed
+    assert ('BOARD-ONLY' in candidate) == (plain and mixed)
+    assert 'My reasoning' in candidate and candidate.endswith('Final answer: final')
+
+
+@pytest.mark.parametrize('arguments', [
+    ['cat', 'legion-tool message_board.read'],
+    ['python', '-c', 'legion-tool message_board.read'],
+    ['bash', 'script.sh', 'legion-tool message_board.read'],
+    ['bash', '-lc', 'printf own-work', 'legion-tool message_board.read'],
+    {'command': ['cat', 'legion-tool message_board.read']},
+    json.dumps(['cat', 'legion-tool message_board.read']),
+])
+def test_atif_non_shell_argv_retains_observation(tmp_path, arguments):
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'agent', 'tool_calls': [
+            {'tool_call_id': 'work', 'function_name': 'shell', 'arguments': arguments}],
+         'observation': {'results': [{'source_call_id': 'work', 'content': 'ARGV-OWN-OUTPUT'}]}}
+    ]}))
+    candidate, _ = extract(tmp_path, 'final', [])
+    assert 'Tool observation shell: ARGV-OWN-OUTPUT' in candidate
+
+
+@pytest.mark.parametrize('name', ['bash', 'Bash', 'exec_command', 'shell', 'calculate'])
+@pytest.mark.parametrize('arguments', ['[' * 2000 + '0' + ']' * 2000, 'not JSON'])
+def test_atif_unparseable_arguments_preserve_observations(tmp_path, name, arguments):
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'agent', 'tool_calls': [
+            {'tool_call_id': 'work', 'function_name': name, 'arguments': arguments}],
+         'observation': {'results': [{'source_call_id': 'work', 'content': 'UNPARSED-OUTPUT'}]}}
+    ]}))
+    candidate, _ = extract(tmp_path, 'final', [])
+    assert f'Tool observation {name}: UNPARSED-OUTPUT' in candidate
+
+
+@pytest.mark.parametrize('kind', ['solo', 'cohort'])
+@respx.mock
+def test_null_cached_choice_refills_live_and_names_cache_offline(tmp_path, kind):
+    cache = tmp_path / 'choices.jsonl'
+    inference = Inference(urls=['http://test/v1'])
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '2'}}],
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+
+    def run(offline=False):
+        options = {} if offline else {'model': 'm', 'inference': inference}
+        if kind == 'cohort':
+            return select_cohorts([{'task': 'task', 'name': 'run',
+                                    'candidates': [('one', None), ('two', None)]}],
+                                  cache=cache, offline=offline, **options)
+        return select(_solo_pool(), sizes=[2], draws=1, cache=cache, offline=offline, **options)
+
+    run()
+    records = [json.loads(line) for line in cache.read_text().splitlines()]
+    records[-1]['value']['index'] = None
+    cache.write_text(''.join(json.dumps(record) + '\n' for record in records))
+    with pytest.raises(ValueError, match='cached selector choice is missing') as error:
+        run(offline=True)
+    assert str(error.value).startswith(f'{cache}:')
+    assert route.call_count == 1
+    route.respond(200, json={'choices': [{'message': {'content': '1'}}],
+                            'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+    live = run()
+    assert route.call_count == 2
+    assert json.loads(cache.read_text().splitlines()[-1])['value']['index'] == 1
+    assert run(offline=True) == live
+    assert route.call_count == 2

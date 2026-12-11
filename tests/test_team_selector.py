@@ -528,3 +528,22 @@ def test_a_disabled_selector_needs_none_of_its_variables(tmp_path, monkeypatch):
     path.write_text(template.replace('enabled: true', 'enabled: "false"'))  # a string, not a bool
     with pytest.raises(ValueError, match='valid boolean'):
         Spec.load(path)
+
+
+def test_team_replay_keeps_parse_failures_visible_and_scores_fallback(tmp_path, respx_mock):
+    source = _bucket_run(tmp_path / 'team', 'team', [10, 30])
+    out = tmp_path / 'export'
+    export.export([source], out, export.Secrets(shell=False), prefill_rate=100, decode_rate=10)
+    route = respx_mock.post(REMOTE_URL + '/chat/completions').respond(200, json=_reply('unclear'))
+    cache = tmp_path / 'team-selector.jsonl'
+    live = comparison.compare([out], select=[2], selector_spec=_selector_spec(tmp_path),
+                              selector_cache=cache)
+    arm = live['arms']['Select(Team@2)']
+    assert arm['accuracy']['tasks'] == arm['latency_s']['tasks'] == 1
+    assert arm['accuracy']['mean'] == float(_first(['a1', 'a2'], 'team') == 'a1')
+    assert arm['fallback'] == 1 and arm['unscored'] == 0
+    assert comparison.compare([out], select=[2], selector_cache=cache)['arms'] == live['arms']
+    saved = json.loads(cache.read_text().splitlines()[-1])['value']
+    assert all(u['diagnostic']['parse'] == 'invalid' for u in saved['usage'])
+    assert saved['usage'][-1]['fallback'] == 'first_candidate'
+    assert route.call_count == 2

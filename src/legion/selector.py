@@ -8,6 +8,7 @@ import math
 import os
 import random
 import re
+import shlex
 import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -25,9 +26,11 @@ from legion import export, latency, stats
 from legion.harbor.results import safe_error
 from legion.models import DEFAULT_PI_MAX_TOKENS, Inference
 from legion.selector_config import DEFAULT_SELECTOR_TIMEOUT, artifact_paths
+from legion.worker.harbor import secret_values
 
 MAX_TEXT = 64000
 MAX_OBSERVATION = 4000
+MAX_REPLY = 4000
 DRAWS = 4
 # The selector samples as the workers do: the block's temperature, top_p and top_k (the workers'
 # resolved ones when it inherits their block), else the server's generation config or the
@@ -70,16 +73,69 @@ def _tool_call(name: str, arguments) -> str:
     return f'Tool call {name}: {_cap(arguments, MAX_OBSERVATION)}'
 
 
+def _board_poll(name: str | None, arguments=None) -> bool:
+    if name in ('message_board.read', 'message_board.wait'):
+        return True
+    if name not in ('bash', 'Bash', 'exec_command', 'shell'):
+        return False
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            return False
+    if name in ('bash', 'Bash'):
+        command = arguments.get('command') if isinstance(arguments, dict) else None
+    elif name == 'exec_command':
+        command = arguments.get('cmd') if isinstance(arguments, dict) else None
+    elif name == 'shell':
+        command = arguments.get('command') if isinstance(arguments, dict) else arguments
+        if not isinstance(command, list) or not all(isinstance(arg, str) for arg in command):
+            return False
+        if len(command) >= 2 and command[:2] in (
+                ['legion-tool', 'message_board.read'], ['legion-tool', 'message_board.wait']):
+            return True  # Direct argv runs the poll without a shell interpreting its arguments.
+        if (len(command) != 3 or Path(command[0]).name not in ('bash', 'sh', 'zsh')
+                or command[1] not in ('-c', '-lc')):
+            return False
+        command = command[2]
+    else:
+        return False
+    if not isinstance(command, str):
+        return False
+    command = command.strip()
+    # Only a standalone poll may be omitted. Keep compound commands, substitutions and
+    # multiline scripts, which can also produce the agent's own work.
+    if any(c in command for c in ('\n', '\r', '`', '$')):
+        return False
+    command = re.sub(r'[ \t]+2>&1$', '', command)
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|<>()')
+        lexer.whitespace_split = True
+        lexer.commenters = ''
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    return (len(tokens) >= 2 and tokens[:2] in (
+        ['legion-tool', 'message_board.read'], ['legion-tool', 'message_board.wait'])
+        and not any(token and all(c in ';&|<>()' for c in token) for token in tokens[2:]))
+
+
 def _trajectory_step(step: dict):
     message = _text(step.get('message'))
     if message and step.get('source') == 'agent':
         yield message
     calls = step.get('tool_calls')
-    names = {}
+    names, polls, call_polls = {}, set(), []
     for call in calls if isinstance(calls, list) else ():
         if isinstance(call, dict) and (name := _text(call.get('function_name'))):
+            poll = _board_poll(name, call.get('arguments'))
+            call_polls.append(poll)
             if isinstance(call_id := call.get('tool_call_id'), str):
                 names[call_id] = name
+                if poll:
+                    polls.add(call_id)
+                else:
+                    polls.discard(call_id)
             yield _tool_call(name, call.get('arguments', {}))
     observation = step.get('observation')
     results = observation.get('results') if isinstance(observation, dict) else None
@@ -89,17 +145,24 @@ def _trajectory_step(step: dict):
             if isinstance(result, dict) and (content := _text(result.get('content'))):
                 call_id = result.get('source_call_id')
                 name = names.get(call_id, call_id) if isinstance(call_id, str) else None
+                if isinstance(call_id, str) and call_id in polls:
+                    continue
                 label = f'Tool observation {name}' if name else 'Tool observation'
                 lines.append(f'{label}: {_cap(content, MAX_OBSERVATION)}')
         if lines:
             yield _cap('\n'.join(lines), MAX_OBSERVATION)
     elif text := _text(observation):
+        if call_polls and len(call_polls) == len(calls) and all(call_polls):
+            return
         yield f'Tool observation: {_cap(text, MAX_OBSERVATION)}'
 
 
-def _pi_step(message: dict):
+def _pi_step(message: dict, polls: set[str]):
     content = message.get('content')
     if message.get('role') == 'toolResult':
+        call_id = message.get('toolCallId')
+        if _board_poll(message.get('toolName')) or isinstance(call_id, str) and call_id in polls:
+            return
         if text := _text(content):
             label = f"Tool observation {message['toolName']}" if message.get('toolName') else 'Tool observation'
             yield f'{label}: {_cap(text, MAX_OBSERVATION)}'
@@ -111,6 +174,11 @@ def _pi_step(message: dict):
                     if text := _text(prose):
                         yield text
                     prose.clear()
+                    if isinstance(call_id := block.get('id'), str):
+                        if _board_poll(name, block.get('arguments')):
+                            polls.add(call_id)
+                        else:
+                            polls.discard(call_id)
                     yield _tool_call(name, block.get('arguments', {}))
                 else:
                     prose.append(block)
@@ -129,7 +197,7 @@ def _session_evidence(roots: tuple[Path | None, ...], problem: str | None,
             safe = export.safe_file(root, path.relative_to(root))
             if not safe:
                 continue
-            steps = []
+            steps, polls = [], set()
             with safe.open(errors='replace') as f:
                 for line in f:
                     try:
@@ -144,7 +212,7 @@ def _session_evidence(roots: tuple[Path | None, ...], problem: str | None,
                         if problem and not need_candidate:
                             return None, problem
                     if need_candidate:
-                        steps.extend(_pi_step(message))
+                        steps.extend(_pi_step(message, polls))
             if steps:
                 candidate = '\n\n'.join(steps)
     return candidate, problem
@@ -436,7 +504,9 @@ def _reply(response: httpx.Response, key: str) -> tuple[str, dict]:
     usage = counts
     choices = body.get('choices')
     message = choices[0].get('message') if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
-    content = message.get('content') if isinstance(message, dict) else None
+    if not isinstance(message, dict):
+        raise ValueError('selector response must contain choices[0].message')  # noqa: TRY004
+    content = message.get('content')
     return content if isinstance(content, str) else '', usage
 
 
@@ -456,6 +526,39 @@ def _visible(reply: str) -> str:
         reply = reply[closing.end():]
     reply = re.sub(r'<think>.*?</think>', '', reply, flags=re.DOTALL | re.IGNORECASE)
     return re.sub(r'<think>.*\Z', '', reply, flags=re.DOTALL | re.IGNORECASE)
+
+
+def _parse_choice(reply: str, size: int) -> tuple[int | None, str]:
+    """Accept agreeing complete choices or a standalone pick; never mine prose for digits."""
+    clean = _visible(reply).strip()
+    tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL | re.IGNORECASE)
+
+    def pick(text: str) -> tuple[int | None, str]:
+        text = text.strip()
+        exact = re.fullmatch(r'[0-9]+', text)
+        match = exact or re.fullmatch(
+            r'(?:I\s+(?:choose|select|pick)\s+|(?:the\s+)?best\s+candidate\s+is\s+)?'
+            r'(?:candidate\s*)?#?([0-9]+)[.!]?', text, flags=re.IGNORECASE)
+        number = match[0] if exact else match[1] if match else ''
+        if number and len(number) <= len(str(size)) and 1 <= int(number) <= size:
+            return int(number), 'exact' if exact else 'loose'
+        return None, 'invalid'
+
+    if re.search(r'</?choice\b', clean, flags=re.IGNORECASE):
+        remaining = re.sub(r'<choice>.*?</choice>', '', clean, flags=re.DOTALL | re.IGNORECASE)
+        if re.search(r'<choice', remaining, flags=re.IGNORECASE):
+            return None, 'invalid'
+        valid = []
+        for tag in tags:
+            value = pick(tag)
+            if value[0] is not None:
+                valid.append(value)
+            elif any(char.isnumeric() for char in tag):
+                return None, 'invalid'
+        if valid and len({index for index, _ in valid}) == 1:
+            return valid[0][0], 'exact' if all(status == 'exact' for _, status in valid) else 'loose'
+        return None, 'invalid'
+    return pick(clean)
 
 
 def _prompt_budget(inference: Inference) -> int:
@@ -478,14 +581,14 @@ def _messages(candidates: list[tuple[str, str | None]], budget: int) -> list[dic
 
 def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, model: str,
             inference: Inference, candidates: list[tuple[str, str | None]],
-            budget: int, usage: list[dict]) -> int | None:
+            budget: int, usage: list[dict], *, env=None) -> int:
     max_output = _max_output(inference)
+    secrets = export.Secrets(secret_values(env or {}, values=[key]), shell=False)
     size = len(candidates)
     messages = _messages(candidates, budget)
     correction = []
     for attempt in range(2):
-        limit = min(max_output, 128) if attempt and inference.reasoning_effort == 'off' else max_output
-        payload = {'model': inference.request_model(model), 'max_tokens': limit,
+        payload = {'model': inference.request_model(model), 'max_tokens': max_output,
                    **inference.sampling_params()}
         if (kwargs := inference.thinking_template_kwargs()) is not None:
             payload['chat_template_kwargs'] = kwargs
@@ -507,22 +610,28 @@ def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, m
                 break
         reply, counts = _reply(response, key)
         usage.append(counts)
+        index, status = _parse_choice(reply, size)
+        # Scrub before truncating so an excerpt cannot retain part of a known credential.
+        redacted = reply.replace(key, '[redacted]') if key else reply
+        diagnostic = {'reply': _cap(secrets.clean(redacted.encode()).decode(), MAX_REPLY),
+                      'reply_chars': len(reply), 'parse': status, 'index': index}
+        counts['diagnostic'] = diagnostic
+        if index is not None:
+            return index
         clean = _visible(reply)
-        tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL | re.IGNORECASE)
-        match = re.fullmatch(r'\s*([0-9]+)\s*', tags[-1] if tags else clean)
-        number = match[1] if match else ''
-        if number and len(number) <= len(str(size)) and 1 <= int(number) <= size:
-            return int(number)
         if attempt == 0:
             if visible := clean.strip()[-1000:]:
                 correction.append({'role': 'assistant', 'content': visible})
             correction.append({'role': 'user', 'content':
                                f'Do not explain further. Finish with only <choice>k</choice> for an integer k from 1 to {size}.'})
-    return None
+    # Prompt order is already deterministic (and randomized across runs/draws). No verifier
+    # reward or task-specific answer normalization participates in the fallback.
+    usage[-1]['fallback'] = 'first_candidate'
+    return 1
 
 
 def choose(candidates: list[tuple[str, str | None]], *, model: str, inference: Inference,
-           usage: list[dict], env=None, namespace: str = '', timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> int | None:
+           usage: list[dict], env=None, namespace: str = '', timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> int:
     """Make one choice among finished candidates, returning a zero-based index."""
     if len(candidates) < 2 or any(not _text(text) for text, _ in candidates):
         raise ValueError('selection requires at least two candidates with text')
@@ -533,11 +642,11 @@ def choose(candidates: list[tuple[str, str | None]], *, model: str, inference: I
     calls = []
     try:
         with httpx.Client(timeout=timeout, headers=headers) as client:
-            index = _choose(client, endpoints, 0, key, model, inference, candidates, _prompt_budget(inference), calls)
+            index = _choose(client, endpoints, 0, key, model, inference, candidates, _prompt_budget(inference), calls, env=env)
     except (httpx.HTTPError, httpx.StreamError) as exc:
         raise ValueError(safe_error(exc, [key])) from None
     usage.extend(calls)
-    return index - 1 if index is not None else None
+    return index - 1
 
 
 def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
@@ -612,7 +721,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         continue
                     if n == 1:
                         values[n] = {metric: statistics.fmean(grade(r) for r in pool),
-                                     'scored': m, 'unscored': 0,
+                                     'scored': m, 'unscored': 0, 'fallback': 0,
                                      'latency': statistics.fmean(r['latency'] for r in pool) if pool_has_latency else None,
                                      'output_tokens': statistics.fmean(r['output'] for r in pool) if all(r['output'] is not None for r in pool) else None}
                         continue
@@ -623,7 +732,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         rng.shuffle(candidates)
                         texts = [r['candidate'] for r in candidates]
                         messages = _messages(texts, budget_chars)
-                        identity = {'version': 5, **cache_identity, 'messages': messages, 'task': task,
+                        identity = {'version': 8, **cache_identity, 'messages': messages, 'task': task,
                                     'size': n, 'draw': draw, 'seed': seed, 'sampling': SAMPLING}
                         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
                         offset = request_number
@@ -633,12 +742,16 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                                 result = saved.get(digest)
                             if result is not None and result['size'] != n:
                                 raise ValueError(f'{cache}: cached selector size does not match draw')
+                            if result is not None and result['index'] is None:
+                                if offline:
+                                    raise ValueError(f'{cache}: cached selector choice is missing; refill the cache live')
+                                result = None
                             if result is None:
                                 if offline:
                                     raise ValueError(f'{cache}: missing selector draw for {task}, size {n}; run selection live to fill the cache')
                                 usage = []
                                 index = _choose(client, endpoints, offset, key, model, inference,
-                                                texts, budget_chars, usage)
+                                                texts, budget_chars, usage, env=env)
                                 result = {'index': index, 'size': n, 'usage': usage}
                                 with cache_lock:
                                     saved[digest] = result
@@ -660,12 +773,14 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         critical = max(r['latency'] for r in candidates) + selector_latency if pool_has_latency and selector_latency is not None else None
                         output = (n * c1 + sum(u['completion_tokens'] for u in usage)
                                   if c1 is not None and all(u.get('completion_tokens') is not None for u in usage) else None)
-                        outcomes.append({'correct': grade(candidates[index - 1]) if index is not None else None,
+                        outcomes.append({'correct': grade(candidates[index - 1]),
+                                         'fallback': bool(usage[-1].get('fallback')),
                                          'latency': critical, 'output_tokens': output})
                     scored = [x['correct'] for x in outcomes if x['correct'] is not None]
                     latencies = [x['latency'] for x in outcomes if x['latency'] is not None]
                     values[n] = {metric: statistics.fmean(scored) if scored else None,
-                                 'scored': len(scored), 'unscored': draws - len(scored),
+                                 'scored': len(scored), 'unscored': 0,
+                                 'fallback': sum(x['fallback'] for x in outcomes),
                                  'latency': statistics.fmean(latencies) if len(latencies) == len(outcomes) and latencies else None,
                                  'output_tokens': statistics.fmean(x['output_tokens'] for x in outcomes)
                                  if outcomes and all(x['output_tokens'] is not None for x in outcomes) else None}
@@ -682,7 +797,8 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
         by_size[n] = {metric: stats.summary(field(metric), seed),
                       'latency_s': stats.summary(field('latency'), seed),
                       'output_tokens': statistics.fmean(outputs) if outputs and len(outputs) == sum(value is not None for value in task_values) else None,
-                      'insufficient_pool_tasks': sum(value is None for value in task_values)}
+                      'insufficient_pool_tasks': sum(value is None for value in task_values),
+                      'unscored': sum(field('unscored')), 'fallback': sum(field('fallback'))}
     return {'model': model, 'draws': draws, 'sizes': by_size,
             'tokens_by_size': {n: _telemetry(records) for n, records in sorted(calls_by_size.items())},
             'per_task': task_results}
@@ -693,7 +809,7 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
                    timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> list[dict]:
     """One choice per fixed cohort, such as a team's agents, as the controller makes it once
     the run has ended. Each cohort is {'task', 'name', 'candidates': [(text, problem)]}, its
-    candidates in prompt order. Returns {'index': zero-based or None, 'usage'} per cohort.
+    candidates in prompt order. Returns {'index': zero-based, 'usage'} per cohort.
     Choices are cached by their prompt, so a cache replays them offline."""
     if offline:
         if cache is None:
@@ -719,7 +835,7 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
     for cohort in cohorts:
         messages = _messages(cohort['candidates'], budget)
         keys.append(hashlib.sha256(json.dumps({
-            'version': 1, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
+            'version': 4, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
             'size': len(cohort['candidates']), 'sampling': SAMPLING}, sort_keys=True).encode()).hexdigest())
     with (nullcontext(None) if offline else httpx.Client(timeout=timeout, headers=headers, limits=limits)) as client, \
             ThreadPoolExecutor(max_workers=workers) as executor:
@@ -728,13 +844,17 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
             result = saved.get(digest)
             if result is not None and result['size'] != size:
                 raise ValueError(f'{cache}: cached selector size does not match the cohort')
+            if result is not None and result['index'] is None:
+                if offline:
+                    raise ValueError(f'{cache}: cached selector choice is missing; refill the cache live')
+                result = None
             if result is None:
                 if offline:
                     raise ValueError(f"{cache}: missing selection for {cohort['task']} ({cohort['name']}); "
                                      'run selection live to fill the cache')
                 usage = []
                 index = _choose(client, endpoints, number, key, model, inference, cohort['candidates'],
-                                budget, usage)
+                                budget, usage, env=env)
                 result = {'index': index, 'size': size, 'usage': usage}
                 with lock:
                     if cache:
@@ -752,4 +872,4 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
         except BaseException:
             executor.shutdown(wait=True, cancel_futures=True)
             raise
-    return [{'index': r['index'] - 1 if r['index'] is not None else None, 'usage': r['usage']} for r in results]
+    return [{'index': r['index'] - 1, 'usage': r['usage']} for r in results]

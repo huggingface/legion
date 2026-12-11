@@ -81,10 +81,13 @@ def _evaluate(spec: SwarmSpec, agents: dict[str, Path], env: Mapping[str, str]) 
                                 usage=usage, env=env, namespace=spec.namespace, timeout=timeout)
     except (ValueError, httpx.HTTPError, httpx.StreamError) as exc:
         raise SelectionError(safe_error(exc, [env.get(inference.key_env or "", "")])) from None
-    winner = order[index] if index is not None else None
+    winner = order[index]
     header = {"format": latency.FORMAT, "agent": latency.SELECTOR, "after": names,
               "model": model, "sources": int(bool(usage)), "skipped": 0,
-              "selected": {"agent": names[winner], "trial": trials[winner]} if winner is not None else None}
+              "selected": {"agent": names[winner], "trial": trials[winner]}}
+    if usage and usage[-1].get("fallback"):
+        header["selected"]["fallback"] = usage[-1]["fallback"]
+    header["attempts"] = [u["diagnostic"] for u in usage if "diagnostic" in u]
     # All calls follow the worker barrier, and a corrective call follows the first.
     ts = time.time()
     calls = []

@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 from legion import comparison, evidence, export, latency, stats, tracker
 from legion.cli import app
 from legion.evidence import load_paths
+from legion.models import Inference
 from legion.selector import select
 from tests.evidence_helpers import make_two_agent_bundle, row
 from tests.test_export import T0, jsonl, pi_entries, pi_session, trial_result, write
@@ -242,19 +243,20 @@ def test_paired_speedup_is_ratio_of_means_and_cli_exposes_sample_sizes(tmp_path)
                          'mode': 'parallel', 'planned_agents': 1, 'latency_complete': True,
                          'new_prefill': 0, 'agent_latency_s': seconds, 'worker_latency_complete': True,
                          'reward': reward, 'axes': {'arm': name}})
-    # A native unparsed selector retains latency even though it drops out of accuracy.
-    rows = [{**r, 'reward': 1, 'selector_configured': True, 'latency_s': r['agent_latency_s'],
+    # A completed null selection counts as an accuracy failure and retains latency.
+    rows = [{**r, 'reward': 1, 'selector_configured': True, 'selector_called': True, 'latency_s': r['agent_latency_s'],
              'selection': {'agent': 'a', 'trial': 't1'} if r['reward'] else None} for r in rows]
     (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
     data = comparison.compare([tmp_path], baseline='baseline Select@1')
     pair = next(p for p in data['pairwise']
                 if p['baseline'] == 'baseline Select@1' and p['arm'] == 'other Select@1')
     assert pair['speedup'] == {'mean': 11 / 21, 'median': 5.025, 'ci95': [0.05, 10], 'tasks': 2}
-    assert pair['accuracy']['tasks'] == 1 and pair['latency']['tasks'] == 2
+    assert pair['accuracy']['tasks'] == 2 and pair['latency']['tasks'] == 2
+    assert data['arms']['other Select@1']['unscored'] == 1
     result = CliRunner().invoke(app, ['results', str(tmp_path), '--baseline', 'baseline Select@1'])
     assert result.exit_code == 0, result.output
     assert 'other Select@1 vs baseline Select@1: speedup 0.52×' in result.output
-    assert '(accuracy 1, latency 2, speedup 2)' in result.output
+    assert '(accuracy 2, latency 2, speedup 2)' in result.output
 
 
 def test_speedup_keeps_zero_denominator_tasks_in_the_pair():
@@ -735,3 +737,133 @@ inference:
         results.append(json.loads(result.output)['arms'][f'{tmp_path.name} Vote@8']['accuracy'])
     assert results[0] == results[1]
     assert route.call_count == 2
+
+
+@pytest.mark.parametrize('mode,arm', [('team', 'Select(Team@2)'), ('parallel', 'Select@2')])
+def test_selection_denominators_expose_completed_nulls_and_fallbacks(mode, arm):
+    rows = []
+    for task, selection in [('null', None), ('fallback', {'agent': 'a', 'trial': 't1',
+                                                       'fallback': 'first_candidate'}),
+                            ('picked', {'agent': 'a', 'trial': 't1'})]:
+        for agent in ('a', 'b'):
+            rows.append({'job': task, 'task': task, 'agent': agent, 'trial': 't1',
+                         'mode': mode, 'planned_agents': 2, 'reward': 1,
+                         'selector_configured': True, 'selector_called': True,
+                         'selection': selection, 'latency_complete': True, 'latency_s': 2,
+                         'worker_latency_complete': True, 'agent_latency_s': 1,
+                         'tokens': {'output': 10, 'total_input': 20},
+                         'selector_input_tokens': 5, 'selector_output_tokens': 3})
+    summary = evidence.summarize(rows)['arms'][arm]
+    assert summary['accuracy']['tasks'] == summary['latency_s']['tasks'] == 3
+    assert summary['accuracy']['mean'] == pytest.approx(2 / 3)
+    assert summary['unscored'] == 1 and summary['fallback'] == 1
+    incomplete = [{**r, 'agent_outcome': 'harness_error'} for r in rows]
+    summary = evidence.summarize(incomplete)['arms'][arm]
+    assert summary['accuracy']['tasks'] == 0
+    assert summary['unscored'] == summary['fallback'] == 0
+
+
+def _selection_rows(task, selection, *, called=True, job=None):
+    return [{'job': job or task, 'task': task, 'agent': agent, 'trial': 't1',
+             'mode': 'team', 'planned_agents': 2, 'reward': 1,
+             'selector_configured': True, 'selector_called': called, 'selection': selection,
+             'worker_latency_complete': True, 'agent_latency_s': 1,
+             'latency_complete': called, 'latency_s': 2,
+             'tokens': {'output': 10, 'total_input': 20},
+             'selector_input_tokens': 5, 'selector_output_tokens': 3}
+            for agent in ('a', 'b')]
+
+
+@pytest.mark.parametrize('metric', ['accuracy', 'reward'])
+def test_selection_accounting_distinguishes_missing_unmatched_and_null(metric):
+    rows = (_selection_rows('null', None) + _selection_rows('missing', None, called=False)
+            + _selection_rows('unmatched', {'agent': 'a', 'trial': 'old'})
+            + _selection_rows('fallback', {'agent': 'a', 'trial': 't1', 'fallback': 'first_candidate'})
+            + _selection_rows('picked', {'agent': 'a', 'trial': 't1'}))
+    arm = evidence.summarize(rows, metric=metric)['arms']['Select(Team@2)']
+    assert arm['unscored'] == 1 and arm['fallback'] == 1 and arm['selector_missing'] == 1
+    assert arm[metric]['tasks'] == (3 if metric == 'accuracy' else 2)
+    assert arm[metric]['mean'] == pytest.approx(2 / 3 if metric == 'accuracy' else 1)
+
+
+@pytest.mark.parametrize('metric', ['accuracy', 'reward'])
+def test_selection_counts_exclude_tasks_with_incomplete_repeats(metric):
+    fallback = {'agent': 'a', 'trial': 't1', 'fallback': 'first_candidate'}
+    rows = []
+    for name, selection, called in [('null', None, True), ('fallback', fallback, True),
+                                     ('missing', None, False)]:
+        rows += _selection_rows(name, selection, called=called)
+        partial = _selection_rows(name, selection, called=called, job=name + '-partial')
+        partial[1]['agent_outcome'] = 'harness_error'
+        rows += partial
+    rows += _selection_rows('picked', {'agent': 'a', 'trial': 't1'})
+    arm = evidence.summarize(rows, metric=metric)['arms']['Select(Team@2)']
+    assert arm[metric]['tasks'] == 1
+    assert arm['unscored'] == arm['fallback'] == arm['selector_missing'] == 0
+
+
+@pytest.mark.parametrize('missing_counter', ['unscored', 'selector_missing'])
+def test_legacy_select_summary_recomputed_or_warns_without_index(tmp_path, missing_counter):
+    rows = _selection_rows('null', None)
+    (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    old = evidence.summarize(rows)
+    arm = old['arms']['Select(Team@2)']
+    del arm[missing_counter]
+    arm['accuracy']['mean'] = None
+    arm['accuracy']['tasks'] = 0
+    (tmp_path / 'summary.json').write_text(json.dumps(old))
+    current = comparison.compare([tmp_path])['arms']['Select(Team@2)']
+    assert current['unscored'] == 1 and current['accuracy']['tasks'] == 1
+    (tmp_path / 'index.jsonl').unlink()
+    with pytest.warns(UserWarning, match='legacy Select summary.*index.jsonl is absent'):
+        comparison.compare([tmp_path])
+
+
+@respx.mock
+def test_select_teams_replays_missing_selector_but_preserves_recorded_attempts():
+    rows = (_selection_rows('missing', None, called=False)
+            + _selection_rows('legacy-null', None)
+            + _selection_rows('picked', {'agent': 'a', 'trial': 't1'}))
+    for entry in rows:
+        entry['_candidate'] = (entry['agent'], 'problem')
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>2</choice>'}}],
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+    replayed, count = evidence.select_teams(rows, [2], model='m',
+                                          inference=Inference(urls=['http://test/v1']))
+    assert route.call_count == 1 and count == 3
+    missing = [r for r in replayed if r['task'] == 'missing']
+    assert all(r['selector_called'] and r['selection'] for r in missing)
+    assert next(r for r in replayed if r['task'] == 'legacy-null')['selection'] is None
+    arm = evidence.summarize(replayed)['arms']['Select(Team@2)']
+    assert arm['accuracy']['tasks'] == 3 and arm['selector_missing'] == 0
+    assert arm['unscored'] == 1
+
+
+@respx.mock
+def test_derived_select_counts_tasks_and_exposes_fallback_draws(tmp_path):
+    rows = [row('one', 'task', 'right', 1, 10, 1), row('two', 'task', 'wrong', 0, 20, 2)]
+    (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    spec = tmp_path / 'selector.yaml'
+    spec.write_text('name: test\ncompute: slurm\nbucket_id: example/test\ntask:\n  repo: example/tasks\n  selector: task\n  revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nmodel: m\ninference:\n  urls: [http://test/v1]\n')
+    respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': 'unclear'}}],
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+    data = comparison.compare([tmp_path], select=[2], selector_spec=spec, selector_draws=3)
+    arm = next(value for value in data['arms'].values() if value['kind'] == 'select')
+    assert arm['accuracy']['tasks'] == arm['fallback'] == 1
+    assert arm['fallback_draws'] == 3 and arm['unscored'] == arm['selector_missing'] == 0
+
+
+@pytest.mark.parametrize('metric', ['accuracy', 'reward'])
+def test_native_selection_counters_count_tasks_not_repeated_cohorts(metric):
+    rows = []
+    for name, selection, called in [
+        ('fallback', {'agent': 'a', 'trial': 't1', 'fallback': 'first_candidate'}, True),
+        ('null', None, True), ('missing', None, False),
+    ]:
+        for repeat in range(2):
+            rows += _selection_rows(name, selection, called=called, job=f'{name}-{repeat}')
+    arm = evidence.summarize(rows, metric=metric)['arms']['Select(Team@2)']
+    assert arm['fallback'] == arm['unscored'] == arm['selector_missing'] == 1
+    assert arm[metric]['tasks'] == (2 if metric == 'accuracy' else 1)
