@@ -6,6 +6,7 @@ request it already accepted; the bucket API has no compare-and-swap ownership fe
 """
 
 import asyncio
+import logging
 import multiprocessing
 import os
 import re
@@ -17,6 +18,8 @@ from pathlib import Path
 from legion.hub_retry import _chain as exception_chain
 from legion.hub_retry import retry
 from legion.worker.sync import BucketStore, HubBucketStore
+
+log = logging.getLogger(__name__)
 
 STORAGE_TIMEOUT = 90.0
 
@@ -57,6 +60,14 @@ class RepoCheckpoint:
         self.generation = 0
 
     @property
+    def location(self):
+        if self.path is not None:
+            return str(self.path)
+        if isinstance(self.bucket, HubBucketStore):
+            return f"hf://buckets/{self.bucket.bucket_id}/{self.bucket.base}{self.key}"
+        return self.key
+
+    @property
     def writable(self):
         return self._writable
 
@@ -88,6 +99,8 @@ class RepoCheckpoint:
                         shutil.rmtree(folder)
                 except FileNotFoundError:
                     pass  # Another startup may already have swept this abandoned directory.
+                except OSError as exc:
+                    log.warning("Cannot remove stale local_repo staging %s: %s", folder, exc)
 
     async def _transfer(self, operation, filename, *, deadline, pending=None):
         """Bound storage and reap the child before releasing staging or publication locks."""

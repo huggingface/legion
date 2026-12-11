@@ -1071,6 +1071,11 @@ def rebuild_from_jobs(store: Store, jobs: JobsClient, now: datetime) -> list[Act
                     jobs.cancel(j.job_id, namespace=spec.namespace)
                     actions.append(Action("cancel", wid, j.job_id))
             j, type_name = keep
+            # A job can outlive the controller's last checkpoint of its launch identity.
+            if run_id := j.env.get("LEGION_RUN_ID"):
+                with store.transaction():
+                    if store.get_control(spec.swarm, "run_identity") is None:
+                        store.put_control(spec.swarm, "run_identity", run_id)
             if w is None:
                 idx = int(wid.rsplit("-w", 1)[-1]) if wid.rsplit("-w", 1)[-1].isdigit() else 0
                 store.insert_worker(wid, spec.swarm, type_name, idx, t)

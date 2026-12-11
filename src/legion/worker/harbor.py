@@ -354,6 +354,10 @@ class HarborHost:
             # a resource without the add hook gets the type's roster, as the upstream launcher
             # gives it; one with it is told each agent placed here (adapters/harbor.py)
             options = for_backend(h.resources, config.environment.backend)
+            if ("local_repo" in options and self.repo_checkpoint is not None
+                    and self.repo_checkpoint.identity is None):
+                raise ValueError("Durable local_repo needs LEGION_RUN_ID; use legion launch or set "
+                                 "a stable run ID on manually started workers")
             with exposed():  # the plugins read their tokens (token_env) from os.environ
                 resources = Resources(
                     config.resources_dir, options, run_dir=self.root,

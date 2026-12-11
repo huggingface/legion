@@ -140,7 +140,7 @@ Snapshot creation uses the same push lock as exports; storage I/O runs after rel
 lock. Uploads are serialized separately and carry increasing generations. Changed state is
 also checkpointed during ordinary resource shutdown, with a 125-second shutdown budget.
 Preemption bypasses resource shutdown: recovery relies on the checkpoints already acknowledged.
-An empty-seed repository is checkpointed when it starts, before any agent publishes. Restoring
+The seed repository is checkpointed when it starts, before any agent publishes. Restoring
 an unchanged durable copy does not re-bundle or re-upload it; the next ref/log change does.
 
 On Slurm, the checkpoint is an atomic file replacement at
@@ -161,8 +161,11 @@ identity survive, and new agents attach at the seed and merge current `main` wit
 
 An unreadable or corrupt durable checkpoint fails startup instead of seeding an empty repository.
 If no durable copy exists and local state belongs to an earlier run (including legacy state
-without an identity), the worker discards that repo, initial marker, push log and quota state,
-logs a warning, and seeds fresh.
+without an identity), the worker moves that repo, initial marker, push log and quota state
+into a `discarded-*` folder in its resource state directory, logs the saved path, and seeds
+fresh. Keep that folder until its Git history has been recovered or is no longer needed.
+Stale `tmp*` scratch directories on the node are cleaned on startup after four minutes;
+`discarded-*` backups are retained.
 Checkpoint writes publish only complete archives, and a failed checkpoint returns no push
 success. Git may already have updated its refs locally. Retrying the push retries storage even when
 Git considers the push up to date. Storage errors return HTTP 503 with a retry message.
@@ -192,3 +195,11 @@ bucket object could then contain the older snapshot. Avoiding this window requir
 server-side writes or an immutable checkpoint journal; neither is provided here. Local atomic
 renames publish only complete files. Staging files are owned and cleaned by the parent after
 client cancellation, and abandoned shared-disk staging directories are swept once stale.
+
+A **checkpoint belongs to another run** error is distinct from corruption and names the exact
+shared file or bucket object. To resume the original run, restore its controller state and
+`LEGION_RUN_ID`; live HF Jobs workers can supply the missing ID after a controller restart.
+For a fresh run, prefer a new run directory/bucket prefix. If intentionally reusing storage,
+retire all workers, back up the named checkpoint, and remove only that file/object before
+restarting. Do not delete the rest of the run's results. Manually started workers using durable
+`local_repo` must set a stable `LEGION_RUN_ID`; normal controller launches supply it automatically.

@@ -380,8 +380,11 @@ async def test_incompatible_checkpoint_never_installs_over_local_state(tmp_path,
     restored = local_repo.Resource(options, state_dir=state, agents=[], secrets=[])
     restored.checkpoint_store = RepoCheckpoint(
         path=snapshot, identity="launch-b" if mismatch == "run" else "launch-a")
-    with pytest.raises(RuntimeError, match="checkpoint is corrupt or incompatible"):
+    message = "belongs to another run" if mismatch == "run" else "checkpoint is corrupt or incompatible"
+    with pytest.raises(RuntimeError, match=message) as error:
         await restored.start()
+    if mismatch == "run":
+        assert str(snapshot) in str(error.value) and "back up and remove only this checkpoint" in str(error.value)
     assert (state / "initial.json").read_bytes() == initial
     assert local_repo.refs(state / "repo.git") == before
     assert snapshot.read_bytes() == previous
@@ -565,7 +568,9 @@ async def test_missing_durable_copy_never_adopts_local_state_from_another_run(tm
     first = local_repo.Resource({"workspace": "/app"}, state_dir=state, agents=[], secrets=[])
     first.checkpoint_store = RepoCheckpoint(path=snapshot, identity="first-launch")
     await first.start()
-    git_out("-C", str(first.repository), "update-ref", "refs/heads/old-run", first.seed_commit)
+    old_commit = git_out("-C", str(first.repository), "commit-tree", "main^{tree}", "-p", "main",
+                         "-m", "pre-upgrade work")
+    git_out("-C", str(first.repository), "update-ref", "refs/heads/old-run", old_commit)
     await first.stop()
     snapshot.unlink()
     if legacy:
@@ -582,7 +587,12 @@ async def test_missing_durable_copy_never_adopts_local_state_from_another_run(tm
         assert local_repo.refs(second.repository) == {"refs/heads/main": second.seed_commit}
         assert not (state / "pushes.jsonl").exists()
         assert json.loads((state / "quota.json").read_text())["pending"] == {}
-        assert "Discarding local_repo state from another run" in caplog.text
+        saved, = state.glob("discarded-*")
+        assert git_out("-C", str(saved / "repo.git"), "rev-parse", "old-run") == old_commit
+        assert json.loads((saved / "initial.json").read_text())["initial_commit"] == first.seed_commit
+        assert (saved / "pushes.jsonl").read_text() == "old run push log\n"
+        assert (saved / "quota.json").read_text() == "old quota state"
+        assert "Moved local_repo state from another run" in caplog.text and str(saved) in caplog.text
     finally:
         await second.stop()
 
@@ -698,3 +708,45 @@ async def test_bucket_retry_after_and_redacted_status(tmp_path, status, text_onl
             await checkpoint.transfer("load", tmp_path / "download.tar", deadline=started + 10)
         assert "must-not-leak" not in str(error.value) and "https://" not in str(error.value)
         assert (bucket.root / "load-failures").read_text() == "1"  # permanent errors are not retried
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="permission failure requires an unprivileged user")
+async def test_undeletable_staging_does_not_block_checkpoint_io(tmp_path, caplog):
+    checkpoint = RepoCheckpoint(path=tmp_path / "shared" / "repo.tar")
+    checkpoint.path.parent.mkdir()
+    checkpoint.path.write_bytes(b"good")
+    stale = checkpoint.path.parent / ".repo.tar.undeletable.tmp"
+    stale.mkdir()
+    (stale / "snapshot.tar").write_bytes(b"partial")
+    os.utime(stale, (time.time() - 1000, time.time() - 1000))
+    stale.chmod(0o500)
+    try:
+        downloaded = tmp_path / "download.tar"
+        assert await checkpoint.transfer("load", downloaded, deadline=time.monotonic() + 10)
+        assert downloaded.read_bytes() == b"good"
+        downloaded.write_bytes(b"new complete snapshot")
+        await checkpoint.publish(downloaded, 1, deadline=time.monotonic() + 10)
+        assert checkpoint.path.read_bytes() == b"new complete snapshot"
+        assert stale.is_dir() and "Cannot remove stale local_repo staging" in caplog.text
+    finally:
+        stale.chmod(0o700)
+
+
+async def test_start_sweeps_stale_node_scratch_but_retains_recent_work_and_backups(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    stale, recent, saved = state / "tmp-old", state / "tmp-recent", state / "discarded-previous"
+    for folder in (stale, recent, saved):
+        folder.mkdir()
+        (folder / "repository.bundle").write_bytes(b"scratch or backup")
+    os.utime(stale, (time.time() - 1000, time.time() - 1000))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (state / "tmp-symlink").symlink_to(outside, target_is_directory=True)
+    resource = local_repo.Resource({"workspace": "/app"}, state_dir=state, agents=[], secrets=[])
+    try:
+        await resource.start()
+        assert not stale.exists() and recent.is_dir() and saved.is_dir()
+        assert outside.is_dir() and (state / "tmp-symlink").is_symlink()
+    finally:
+        await resource.stop()

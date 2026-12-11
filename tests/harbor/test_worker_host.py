@@ -630,8 +630,9 @@ def test_secret_values_follow_templates_only_under_secret_names(monkeypatch):
     assert {"the-real-key-value", "literal-default-123", "plain-name-default"} <= found
 
 
+@pytest.mark.parametrize("identity", ["host-test", None])
 async def test_worker_host_supplies_checkpoint_store_before_local_repo_start(world, tmp_path,
-                                                                             monkeypatch):
+                                                                             monkeypatch, identity):
     # Fake the container engine, never pull images or retry a missing Docker installation.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -649,9 +650,14 @@ async def test_worker_host_supplies_checkpoint_store_before_local_repo_start(wor
     spec = Spec.load(tmp_path / "spec.yaml", env={})
     bundle = build_tool_bundle(spec.tools_dir, spec.tools, tmp_path / "tools.tar.gz")
     ts = compile_spec(spec, TASK, bundle).types["agent"]
-    checkpoint = RepoCheckpoint(path=tmp_path / "durable.tar", identity="host-test")
+    checkpoint = RepoCheckpoint(path=tmp_path / "durable.tar", identity=identity)
     host = HarborHost(tmp_path / "host", repo_checkpoint=checkpoint)
     try:
+        if identity is None:
+            with pytest.raises(ValueError, match="needs LEGION_RUN_ID"):
+                await host.prepare(ts)
+            assert not checkpoint.path.exists()
+            return
         await host.prepare(ts)
         resource = host.resources.providers["local_repo"]
         assert resource.checkpoint_store is checkpoint

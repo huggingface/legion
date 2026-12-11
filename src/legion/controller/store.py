@@ -996,7 +996,9 @@ class Store:
         return a["type"] in h.get("types", {}) or a["name"] in h.get("agents", {})
 
     # ----------------------------------------------------------------- controls
-    # Controller settings kept across restarts: `ramp:<type>` start times. Rows of removed
+    # Controller settings kept across restarts: `ramp:<type>` start times and the non-secret
+    # `run_identity` recovered from worker jobs when a launch predates the last DB checkpoint.
+    # Rows of removed
     # features (`notice:`, `broadcast:`, `policy_mutes`) may linger in old databases; unread.
 
     def get_control(self, swarm: str, key: str) -> Any:

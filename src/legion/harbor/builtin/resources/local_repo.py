@@ -82,6 +82,10 @@ EMPTY_SEED = ("tree {tree}\nauthor legion <legion@legion.invalid> 946684800 +000
               "committer legion <legion@legion.invalid> 946684800 +0000\n\nEmpty seed\n")
 
 
+class CheckpointRunMismatch(RuntimeError):
+    """A readable checkpoint belongs to another run, rather than being corrupt."""
+
+
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -347,6 +351,7 @@ class Resource:
         self.lock = (self.state_dir / "server.lock").open("a+b")  # one worker per state
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await asyncio.to_thread(self._sweep_scratch)
             if self.checkpoint_store is not None:
                 await self._restore_checkpoint()
             await asyncio.to_thread(self._init_repository)
@@ -373,10 +378,13 @@ class Resource:
         initial = self.state_dir / "initial.json"
         if (not self._restored and initial.is_file() and self.checkpoint_store is not None
                 and json.loads(initial.read_text()).get("run_identity") != self.checkpoint_store.identity):
-            log.warning("Discarding local_repo state from another run: no durable checkpoint exists")
-            shutil.rmtree(self.repository, ignore_errors=True)
-            for name in ("initial.json", "pushes.jsonl", "quota.json"):
-                (self.state_dir / name).unlink(missing_ok=True)
+            saved = Path(tempfile.mkdtemp(prefix="discarded-", dir=self.state_dir))
+            for name in ("repo.git", "initial.json", "pushes.jsonl", "quota.json"):
+                source = self.state_dir / name
+                if source.exists():
+                    source.replace(saved / name)
+            log.warning("Moved local_repo state from another run to %s; no durable checkpoint exists",
+                        saved)
         reused = initial.is_file()
         if not reused:
             shutil.rmtree(self.repository, ignore_errors=True)
@@ -435,6 +443,19 @@ class Resource:
         self.metadata.update(reused_repository=reused, initial_commit=recorded,
                              seed_commit=self.seed_commit)
 
+    def _sweep_scratch(self):
+        # Called under server.lock before creating this start's own temporary directories.
+        cutoff = time.time() - 2 * GIT_TIMEOUT
+        for folder in self.state_dir.glob("tmp*"):
+            try:
+                if (folder.is_dir() and not folder.is_symlink()
+                        and folder.stat().st_mtime < cutoff):
+                    shutil.rmtree(folder)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log.warning("Cannot remove stale local_repo scratch %s: %s", folder, exc)
+
     async def _restore_checkpoint(self):
         # Durable state is authoritative even when a slot returns to an earlier node.
         # Validate the entire staged copy before replacing any live local files.
@@ -460,7 +481,11 @@ class Resource:
                     or manifest["generation"] < 0):
                 raise ValueError("unsupported checkpoint version or generation")
             if manifest["run_identity"] != self.checkpoint_store.identity:
-                raise ValueError("checkpoint belongs to another run")
+                raise CheckpointRunMismatch(
+                    f"local_repo checkpoint belongs to another run: {self.checkpoint_store.location}. "
+                    "To resume, restore the original controller state and LEGION_RUN_ID. "
+                    "For a fresh run use a new run directory/bucket prefix, or retire workers, "
+                    "back up and remove only this checkpoint.")
             marker = json.loads((folder / "initial.json").read_text())
             if marker.get("run_identity") != manifest["run_identity"]:
                 raise ValueError("checkpoint marker and manifest run identities differ")
@@ -479,6 +504,8 @@ class Resource:
             git(restored, "rev-parse", "--verify", "refs/heads/main^{commit}", deadline=deadline)
             git(restored, "symbolic-ref", "HEAD", "refs/heads/main", deadline=deadline)
             self._generation = int(manifest["generation"])
+        except CheckpointRunMismatch:
+            raise
         except Exception as exc:
             detail = (exc.stderr.decode(errors="replace").strip()
                       if isinstance(exc, subprocess.CalledProcessError) else str(exc))
