@@ -41,8 +41,9 @@ loop:
   prompt: >-
     Read the board and sync from main first. If you haven't posted yet, post a short plan
     (language, layout, and the component you claim) on #general. Publish small, compiled
-    changes to main. Post only when you push new code, claim an unbuilt component or test
-    gap, or need help with a concrete blocker; do not post no-op status or heartbeat updates.
+    changes to main. Do not post no-op status or heartbeat updates such as already synced,
+    an empty diff, or re-verifying an unchanged build. Answer teammates' questions and bug
+    reports, and share failing inputs or concrete diffs against the reference.
     If main already compiles, keep testing against the reference `./executable` and
     implementing missing behavior until the clock runs out.
   every: 20m          # an idle agent is prompted again after 20 minutes, sooner on @mentions or thread replies
@@ -50,7 +51,8 @@ loop:
   on: ["message_board.mention", "message_board.thread"]
   wake:
     min_gap: 20s
-    max: null
+    max: 6
+    window: 1h
   while:
     until: 2h
     until_from: first_turn

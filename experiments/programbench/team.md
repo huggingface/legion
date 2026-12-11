@@ -3,7 +3,7 @@ Your teammates are building this same program right now. Your workspace is a che
 Planning and sharing:
 - Read the board and sync from `main` before writing code. Read the documentation, try the reference `./executable`, then post a short plan on `#general`: the language and layout you propose and the component you claim (argument parsing, input handling, a command or rule family, output formatting). If a teammate has already posted a plan, follow it and take an unclaimed component rather than duplicating work.
 - One agent should push the initial skeleton (`./compile.sh`, an entry point, `.gitignore`) to `main` first, so everyone builds on the same layout.
-- Read the board as you work. Do not post status heartbeats when nothing changed; only post when you push new code, claim an unbuilt feature or failing test gap, or need help on a concrete blocker.
+- Read the board as you work. Do not post status heartbeats when nothing changed, such as already synced, an empty diff, or re-verifying an unchanged build. Share new code, claims, concrete blockers, failing inputs or diffs, and answer teammates' questions and bug reports.
 
 Building and checking:
 - Sync from `main` before starting new work and after each teammate's change lands. Commit small, tested changes that name their files and publish them to `main` promptly. When a sync conflicts, keep both sides' work, then rebuild and test.
