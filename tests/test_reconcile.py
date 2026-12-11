@@ -8,7 +8,7 @@ import pytest
 from pydantic import TypeAdapter
 
 from legion import status as fs
-from legion.controller.jobs import JobState
+from legion.controller.jobs import FakeJobsClient, JobState
 from legion.controller.reconcile import (
     BACKOFF_CAP,
     DRAIN_EXIT_GRACE,
@@ -773,3 +773,68 @@ def test_a_failed_batch_listing_skips_the_pass_without_inspecting(store, jobs, c
     tick()
     assert jobs.inspects == 0
     assert all(w["job_id"] for w in store.list_workers("demo"))  # nothing relaunched
+
+
+def test_run_identity_survives_replacement_and_auth_rotation(store, jobs, settings, clock, tick, tmp_path):
+    spec = make_spec()
+    store.put_swarm(spec, 0)
+    tick()
+    identity = jobs.launches[0]["env"]["LEGION_RUN_ID"]
+    assert len(identity) == 32
+    backup = tmp_path / "restored" / DB_NAME
+    backup.parent.mkdir()
+    store.backup_to(backup)
+    restored = Store(backup.parent)
+    try:
+        assert restored.get_control("demo", "run_identity") == identity
+    finally:
+        restored.close()
+    heartbeat(store, clock, W0, [("researcher-0000", "idle", None)])
+    settings.token = "rotated-api-token"
+    jobs.set_stage(jobs.job_for(W0), "ERROR", "NODE_FAIL")
+    clock.advance(100)
+    tick()
+    clock.advance(31)
+    tick()
+    assert jobs.launches[-1]["env"]["LEGION_RUN_ID"] == identity
+    assert jobs.launches[-1]["secrets"]["LEGION_TOKEN"] == "rotated-api-token"
+    fresh = Store(tmp_path / "new-run")
+    try:
+        fresh.put_swarm(spec, clock().timestamp())
+        new_jobs = FakeJobsClient()
+        reconcile(fresh, new_jobs, clock(), settings)
+        assert new_jobs.launches[0]["env"]["LEGION_RUN_ID"] != identity
+    finally:
+        fresh.close()
+
+
+@pytest.mark.parametrize("stored_identity", [None, "already-restored"])
+def test_rebuild_recovers_launch_identity_missing_from_controller_checkpoint(
+        tmp_path, store, jobs, settings, clock, tick, stored_identity):
+    spec = make_spec(researcher={"replicas": 1, "agents_per_worker": 1})
+    store.put_swarm(spec, 0)
+    before_launch = tmp_path / "before-launch" / DB_NAME
+    before_launch.parent.mkdir()
+    store.backup_to(before_launch)
+    tick()
+    job = jobs.job_for(W0)
+    identity = jobs.launches[0]["env"]["LEGION_RUN_ID"]
+    recovered = Store(before_launch.parent)
+    try:
+        assert recovered.get_control("demo", "run_identity") is None
+        if stored_identity is not None:
+            recovered.put_control("demo", "run_identity", stored_identity)
+        rebuild_from_jobs(recovered, jobs, clock())
+        assert recovered.get_control("demo", "run_identity") == (stored_identity or identity)
+        if stored_identity is None:
+            reconcile(recovered, jobs, clock(), settings)
+            heartbeat(recovered, clock, W0, [("researcher-0000", "idle", None)])
+            jobs.set_stage(job, "ERROR", "NODE_FAIL")
+            clock.advance(100)
+            reconcile(recovered, jobs, clock(), settings)
+            clock.advance(31)
+            reconcile(recovered, jobs, clock(), settings)
+            assert jobs.job_for(W0) != job
+            assert jobs.launches[-1]["env"]["LEGION_RUN_ID"] == identity
+    finally:
+        recovered.close()

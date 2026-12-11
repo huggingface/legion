@@ -94,7 +94,11 @@ without needing your GitHub credentials. Workers bootstrap from a stock
 Every secret named by a spec, including model `api_key_env` values, must be in the
 controller's environment. Workers need `HF_TOKEN` to access the wheel and state
 bucket. Do not list `LEGION_TOKEN` in the spec's secrets; the controller supplies
-worker authentication itself.
+worker authentication itself. Workers also receive a non-secret `LEGION_RUN_ID` persisted
+per swarm in the controller checkpoint. Repository recovery uses this identity independently
+of `LEGION_TOKEN`, so rotating API credentials does not invalidate repository snapshots.
+Normal launches set it automatically; manually started workers should keep the same run ID
+through replacements and use a new ID for a fresh run.
 
 For a swarm running on your machine, set `compute: local` in the spec (the default)
 and use the normal launch command from a shell without `LEGION_URL` set:

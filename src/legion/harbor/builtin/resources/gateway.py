@@ -30,9 +30,11 @@ by legion.harbor.resources.for_backend).
 - `/git/repo.git/...`, Git's smart HTTP only (`info/refs?service=...`, `git-upload-pack`,
   `git-receive-pack`): to the repository of `git` (resources.local_repo, set by the worker:
   `repository`, `hooks`, `upload_max`, `git_env()`) through `git http-backend`, with the agent's
-  name as REMOTE_USER for its hooks. Each call is killed after GIT_TIMEOUT; the answer streams.
+  name as REMOTE_USER for its hooks. Each call is killed after GIT_TIMEOUT; fetches stream,
+  and a push's answer waits for the repository's durable checkpoint when storage is configured.
   The agent gets LEGION_LOCAL_REPO_URL and LEGION_LOCAL_REPO_TOKEN (sent as `X-World-Token`).
-Every other path is 404, a call without a live token 401, a call past CALLS_MAX in flight 429
+Checkpoint failures and timed-out pushes return 503 with a retry message. Every other path is
+404, a call without a live token 401, a call past CALLS_MAX in flight 429
 (inference has its own; world, board and git calls share one). One log line per call; refusals at
 WARNING. `export` writes each agent's calls and tokens.
 """
@@ -43,6 +45,7 @@ import json
 import logging
 import os
 import signal
+import tempfile
 import time
 import zlib
 from collections import Counter
@@ -325,7 +328,7 @@ class Resource:
     def _refuse(self, name, path, status, why):
         log.warning("gateway %s %s: %d %s", name or "-", path, status, why)
         return JSONResponse({"error": {"message": why, "code": status}}, status,
-                            headers={"Retry-After": "1"} if status == 429 else None)
+                            headers={"Retry-After": "1"} if status in (429, 503) else None)
 
     async def _handle(self, request, started):
         scope = request.scope
@@ -391,8 +394,11 @@ class Resource:
                 calls[name] -= 1
 
     async def _git(self, name, request, path, route, query, body, started):
-        """One smart-HTTP call through `git http-backend` (CGI): its headers here, then the rest
-        streams (GitCall)."""
+        """Stream fetches through CGI; buffer durable pushes until checkpointing succeeds."""
+        # Up-to-date retries have no POST: checkpoint unsaved refs before advertising them.
+        if (route == "/info/refs" and query == "service=git-receive-pack"
+                and (failure := await self._checkpoint(name, path, started))):
+            return failure
         repository = Path(self.git.repository)
         env = {**self.git.git_env(), "GIT_PROJECT_ROOT": str(repository.parent),
                "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": f"/{repository.name}{route}",
@@ -406,7 +412,7 @@ class Resource:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             start_new_session=True)  # its own group: a kill also ends receive-pack and the hooks
         feed = asyncio.create_task(_feed(process, body))
-        status, headers, line, call = 200, {}, b"", None
+        status, headers, line, call, pending = 200, {}, b"", None, None
         try:
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout_at(started + GIT_TIMEOUT):
@@ -417,13 +423,37 @@ class Resource:
                         else:
                             headers[key.strip()] = value.strip()
             if line:
-                call = GitCall(self, name, process, feed, status, headers, path, started)
+                if route == "/git-receive-pack" and self.git.checkpoint_store is not None:
+                    pending = tempfile.SpooledTemporaryFile(max_size=1 << 20)  # noqa: SIM115
+                    # Ownership passes to GitCall; the finally below closes failed calls.
+                    try:
+                        async with asyncio.timeout_at(started + GIT_TIMEOUT):
+                            while chunk := await process.stdout.read(1 << 16):
+                                pending.write(chunk)
+                            code = await process.wait()
+                        if code == 0 and (failure := await self._checkpoint(name, path, started)):
+                            return failure
+                    except TimeoutError:
+                        return self._refuse(name, path, 503, "push timed out; retry the push")
+                    pending.seek(0)
+                call = GitCall(self, name, process, feed, status, headers, path, started,
+                               buffered=pending)
                 return call
             return self._refuse(name, path, 502, "git http-backend gave no answer")
         finally:
-            if call is None:  # it ended, timed out or was cancelled before its headers
+            if call is None:  # no streaming response owns the process or buffered output
+                if pending is not None:
+                    pending.close()
                 feed.cancel()
                 await _end(process)
+
+    async def _checkpoint(self, name, path, started):
+        try:
+            await self.git.checkpoint(deadline=started + GIT_TIMEOUT)
+        except Exception as exc:
+            log.warning("local_repo checkpoint failed (%s)", type(exc).__name__)
+            return self._refuse(name, path, 503, "repository checkpoint failed; retry the push")
+        return None
 
     async def _inference(self, name, request, body, started):
         path = request.scope["path"]  # without the query (Claude Code's `?beta=true`)
@@ -541,16 +571,22 @@ class GitCall(StreamingResponse):
     """A git call's answer as `git http-backend` writes it, until GIT_TIMEOUT. `close` (the
     app's, always) kills the process if it still runs, frees the agent's slot and logs the call."""
 
-    def __init__(self, gateway, name, process, feed, status, headers, path, started):
+    def __init__(self, gateway, name, process, feed, status, headers, path, started, *,
+                 buffered=None):
         self.gateway, self.name, self.process, self.feed = gateway, name, process, feed
         self.path, self.started, self.closed, self.timed_out = path, started, False, False
+        self.buffered = buffered
         super().__init__(self.relay(), status, headers)
 
     async def relay(self):
         try:
             async with asyncio.timeout_at(self.started + GIT_TIMEOUT):
-                while chunk := await self.process.stdout.read(1 << 16):
-                    yield chunk
+                if self.buffered is not None:
+                    while chunk := self.buffered.read(1 << 16):
+                        yield chunk
+                else:
+                    while chunk := await self.process.stdout.read(1 << 16):
+                        yield chunk
         except TimeoutError:
             self.timed_out = True  # the client sees a cut answer, which Git reports
         await self.close()
@@ -560,6 +596,8 @@ class GitCall(StreamingResponse):
             return
         self.closed = True
         self.gateway.inflight[self.name] -= 1
+        if self.buffered is not None:
+            self.buffered.close()
         self.feed.cancel()
         await _end(self.process)
         failed = self.timed_out or self.status_code >= 400

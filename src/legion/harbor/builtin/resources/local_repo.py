@@ -10,6 +10,10 @@ with Git metadata at `/tmp/legion-team-git`, outside the folder (the `local_work
 team's final `main` is its single submission. All agents of a run must be on one worker (the spec
 checks it): each worker has its own repository.
 
+The worker can supply durable checkpoint storage. A fresh state restores its bundle, seed
+identity and push log before serving Git; a corrupt checkpoint refuses to start. The gateway
+checkpoints before acknowledging pushes, and stop retries any changes that were not saved.
+
 Agents reach it only through the worker's gateway (resources.gateway, `/git/repo.git`, Git smart
 HTTP). The gateway checks the Trial's token, caps a request body at `upload_max` and runs
 `git -c core.hooksPath=<hooks> http-backend` on `repository` with `git_env()` and the agent's name
@@ -41,12 +45,14 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from contextlib import contextmanager
@@ -56,6 +62,8 @@ from pathlib import Path, PurePosixPath
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from legion.harbor.results import write_json
+
+log = logging.getLogger(__name__)
 
 GIT_DIR_TARGET = "/tmp/legion-team-git"
 GIT_TIMEOUT = 120  # s for one host Git process (the gateway's http-backend call too)
@@ -72,6 +80,10 @@ QUARANTINE = ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_Q
 # main's first commit without a prepared seed: the empty tree, by a fixed author at a fixed time
 EMPTY_SEED = ("tree {tree}\nauthor legion <legion@legion.invalid> 946684800 +0000\n"
               "committer legion <legion@legion.invalid> 946684800 +0000\n\nEmpty seed\n")
+
+
+class CheckpointRunMismatch(RuntimeError):
+    """A readable checkpoint belongs to another run, rather than being corrupt."""
 
 
 class Options(BaseModel):
@@ -122,7 +134,11 @@ def _git_env(extra=None):
             "GIT_NO_REPLACE_OBJECTS": "1", **(extra or {})}
 
 
-def git(repository, *arguments, env=None, check=True, **kwargs):
+def git(repository, *arguments, env=None, check=True, deadline=None, **kwargs):
+    remaining = GIT_TIMEOUT if deadline is None else deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("local_repo Git deadline exceeded")
+    kwargs.setdefault("timeout", min(GIT_TIMEOUT, remaining))
     return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(repository),
                            *arguments], env=_git_env(env), check=check, capture_output=True,
                           **kwargs)
@@ -133,11 +149,12 @@ def refs(repository):
     return dict(line.split(" ", 1) for line in out.splitlines() if line)
 
 
-def size(repository, *revs, env=None):
+def size(repository, *revs, env=None, deadline=None):
     """Uncompressed bytes of every object reachable from `revs` (rev-list arguments)."""
-    names = git(repository, "rev-list", "--objects", "--no-object-names", *revs, env=env).stdout
+    names = git(repository, "rev-list", "--objects", "--no-object-names", *revs, env=env,
+                deadline=deadline).stdout
     sizes = git(repository, "cat-file", "--batch-check=%(objectsize)", input=names,
-                env=env).stdout if names else b""
+                env=env, deadline=deadline).stdout if names else b""
     return sum(map(int, sizes.split()))
 
 
@@ -162,9 +179,19 @@ def tar_bound(repository, rev, env=None):
 
 
 @contextmanager
-def _locked(state):
+def _locked(state, deadline=None):
     with (state / "push.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("local_repo push lock deadline exceeded") from None
+                    time.sleep(0.02)
         yield
 
 
@@ -181,7 +208,7 @@ def _alive(pid):
         return True
 
 
-def _usage(state):
+def _usage(state, deadline=None):
     """The quota state (call under the lock): the bytes the current refs reach (recounted
     whenever the refs differ from the last count, so a push whose post-receive never ran is
     counted too), and the bytes and new branches reserved by admitted pushes whose
@@ -191,9 +218,10 @@ def _usage(state):
                         for pid, (extra, at, branches) in usage["pending"].items()
                         if time.time() - at < RESERVE_S and _alive(int(pid))}
     repository = state / "repo.git"
-    current = git(repository, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+    current = git(repository, "for-each-ref", "--format=%(refname) %(objectname)",
+                  deadline=deadline).stdout
     if usage.get("refs") != (digest := hashlib.sha256(current).hexdigest()):
-        usage.update(refs=digest, total=size(repository, "--all"))
+        usage.update(refs=digest, total=size(repository, "--all", deadline=deadline))
     return usage
 
 
@@ -290,6 +318,8 @@ def _check_git():
 
 
 class Resource:
+    stop_timeout_seconds = GIT_TIMEOUT + 5
+
     def __init__(self, options, *, state_dir, agents, secrets):
         self.options = Options.model_validate(options or {})
         self.state_dir = Path(state_dir)
@@ -302,17 +332,28 @@ class Resource:
                          "workspace": self.options.workspace,
                          "seed_commit": self.seed_commit}
         self.directory = self.lock = None
+        self.checkpoint_store = None  # worker-supplied durable storage; no public config change
+        self.started = False
+        self._checkpointed = None
+        self._checkpoint_lock = asyncio.Lock()
+        self._generation = 0
+        self._restored = False
 
     @staticmethod
     def git_env(extra=None):
         return _git_env(extra)
 
     async def start(self):
+        self._restored = False
+        self._checkpointed = None
         _check_git()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.lock = (self.state_dir / "server.lock").open("a+b")  # one worker per state
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            await asyncio.to_thread(self._sweep_scratch)
+            if self.checkpoint_store is not None:
+                await self._restore_checkpoint()
             await asyncio.to_thread(self._init_repository)
             self.directory = tempfile.TemporaryDirectory(prefix="legion-local-repo-")
             hooks = Path(self.directory.name) / "hooks"  # host-only: no Trial mounts it
@@ -324,7 +365,10 @@ class Resource:
                     export_max=self.options.export_max))
                 (hooks / name).chmod(0o755)
             self.hooks = str(hooks)
+            self.started = True
+            await self.checkpoint()  # the seed is recoverable even before the first push
         except BaseException:
+            self.started = False
             await self.stop()
             raise
 
@@ -332,6 +376,15 @@ class Resource:
         # The marker is written after main points at the seed. An interrupted first start
         # without it is rebuilt safely: nothing was served or pushed.
         initial = self.state_dir / "initial.json"
+        if (not self._restored and initial.is_file() and self.checkpoint_store is not None
+                and json.loads(initial.read_text()).get("run_identity") != self.checkpoint_store.identity):
+            saved = Path(tempfile.mkdtemp(prefix="discarded-", dir=self.state_dir))
+            for name in ("repo.git", "initial.json", "pushes.jsonl", "quota.json"):
+                source = self.state_dir / name
+                if source.exists():
+                    source.replace(saved / name)
+            log.warning("Moved local_repo state from another run to %s; no durable checkpoint exists",
+                        saved)
         reused = initial.is_file()
         if not reused:
             shutil.rmtree(self.repository, ignore_errors=True)
@@ -350,7 +403,13 @@ class Resource:
                 if commit != self.seed_commit:
                     raise ValueError(f"Seed main is {commit}, not the prepared seed_commit "
                                      f"{self.seed_commit}")
-            write_json(initial, {"initial_commit": commit})
+            try:
+                git(self.repository, "fsck", "--full", timeout=GIT_TIMEOUT)
+            except subprocess.CalledProcessError as exc:
+                detail = exc.stderr.decode(errors="replace").strip()
+                raise ValueError(f"local_repo seed failed Git validation: {detail}") from exc
+            write_json(initial, {"initial_commit": commit, "run_identity":
+                                 self.checkpoint_store.identity if self.checkpoint_store else None})
         if self.seed_commit is None:
             self.seed_commit = empty_seed(self.repository)
         recorded = json.loads(initial.read_text())["initial_commit"]
@@ -377,8 +436,131 @@ class Resource:
             raise ValueError(f"main's program.tar would be {program} bytes, over "
                              f"local_repo.export_max {self.options.export_max}: raise export_max "
                              "or prepare a smaller seed")
+        if self._restored:
+            pushes = self.state_dir / "pushes.jsonl"
+            self._checkpointed = (usage["refs"], pushes.stat().st_size if pushes.exists() else 0)
+            self.checkpoint_store.generation = self._generation
         self.metadata.update(reused_repository=reused, initial_commit=recorded,
                              seed_commit=self.seed_commit)
+
+    def _sweep_scratch(self):
+        # Called under server.lock before creating this start's own temporary directories.
+        cutoff = time.time() - 2 * GIT_TIMEOUT
+        for folder in self.state_dir.glob("tmp*"):
+            try:
+                if (folder.is_dir() and not folder.is_symlink()
+                        and folder.stat().st_mtime < cutoff):
+                    shutil.rmtree(folder)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log.warning("Cannot remove stale local_repo scratch %s: %s", folder, exc)
+
+    async def _restore_checkpoint(self):
+        # Durable state is authoritative even when a slot returns to an earlier node.
+        # Validate the entire staged copy before replacing any live local files.
+        with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
+            folder = Path(tmp)
+            snapshot = folder / "checkpoint.tar"
+            deadline = time.monotonic() + GIT_TIMEOUT
+            if not await self.checkpoint_store.transfer("load", snapshot, deadline=deadline):
+                return
+            await asyncio.to_thread(self._install_checkpoint, folder, deadline)
+
+    def _install_checkpoint(self, folder, deadline):
+        try:
+            with tarfile.open(folder / "checkpoint.tar") as archive:
+                for name in ("repository.bundle", "initial.json", "pushes.jsonl", "checkpoint.json"):
+                    member = archive.getmember(name)
+                    if not member.isfile():
+                        raise ValueError(f"checkpoint member {name} is not a file")
+                    with archive.extractfile(member) as source, (folder / name).open("wb") as out:
+                        shutil.copyfileobj(source, out)
+            manifest = json.loads((folder / "checkpoint.json").read_text())
+            if (manifest.get("version") != 1 or not isinstance(manifest["generation"], int)
+                    or manifest["generation"] < 0):
+                raise ValueError("unsupported checkpoint version or generation")
+            if manifest["run_identity"] != self.checkpoint_store.identity:
+                raise CheckpointRunMismatch(
+                    f"local_repo checkpoint belongs to another run: {self.checkpoint_store.location}. "
+                    "To resume, restore the original controller state and LEGION_RUN_ID. "
+                    "For a fresh run use a new run directory/bucket prefix, or retire workers, "
+                    "back up and remove only this checkpoint.")
+            marker = json.loads((folder / "initial.json").read_text())
+            if marker.get("run_identity") != manifest["run_identity"]:
+                raise ValueError("checkpoint marker and manifest run identities differ")
+            recorded = marker["initial_commit"]
+            for line in (folder / "pushes.jsonl").read_text().splitlines():
+                json.loads(line)
+            restored = folder / "repo.git"
+            git(folder, "clone", "--quiet", "--mirror", str(folder / "repository.bundle"),
+                str(restored), deadline=deadline)
+            expected = self.options.seed_commit or empty_seed(restored)
+            if recorded != expected:
+                raise ValueError("checkpoint seed does not match local_repo.seed_commit")
+            git(restored, "remote", "remove", "origin", deadline=deadline)
+            git(restored, "fsck", "--full",
+                deadline=deadline)
+            git(restored, "rev-parse", "--verify", "refs/heads/main^{commit}", deadline=deadline)
+            git(restored, "symbolic-ref", "HEAD", "refs/heads/main", deadline=deadline)
+            self._generation = int(manifest["generation"])
+        except CheckpointRunMismatch:
+            raise
+        except Exception as exc:
+            detail = (exc.stderr.decode(errors="replace").strip()
+                      if isinstance(exc, subprocess.CalledProcessError) else str(exc))
+            raise RuntimeError(f"local_repo checkpoint is corrupt or incompatible; refusing to "
+                               f"reseed ({detail})") from exc
+        shutil.rmtree(self.repository, ignore_errors=True)
+        restored.rename(self.repository)
+        shutil.copyfile(folder / "pushes.jsonl", self.state_dir / "pushes.jsonl")
+        (folder / "initial.json").replace(self.state_dir / "initial.json")
+        self._restored = True
+
+    async def checkpoint(self, *, deadline=None):
+        """Cut under the push lock, then publish without blocking hooks or exports on I/O."""
+        if self.checkpoint_store is None or not self.started:
+            return
+        deadline = deadline or time.monotonic() + GIT_TIMEOUT
+        async with asyncio.timeout_at(deadline):
+            async with self._checkpoint_lock:
+                with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
+                    folder = Path(tmp)
+                    cut = await asyncio.to_thread(self._checkpoint_cut, folder, deadline)
+                    if cut is not None:
+                        fingerprint, generation = cut
+                        await self.checkpoint_store.publish(folder / "checkpoint.tar", generation,
+                                                            deadline=deadline)
+                        self._checkpointed = fingerprint
+
+    def _checkpoint_cut(self, folder, deadline):
+        while time.monotonic() < deadline:
+            with _locked(self.state_dir, deadline):
+                usage = _usage(self.state_dir, deadline)
+                if not usage["pending"]:
+                    pushes = self.state_dir / "pushes.jsonl"
+                    fingerprint = (usage["refs"], pushes.stat().st_size if pushes.exists() else 0)
+                    if fingerprint == self._checkpointed:
+                        return None
+                    bundle = folder / "repository.bundle"
+                    git(self.repository, "bundle", "create", str(bundle), "--all",
+                        deadline=deadline)
+                    git(self.repository, "bundle", "verify", str(bundle),
+                        deadline=deadline)
+                    if not pushes.exists():
+                        pushes = folder / "pushes.jsonl"
+                        pushes.touch()
+                    self._generation += 1
+                    write_json(folder / "checkpoint.json", {
+                        "version": 1, "run_identity": self.checkpoint_store.identity,
+                        "generation": self._generation})
+                    with tarfile.open(folder / "checkpoint.tar", "w") as archive:
+                        for path in (bundle, self.state_dir / "initial.json", pushes,
+                                     folder / "checkpoint.json"):
+                            archive.add(path, arcname=path.name, recursive=False)
+                    return fingerprint, self._generation
+            time.sleep(0.02)
+        raise TimeoutError("local_repo snapshot deadline exceeded")
 
     def bind(self, name):
         return {
@@ -462,6 +644,14 @@ class Resource:
         return written
 
     async def stop(self):
+        try:
+            if self.checkpoint_store is None or self.checkpoint_store.writable:
+                await self.checkpoint()
+        finally:
+            self.started = False
+            self._stop()
+
+    def _stop(self):
         if self.directory is not None:
             self.directory.cleanup()
             self.directory = None

@@ -45,6 +45,7 @@ from typing import Any
 from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub import get_token
 
+from legion.harbor.repo_checkpoint import RepoCheckpoint
 from legion.harbor.results import write_json
 from legion.models import TypeSpec
 from legion.redact import (
@@ -280,7 +281,8 @@ class HarborHost:
     def __init__(self, root: Path, emit: Callable[[str, dict], None] | None = None,
                  folders: Callable[[str], Awaitable[Path]] | None = None,
                  controller: Callable[[str, str, dict], Awaitable[Any]] | None = None,
-                 capped: Callable[[str], bool] | None = None) -> None:
+                 capped: Callable[[str], bool] | None = None,
+                 repo_checkpoint: RepoCheckpoint | None = None) -> None:
         self.root = Path(root)  # bundle, sources, resource state and exports
         self.emit = emit  # (agent, {"resource", "kind", "data"}): a resource's event
         # version -> the run's tools and resources folders unpacked here (ToolsManager.folder)
@@ -288,6 +290,7 @@ class HarborHost:
         # the worker's controller_call(agent, entry, args): a call as that agent (its own token)
         self.controller = controller
         self.capped = capped  # the worker's: an agent's cost reached loop.while.agent_usd
+        self.repo_checkpoint = repo_checkpoint
         self.resources: Any = None  # legion.harbor Resources, started; None until prepared
         self.bundle: Any = None  # the vendored ToolBundle; None: the run has no tools
         self.task_path: Path | None = None  # the pinned task, downloaded for every agent here
@@ -351,6 +354,10 @@ class HarborHost:
             # a resource without the add hook gets the type's roster, as the upstream launcher
             # gives it; one with it is told each agent placed here (adapters/harbor.py)
             options = for_backend(h.resources, config.environment.backend)
+            if ("local_repo" in options and self.repo_checkpoint is not None
+                    and self.repo_checkpoint.identity is None):
+                raise ValueError("Durable local_repo needs LEGION_RUN_ID; use legion launch or set "
+                                 "a stable run ID on manually started workers")
             with exposed():  # the plugins read their tokens (token_env) from os.environ
                 resources = Resources(
                     config.resources_dir, options, run_dir=self.root,
@@ -367,6 +374,8 @@ class HarborHost:
                     provider.git = resources.providers.get("local_repo")
                     if self.capped is not None:
                         provider.capped = self.capped
+            if (repository := resources.providers.get("local_repo")) is not None:
+                repository.checkpoint_store = self.repo_checkpoint
             try:
                 await resources.start()
             except BaseException:

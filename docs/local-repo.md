@@ -34,7 +34,8 @@ resources:
 ```
 
 Prepare that seed model-free from the task's own environment, so it matches what agents start
-with. `seed_repository` is a path on the worker's host and nothing uploads it, so on Slurm or HF
+with. Prepared seeds and restored checkpoints must pass `git fsck --full`.
+`seed_repository` is a path on the worker's host and nothing uploads it, so on Slurm or HF
 Jobs it must already be there; the empty seed needs nothing on the host.
 
 All agents must run on one worker, since each worker has its own repository. The spec refuses
@@ -129,3 +130,76 @@ once with the task's verifier. It may hold symlinks: extract it inside the gradi
 or with `tarfile.extractall(filter="data")`.
 
 The host needs Git 2.39.1 or newer.
+
+## Worker replacement and durable checkpoints
+
+The bare repository and gateway run on the worker, outside the agents' containers. The
+controller does not host Git. Before acknowledging a push, the gateway checkpoints all refs
+and their complete history, the initial commit identity and the push log as one archive.
+Snapshot creation uses the same push lock as exports; storage I/O runs after releasing that
+lock. Uploads are serialized separately and carry increasing generations. Changed state is
+also checkpointed during ordinary resource shutdown, with a 125-second shutdown budget.
+Preemption bypasses resource shutdown: recovery relies on the checkpoints already acknowledged.
+The seed repository is checkpointed when it starts, before any agent publishes. Restoring
+an unchanged durable copy does not re-bundle or re-upload it; the next ref/log change does.
+
+On Slurm, the checkpoint is an atomic file replacement at
+`<run dir>/results/<swarm>/_checkpoints/local_repo.tar`, on the shared filesystem rather than
+the worker's node-local `WORK_ROOT`. Without `LEGION_RESULTS_DIR`, a worker with a bucket uses
+`<bucket>/<swarm>/_resources/local_repo/checkpoint.tar`. No credentials, Git configuration or
+hooks are included. Runs without either storage destination retain their repository only in
+the worker's state directory, as ordinary local Docker/Podman runs do.
+
+Every worker restores and validates an existing durable checkpoint before serving Git, even
+when node-local state remains from an earlier incarnation. The archive records a run identity
+assigned by the controller and persisted with its swarm state (`LEGION_RUN_ID` on workers).
+It is independent of authentication, so rotating `LEGION_TOKEN` preserves repository recovery.
+A seed or run identity mismatch fails before installing any files. The original prepared seed
+repository is not needed to restore. Branches, tags and the seed
+identity survive, and new agents attach at the seed and merge current `main` with `sync` or
+`publish`. Push policy still permits only fast-forward branch updates.
+
+An unreadable or corrupt durable checkpoint fails startup instead of seeding an empty repository.
+If no durable copy exists and local state belongs to an earlier run (including legacy state
+without an identity), the worker moves that repo, initial marker, push log and quota state
+into a `discarded-*` folder in its resource state directory, logs the saved path, and seeds
+fresh. Keep that folder until its Git history has been recovered or is no longer needed.
+Stale `tmp*` scratch directories on the node are cleaned on startup after four minutes;
+`discarded-*` backups are retained.
+Checkpoint writes publish only complete archives, and a failed checkpoint returns no push
+success. Git may already have updated its refs locally. Retrying the push retries storage even when
+Git considers the push up to date. Storage errors return HTTP 503 with a retry message.
+Startup lists/downloads storage (up to four attempts with the shared Hub retry policy) and saves the
+seed if needed; persistent storage errors fail startup. Each changed checkpoint creates a
+full `git bundle --all` and uploads the complete archive, within the gateway's two-minute
+request deadline. Storage clients run in disposable processes capped at 90 seconds; cancellation
+kills the client and waits for it to be reaped, with up to two additional seconds for cleanup. Lock waits also
+have deadlines. A server can finish a request it accepted before the client was killed.
+These recovery archives are separate from the final exports above: `program.tar` and
+`legion export` retain their existing formats.
+
+The `message_board` resource has separate storage. A local board lives on the worker; a board
+configured with `url` or `space` lives at that service. Repository checkpoints do not save or
+restore a local board.
+
+Checkpoint ownership is advisory across worker incarnations. Detecting a stale worker revokes
+new writes and kills its active storage client. A partitioned worker can still write before
+it learns it is stale, and a bucket server can commit an already accepted request afterwards.
+The current bucket API has no conditional write primitive, so cross-worker compare-and-swap
+fencing is not provided. Deployments must retire the previous worker before running a
+replacement; intra-worker generation ordering does not replace that requirement.
+
+Client generations do not guarantee the server's commit order: an older request accepted
+before cancellation can finish after a newer upload, even from the same worker. The canonical
+bucket object could then contain the older snapshot. Avoiding this window requires conditional
+server-side writes or an immutable checkpoint journal; neither is provided here. Local atomic
+renames publish only complete files. Staging files are owned and cleaned by the parent after
+client cancellation, and abandoned shared-disk staging directories are swept once stale.
+
+A **checkpoint belongs to another run** error is distinct from corruption and names the exact
+shared file or bucket object. To resume the original run, restore its controller state and
+`LEGION_RUN_ID`; live HF Jobs workers can supply the missing ID after a controller restart.
+For a fresh run, prefer a new run directory/bucket prefix. If intentionally reusing storage,
+retire all workers, back up the named checkpoint, and remove only that file/object before
+restarting. Do not delete the rest of the run's results. Manually started workers using durable
+`local_repo` must set a stable `LEGION_RUN_ID`; normal controller launches supply it automatically.

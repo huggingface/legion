@@ -263,7 +263,9 @@ stop a run that way before reading its rewards.
 The same Trial files and exports, with secret values replaced, also go to the bucket
 ([run results](results.md#in-the-bucket)), except for Trials that rolled over or failed before
 the drain: those are only here. Each worker launch also leaves a record in
-`results/<swarm>/_workers/<worker id>/`. Read
+`results/<swarm>/_workers/<worker id>/`. The Git recovery snapshot is
+`results/<swarm>/_checkpoints/local_repo.tar` on the shared disk, restored even when the slot
+returns to a node with leftover state. Read
 the run with `legion.results.load(RUN_DIR)` or `legion results RUN_DIR`
 ([run results](results.md)): it gives each Trial's and agent's outcome and reward, and reports
 an agent whose worker was preempted or relaunched as such, since a relaunch can overwrite its
