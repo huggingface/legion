@@ -520,8 +520,9 @@ def test_local_selector_degradation_preserves_workers(tiny, selection_endpoint, 
     assert arms['S1']['accuracy']['mean'] == arms['Pass@2']['accuracy']['mean'] == 1
     assert arms['Pass@2']['latency_s']['mean'] is not None
     select, passed = arms['Select@2'], arms['Pass@2']
-    assert select['accuracy']['mean'] == (0 if case == 'http-error' else 1)
-    assert select['unscored'] == int(case == 'http-error')
+    assert select['accuracy']['mean'] == (None if case == 'http-error' else 1)
+    assert select['unscored'] == 0
+    assert select['selector_missing'] == int(case == 'http-error')
     assert select['fallback'] == int(case == 'no-choice')
     if complete:
         assert select['accuracy']['tasks'] == 1
@@ -562,9 +563,10 @@ def test_bad_or_missing_selector_stream_retains_worker_evidence(tmp_path, record
     compared = comparison.compare([out], prefill_rate=200, decode_rate=20)
     assert compared['arms']['Pass@2']['latency_s']['mean'] == 1.5
     select = compared['per_task'][0]['arms']['Select@2']
-    assert select == {'accuracy': 0.0, 'latency_s': None,
+    assert select == {'accuracy': None, 'latency_s': None,
                       'output_tokens': None, 'total_tokens': None}
-    assert compared['arms']['Select@2']['unscored'] == 1
+    assert compared['arms']['Select@2']['unscored'] == 0
+    assert compared['arms']['Select@2']['selector_missing'] == 1
     assert compared['arms']['Select@2']['fallback'] == 0
 
 

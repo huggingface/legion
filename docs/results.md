@@ -127,12 +127,25 @@ A fully graded race with no winner uses the largest worker clock.
 Incomplete evidence leaves the affected task metrics unscored. Each task has equal weight
 in the arm summary. After two replies without a valid choice, the selector picks the first
 candidate in prompt order and records `selection.fallback: first_candidate`. Prompt order is
-deterministic and does not use verifier grades. Select summaries expose `fallback` counts;
-`unscored` counts completed cohorts with no recorded choice. A completed null selection counts
-as zero accuracy, so it stays in the denominator; its reward remains unknown in reward mode.
-Re-export existing runs to regenerate summaries with this scoring policy.
-Incomplete cohorts stay excluded from scores. Complete selector usage still contributes to
-latency and token totals. Both rate flags replay the recorded calls, including selector calls.
+deterministic and does not use verifier grades. Select summary counters count tasks after
+alignment across repeated cohorts; tasks with an incomplete repeat do not contribute counters.
+`fallback` counts scored tasks with at least one fallback choice. `unscored` counts completed
+tasks whose selector ran (`selector_called: true`) but recorded no choice: these legacy parse
+failures count as zero accuracy, while their reward remains unknown. A completed task whose
+selector never ran and has no recorded choice is excluded from both accuracy and reward under
+`selector_missing`. An unmatched recorded choice is excluded, without counting as `unscored`.
+
+`--select K` can replay a team's missing selector even if `selector_configured` is true. Recorded
+attempts, including legacy null picks, are preserved. Pre-existing Select summaries without
+the selection counters are recomputed from `index.jsonl`; if the index is absent, comparison
+warns that the old denominator cannot be recomputed. Incomplete cohorts stay excluded from scores. Complete
+selector usage still contributes to latency and token totals. Both rate flags replay the
+recorded calls, including selector calls.
+
+Derived solo `Select@k` arms use the same task-level `fallback` counter and additionally expose
+`fallback_draws`, the number of fallback draws across their scored tasks. The raw
+`legion.selector.select()` per-task and per-size counters count draws, since a task can have
+several draws. Its `unscored` is zero for completed selections, including explicit fallbacks.
 
 Selector latency headers include `attempts`: bounded, secret-scrubbed reply excerpts, their
 original character counts, parse status (`exact`, `loose`, or `invalid`), and parsed index (one
@@ -159,7 +172,9 @@ its latest Trial: the first `selector.artifact` file found, else its ATIF trajec
 session (agent messages, tool calls with bounded arguments, bounded tool observations) followed
 by its final answer, else the answer alone. The agent's own tool calls are retained;
 `message_board.read` and `message_board.wait` observations are omitted, including standalone
-polls through Pi's `bash` tool. Post observations, other tool results, and agent reasoning
+polls through Pi/Claude `bash`/`Bash`, Codex `exec_command`, and `shell` argument lists.
+JSON-string arguments and a trailing `2>&1` are supported. Compound commands and unlabelled
+observations mixing polls with other tools are retained. Post observations, other tool results, and agent reasoning
 are retained; the board export is not read. Candidates are
 ordered by agent name, rotated by a hash of the run's name, and share one prompt budget.
 
@@ -167,7 +182,8 @@ The selected team arm is `Select(Team@k)` (`<label> Select(Team@k)` for a labell
 to `Team@k`, which keeps the team's mean Trial accuracy. Following Avalon-M1 App. C.2:
 
 - **Accuracy**: the chosen Trial's verifier passes, including an explicitly recorded fallback.
-  A completed null selection scores zero and increments `unscored`; incomplete teams are excluded.
+  A completed recorded null attempt scores zero and increments `unscored`; never-run selectors
+  increment `selector_missing` and are excluded, as are incomplete teams.
 - **Latency**: `team_critical_path_latency + selector_call_latency`. The team's critical path
   is its latest agent clock, message dependencies included; Team@k reports it alone.
 - **Tokens**: `team_tokens + selector_tokens`: the team's output plus the selector's

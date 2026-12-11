@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 import statistics
+import warnings
 from collections import defaultdict
 from pathlib import Path
 
@@ -61,13 +62,22 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
             if not isinstance(doc.get('rates'), dict):
                 raise ValueError(f'{summary_path}: latency rates must be an object')
             doc['rates'] = latency.recorded_rates(doc['rates'])
+        if doc and any(arm.get('kind') == 'select' and
+                       any(key not in arm for key in ('unscored', 'fallback', 'selector_missing'))
+                       for arm in doc.get('arms', {}).values()):
+            if (summary_path.parent / 'index.jsonl').is_file():
+                has_summary = False
+            else:
+                warnings.warn(f'{summary_path}: legacy Select summary lacks selector accounting; '
+                              'index.jsonl is absent, so its denominator cannot be recomputed',
+                              UserWarning, stacklevel=2)
         matches_metric = doc is not None and doc.get('metric', 'accuracy') == metric
         if has_summary and not matches_metric and not (summary_path.parent / 'index.jsonl').is_file():
             raise ValueError(f'{summary_path}: --metric {metric} requires the accompanying index.jsonl')
         # Rows with candidate evidence. `--select` replays a selection for each team without one.
         candidates = evidence.load_paths([path], selector_artifacts=selector_artifacts or []) if select else None
         teams = candidates if candidates and any(r.get('mode') == 'team' for r in candidates) else None
-        if teams is None and matches_metric and group_by == 'arm' and prefill_rate is None and decode_rate is None:
+        if has_summary and teams is None and matches_metric and group_by == 'arm' and prefill_rate is None and decode_rate is None:
             data = doc
         else:
             rows = teams if teams is not None else evidence.load_paths([path])
@@ -220,8 +230,13 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
                         values.append(row)
                 if values:
                     _add_arm(data, name, 'select', values, metric=metric)
-                    data['arms'][name].update({key: chosen['sizes'][size][key]
-                                               for key in ('unscored', 'fallback')})
+                    eligible = [item['sizes'][size] for item in chosen['per_task']
+                                if item['sizes'][size] is not None]
+                    data['arms'][name].update({
+                        'unscored': sum(bool(item['unscored']) for item in eligible),
+                        'fallback': sum(bool(item['fallback']) for item in eligible),
+                        'fallback_draws': sum(item['fallback'] for item in eligible),
+                        'selector_missing': 0})
                     made.add('select')
         for size in vote_sizes:
             name, values = f'{arm} Vote@{size}', []

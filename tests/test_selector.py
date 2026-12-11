@@ -717,7 +717,9 @@ def test_reward_metric_scores_solo_selection_by_the_chosen_runs_reward(tmp_path)
 
 
 @pytest.mark.parametrize('reply', [
-    '<choice>2</choice>', '2', '<choice>Candidate 2</choice>', '<choice>#2</choice>',
+    '<choice>2</choice>', '2', '<choice>2</choice><choice>2</choice>',
+    'Format: <choice>k</choice>\n<choice>2</choice>',
+    '<choice>all</choice><choice>Candidate 2</choice><choice>0</choice>', '<choice>Candidate 2</choice>', '<choice>#2</choice>',
     '<choice>2.</choice>', 'Candidate 2', 'I choose Candidate 2.', 'The best candidate is 2.',
     '<think>Candidate 1</think>Candidate 2',
 ])
@@ -757,7 +759,9 @@ def test_selector_rejects_ambiguous_or_invalid_picks(reply):
 @respx.mock
 def test_selector_fallback_cache_and_reply_diagnostics_are_bounded_and_scrubbed(tmp_path, monkeypatch, secret):
     monkeypatch.setenv('SELECTOR_TEST_KEY', secret)
-    reply = secret + 'x' * 10000 + secret
+    other_secret = 'unrelated-service-credential-54321'
+    monkeypatch.setenv('OTHER_SERVICE_TOKEN', other_secret)
+    reply = secret + other_secret + 'x' * 10000 + other_secret + secret
     route = respx.post('http://test/v1/chat/completions').respond(200, json={
         'choices': [{'message': {'content': reply}}],
         'usage': {'prompt_tokens': 10, 'completion_tokens': 3}})
@@ -767,6 +771,7 @@ def test_selector_fallback_cache_and_reply_diagnostics_are_bounded_and_scrubbed(
     assert select(_solo_pool(), sizes=[2], draws=1, cache=cache, offline=True) == live
     assert live['sizes'][2]['fallback'] == 1
     assert secret not in cache.read_text()
+    assert other_secret not in cache.read_text()
     record = json.loads(cache.read_text().splitlines()[-1])['value']
     for attempt in record['usage']:
         diagnostic = attempt['diagnostic']
@@ -779,14 +784,21 @@ def test_selector_fallback_cache_and_reply_diagnostics_are_bounded_and_scrubbed(
 @pytest.mark.parametrize('pi', [False, True])
 @pytest.mark.parametrize('name,args', [
     ('message_board.read', {}), ('message_board.wait', {}),
-    ('bash', {'command': 'legion-tool message_board.read --channel general'}),
+    ('bash', {'command': 'legion-tool message_board.read --json \'{"channel": "general"}\''}),
+    ('Bash', {'command': 'legion-tool message_board.read\n'}),
+    ('exec_command', {'cmd': 'legion-tool message_board.wait 2>&1'}),
+    ('shell', ['bash', '-lc', 'legion-tool message_board.read']),
+    ('shell', {'command': ['bash', '-lc', 'legion-tool message_board.read']}),
+    ('Bash', json.dumps({'command': 'legion-tool message_board.read'})),
+    ('exec_command', json.dumps({'cmd': 'legion-tool message_board.wait'})),
+    ('shell', json.dumps(['bash', '-lc', 'legion-tool message_board.read'])),
     ('bash', {'command': 'legion-tool message_board.wait'}),
 ])
 def test_extraction_omits_board_poll_observations_but_preserves_own_work(tmp_path, pi, name, args):
     calls = [(name, args, 'board transcript ' * 1000),
              ('message_board.post', {'body': 'my finding'}, 'posted 7'),
-             ('bash', {'command': 'legion-tool message_board.read && cat proof.txt'}, 'proof'),
-             ('bash', {'command': 'legion-tool message_board.read\ncat proof.txt'}, 'proof'),
+             ('bash', {'command': 'legion-tool message_board.read && cat proof.txt'}, 'PROOF-OUT-1'),
+             ('bash', {'command': 'legion-tool message_board.read\ncat proof.txt'}, 'PROOF-OUT-2'),
              ('calculate', {}, '42')]
     if pi:
         messages = [{'role': 'user', 'content': 'Problem'}]
@@ -808,5 +820,38 @@ def test_extraction_omits_board_poll_observations_but_preserves_own_work(tmp_pat
     assert problem == 'Problem'
     assert 'board transcript' not in candidate
     assert 'Own reasoning' in candidate and 'my finding' in candidate and 'posted 7' in candidate
-    assert 'proof' in candidate and 'Tool observation calculate: 42' in candidate
+    assert 'Tool observation bash: PROOF-OUT-1' in candidate
+    assert 'Tool observation bash: PROOF-OUT-2' in candidate
+    assert 'Tool observation calculate: 42' in candidate
     assert candidate.endswith('Final answer: 42')
+
+
+@pytest.mark.parametrize('body', [{}, {'choices': None}, {'choices': []},
+                                 {'choices': [{}]}, {'choices': [{'message': None}]}])
+@respx.mock
+def test_selector_rejects_malformed_success_instead_of_using_fallback(body):
+    route = respx.post('http://test/v1/chat/completions').respond(200, json=body)
+    with pytest.raises(ValueError, match=r'choices\[0\].message'):
+        choose([('one', None), ('two', None)], model='m',
+               inference=Inference(urls=['http://test/v1']), usage=[])
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('plain', [False, True])
+def test_atif_poll_only_and_mixed_observations(tmp_path, mixed, plain):
+    calls = [{'tool_call_id': 'poll', 'function_name': 'Bash',
+              'arguments': {'command': 'legion-tool message_board.read'}}]
+    results = [{'source_call_id': 'poll', 'content': 'BOARD-ONLY'}]
+    if mixed:
+        calls.append({'tool_call_id': 'work', 'function_name': 'exec_command',
+                      'arguments': {'cmd': 'cat work.txt'}})
+        results.append({'source_call_id': 'work', 'content': 'OWN-WORK-OUTPUT'})
+    observation = ('BOARD-ONLY OWN-WORK-OUTPUT' if mixed else 'BOARD-ONLY') if plain else {'results': results}
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'agent', 'message': 'My reasoning', 'tool_calls': calls,
+         'observation': observation}]}))
+    candidate, _ = extract(tmp_path, 'final', [])
+    assert ('OWN-WORK-OUTPUT' in candidate) == mixed
+    assert ('BOARD-ONLY' in candidate) == (plain and mixed)
+    assert 'My reasoning' in candidate and candidate.endswith('Final answer: final')

@@ -8,6 +8,7 @@ import math
 import os
 import random
 import re
+import shlex
 import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -75,11 +76,38 @@ def _tool_call(name: str, arguments) -> str:
 def _board_poll(name: str | None, arguments=None) -> bool:
     if name in ('message_board.read', 'message_board.wait'):
         return True
-    # Pi exposes resources through bash. Omit only a standalone poll, never a compound
-    # command whose output may also contain the agent's work.
-    command = arguments.get('command') if isinstance(arguments, dict) else None
-    return bool(name == 'bash' and isinstance(command, str) and re.fullmatch(
-        r'[ \t]*legion-tool[ \t]+message_board\.(?:read|wait)(?:[ \t]+[^;&|<>`$\r\n]*)?[ \t]*', command))
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return False
+    if name in ('bash', 'Bash'):
+        command = arguments.get('command') if isinstance(arguments, dict) else None
+    elif name == 'exec_command':
+        command = arguments.get('cmd') if isinstance(arguments, dict) else None
+    elif name == 'shell':
+        command = arguments.get('command') if isinstance(arguments, dict) else arguments
+        command = command[-1] if isinstance(command, list) and command else None
+    else:
+        return False
+    if not isinstance(command, str):
+        return False
+    command = command.strip()
+    # Only a standalone poll may be omitted. Keep compound commands, substitutions and
+    # multiline scripts, which can also produce the agent's own work.
+    if any(c in command for c in ('\n', '\r', '`', '$')):
+        return False
+    command = re.sub(r'[ \t]+2>&1$', '', command)
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|<>()')
+        lexer.whitespace_split = True
+        lexer.commenters = ''
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    return (len(tokens) >= 2 and tokens[:2] in (
+        ['legion-tool', 'message_board.read'], ['legion-tool', 'message_board.wait'])
+        and not any(token and all(c in ';&|<>()' for c in token) for token in tokens[2:]))
 
 
 def _trajectory_step(step: dict):
@@ -87,13 +115,17 @@ def _trajectory_step(step: dict):
     if message and step.get('source') == 'agent':
         yield message
     calls = step.get('tool_calls')
-    names, polls = {}, set()
+    names, polls, call_polls = {}, set(), []
     for call in calls if isinstance(calls, list) else ():
         if isinstance(call, dict) and (name := _text(call.get('function_name'))):
+            poll = _board_poll(name, call.get('arguments'))
+            call_polls.append(poll)
             if isinstance(call_id := call.get('tool_call_id'), str):
                 names[call_id] = name
-                if _board_poll(name, call.get('arguments')):
+                if poll:
                     polls.add(call_id)
+                else:
+                    polls.discard(call_id)
             yield _tool_call(name, call.get('arguments', {}))
     observation = step.get('observation')
     results = observation.get('results') if isinstance(observation, dict) else None
@@ -103,14 +135,14 @@ def _trajectory_step(step: dict):
             if isinstance(result, dict) and (content := _text(result.get('content'))):
                 call_id = result.get('source_call_id')
                 name = names.get(call_id, call_id) if isinstance(call_id, str) else None
-                if isinstance(call_id, str) and (call_id in polls or _board_poll(name)):
+                if isinstance(call_id, str) and call_id in polls:
                     continue
                 label = f'Tool observation {name}' if name else 'Tool observation'
                 lines.append(f'{label}: {_cap(content, MAX_OBSERVATION)}')
         if lines:
             yield _cap('\n'.join(lines), MAX_OBSERVATION)
     elif text := _text(observation):
-        if names and len(polls) == len(names):
+        if call_polls and len(call_polls) == len(calls) and all(call_polls):
             return
         yield f'Tool observation: {_cap(text, MAX_OBSERVATION)}'
 
@@ -462,7 +494,9 @@ def _reply(response: httpx.Response, key: str) -> tuple[str, dict]:
     usage = counts
     choices = body.get('choices')
     message = choices[0].get('message') if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
-    content = message.get('content') if isinstance(message, dict) else None
+    if not isinstance(message, dict):
+        raise ValueError('selector response must contain choices[0].message')  # noqa: TRY004
+    content = message.get('content')
     return content if isinstance(content, str) else '', usage
 
 
@@ -485,21 +519,27 @@ def _visible(reply: str) -> str:
 
 
 def _parse_choice(reply: str, size: int) -> tuple[int | None, str]:
-    """Accept one complete choice or a standalone explicit pick; never mine prose for digits."""
+    """Accept agreeing complete choices or a standalone pick; never mine prose for digits."""
     clean = _visible(reply).strip()
     tags = re.findall(r'<choice>(.*?)</choice>', clean, flags=re.DOTALL | re.IGNORECASE)
-    tagged = bool(re.search(r'</?choice\b', clean, flags=re.IGNORECASE))
-    if tagged and (len(tags) != 1 or len(re.findall(r'</?choice\b', clean, re.IGNORECASE)) != 2):
+
+    def pick(text: str) -> tuple[int | None, str]:
+        text = text.strip()
+        exact = re.fullmatch(r'[0-9]+', text)
+        match = exact or re.fullmatch(
+            r'(?:I\s+(?:choose|select|pick)\s+|(?:the\s+)?best\s+candidate\s+is\s+)?'
+            r'(?:candidate\s*)?#?([0-9]+)[.!]?', text, flags=re.IGNORECASE)
+        number = match[0] if exact else match[1] if match else ''
+        if number and len(number) <= len(str(size)) and 1 <= int(number) <= size:
+            return int(number), 'exact' if exact else 'loose'
         return None, 'invalid'
-    text = tags[0].strip() if tagged else clean
-    exact = re.fullmatch(r'[0-9]+', text)
-    match = exact or re.fullmatch(
-        r'(?:I\s+(?:choose|select|pick)\s+|(?:the\s+)?best\s+candidate\s+is\s+)?'
-        r'(?:candidate\s*)?#?([0-9]+)[.!]?', text, flags=re.IGNORECASE)
-    number = match[0] if exact else match[1] if match else ''
-    if number and len(number) <= len(str(size)) and 1 <= int(number) <= size:
-        return int(number), 'exact' if exact else 'loose'
-    return None, 'invalid'
+
+    if re.search(r'</?choice\b', clean, flags=re.IGNORECASE):
+        valid = [value for tag in tags if (value := pick(tag))[0] is not None]
+        if valid and len({index for index, _ in valid}) == 1:
+            return valid[0][0], 'exact' if all(status == 'exact' for _, status in valid) else 'loose'
+        return None, 'invalid'
+    return pick(clean)
 
 
 def _prompt_budget(inference: Inference) -> int:
@@ -522,7 +562,7 @@ def _messages(candidates: list[tuple[str, str | None]], budget: int) -> list[dic
 
 def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, model: str,
             inference: Inference, candidates: list[tuple[str, str | None]],
-            budget: int, usage: list[dict], *, env=None) -> int | None:
+            budget: int, usage: list[dict], *, env=None) -> int:
     max_output = _max_output(inference)
     secrets = export.Secrets(secret_values(env or {}, values=[key]), shell=False)
     size = len(candidates)
@@ -573,7 +613,7 @@ def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, m
 
 
 def choose(candidates: list[tuple[str, str | None]], *, model: str, inference: Inference,
-           usage: list[dict], env=None, namespace: str = '', timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> int | None:
+           usage: list[dict], env=None, namespace: str = '', timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> int:
     """Make one choice among finished candidates, returning a zero-based index."""
     if len(candidates) < 2 or any(not _text(text) for text, _ in candidates):
         raise ValueError('selection requires at least two candidates with text')
@@ -588,7 +628,7 @@ def choose(candidates: list[tuple[str, str | None]], *, model: str, inference: I
     except (httpx.HTTPError, httpx.StreamError) as exc:
         raise ValueError(safe_error(exc, [key])) from None
     usage.extend(calls)
-    return index - 1 if index is not None else None
+    return index - 1
 
 
 def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
@@ -674,7 +714,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         rng.shuffle(candidates)
                         texts = [r['candidate'] for r in candidates]
                         messages = _messages(texts, budget_chars)
-                        identity = {'version': 6, **cache_identity, 'messages': messages, 'task': task,
+                        identity = {'version': 7, **cache_identity, 'messages': messages, 'task': task,
                                     'size': n, 'draw': draw, 'seed': seed, 'sampling': SAMPLING}
                         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
                         offset = request_number
@@ -684,6 +724,8 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                                 result = saved.get(digest)
                             if result is not None and result['size'] != n:
                                 raise ValueError(f'{cache}: cached selector size does not match draw')
+                            if result is not None and result['index'] is None:
+                                raise ValueError('cached selector choice is missing; refill the cache live')
                             if result is None:
                                 if offline:
                                     raise ValueError(f'{cache}: missing selector draw for {task}, size {n}; run selection live to fill the cache')
@@ -711,13 +753,13 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         critical = max(r['latency'] for r in candidates) + selector_latency if pool_has_latency and selector_latency is not None else None
                         output = (n * c1 + sum(u['completion_tokens'] for u in usage)
                                   if c1 is not None and all(u.get('completion_tokens') is not None for u in usage) else None)
-                        outcomes.append({'correct': grade(candidates[index - 1]) if index is not None else None,
+                        outcomes.append({'correct': grade(candidates[index - 1]),
                                          'fallback': bool(usage[-1].get('fallback')),
                                          'latency': critical, 'output_tokens': output})
                     scored = [x['correct'] for x in outcomes if x['correct'] is not None]
                     latencies = [x['latency'] for x in outcomes if x['latency'] is not None]
                     values[n] = {metric: statistics.fmean(scored) if scored else None,
-                                 'scored': len(scored), 'unscored': draws - len(scored),
+                                 'scored': len(scored), 'unscored': 0,
                                  'fallback': sum(x['fallback'] for x in outcomes),
                                  'latency': statistics.fmean(latencies) if len(latencies) == len(outcomes) and latencies else None,
                                  'output_tokens': statistics.fmean(x['output_tokens'] for x in outcomes)
@@ -747,7 +789,7 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
                    timeout: float = DEFAULT_SELECTOR_TIMEOUT) -> list[dict]:
     """One choice per fixed cohort, such as a team's agents, as the controller makes it once
     the run has ended. Each cohort is {'task', 'name', 'candidates': [(text, problem)]}, its
-    candidates in prompt order. Returns {'index': zero-based or None, 'usage'} per cohort.
+    candidates in prompt order. Returns {'index': zero-based, 'usage'} per cohort.
     Choices are cached by their prompt, so a cache replays them offline."""
     if offline:
         if cache is None:
@@ -773,7 +815,7 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
     for cohort in cohorts:
         messages = _messages(cohort['candidates'], budget)
         keys.append(hashlib.sha256(json.dumps({
-            'version': 2, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
+            'version': 3, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
             'size': len(cohort['candidates']), 'sampling': SAMPLING}, sort_keys=True).encode()).hexdigest())
     with (nullcontext(None) if offline else httpx.Client(timeout=timeout, headers=headers, limits=limits)) as client, \
             ThreadPoolExecutor(max_workers=workers) as executor:
@@ -782,6 +824,8 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
             result = saved.get(digest)
             if result is not None and result['size'] != size:
                 raise ValueError(f'{cache}: cached selector size does not match the cohort')
+            if result is not None and result['index'] is None:
+                raise ValueError('cached selector choice is missing; refill the cache live')
             if result is None:
                 if offline:
                     raise ValueError(f"{cache}: missing selection for {cohort['task']} ({cohort['name']}); "
@@ -806,4 +850,4 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
         except BaseException:
             executor.shutdown(wait=True, cancel_futures=True)
             raise
-    return [{'index': r['index'] - 1 if r['index'] is not None else None, 'usage': r['usage']} for r in results]
+    return [{'index': r['index'] - 1, 'usage': r['usage']} for r in results]
