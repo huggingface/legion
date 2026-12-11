@@ -371,7 +371,7 @@ class Resource:
         # The marker is written after main points at the seed. An interrupted first start
         # without it is rebuilt safely: nothing was served or pushed.
         initial = self.state_dir / "initial.json"
-        if (initial.is_file() and self.checkpoint_store is not None
+        if (not self._restored and initial.is_file() and self.checkpoint_store is not None
                 and json.loads(initial.read_text()).get("run_identity") != self.checkpoint_store.identity):
             log.warning("Discarding local_repo state from another run: no durable checkpoint exists")
             shutil.rmtree(self.repository, ignore_errors=True)
@@ -461,7 +461,10 @@ class Resource:
                 raise ValueError("unsupported checkpoint version or generation")
             if manifest["run_identity"] != self.checkpoint_store.identity:
                 raise ValueError("checkpoint belongs to another run")
-            recorded = json.loads((folder / "initial.json").read_text())["initial_commit"]
+            marker = json.loads((folder / "initial.json").read_text())
+            if marker.get("run_identity") != manifest["run_identity"]:
+                raise ValueError("checkpoint marker and manifest run identities differ")
+            recorded = marker["initial_commit"]
             for line in (folder / "pushes.jsonl").read_text().splitlines():
                 json.loads(line)
             restored = folder / "repo.git"

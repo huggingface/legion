@@ -347,7 +347,7 @@ def test_return_to_an_earlier_node_restores_newer_durable_state(tmp_path, servin
     assert git_out("bundle", "list-heads", str(bundle), "refs/heads/main").split()[0] == latest
 
 
-@pytest.mark.parametrize("mismatch", ["seed", "run"])
+@pytest.mark.parametrize("mismatch", ["seed", "run", "marker"])
 async def test_incompatible_checkpoint_never_installs_over_local_state(tmp_path, mismatch):
     snapshot = tmp_path / "checkpoint.tar"
     original = local_repo.Resource({"workspace": "/app"}, state_dir=tmp_path / "original",
@@ -355,6 +355,17 @@ async def test_incompatible_checkpoint_never_installs_over_local_state(tmp_path,
     original.checkpoint_store = RepoCheckpoint(path=snapshot, identity="launch-a")
     await original.start()
     await original.stop()
+    if mismatch == "marker":
+        with tarfile.open(snapshot) as archive:
+            contents = {member.name: archive.extractfile(member).read() for member in archive}
+        marker = json.loads(contents["initial.json"])
+        marker["run_identity"] = "inconsistent-run"
+        contents["initial.json"] = json.dumps(marker).encode()
+        with tarfile.open(snapshot, "w") as archive:
+            for name, data in contents.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
     previous = snapshot.read_bytes()
     options = {"workspace": "/app"}
     if mismatch == "seed":
