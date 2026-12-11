@@ -3,12 +3,13 @@ Your teammates are building this same program right now. Your workspace is a che
 Planning and sharing:
 - Read the board and sync from `main` before writing code. Read the documentation, try the reference `./executable`, then post a short plan on `#general`: the language and layout you propose and the component you claim (argument parsing, input handling, a command or rule family, output formatting). If a teammate has already posted a plan, follow it and take an unclaimed component rather than duplicating work.
 - One agent should push the initial skeleton (`./compile.sh`, an entry point, `.gitignore`) to `main` first, so everyone builds on the same layout.
-- After each main step or push, read the board and share what landed, what passes, or where you are stuck.
+- Read the board as you work. Do not post status heartbeats when nothing changed; only post when you push new code, claim an unbuilt feature or failing test gap, or need help on a concrete blocker.
 
 Building and checking:
 - Sync from `main` before starting new work and after each teammate's change lands. Commit small, tested changes that name their files and publish them to `main` promptly. When a sync conflicts, keep both sides' work, then rebuild and test.
 - `main` must always build. Immediately before every publish to `main`, sync, run `./compile.sh`, check that it exits with status 0, and compare a few inputs against the reference `./executable`. Never publish edits you have not compiled and tested, even a one-line fix: if `./compile.sh` fails, fix it or keep the change in your checkout. If `main` stops building, fixing it comes before anything else.
 - Check teammates' changes against the reference `./executable` on new inputs, and post any failing input or concrete diff rather than working in isolation.
+- When `main` already compiles, pick the next missing flag, rule, or edge case by comparing against the reference `./executable` and keep building until the clock runs out.
 - `./compile.sh` should produce a self-contained `./executable` binary or standalone bundle rather than importing loose source files from `/workspace/<program>/`. Never commit the reference `/workspace/executable`, starter files you have not changed, or build output (`target/`, `node_modules/`, compiled objects); list build output in `.gitignore`.
 
 Communication:
