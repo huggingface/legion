@@ -10,6 +10,10 @@ with Git metadata at `/tmp/legion-team-git`, outside the folder (the `local_work
 team's final `main` is its single submission. All agents of a run must be on one worker (the spec
 checks it): each worker has its own repository.
 
+The worker can supply durable checkpoint storage. A fresh state restores its bundle, seed
+identity and push log before serving Git; a corrupt checkpoint refuses to start. The gateway
+checkpoints before acknowledging pushes, and stop retries any changes that were not saved.
+
 Agents reach it only through the worker's gateway (resources.gateway, `/git/repo.git`, Git smart
 HTTP). The gateway checks the Trial's token, caps a request body at `upload_max` and runs
 `git -c core.hooksPath=<hooks> http-backend` on `repository` with `git_env()` and the agent's name
@@ -47,6 +51,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from contextlib import contextmanager
@@ -302,6 +307,9 @@ class Resource:
                          "workspace": self.options.workspace,
                          "seed_commit": self.seed_commit}
         self.directory = self.lock = None
+        self.checkpoint_store = None  # worker-supplied durable storage; no public config change
+        self.started = False
+        self._checkpointed = None
 
     @staticmethod
     def git_env(extra=None):
@@ -324,6 +332,8 @@ class Resource:
                     export_max=self.options.export_max))
                 (hooks / name).chmod(0o755)
             self.hooks = str(hooks)
+            self.started = True
+            await self.checkpoint()  # the seed is recoverable even before the first push
         except BaseException:
             await self.stop()
             raise
@@ -332,6 +342,8 @@ class Resource:
         # The marker is written after main points at the seed. An interrupted first start
         # without it is rebuilt safely: nothing was served or pushed.
         initial = self.state_dir / "initial.json"
+        if not initial.is_file() and self.checkpoint_store is not None:
+            self._restore_checkpoint()
         reused = initial.is_file()
         if not reused:
             shutil.rmtree(self.repository, ignore_errors=True)
@@ -379,6 +391,73 @@ class Resource:
                              "or prepare a smaller seed")
         self.metadata.update(reused_repository=reused, initial_commit=recorded,
                              seed_commit=self.seed_commit)
+
+    def _restore_checkpoint(self):
+        # Stage and check everything before installing it. In particular, an unreadable or
+        # corrupt durable copy is an error, never permission to reseed and overwrite it.
+        with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
+            folder = Path(tmp)
+            snapshot = folder / "checkpoint.tar"
+            if not self.checkpoint_store.load(snapshot):
+                return
+            try:
+                with tarfile.open(snapshot) as archive:
+                    for name in ("repository.bundle", "initial.json", "pushes.jsonl"):
+                        member = archive.getmember(name)
+                        if not member.isfile():
+                            raise ValueError(f"checkpoint member {name} is not a file")
+                        with archive.extractfile(member) as source, (folder / name).open("wb") as out:
+                            shutil.copyfileobj(source, out)
+                json.loads((folder / "initial.json").read_text())["initial_commit"]
+                for line in (folder / "pushes.jsonl").read_text().splitlines():
+                    json.loads(line)
+                restored = folder / "repo.git"
+                git(folder, "clone", "--quiet", "--mirror", str(folder / "repository.bundle"),
+                    str(restored))
+                git(restored, "remote", "remove", "origin")
+                git(restored, "fsck", "--full", "--strict")
+                git(restored, "rev-parse", "--verify", "refs/heads/main^{commit}")
+                git(restored, "symbolic-ref", "HEAD", "refs/heads/main")
+            except Exception as exc:
+                raise RuntimeError("local_repo checkpoint is corrupt; refusing to reseed") from exc
+            shutil.rmtree(self.repository, ignore_errors=True)
+            restored.rename(self.repository)
+            shutil.copyfile(folder / "pushes.jsonl", self.state_dir / "pushes.jsonl")
+            # The marker is the commit point; an interrupted restore is retried on start.
+            (folder / "initial.json").replace(self.state_dir / "initial.json")
+
+    async def checkpoint(self):
+        """A consistent cut, serialized with all other checkpoints and the push hooks."""
+        if self.checkpoint_store is None or not self.started:
+            return
+
+        def cut():
+            while True:
+                with _locked(self.state_dir):
+                    usage = _usage(self.state_dir)
+                    if not usage["pending"]:
+                        pushes = self.state_dir / "pushes.jsonl"
+                        fingerprint = (usage["refs"], pushes.stat().st_size if pushes.exists() else 0)
+                        if fingerprint == self._checkpointed:
+                            return
+                        with tempfile.TemporaryDirectory(dir=self.state_dir) as tmp:
+                            folder = Path(tmp)
+                            bundle = folder / "repository.bundle"
+                            git(self.repository, "bundle", "create", str(bundle), "--all")
+                            git(self.repository, "bundle", "verify", str(bundle))
+                            if not pushes.exists():
+                                pushes = folder / "pushes.jsonl"
+                                pushes.touch()
+                            snapshot = folder / "checkpoint.tar"
+                            with tarfile.open(snapshot, "w") as archive:
+                                for path in (bundle, self.state_dir / "initial.json", pushes):
+                                    archive.add(path, arcname=path.name, recursive=False)
+                            self.checkpoint_store.save(snapshot)
+                            self._checkpointed = fingerprint
+                        return
+                time.sleep(0.2)
+
+        await asyncio.to_thread(cut)
 
     def bind(self, name):
         return {
@@ -462,6 +541,14 @@ class Resource:
         return written
 
     async def stop(self):
+        try:
+            if self.checkpoint_store is None or self.checkpoint_store.writable:
+                await self.checkpoint()
+        finally:
+            self.started = False
+            self._stop()
+
+    def _stop(self):
         if self.directory is not None:
             self.directory.cleanup()
             self.directory = None

@@ -30,7 +30,8 @@ by legion.harbor.resources.for_backend).
 - `/git/repo.git/...`, Git's smart HTTP only (`info/refs?service=...`, `git-upload-pack`,
   `git-receive-pack`): to the repository of `git` (resources.local_repo, set by the worker:
   `repository`, `hooks`, `upload_max`, `git_env()`) through `git http-backend`, with the agent's
-  name as REMOTE_USER for its hooks. Each call is killed after GIT_TIMEOUT; the answer streams.
+  name as REMOTE_USER for its hooks. Each call is killed after GIT_TIMEOUT; fetches stream,
+  and a push's answer waits for the repository's durable checkpoint when storage is configured.
   The agent gets LEGION_LOCAL_REPO_URL and LEGION_LOCAL_REPO_TOKEN (sent as `X-World-Token`).
 Every other path is 404, a call without a live token 401, a call past CALLS_MAX in flight 429
 (inference has its own; world, board and git calls share one). One log line per call; refusals at
@@ -43,6 +44,7 @@ import json
 import logging
 import os
 import signal
+import tempfile
 import time
 import zlib
 from collections import Counter
@@ -393,6 +395,11 @@ class Resource:
     async def _git(self, name, request, path, route, query, body, started):
         """One smart-HTTP call through `git http-backend` (CGI): its headers here, then the rest
         streams (GitCall)."""
+        if route == "/info/refs" and query == "service=git-receive-pack":
+            # A push whose refs landed but whose checkpoint failed may be retried as an
+            # up-to-date push, with no POST at all. Retry storage before advertising those refs.
+            async with asyncio.timeout_at(started + GIT_TIMEOUT):
+                await self.git.checkpoint()
         repository = Path(self.git.repository)
         env = {**self.git.git_env(), "GIT_PROJECT_ROOT": str(repository.parent),
                "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": f"/{repository.name}{route}",
@@ -549,8 +556,25 @@ class GitCall(StreamingResponse):
     async def relay(self):
         try:
             async with asyncio.timeout_at(self.started + GIT_TIMEOUT):
-                while chunk := await self.process.stdout.read(1 << 16):
-                    yield chunk
+                if (self.path.endswith("/git-receive-pack")
+                        and self.gateway.git.checkpoint_store is not None):
+                    # Git's success packets must not reach the client before durable storage.
+                    # Fetches still stream. Spill push output to disk if it exceeds 1 MiB.
+                    with tempfile.SpooledTemporaryFile(max_size=1 << 20) as pending:
+                        while chunk := await self.process.stdout.read(1 << 16):
+                            pending.write(chunk)
+                        if await self.process.wait() == 0:
+                            try:
+                                await self.gateway.git.checkpoint()
+                            except Exception:
+                                log.exception("local_repo checkpoint failed; push result withheld")
+                                raise
+                        pending.seek(0)
+                        while chunk := pending.read(1 << 16):
+                            yield chunk
+                else:
+                    while chunk := await self.process.stdout.read(1 << 16):
+                        yield chunk
         except TimeoutError:
             self.timed_out = True  # the client sees a cut answer, which Git reports
         await self.close()

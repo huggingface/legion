@@ -129,3 +129,34 @@ once with the task's verifier. It may hold symlinks: extract it inside the gradi
 or with `tarfile.extractall(filter="data")`.
 
 The host needs Git 2.39.1 or newer.
+
+## Worker replacement and durable checkpoints
+
+The bare repository and gateway run on the worker, outside the agents' containers. The
+controller does not host Git. Before acknowledging a push, the gateway checkpoints all refs
+and their complete history, the initial commit identity and the push log as one archive.
+Checkpoints use the same push lock as exports and are also attempted at resource shutdown.
+An empty-seed repository is checkpointed when it starts, before any agent publishes.
+
+On Slurm, the checkpoint is an atomic file replacement at
+`<run dir>/results/<swarm>/_checkpoints/local_repo.tar`, on the shared filesystem rather than
+the worker's node-local `WORK_ROOT`. Without `LEGION_RESULTS_DIR`, a worker with a bucket uses
+`<bucket>/<swarm>/_resources/local_repo/checkpoint.tar`. No credentials, Git configuration or
+hooks are included. Runs without either storage destination retain their repository only in
+the worker's state directory, as ordinary local Docker/Podman runs do.
+
+A worker with a fresh state directory restores and validates the checkpoint before serving
+Git. It needs no copy of the prepared seed repository to restore. Branches, tags and the seed
+identity survive, and new agents attach at the seed and merge current `main` with `sync` or
+`publish`. Push policy still permits only fast-forward branch updates.
+
+An unreadable or corrupt checkpoint fails startup instead of seeding an empty repository.
+A checkpoint write failure keeps the previous complete snapshot and withholds the push result;
+Git may already have updated its refs locally. Retrying the push retries storage even when
+Git considers the push up to date. The gateway's two-minute Git timeout includes checkpointing.
+These recovery archives are separate from the final exports above: `program.tar` and
+`legion export` retain their existing formats.
+
+The `message_board` resource has separate storage. A local board lives on the worker; a board
+configured with `url` or `space` lives at that service. Repository checkpoints do not save or
+restore a local board.

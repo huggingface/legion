@@ -48,6 +48,7 @@ from pathlib import Path
 
 import httpx
 
+from legion.harbor.repo_checkpoint import RepoCheckpoint
 from legion.home import homeless_defaults
 from legion.models import (
     HEARTBEAT_INTERVAL,
@@ -445,10 +446,17 @@ class Worker:
         self.cfg = cfg
         self.client = client
         self.tools = tools or ToolsManager(tools_root(cfg.work_root), fetch=self._fetch_tools)
+        checkpoint = None
+        if (results := results_dir()) is not None:
+            checkpoint = RepoCheckpoint(path=results / "_checkpoints" / "local_repo.tar")
+        elif cfg.bucket:
+            checkpoint = RepoCheckpoint(
+                bucket=HubBucketStore(cfg.bucket, token=secret_env().get("HF_TOKEN") or None),
+                key=f"{cfg.swarm}/_resources/local_repo/checkpoint.tar")
         # harness harbor: what its agents' Trials share on this worker (legion.worker.harbor)
         self.harbor = HarborHost(cfg.work_root / "_harbor" / "_worker", emit=self._resource_event,
                                  folders=self.tools.folder, controller=self.controller_call,
-                                 capped=self._capped)
+                                 capped=self._capped, repo_checkpoint=checkpoint)
         self.adapter_factory = adapter_factory or default_adapter_factory(cfg, self.harbor)
         # this launch's record for legion.results: Slurm keeps it with the results, a local
         # run in its bundle (WORK_ROOT is the bundle's agents/)
@@ -1039,6 +1047,8 @@ class Worker:
             return
         log.warning("controller no longer knows this worker (%s); exiting", why)
         self.stale = self.draining = True
+        if self.harbor.repo_checkpoint is not None:
+            self.harbor.repo_checkpoint.writable = False
         for rt in self.agents.values():
             rt.sync = None
             rt.allow_starts = False
