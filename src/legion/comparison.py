@@ -220,6 +220,8 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
                         values.append(row)
                 if values:
                     _add_arm(data, name, 'select', values, metric=metric)
+                    data['arms'][name].update({key: chosen['sizes'][size][key]
+                                               for key in ('unscored', 'fallback')})
                     made.add('select')
         for size in vote_sizes:
             name, values = f'{arm} Vote@{size}', []

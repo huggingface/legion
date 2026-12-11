@@ -125,9 +125,20 @@ win using the earliest winning Trial's derived clock and the recorded usage of s
 that ran. A winning clock requires its own session and any peer evidence it depends on.
 A fully graded race with no winner uses the largest worker clock.
 Incomplete evidence leaves the affected task metrics unscored. Each task has equal weight
-in the arm summary. A selector response without a parseable choice leaves Select@k accuracy
-unscored. Complete selector usage still contributes to latency and token totals. Both rate
-flags replay the recorded calls, including those from the selector.
+in the arm summary. After two replies without a valid choice, the selector picks the first
+candidate in prompt order and records `selection.fallback: first_candidate`. Prompt order is
+deterministic and does not use verifier grades. Select summaries expose `fallback` counts;
+`unscored` counts completed cohorts with no recorded choice. A completed null selection counts
+as zero accuracy, so it stays in the denominator; its reward remains unknown in reward mode.
+Re-export existing runs to regenerate summaries with this scoring policy.
+Incomplete cohorts stay excluded from scores. Complete selector usage still contributes to
+latency and token totals. Both rate flags replay the recorded calls, including selector calls.
+
+Selector latency headers include `attempts`: bounded, secret-scrubbed reply excerpts, their
+original character counts, parse status (`exact`, `loose`, or `invalid`), and parsed index (one
+based, or null). Offline selector caches retain the same diagnostics and fallback marker in
+call usage. Selector cache identity includes the parsing and retry policy; fill a new cache
+when the policy changes.
 
 ### Team selection
 
@@ -146,15 +157,17 @@ reports the same `selector_configured`, `selection` and selector token fields.
 The team selector reads exactly what a parallel selector reads, one candidate per agent from
 its latest Trial: the first `selector.artifact` file found, else its ATIF trajectory or Pi
 session (agent messages, tool calls with bounded arguments, bounded tool observations) followed
-by its final answer, else the answer alone. Board traffic appears only as the agent's own
-`message_board` calls and their observations; the board export is not read. Candidates are
+by its final answer, else the answer alone. The agent's own tool calls are retained;
+`message_board.read` and `message_board.wait` observations are omitted, including standalone
+polls through Pi's `bash` tool. Post observations, other tool results, and agent reasoning
+are retained; the board export is not read. Candidates are
 ordered by agent name, rotated by a hash of the run's name, and share one prompt budget.
 
 The selected team arm is `Select(Team@k)` (`<label> Select(Team@k)` for a labelled arm), next
 to `Team@k`, which keeps the team's mean Trial accuracy. Following Avalon-M1 App. C.2:
 
-- **Accuracy**: the chosen Trial's verifier passes. It is unscored when the team is incomplete
-  or the selector gave no parseable choice.
+- **Accuracy**: the chosen Trial's verifier passes, including an explicitly recorded fallback.
+  A completed null selection scores zero and increments `unscored`; incomplete teams are excluded.
 - **Latency**: `team_critical_path_latency + selector_call_latency`. The team's critical path
   is its latest agent clock, message dependencies included; Team@k reports it alone.
 - **Tokens**: `team_tokens + selector_tokens`: the team's output plus the selector's

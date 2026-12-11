@@ -300,7 +300,7 @@ def test_remote_selector_inherits_generation_budget_and_turn_timeout(remote_run,
     assert response.json()['selected']
     requests = [call.request for call in route.calls]
     first, retry = [json.loads(request.content) for request in requests]
-    assert (first['max_tokens'], retry['max_tokens']) == (32768, 128)
+    assert (first['max_tokens'], retry['max_tokens']) == (32768, 1024)
     assert all(request.extensions['timeout']['read'] == 360 for request in requests)
     assert retry['messages'][-1]['content'] == (
         'Do not explain further. Finish with only <choice>k</choice> for an integer k from 1 to 2.')
@@ -520,9 +520,16 @@ def test_local_selector_degradation_preserves_workers(tiny, selection_endpoint, 
     assert arms['S1']['accuracy']['mean'] == arms['Pass@2']['accuracy']['mean'] == 1
     assert arms['Pass@2']['latency_s']['mean'] is not None
     select, passed = arms['Select@2'], arms['Pass@2']
-    assert select['accuracy']['mean'] == (1 if case == 'no-usage' else None)
+    assert select['accuracy']['mean'] == (0 if case == 'http-error' else 1)
+    assert select['unscored'] == int(case == 'http-error')
+    assert select['fallback'] == int(case == 'no-choice')
     if complete:
-        assert select['accuracy']['tasks'] == 0
+        assert select['accuracy']['tasks'] == 1
+        record = latency.read_selector(bundle / latency.RECORD)
+        assert record[0]['selected']['fallback'] == 'first_candidate'
+        assert len(record[0]['attempts']) == 2
+        assert all(a['parse'] == 'invalid' and a['reply'] == 'unclear'
+                   for a in record[0]['attempts'])
         assert select['latency_s']['mean'] == pytest.approx(passed['latency_s']['mean'] + 3)
         assert select['tokens']['output_mean'] == passed['tokens']['output_mean'] + 20
         assert select['tokens']['total_mean'] == passed['tokens']['total_mean'] + 200
@@ -555,7 +562,10 @@ def test_bad_or_missing_selector_stream_retains_worker_evidence(tmp_path, record
     compared = comparison.compare([out], prefill_rate=200, decode_rate=20)
     assert compared['arms']['Pass@2']['latency_s']['mean'] == 1.5
     select = compared['per_task'][0]['arms']['Select@2']
-    assert all(v is None for v in select.values())
+    assert select == {'accuracy': 0.0, 'latency_s': None,
+                      'output_tokens': None, 'total_tokens': None}
+    assert compared['arms']['Select@2']['unscored'] == 1
+    assert compared['arms']['Select@2']['fallback'] == 0
 
 
 def test_votes_include_answer_free_losses_and_handle_conflicting_grades(tmp_path):

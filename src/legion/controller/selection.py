@@ -85,6 +85,9 @@ def _evaluate(spec: SwarmSpec, agents: dict[str, Path], env: Mapping[str, str]) 
     header = {"format": latency.FORMAT, "agent": latency.SELECTOR, "after": names,
               "model": model, "sources": int(bool(usage)), "skipped": 0,
               "selected": {"agent": names[winner], "trial": trials[winner]} if winner is not None else None}
+    if usage and usage[-1].get("fallback") and header["selected"] is not None:
+        header["selected"]["fallback"] = usage[-1]["fallback"]
+    header["attempts"] = [u["diagnostic"] for u in usage if "diagnostic" in u]
     # All calls follow the worker barrier, and a corrective call follows the first.
     ts = time.time()
     calls = []

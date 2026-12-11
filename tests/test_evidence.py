@@ -242,7 +242,7 @@ def test_paired_speedup_is_ratio_of_means_and_cli_exposes_sample_sizes(tmp_path)
                          'mode': 'parallel', 'planned_agents': 1, 'latency_complete': True,
                          'new_prefill': 0, 'agent_latency_s': seconds, 'worker_latency_complete': True,
                          'reward': reward, 'axes': {'arm': name}})
-    # A native unparsed selector retains latency even though it drops out of accuracy.
+    # A completed null selection counts as an accuracy failure and retains latency.
     rows = [{**r, 'reward': 1, 'selector_configured': True, 'latency_s': r['agent_latency_s'],
              'selection': {'agent': 'a', 'trial': 't1'} if r['reward'] else None} for r in rows]
     (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
@@ -250,11 +250,12 @@ def test_paired_speedup_is_ratio_of_means_and_cli_exposes_sample_sizes(tmp_path)
     pair = next(p for p in data['pairwise']
                 if p['baseline'] == 'baseline Select@1' and p['arm'] == 'other Select@1')
     assert pair['speedup'] == {'mean': 11 / 21, 'median': 5.025, 'ci95': [0.05, 10], 'tasks': 2}
-    assert pair['accuracy']['tasks'] == 1 and pair['latency']['tasks'] == 2
+    assert pair['accuracy']['tasks'] == 2 and pair['latency']['tasks'] == 2
+    assert data['arms']['other Select@1']['unscored'] == 1
     result = CliRunner().invoke(app, ['results', str(tmp_path), '--baseline', 'baseline Select@1'])
     assert result.exit_code == 0, result.output
     assert 'other Select@1 vs baseline Select@1: speedup 0.52×' in result.output
-    assert '(accuracy 1, latency 2, speedup 2)' in result.output
+    assert '(accuracy 2, latency 2, speedup 2)' in result.output
 
 
 def test_speedup_keeps_zero_denominator_tasks_in_the_pair():
@@ -735,3 +736,27 @@ inference:
         results.append(json.loads(result.output)['arms'][f'{tmp_path.name} Vote@8']['accuracy'])
     assert results[0] == results[1]
     assert route.call_count == 2
+
+
+@pytest.mark.parametrize('mode,arm', [('team', 'Select(Team@2)'), ('parallel', 'Select@2')])
+def test_selection_denominators_expose_completed_nulls_and_fallbacks(mode, arm):
+    rows = []
+    for task, selection in [('null', None), ('fallback', {'agent': 'a', 'trial': 't1',
+                                                       'fallback': 'first_candidate'}),
+                            ('picked', {'agent': 'a', 'trial': 't1'})]:
+        for agent in ('a', 'b'):
+            rows.append({'job': task, 'task': task, 'agent': agent, 'trial': 't1',
+                         'mode': mode, 'planned_agents': 2, 'reward': 1,
+                         'selector_configured': True, 'selector_called': True,
+                         'selection': selection, 'latency_complete': True, 'latency_s': 2,
+                         'worker_latency_complete': True, 'agent_latency_s': 1,
+                         'tokens': {'output': 10, 'total_input': 20},
+                         'selector_input_tokens': 5, 'selector_output_tokens': 3})
+    summary = evidence.summarize(rows)['arms'][arm]
+    assert summary['accuracy']['tasks'] == summary['latency_s']['tasks'] == 3
+    assert summary['accuracy']['mean'] == pytest.approx(2 / 3)
+    assert summary['unscored'] == 1 and summary['fallback'] == 1
+    incomplete = [{**r, 'agent_outcome': 'harness_error'} for r in rows]
+    summary = evidence.summarize(incomplete)['arms'][arm]
+    assert summary['accuracy']['tasks'] == 0
+    assert summary['unscored'] == summary['fallback'] == 0

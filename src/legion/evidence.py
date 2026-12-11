@@ -546,8 +546,8 @@ def _selected(first: dict, scored: list[dict], *, complete: bool, full_cohort: b
               output, total, metric: str = 'accuracy') -> dict:
     """The controller's chosen Trial: its grade (whether it passes, or its reward under
     `metric='reward'`), the cohort's clock plus the selector's calls (`latency_s` replays them
-    after the workers' join), and the cohort's tokens plus the selector's. A choice without a
-    parseable answer is unscored; its usage still counts."""
+    after the workers' join), and the cohort's tokens plus the selector's. A cohort without a
+    recorded choice is unscored; accuracy counts it as a failure and its usage still counts."""
     selection = first.get('selection') or {}
     winner = next((r for r in scored if r['agent'] == selection.get('agent')
                    and r['trial'] == selection.get('trial')), None)
@@ -555,13 +555,17 @@ def _selected(first: dict, scored: list[dict], *, complete: bool, full_cohort: b
     grade = None
     if complete and winner is not None:
         grade = float(winner['reward']) if metric == 'reward' else float(winner['reward'] >= 1)
-    return _metric(
+    if complete and full_cohort and winner is None and metric == 'accuracy':
+        grade = 0.0
+    result = _metric(
         grade,
         first.get('latency_s') if complete and full_cohort and first.get('latency_complete') else None,
         output + extra_out if complete and output is not None and extra_out is not None else None,
         total + extra_out + extra_in if complete and None not in (total, extra_out, extra_in) else None,
         metric=metric,
     )
+    return {**result, 'unscored': int(complete and full_cohort and winner is None),
+            'fallback': int(complete and full_cohort and bool(selection.get('fallback')))}
 
 
 def _latest(entries: list[dict]) -> list[dict]:
@@ -646,11 +650,14 @@ def select_teams(rows: list[dict], sizes: list[int], *, prefill_rate: float = la
                 values = [u.get(field) for u in usage]
                 return sum(values) if values and all(type(v) is int and v >= 0 for v in values) else None
 
+            selected = {'agent': winner['agent'], 'trial': winner['trial']} if winner else None
+            if selected and usage and usage[-1].get('fallback'):
+                selected['fallback'] = usage[-1]['fallback']
             team = _straggler_clock(ordered)
             calls = latency_module.selector_call_latency(usage, prefill_rate, decode_rate)
             seconds = team + calls if team is not None and calls is not None else None
             update |= {'selector_called': bool(usage),
-                       'selection': {'agent': winner['agent'], 'trial': winner['trial']} if winner else None,
+                       'selection': selected,
                        'selector_input_tokens': tokens('prompt_tokens'),
                        'selector_output_tokens': tokens('completion_tokens'),
                        'latency_s': seconds, 'latency_complete': seconds is not None}
@@ -766,7 +773,10 @@ def summarize(rows: list[dict], *, metric: str = 'accuracy', prefill_rate: float
         latency = stats.summary(values('latency_s'), seed, draws)
         outputs, totals = values('output_tokens'), values('total_tokens')
         kind, label = modes.get(arm, (arm, None))
-        arms[arm] = {'kind': kind, 'tasks': len(group),
+        selection_counts = {key: sum(r.get(key, 0) for (name, _), records in tasks.items()
+                                     if name == arm for r in records)
+                            for key in ('unscored', 'fallback')} if kind == 'select' else {}
+        arms[arm] = {'kind': kind, 'tasks': len(group), **selection_counts,
                      **({'group': label} if label is not None else {}),
                      metric: {'mean': score['mean'], 'ci95': score['ci95'], 'tasks': score['tasks']},
                      'latency_s': latency,
