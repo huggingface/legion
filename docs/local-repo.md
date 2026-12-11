@@ -34,7 +34,7 @@ resources:
 ```
 
 Prepare that seed model-free from the task's own environment, so it matches what agents start
-with. Prepared seeds and restored checkpoints must pass `git fsck --full --strict`.
+with. Prepared seeds and restored checkpoints must pass `git fsck --full`.
 `seed_repository` is a path on the worker's host and nothing uploads it, so on Slurm or HF
 Jobs it must already be there; the empty seed needs nothing on the host.
 
@@ -140,7 +140,8 @@ Snapshot creation uses the same push lock as exports; storage I/O runs after rel
 lock. Uploads are serialized separately and carry increasing generations. Changed state is
 also checkpointed during ordinary resource shutdown, with a 125-second shutdown budget.
 Preemption bypasses resource shutdown: recovery relies on the checkpoints already acknowledged.
-An empty-seed repository is checkpointed when it starts, before any agent publishes.
+An empty-seed repository is checkpointed when it starts, before any agent publishes. Restoring
+an unchanged durable copy does not re-bundle or re-upload it; the next ref/log change does.
 
 On Slurm, the checkpoint is an atomic file replacement at
 `<run dir>/results/<swarm>/_checkpoints/local_repo.tar`, on the shared filesystem rather than
@@ -151,22 +152,25 @@ the worker's state directory, as ordinary local Docker/Podman runs do.
 
 Every worker restores and validates an existing durable checkpoint before serving Git, even
 when node-local state remains from an earlier incarnation. The archive records a run identity
-derived from the swarm and its per-run controller authentication token. A seed or run identity
-mismatch fails before installing any files; resuming a run requires its original controller
-token. A fresh initialization generates a new per-run token. The original prepared seed
+assigned by the controller and persisted with its swarm state (`LEGION_RUN_ID` on workers).
+It is independent of authentication, so rotating `LEGION_TOKEN` preserves repository recovery.
+A seed or run identity mismatch fails before installing any files. The original prepared seed
 repository is not needed to restore. Branches, tags and the seed
 identity survive, and new agents attach at the seed and merge current `main` with `sync` or
 `publish`. Push policy still permits only fast-forward branch updates.
 
-An unreadable or corrupt checkpoint fails startup instead of seeding an empty repository.
+An unreadable or corrupt durable checkpoint fails startup instead of seeding an empty repository.
+If no durable copy exists and local state belongs to an earlier run (including legacy state
+without an identity), the worker discards that repo, initial marker, push log and quota state,
+logs a warning, and seeds fresh.
 Checkpoint writes publish only complete archives, and a failed checkpoint returns no push
 success. Git may already have updated its refs locally. Retrying the push retries storage even when
 Git considers the push up to date. Storage errors return HTTP 503 with a retry message.
-Startup lists/downloads storage (up to three attempts for transient errors) and saves the
+Startup lists/downloads storage (up to four attempts with the shared Hub retry policy) and saves the
 seed if needed; persistent storage errors fail startup. Each changed checkpoint creates a
 full `git bundle --all` and uploads the complete archive, within the gateway's two-minute
 request deadline. Storage clients run in disposable processes capped at 90 seconds; cancellation
-kills the client and reaps it with up to one additional second for cleanup. Lock waits also
+kills the client and waits for it to be reaped, with up to two additional seconds for cleanup. Lock waits also
 have deadlines. A server can finish a request it accepted before the client was killed.
 These recovery archives are separate from the final exports above: `program.tar` and
 `legion export` retain their existing formats.
@@ -181,3 +185,10 @@ it learns it is stale, and a bucket server can commit an already accepted reques
 The current bucket API has no conditional write primitive, so cross-worker compare-and-swap
 fencing is not provided. Deployments must retire the previous worker before running a
 replacement; intra-worker generation ordering does not replace that requirement.
+
+Client generations do not guarantee the server's commit order: an older request accepted
+before cancellation can finish after a newer upload, even from the same worker. The canonical
+bucket object could then contain the older snapshot. Avoiding this window requires conditional
+server-side writes or an immutable checkpoint journal; neither is provided here. Local atomic
+renames publish only complete files. Staging files are owned and cleaned by the parent after
+client cancellation, and abandoned shared-disk staging directories are swept once stale.

@@ -8,34 +8,39 @@ request it already accepted; the bucket API has no compare-and-swap ownership fe
 import asyncio
 import multiprocessing
 import os
+import re
 import shutil
 import tempfile
 import time
 from pathlib import Path
 
+from legion.hub_retry import _chain as exception_chain
+from legion.hub_retry import retry
 from legion.worker.sync import BucketStore, HubBucketStore
 
 STORAGE_TIMEOUT = 90.0
 
 
-def _storage_call(pipe, path, bucket, hub, key, operation, filename):
+def _storage_call(pipe, path, bucket, hub, key, operation, filename, pending=None):
     """Spawn target. Construct Hub clients here rather than pickle their connection pools."""
     try:
         if hub is not None:
             bucket = HubBucketStore(hub[0], token=hub[1])
         store = RepoCheckpoint(path=path, bucket=bucket, key=key)
-        for attempt in range(3):
-            try:
-                result = getattr(store, operation)(filename)
-                pipe.send((True, result))
-                return
-            except Exception:
-                if operation != "load" or attempt == 2:
-                    raise
-                time.sleep(0.1 * (attempt + 1))
+        result = (retry(lambda: store.load(filename)) if operation == "load"
+                  else store.save(filename, pending=pending))
+        pipe.send((True, result))
     except Exception as exc:
-        # Transport exceptions can carry credentials/URLs. Keep them out of the IPC error.
-        pipe.send((False, type(exc).__name__))
+        # Send only the type and HTTP status; exception text/URLs may contain credentials.
+        status = next((response.status_code for cause in exception_chain(exc)
+                       if (response := getattr(cause, "response", None)) is not None
+                       and isinstance(getattr(response, "status_code", None), int)), None)
+        if status is None:  # Xet sometimes exposes the status only in a wrapped error string.
+            status = next((int(match[1]) for cause in exception_chain(exc)
+                           if (match := re.search(r"HTTP status (?:client|server) error \((\d{3})\b",
+                                                  str(cause), re.IGNORECASE))), None)
+        detail = type(exc).__name__ + (f", HTTP {status}" if status is not None else "")
+        pipe.send((False, detail))
     finally:
         pipe.close()
 
@@ -62,7 +67,30 @@ class RepoCheckpoint:
             self._process.kill()
 
     async def transfer(self, operation: str, filename: Path, *, deadline: float):
-        """Bound the entire storage operation, including waiting for the spawned client."""
+        """Own staging in the parent so killing the storage child cannot strand its partial file."""
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._sweep_staging()
+            if operation == "save":
+                with tempfile.TemporaryDirectory(dir=self.path.parent,
+                                                 prefix=f".{self.path.name}.", suffix=".tmp") as tmp:
+                    return await self._transfer(operation, filename, deadline=deadline,
+                                                pending=Path(tmp) / "snapshot.tar")
+        return await self._transfer(operation, filename, deadline=deadline)
+
+    def _sweep_staging(self):
+        cutoff = time.time() - 2 * STORAGE_TIMEOUT
+        for pattern in (f".{self.path.name}.*.tmp", "tmp*.tmp"):
+            for folder in self.path.parent.glob(pattern):
+                try:
+                    if (folder.is_dir() and not folder.is_symlink()
+                            and folder.stat().st_mtime < cutoff):
+                        shutil.rmtree(folder)
+                except FileNotFoundError:
+                    pass  # Another startup may already have swept this abandoned directory.
+
+    async def _transfer(self, operation, filename, *, deadline, pending=None):
+        """Bound storage and reap the child before releasing staging or publication locks."""
         if operation == "save" and not self.writable:
             raise RuntimeError("local_repo checkpoint belongs to a replaced worker")
         context = multiprocessing.get_context("spawn")
@@ -72,7 +100,7 @@ class RepoCheckpoint:
             hub = (f"hf://buckets/{bucket.bucket_id}/{bucket.base}", bucket.api.token)
             bucket = None
         process = context.Process(target=_storage_call,
-                                  args=(writer, self.path, bucket, hub, self.key, operation, filename),
+                                  args=(writer, self.path, bucket, hub, self.key, operation, filename, pending),
                                   daemon=True)
         loop = asyncio.get_running_loop()
         exited = loop.create_future()
@@ -111,14 +139,14 @@ class RepoCheckpoint:
                 await asyncio.wait_for(asyncio.shield(exited), 1)
             finally:
                 loop.remove_reader(process.sentinel)
-                process.join(timeout=0)
+                await asyncio.to_thread(process.join, 1)
                 reader.close()
                 self._process = None
                 if not process.is_alive():
                     process.close()
 
     async def publish(self, snapshot: Path, generation: int, *, deadline: float):
-        """Serial uploads with monotonic generations; an older cut never replaces a newer one."""
+        """Order client uploads; an accepted server request may outlive client cancellation."""
         async with asyncio.timeout_at(deadline):
             async with self._uploads:
                 if generation <= self.generation:
@@ -138,7 +166,7 @@ class RepoCheckpoint:
             self.bucket.download([(self.key, destination)])
         return True
 
-    def save(self, snapshot: Path) -> None:
+    def save(self, snapshot: Path, *, pending: Path | None = None) -> None:
         """Blocking backend operation, called by the bounded storage process."""
         if not self.writable:
             raise RuntimeError("local_repo checkpoint belongs to a replaced worker")
@@ -146,17 +174,22 @@ class RepoCheckpoint:
             self.bucket.upload([(snapshot, self.key)])
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=self.path.parent, suffix=".tmp") as tmp:
-            pending = Path(tmp) / "snapshot.tar"
-            with pending.open("wb") as out, snapshot.open("rb") as source:
-                shutil.copyfileobj(source, out)
-                out.flush()
-                os.fsync(out.fileno())
-            if not self.writable:
-                raise RuntimeError("local_repo checkpoint belongs to a replaced worker")
-            os.replace(pending, self.path)
+        if pending is None:
+            with tempfile.TemporaryDirectory(dir=self.path.parent, suffix=".tmp") as tmp:
+                self._save_path(snapshot, Path(tmp) / "snapshot.tar")
+        else:
+            self._save_path(snapshot, pending)
         directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)
         finally:
             os.close(directory)
+
+    def _save_path(self, snapshot, pending):
+        with pending.open("wb") as out, snapshot.open("rb") as source:
+            shutil.copyfileobj(source, out)
+            out.flush()
+            os.fsync(out.fileno())
+        if not self.writable:
+            raise RuntimeError("local_repo checkpoint belongs to a replaced worker")
+        os.replace(pending, self.path)

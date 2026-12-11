@@ -135,6 +135,7 @@ class WorkerConfig:
     sync_interval: float = 180.0
     drain_window: timedelta = DEFAULT_DRAIN_WINDOW  # from the job env; assigns may update it
     incarnation: str | None = None  # WORKER_INCARNATION: binds our polls to this job
+    run_id: str | None = None  # LEGION_RUN_ID: persisted controller identity, independent of auth
     # compute local (docs/local.md): the controller's pid; the worker exits once it is gone
     parent_pid: int | None = None
     drain_budget: float = DEFAULT_DRAIN_BUDGET  # s, the preemption handler (SIGUSR1)
@@ -167,6 +168,7 @@ class WorkerConfig:
             heartbeat_interval=float(env.get("HEARTBEAT_INTERVAL", HEARTBEAT_INTERVAL.total_seconds())),
             drain_window=parse_duration(env.get("DRAIN_WINDOW") or DEFAULT_DRAIN_WINDOW),
             incarnation=env.get("WORKER_INCARNATION") or None,
+            run_id=env.get("LEGION_RUN_ID") or None,
             parent_pid=int(env["LEGION_LOCAL_PARENT_PID"]) if env.get("LEGION_LOCAL_PARENT_PID")
             else None,
         )
@@ -447,7 +449,7 @@ class Worker:
         self.client = client
         self.tools = tools or ToolsManager(tools_root(cfg.work_root), fetch=self._fetch_tools)
         checkpoint = None
-        repo_identity = hashlib.sha256(f"{cfg.swarm}\0{cfg.token}".encode()).hexdigest()
+        repo_identity = cfg.run_id
         if (results := results_dir()) is not None:
             checkpoint = RepoCheckpoint(path=results / "_checkpoints" / "local_repo.tar",
                                         identity=repo_identity)

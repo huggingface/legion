@@ -209,7 +209,9 @@ controller token keeps full access.
 The controller stores a hash and a nonce per agent, never the token: the token is an HMAC of the
 agent's name and nonce under a key derived from `LEGION_TOKEN`, so every assign of the agent (a
 relaunched worker) carries the same value. Removing the agent revokes it. Rotating `LEGION_TOKEN`
-invalidates every agent token; agents get the new one with their next assign.
+invalidates every agent token; agents get the new one with their next assign. Repository
+checkpoint identity uses the controller's persisted `LEGION_RUN_ID`, so token rotation does
+not invalidate `local_repo` recovery.
 
 The worker accepts only the routes an agent token may use (`controller_call` in
 legion.worker.main):

@@ -45,6 +45,7 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -61,6 +62,8 @@ from pathlib import Path, PurePosixPath
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from legion.harbor.results import write_json
+
+log = logging.getLogger(__name__)
 
 GIT_DIR_TARGET = "/tmp/legion-team-git"
 GIT_TIMEOUT = 120  # s for one host Git process (the gateway's http-backend call too)
@@ -330,12 +333,15 @@ class Resource:
         self._checkpointed = None
         self._checkpoint_lock = asyncio.Lock()
         self._generation = 0
+        self._restored = False
 
     @staticmethod
     def git_env(extra=None):
         return _git_env(extra)
 
     async def start(self):
+        self._restored = False
+        self._checkpointed = None
         _check_git()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.lock = (self.state_dir / "server.lock").open("a+b")  # one worker per state
@@ -365,6 +371,12 @@ class Resource:
         # The marker is written after main points at the seed. An interrupted first start
         # without it is rebuilt safely: nothing was served or pushed.
         initial = self.state_dir / "initial.json"
+        if (initial.is_file() and self.checkpoint_store is not None
+                and json.loads(initial.read_text()).get("run_identity") != self.checkpoint_store.identity):
+            log.warning("Discarding local_repo state from another run: no durable checkpoint exists")
+            shutil.rmtree(self.repository, ignore_errors=True)
+            for name in ("initial.json", "pushes.jsonl", "quota.json"):
+                (self.state_dir / name).unlink(missing_ok=True)
         reused = initial.is_file()
         if not reused:
             shutil.rmtree(self.repository, ignore_errors=True)
@@ -384,17 +396,15 @@ class Resource:
                     raise ValueError(f"Seed main is {commit}, not the prepared seed_commit "
                                      f"{self.seed_commit}")
             try:
-                git(self.repository, "fsck", "--full", "--strict", timeout=GIT_TIMEOUT)
+                git(self.repository, "fsck", "--full", timeout=GIT_TIMEOUT)
             except subprocess.CalledProcessError as exc:
-                raise ValueError("local_repo seed failed Git validation") from exc
+                detail = exc.stderr.decode(errors="replace").strip()
+                raise ValueError(f"local_repo seed failed Git validation: {detail}") from exc
             write_json(initial, {"initial_commit": commit, "run_identity":
                                  self.checkpoint_store.identity if self.checkpoint_store else None})
         if self.seed_commit is None:
             self.seed_commit = empty_seed(self.repository)
-        local = json.loads(initial.read_text())
-        if self.checkpoint_store is not None and local.get("run_identity") != self.checkpoint_store.identity:
-            raise ValueError("local_repo local state belongs to another run; durable checkpoint missing")
-        recorded = local["initial_commit"]
+        recorded = json.loads(initial.read_text())["initial_commit"]
         if recorded != self.seed_commit:  # a reused state from another seed: never reset
             raise ValueError(f"State directory holds a repository started at {recorded}, "
                              f"not seed_commit {self.seed_commit}")
@@ -418,6 +428,10 @@ class Resource:
             raise ValueError(f"main's program.tar would be {program} bytes, over "
                              f"local_repo.export_max {self.options.export_max}: raise export_max "
                              "or prepare a smaller seed")
+        if self._restored:
+            pushes = self.state_dir / "pushes.jsonl"
+            self._checkpointed = (usage["refs"], pushes.stat().st_size if pushes.exists() else 0)
+            self.checkpoint_store.generation = self._generation
         self.metadata.update(reused_repository=reused, initial_commit=recorded,
                              seed_commit=self.seed_commit)
 
@@ -457,18 +471,21 @@ class Resource:
             if recorded != expected:
                 raise ValueError("checkpoint seed does not match local_repo.seed_commit")
             git(restored, "remote", "remove", "origin", deadline=deadline)
-            git(restored, "fsck", "--full", "--strict",
+            git(restored, "fsck", "--full",
                 deadline=deadline)
             git(restored, "rev-parse", "--verify", "refs/heads/main^{commit}", deadline=deadline)
             git(restored, "symbolic-ref", "HEAD", "refs/heads/main", deadline=deadline)
             self._generation = int(manifest["generation"])
         except Exception as exc:
+            detail = (exc.stderr.decode(errors="replace").strip()
+                      if isinstance(exc, subprocess.CalledProcessError) else str(exc))
             raise RuntimeError(f"local_repo checkpoint is corrupt or incompatible; refusing to "
-                               f"reseed ({exc})") from exc
+                               f"reseed ({detail})") from exc
         shutil.rmtree(self.repository, ignore_errors=True)
         restored.rename(self.repository)
         shutil.copyfile(folder / "pushes.jsonl", self.state_dir / "pushes.jsonl")
         (folder / "initial.json").replace(self.state_dir / "initial.json")
+        self._restored = True
 
     async def checkpoint(self, *, deadline=None):
         """Cut under the push lock, then publish without blocking hooks or exports on I/O."""

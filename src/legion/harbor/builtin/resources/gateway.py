@@ -33,7 +33,8 @@ by legion.harbor.resources.for_backend).
   name as REMOTE_USER for its hooks. Each call is killed after GIT_TIMEOUT; fetches stream,
   and a push's answer waits for the repository's durable checkpoint when storage is configured.
   The agent gets LEGION_LOCAL_REPO_URL and LEGION_LOCAL_REPO_TOKEN (sent as `X-World-Token`).
-Every other path is 404, a call without a live token 401, a call past CALLS_MAX in flight 429
+Checkpoint failures and timed-out pushes return 503 with a retry message. Every other path is
+404, a call without a live token 401, a call past CALLS_MAX in flight 429
 (inference has its own; world, board and git calls share one). One log line per call; refusals at
 WARNING. `export` writes each agent's calls and tokens.
 """
@@ -393,8 +394,7 @@ class Resource:
                 calls[name] -= 1
 
     async def _git(self, name, request, path, route, query, body, started):
-        """One smart-HTTP call through `git http-backend` (CGI): its headers here, then the rest
-        streams (GitCall)."""
+        """Stream fetches through CGI; buffer durable pushes until checkpointing succeeds."""
         # Up-to-date retries have no POST: checkpoint unsaved refs before advertising them.
         if (route == "/info/refs" and query == "service=git-receive-pack"
                 and (failure := await self._checkpoint(name, path, started))):
@@ -434,8 +434,7 @@ class Resource:
                         if code == 0 and (failure := await self._checkpoint(name, path, started)):
                             return failure
                     except TimeoutError:
-                        return self._refuse(name, path, 503, "repository checkpoint failed; "
-                                            "retry the push")
+                        return self._refuse(name, path, 503, "push timed out; retry the push")
                     pending.seek(0)
                 call = GitCall(self, name, process, feed, status, headers, path, started,
                                buffered=pending)

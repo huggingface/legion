@@ -852,8 +852,15 @@ def _launch(p: _Pass, spec: SwarmSpec, type_name: str, ts: TypeSpec, w: Row) -> 
     # Binds polls and heartbeats to this job: a parked poll or a late heartbeat from the job
     # this one replaces must not take the new job's commands (see the API).
     incarnation = uuid.uuid4().hex
+    # Persist a non-secret launch identity independently of rotating API credentials.
+    with store.transaction():
+        run_id = store.get_control(spec.swarm, "run_identity")
+        if run_id is None:
+            run_id = uuid.uuid4().hex
+            store.put_control(spec.swarm, "run_identity", run_id)
     env = {
         **ts.env,
+        "LEGION_RUN_ID": run_id,
         "LEGION_URL": s.public_url,
         "WORKER_ID": wid,
         "WORKER_INCARNATION": incarnation,
