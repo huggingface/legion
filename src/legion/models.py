@@ -34,6 +34,8 @@ from legion.world.protocol import WorldManifest
 
 # --------------------------------------------------------------------------- spec YAML
 
+DEFAULT_MAX_NUDGES = 3
+
 
 class _SpecLoader(yaml.SafeLoader):
     """SafeLoader with YAML 1.2 booleans: only true/false. YAML 1.1 (PyYAML's default) also
@@ -1149,6 +1151,8 @@ class TypeSpec(BaseModel):
     workdir: WorkdirSpec | None = None  # None: WorkdirSpec() defaults
     worker: WorkerKnobs | None = None  # None: the worker's env, then built-in defaults
     resume_prompt: str | None = None
+    # Controller recovery attempts until a non-timeout turn ends or an idle heartbeat.
+    max_nudges: int = Field(default=DEFAULT_MAX_NUDGES, ge=0, strict=True)
     # Tools from the swarm's tools folder: a list of function names, or "all".
     # `legion launch` refuses a name the folder does not define. None: no folder tools.
     tools: list[str] | Literal["all"] | None = None

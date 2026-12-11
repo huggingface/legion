@@ -31,6 +31,7 @@ from pydantic import (
 
 from legion.buckets import BucketId
 from legion.models import (
+    DEFAULT_MAX_NUDGES,
     DRAIN_HEADROOM_S,
     ComputeSpec,
     DashboardSpec,
@@ -115,6 +116,7 @@ class Loop(LoopSpec):
     resume_prompt: str = (
         "Your session was restarted. Check your notes and state, and continue your work."
     )
+    max_nudges: int = Field(default=DEFAULT_MAX_NUDGES, ge=0, strict=True)
 
 
 class Workers(Settings):
@@ -620,8 +622,9 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
             "workers": slots or None,
             "max_turns": spec.limits.agent_max_turns,
             "secrets": secrets(environment.backend),
-            "loop": loop and loop.model_dump(exclude={"resume_prompt"}),
+            "loop": loop and loop.model_dump(exclude={"resume_prompt", "max_nudges"}),
             "resume_prompt": loop and loop.resume_prompt,
+            "max_nudges": loop.max_nudges if loop else DEFAULT_MAX_NUDGES,
             "harbor": {
                 "task": task,
                 # Pi's is the default: a Pi run compiles as before (a stored spec still matches)

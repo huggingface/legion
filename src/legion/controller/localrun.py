@@ -250,7 +250,8 @@ class Tracker:
             states[a["name"]] = st
             ts = spec.types.get(a["type"])
             if st == "stuck" and not can_resume(ts and ts.resume_prompt, a["nudges"],
-                                                self.store.get_loop_agent(a["name"])):
+                                                self.store.get_loop_agent(a["name"]),
+                                                ts.max_nudges if ts else 0):
                 stuck_done.add(a["name"])
         pending = self.store.pending_counts(self.swarm)
         tokens: dict[str, TokenUsage] = {}

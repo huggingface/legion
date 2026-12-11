@@ -65,8 +65,8 @@ WAKE_DEBOUNCE = 2.0  # s of quiet after the last wake before the prompt goes out
 WAKE_MAX_DELAY = 10.0  # s, a wake is never held longer than this by a stream of new wakes
 STALL_AFTER = 30.0  # s idle in a worker-side loop with nothing in flight: send loop_start again
 ACK_TIMEOUT = 60.0  # s to wait for a worker's loop_stopped before the final prompt goes anyway
-ERROR_LIMIT = 3  # failed loop turns in a row (not max_turns) end an agent's loop (both sides)
-# s since the first of a run of timeout / model_transport turns during which they do not count
+ERROR_LIMIT = 3  # counted failures end the loop; worker turn timeouts have transient retries
+# s since the first of a run of model-transport failures during which they do not count
 # toward ERROR_LIMIT (about the worker side's retry span); after it each one counts, so a model
 # server that stays down still ends the loop
 TRANSIENT_FOR = 1800.0
@@ -667,8 +667,13 @@ class LoopEngine:
                         st["turn_done"] = True
                     elif L.get("mode") == "controller":
                         transient = d.get("reason") in ("timeout", "model_transport")
+                        # A worker's wall-clock turn limit is not a failed model request.
+                        # Stuck-agent recovery has its own bounded nudge allowance.
+                        turn_timeout = ev.type == "turn_interrupted" and d.get("reason") == "timeout"
                         if status == "completed" or max_turns or budget_cut:
                             st["errors"], st["transient_since"] = 0, None
+                        elif turn_timeout:
+                            pass  # neither a failure nor evidence that earlier failures recovered
                         elif not transient:
                             st["errors"] += 1
                         elif st.get("transient_since") is None:
@@ -1171,7 +1176,8 @@ class LoopEngine:
             state = self.turn_state(a, workers.get(a["worker"]), now)
             # A stuck agent whose timed-out turn was killed and has no resume_prompt to come is
             # settled (mirrors localrun.Tracker.idle), so a timed-out solo turn still reaches quiet.
-            stuck_settled = state == AgentState.stuck and not can_resume(resume_text, a["nudges"], st)
+            stuck_settled = state == AgentState.stuck and not can_resume(
+                resume_text, a["nudges"], st, ts.max_nudges if ts else 0)
             if ((looping and (name in self._wakes or st.get("notices")
                               or (arm and not arm.get("used"))))
                     or (st["wstarted"] and not st["acked"])

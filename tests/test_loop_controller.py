@@ -345,6 +345,77 @@ async def test_transport_stalls_count_after_the_transient_window(sim, monkeypatc
     assert (st["phase"], st["done_reason"], st["errors"]) == ("done", "errors", 3)
 
 
+@pytest.mark.parametrize("reason", ["api_error", "model_transport"])
+async def test_turn_timeout_preserves_existing_error_streak_and_transport_window(sim, reason):
+    await sim.apply({"prompt": "p", "every": "30s"}, resume_prompt="go on", max_nudges=5)
+    await sim.heartbeat()
+    sim.tick()
+    first = prompts(await sim.commands())
+    await sim.turn(A0, first[A0], status="error", reason=reason)
+    sim.tick(30)
+    following = prompts(await sim.commands())[A0]
+    before = sim.store.get_loop_agent(A0)
+    assert before["errors"] == (1 if reason == "api_error" else 0)
+    assert (before["transient_since"] is not None) == (reason == "model_transport")
+    await sim.events(A0, ("loop_prompt", {"kind": "loop", "round": following["loop"]["round"]}),
+                     ("turn_started", {}))
+    sim.clock.advance(1800)
+    await sim.events(A0, ("turn_interrupted", {"reason": "timeout"}))
+    await sim.heartbeat(stuck=(A0,))
+    sim.tick()
+    after = sim.store.get_loop_agent(A0)
+    assert (after["errors"], after["transient_since"]) == (
+        before["errors"], before["transient_since"])
+
+
+@pytest.mark.parametrize("every", ["20m", "turn_end"])
+@pytest.mark.parametrize("status", ["completed", "error"])
+async def test_repeated_turn_timeouts_recover_and_return_to_loop_without_idle_heartbeat(
+    sim, every, status,
+):
+    await sim.apply({"prompt": "p", "every": every, "while": {"until": "6h"}},
+                    resume_prompt="go on", max_nudges=5, max_working=2)
+    await sim.heartbeat()
+    sim.tick()
+    first = prompts(await sim.commands())
+    await sim.turn(A1, first[A1])
+    await sim.events(A0, ("loop_prompt", {"kind": "loop", "round": 1, "why": "start"}),
+                     ("turn_started", {}))
+    # No idle heartbeat between five consecutive 30-minute timeouts: exceeds the old cap
+    # and transient window, but neither is a failed model request.
+    for n in range(1, 6):
+        sim.clock.advance(1800)
+        await sim.events(A0, ("turn_interrupted", {"reason": "timeout"}))
+        await sim.heartbeat(stuck=(A0,))
+        sim.tick()
+        sim.reconcile()
+        assert A0 not in prompts(await sim.commands())
+        sim.clock.advance(59)
+        await sim.heartbeat(stuck=(A0,))
+        sim.reconcile()
+        assert A0 not in prompts(await sim.commands())
+        sim.clock.advance(1)
+        await sim.heartbeat(stuck=(A0,))
+        sim.reconcile()
+        resumed = prompts(await sim.commands())[A0]
+        assert resumed["text"] == "go on" and resumed.get("loop") is None
+        assert sim.store.get_agent(A0)["nudges"] == n
+        await sim.events(A0, ("turn_started", {}))
+        await sim.heartbeat(working=(A0,))
+        sim.reconcile()  # observes the new turn and clears the previous stuck_since
+        sim.tick()
+        st = (await sim.c.get("/swarms/demo/loop")).json()[0]["per_agent"][A0]
+        assert (st["phase"], st["errors"]) == ("looping", 0)
+
+    await sim.turn(A0, resumed, status=status, reason="api_error" if status == "error" else None)
+    assert sim.store.get_agent(A0)["hb_state"] == "working"  # no idle heartbeat
+    assert sim.store.get_agent(A0)["nudges"] == 0
+    sim.tick()
+    again = prompts(await sim.commands())[A0]
+    assert again["text"] == "p"
+    assert again["loop"]["kind"] == "loop" and again["loop"]["round"] == 2
+
+
 async def test_raising_until_reopens_a_loop_that_ended_on_it(sim):
     loop = {"prompt": "p", "every": "10s", "while": {"until": "60s", "agent_usd": 0.5},
             "final": {"prompt": "fin"}}
@@ -1439,13 +1510,14 @@ async def test_until_idle_ignores_a_dormant_looping_type(sim):
 
 
 @pytest.mark.parametrize("every", ["30s", "turn_end"])
-async def test_until_idle_ends_after_a_turn_timeout(sim, every):
+@pytest.mark.parametrize("max_nudges", [0, 3])
+async def test_until_idle_ends_after_a_turn_timeout(sim, every, max_nudges):
     """`--until idle` (localrun.Tracker): one round per agent, A0's turn hits turn_timeout and
     A0 stays stuck. Its loop is over, so no resume_prompt comes, and the run is idle."""
     from legion.controller.localrun import Tracker
 
     await sim.apply({"prompt": "work", "every": every, "while": {"max_rounds": 1}},
-                    resume_prompt="go on")
+                    resume_prompt="go on", max_nudges=max_nudges)
     await sim.heartbeat()
     sim.tick()
     got = prompts(await sim.commands())
@@ -1463,6 +1535,11 @@ async def test_until_idle_ends_after_a_turn_timeout(sim, every):
                          ("loop_stopped", {"reason": "max_rounds", "round": 1, "active": True}))
     tracker = Tracker(sim.store, "demo")
     spec = sim.store.get_swarm("demo")["spec"]
+    await sim.heartbeat(stuck=(A0,))
+    if every == "30s":  # still looping: settlement depends on the configured allowance
+        assert sim.store.get_loop_agent(A0)["phase"] == "looping"
+        snap = tracker.snapshot(spec, sim.clock().timestamp())
+        assert (A0 in snap["stuck_done"]) == (max_nudges == 0)
     for _ in range(4):
         sim.clock.advance(70)
         await sim.heartbeat(stuck=(A0,))
@@ -1737,15 +1814,18 @@ async def test_solo_and_team_output_budget_cut_is_not_an_error(sim):
     assert all(p["final"] == "done" and p["errors"] == 0 for p in st["per_agent"].values())
 
 
-async def test_stuck_agent_reaches_quiet_gets_final_once_and_final_timeout_ends_stuck_turn(sim):
-    """A stuck agent without resume_prompt counts as settled for while.quiet, receives its final
+@pytest.mark.parametrize("recovery", [{}, {"resume_prompt": "go on", "max_nudges": 0}])
+async def test_stuck_agent_reaches_quiet_gets_final_once_and_final_timeout_ends_stuck_turn(
+    sim, recovery,
+):
+    """A stuck agent with recovery disabled counts as settled for while.quiet, receives its final
     prompt once (even while stuck), does not repeat after a final turn timeout, and final.timeout
     stops an agent still stuck working."""
     await sim.apply({
         "prompt": "p", "every": "24h",
         "while": {"until": "1h", "quiet": "45s"},
         "final": {"prompt": "fin", "timeout": "60s"},
-    })
+    }, **recovery)
     await sim.heartbeat()
     sim.tick()
     got = prompts(await sim.commands())
@@ -1754,7 +1834,8 @@ async def test_stuck_agent_reaches_quiet_gets_final_once_and_final_timeout_ends_
                      ("turn_started", {}), ("turn_interrupted", {"reason": "timeout"}))
     await sim.turn(A1, got[A1])
     await sim.heartbeat(stuck=(A0,))
-    sim.tick()  # quiet window opens even though A0 is stuck (no resume_prompt)
+    sim.tick()  # quiet window opens immediately, even though A0 is stuck
+    assert sim.store.get_loops("demo")["researcher"]["quiet_since"] == sim.clock().timestamp()
     sim.tick(45)
     # Loop stops on quiet and sends final prompts to both stuck A0 and idle A1.
     final = prompts(await sim.commands())

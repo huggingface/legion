@@ -15,6 +15,8 @@ loop:                          # a Harbor spec's run loop; a role's own `agents.
   # or prompt_file: prompts/round.md (read by `legion launch`, relative to the spec)
   start_prompt: "Read the task, then claim and paint."   # optional: round 1's prompt instead
   every: turn_end            # turn_end (default) | a duration: 30s, 2m
+  resume_prompt: "Your previous turn was interrupted. Check your work and continue."
+  max_nudges: 3             # recovery attempts until a non-timeout turn ends; 0 disables them
   on: [message_board.mention]        # wake-ups from the board resource (see "Wake queue")
   wake:                      # how wake-ups spend rounds (all optional; these are the defaults)
     min_gap: 30s             # per agent, between two wake prompts; wakes in between coalesce
@@ -61,6 +63,25 @@ limits:
 
 Every field is optional except a prompt; a type without `loop:` is never re-prompted.
 
+In a Harbor spec, `loop.resume_prompt` compiles to the type's `resume_prompt`. Its default is
+"Your session was restarted. Check your notes and state, and continue your work." It is sent
+after restoring an interrupted turn and to recover a live agent whose turn exceeded
+`workers.turn_timeout`. The worker kills that turn and reports `stuck`; regular controller
+loop rounds and board wakes only prompt idle agents. After 60 seconds stuck, the controller
+queues the resume prompt, with at least 30 minutes between nudges and no prompt already pending.
+The next turn clears `stuck` to `working`, and its completion returns the agent to `idle`.
+
+`loop.max_nudges` compiles to the type's `max_nudges` (default 3). In a plain swarm spec, set
+`types.<type>.max_nudges` on the type next to `resume_prompt`, rather than inside `loop`.
+It bounds nudges since the last non-timeout `turn_ended` event or idle heartbeat, rather than
+over the whole run. A resumed turn that times out again consumes another attempt; a non-timeout
+turn end resets the count even when the next loop round starts before an idle heartbeat.
+Set an allowance that covers repeated long turns for the run's duration, and ask for short
+recovery checkpoints.
+No nudge is sent under a pause hold, a budget stop or after the agent's loop is done. Once
+the allowance is exhausted, the agent stays stuck until another prompt, such as the final round.
+Nudges have a separate allowance from `wake.max` and do not count as loop rounds.
+
 ### Placeholders
 
 The worker fills these in `prompt` and `final.prompt`, at send time:
@@ -95,8 +116,9 @@ every turn is admitted under the provider's `max_working` like any other prompt.
   idle and again each time a turn ends `completed` (or at `max_turns`), with no controller round trip (no idle gap
   between turns). It stops at `max_rounds`, at the `until` deadline, on
   a `loop_stop` command, or after 3 failed turns in a row (a failed turn is retried after 2 s).
-  A turn that failed on the model transport (`timeout`, `model_transport`) is retried with
-  backoff and not counted, up to 20 in a row; each one after that counts.
+  A turn cut by `turn_timeout` (`timeout`) or one that failed on the model transport
+  (`model_transport`) is retried with backoff and not counted, up to 20 in a row; each one
+  after that counts.
   A turn that ends at the type's `max_turns` is not a failed turn, on either side. Each one is
   a `loop_max_turns` event.
   Each prompt it sends is a `loop_prompt` event, which is how the controller counts rounds. An
@@ -109,6 +131,12 @@ every turn is admitted under the provider's `max_working` like any other prompt.
   round whose prompt never started a turn (deferred by a draining worker, or lost) is sent again
   after 30 s. Turns that failed on the model transport do not count toward the 3 failed turns
   for 30 min after the first of them in a row; after that each one counts.
+  A worker's wall-clock `turn_timeout` interruption leaves the error streak and transport
+  window unchanged. Its recovery is bounded by `max_nudges` and the loop's stopping conditions.
+  Exhausting the nudge allowance leaves the agent stuck until another prompt or the normal
+  loop stop; it does not set `done_reason: errors`. A sweep therefore treats timeout-only
+  exhaustion as an ordinary task completion, rather than `agent_execution_error`. Worker-mode
+  loops can still end with `errors` after exhausting their transient retries.
 
 In either mode, an agent whose harness fails to start 3 times in a row for the same reason on
 its worker's infrastructure, with no turn between, leaves the loop with that reason. The worker

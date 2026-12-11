@@ -215,6 +215,22 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
                for ts in swarm.types.values())
 
 
+@pytest.mark.parametrize("filename", ["team.yaml", "serial.yaml"])
+def test_programbench_recovery_spec_compiles(monkeypatch, pins, filename):
+    path = EXPERIMENTS / "programbench" / filename
+    revision = load_spec_yaml(path.read_text())["task"]["revision"]
+    spec = Spec.load(path, env={})
+    swarm = experiment_spec(monkeypatch, pins, f"programbench/{filename}", revision)
+    ts = swarm.types["agent"]
+    assert ts.resume_prompt == spec.loop.resume_prompt
+    assert ts.max_nudges == spec.loop.max_nudges == 12
+    assert ts.turn_timeout == "30m"
+    if filename == "team.yaml":
+        assert (ts.loop.wake.max, ts.loop.wake.window) == (6, "1h")
+        assert "no-op status or heartbeat" in ts.loop.prompt
+        assert "no-op status or heartbeat" in ts.resume_prompt
+
+
 def test_the_antbench_spec_compiles(tmp_path, monkeypatch, pins):
     """The launcher compiles it with each of README.md's levels; the world job's env launcher
     reads its block and roster, and README.md's binary advertise route."""

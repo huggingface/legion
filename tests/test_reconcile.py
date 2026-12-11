@@ -15,7 +15,6 @@ from legion.controller.reconcile import (
     FAST_END,
     LAUNCH_TIMEOUT,
     NUDGE_EVERY,
-    NUDGE_MAX,
     RETIRE_GRACE,
     agent_state,
     rebuild_from_jobs,
@@ -705,8 +704,8 @@ def _stuck_tick(store, clock, tick, dt, state="stuck"):
     return kinds(tick())
 
 
-def _nudge_spec():
-    return make_spec(researcher={"replicas": 1, "resume_prompt": "go on"})
+def _nudge_spec(**kw):
+    return make_spec(researcher={"replicas": 1, "resume_prompt": "go on", **kw})
 
 
 def test_stuck_agent_gets_resume_prompt_after_60s_once_per_30_min(store, jobs, clock, tick):
@@ -723,16 +722,17 @@ def test_stuck_agent_gets_resume_prompt_after_60s_once_per_30_min(store, jobs, c
     assert "nudge" in _stuck_tick(store, clock, tick, NUDGE_EVERY)
 
 
-def test_stuck_nudges_cap_until_a_turn_completes(store, jobs, clock, tick):
-    store.put_swarm(_nudge_spec(), 0)
+@pytest.mark.parametrize("max_nudges", [1, 3, 12])
+def test_stuck_nudges_cap_until_a_turn_completes(store, jobs, clock, tick, max_nudges):
+    store.put_swarm(_nudge_spec(max_nudges=max_nudges), 0)
     tick()
     _stuck_tick(store, clock, tick, 1)
-    for _ in range(NUDGE_MAX):  # each nudge starts a turn that times out again
+    for _ in range(max_nudges):  # each nudge starts a turn that times out again
         assert "nudge" in _stuck_tick(store, clock, tick, NUDGE_EVERY)
         store.delete_prompts([p["id"] for p in store.prompts_for_worker(W0)])
         _stuck_tick(store, clock, tick, 1, "working")
         _stuck_tick(store, clock, tick, 1)
-    assert "nudge" not in _stuck_tick(store, clock, tick, NUDGE_EVERY)  # 4th episode
+    assert "nudge" not in _stuck_tick(store, clock, tick, NUDGE_EVERY)  # allowance exhausted
     _stuck_tick(store, clock, tick, 1, "idle")  # a completed turn resets the count
     _stuck_tick(store, clock, tick, 1)
     assert "nudge" in _stuck_tick(store, clock, tick, 60)
@@ -753,8 +753,9 @@ def test_no_nudge_under_budget_stop_hold_or_done_loop(store, jobs, clock, tick):
     assert "nudge" in _stuck_tick(store, clock, tick, 60)
 
 
-def test_no_nudge_when_type_has_no_resume_prompt(store, jobs, clock, tick):
-    store.put_swarm(make_spec(researcher={"replicas": 1}), 0)
+@pytest.mark.parametrize("recovery", [{}, {"resume_prompt": "go on", "max_nudges": 0}])
+def test_no_nudge_when_recovery_is_disabled(store, jobs, clock, tick, recovery):
+    store.put_swarm(make_spec(researcher={"replicas": 1, **recovery}), 0)
     tick()
     for _ in range(3):
         assert "nudge" not in _stuck_tick(store, clock, tick, 60)

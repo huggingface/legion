@@ -1598,7 +1598,7 @@ def create_app(
                 notifier.notify(f"commands:{wid}")
 
     def turn_seen(a: Row, evs: list, now: float) -> bool:
-        """Apply an agent's turn events to `live`; True if that released its slot. Events
+        """Apply turn events to `live` and the recovery count; True if that released its slot. Events
         are in the worker's order, and the batch is newer than any of them. A turn_ended with
         no turn_started after a fresh admission belongs to an earlier turn: ignored."""
         was = live.get(a["name"])
@@ -1610,6 +1610,12 @@ def create_app(
             elif ev.type == "prompt_deferred" or (
                 ev.type in ("turn_ended", "turn_interrupted") and state != "admitted"
             ):
+                inner = ev.data.get("data") if isinstance(ev.data, dict) else None
+                if ev.type == "turn_ended" and a["nudges"] and (
+                    not isinstance(inner, dict) or inner.get("reason") != "timeout"
+                ):
+                    # Loops can send the next round before any idle heartbeat arrives.
+                    store.update_agent(a["name"], nudges=0)
                 state = "idle"
         if state is None or (was and state == was[0]):
             return False
