@@ -54,13 +54,14 @@ async def team(tmp_path):
     the test's loop."""
     started = []
 
-    async def start(files, **options):
+    async def start(files, *, checkpoint=None, **options):
         """files: the seed's; None starts main as the empty seed."""
         if files is not None:
             options.update(seed_repository=str(tmp_path / "seed"),
                            seed_commit=make_seed(tmp_path / "seed", files))
         resource = local_repo.Resource({"workspace": "/app", **options},
                                        state_dir=tmp_path / "state", agents=[], secrets=[])
+        resource.checkpoint_store = checkpoint
         await resource.start()
         seed_commit = resource.seed_commit
         gw = gateway.Resource({"port": 0}, state_dir=tmp_path / "gateway", agents=[], secrets=[])

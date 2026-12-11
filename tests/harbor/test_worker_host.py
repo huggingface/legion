@@ -19,6 +19,7 @@ import legion.harbor
 from legion import secrets_file
 from legion.harbor import agent as legion_agent
 from legion.harbor import launch, sources
+from legion.harbor.repo_checkpoint import RepoCheckpoint
 from legion.harbor.spec import Spec, compile_spec
 from legion.harbor.tools.bundle import build_tool_bundle
 from legion.harbor.verifier import VERIFIER
@@ -627,3 +628,26 @@ def test_secret_values_follow_templates_only_under_secret_names(monkeypatch):
                            "ENDPOINT": "https://x/?k=${API_KEY:-plain-name-default}"})
     assert "compute-node-17" not in found
     assert {"the-real-key-value", "literal-default-123", "plain-name-default"} <= found
+
+
+async def test_worker_host_supplies_checkpoint_store_before_local_repo_start(world, tmp_path):
+    builtin = Path(legion.harbor.__file__).with_name("builtin")
+    text = (SPEC.replace("resources_dir: resources", f"resources_dir: {builtin / 'resources'}")
+            .replace("resources: {fake: {mount: MOUNT}}",
+                     "resources:\n  gateway:\n    port: 0\n  local_repo:\n    workspace: /app")
+            .replace("tools: [sample.*]", "tools: [local_workspace.*]")
+            .replace("tools_dir: tools", f"tools_dir: {builtin / 'tools'}")
+            .replace("backend: hf-sandbox", "backend: docker"))
+    (tmp_path / "spec.yaml").write_text(text)
+    spec = Spec.load(tmp_path / "spec.yaml", env={})
+    bundle = build_tool_bundle(spec.tools_dir, spec.tools, tmp_path / "tools.tar.gz")
+    ts = compile_spec(spec, TASK, bundle).types["agent"]
+    checkpoint = RepoCheckpoint(path=tmp_path / "durable.tar", identity="host-test")
+    host = HarborHost(tmp_path / "host", repo_checkpoint=checkpoint)
+    try:
+        await host.prepare(ts)
+        resource = host.resources.providers["local_repo"]
+        assert resource.checkpoint_store is checkpoint
+        assert checkpoint.path.is_file()  # start() already saved the seed through the wiring
+    finally:
+        await host.close()

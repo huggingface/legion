@@ -1,22 +1,27 @@
 """Durability through real Git HTTP pushes and loss of the serving process/workdir."""
 
 import asyncio
+import dataclasses
+import fcntl
 import io
 import json
 import os
+import selectors
 import shutil
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 
+import httpx
 import pytest
 
 from legion.harbor.builtin.resources import gateway, local_repo
 from legion.harbor.repo_checkpoint import RepoCheckpoint
 from legion.worker.main import ControllerClient, Worker, WorkerConfig
 
-from ..worker_fakes import MemoryStore
+from ..repo_checkpoint_fakes import DiskBucket
 from . import test_local_repo
 from .test_local_repo import (
     AGENTS,
@@ -62,9 +67,21 @@ def serving_process(tmp_path):
                               json.dumps(options)], stdout=subprocess.PIPE, stderr=log,
                              text=True)
         processes.append((p, log))
-        # Gateway.start prints its address before the JSON handshake.
-        assert p.stdout.readline().startswith("Gateway:"), log.name
-        info = json.loads(p.stdout.readline())
+        # Read bytes with a deadline; TextIO.readline can wait forever on a partial line.
+        output = b""
+        deadline = time.monotonic() + 15
+        with selectors.DefaultSelector() as selector:
+            selector.register(p.stdout, selectors.EVENT_READ)
+            while output.count(b"\n") < 2:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0 and selector.select(remaining), log.name
+                assert len(output) < 65536, "unexpectedly large server handshake"
+                chunk = os.read(p.stdout.fileno(), 4096)
+                assert chunk, Path(log.name).read_text()
+                output += chunk
+        lines = output.decode().splitlines()
+        assert lines[0].startswith("Gateway:"), log.name
+        info = json.loads(lines[1])
         return p, info["url"], info["token"]
 
     yield start
@@ -130,17 +147,16 @@ def test_push_survives_node_loss_with_history_refs_and_subsequent_pushes(
 
 
 async def test_bucket_checkpoint_and_new_workspace_adoption(tmp_path, team):
-    resource, url, _, seed, as_agent = await team(None)
-    bucket = MemoryStore()
+    bucket = DiskBucket(tmp_path / "bucket")
     checkpoint = RepoCheckpoint(bucket=bucket, key="run/_resources/local_repo/checkpoint.tar")
-    resource.checkpoint_store = checkpoint
+    resource, url, _, seed, as_agent = await team(None, checkpoint=checkpoint)
     work = tmp_path / "checkout"
     await as_agent(AGENTS[0], "clone", url, str(work))
     (work / "answer.txt").write_text("recovered\n")
     git_out("-C", str(work), "add", "answer.txt")
     git_out("-C", str(work), "commit", "-m", "Published")
     await as_agent(AGENTS[0], "-C", str(work), "push", "origin", "main")
-    assert bucket.uploads == [[checkpoint.key], [checkpoint.key]]  # baseline, then the push
+    assert bucket.uploads == [[checkpoint.key], [checkpoint.key]]  # startup seed, then push
     replacement = local_repo.Resource({"workspace": "/app"}, state_dir=tmp_path / "replacement",
                                       agents=[], secrets=[])
     replacement.checkpoint_store = checkpoint
@@ -169,7 +185,7 @@ async def test_corrupt_checkpoint_never_reseeds_or_overwrites(tmp_path, contents
     resource = local_repo.Resource({"workspace": "/app"}, state_dir=tmp_path / "state",
                                    agents=[], secrets=[])
     resource.checkpoint_store = RepoCheckpoint(path=path)
-    with pytest.raises(RuntimeError, match="checkpoint is corrupt; refusing to reseed"):
+    with pytest.raises(RuntimeError, match="checkpoint is corrupt or incompatible; refusing to reseed"):
         await resource.start()
     assert path.read_bytes() == contents
     assert not (resource.state_dir / "initial.json").exists()
@@ -197,19 +213,10 @@ def test_atomic_write_failure_preserves_previous_checkpoint(tmp_path, monkeypatc
     assert path.read_bytes() == b"new complete snapshot"
 
 
-class UnavailableBucket(MemoryStore):
-    unavailable = False
-
-    def upload(self, files):
-        if self.unavailable:
-            raise OSError("bucket unavailable")
-        super().upload(files)
-
-
-async def test_storage_failure_withholds_push_success_and_keeps_good_snapshot(tmp_path, team):
-    resource, url, _, _, as_agent = await team(None)
-    bucket = UnavailableBucket()
-    resource.checkpoint_store = RepoCheckpoint(bucket=bucket, key="checkpoint.tar")
+async def test_storage_failure_withholds_push_success_and_keeps_good_snapshot(tmp_path, team, caplog):
+    bucket = DiskBucket(tmp_path / "bucket")
+    resource, url, _, _, as_agent = await team(
+        None, checkpoint=RepoCheckpoint(bucket=bucket, key="checkpoint.tar"))
     await resource.checkpoint()
     previous = bucket.files["checkpoint.tar"]
     work = tmp_path / "checkout"
@@ -217,7 +224,9 @@ async def test_storage_failure_withholds_push_success_and_keeps_good_snapshot(tm
     git_out("-C", str(work), "commit", "--allow-empty", "-m", "Push during outage")
     bucket.unavailable = True
     push = await as_agent(AGENTS[0], "-C", str(work), "push", "origin", "main", check=False)
-    assert push.returncode != 0
+    assert push.returncode != 0 and "503" in push.stderr
+    assert "503 repository checkpoint failed; retry the push" in caplog.text
+    assert "Exception in ASGI application" not in caplog.text
     assert bucket.files["checkpoint.tar"] == previous
     bucket.unavailable = False
     # Git may have updated refs before storage failed. Even an up-to-date retry (no POST)
@@ -227,9 +236,8 @@ async def test_storage_failure_withholds_push_success_and_keeps_good_snapshot(tm
 
 
 async def test_concurrent_pushes_checkpoint_all_branches(tmp_path, team):
-    resource, url, _, _, as_agent = await team(None)
-    checkpoint = RepoCheckpoint(bucket=MemoryStore(), key="repo.tar")
-    resource.checkpoint_store = checkpoint
+    checkpoint = RepoCheckpoint(bucket=DiskBucket(tmp_path / "bucket"), key="repo.tar")
+    resource, url, _, _, as_agent = await team(None, checkpoint=checkpoint)
     pushes = []
     for i, name in enumerate(AGENTS):
         work = tmp_path / name
@@ -254,7 +262,8 @@ async def test_invalid_bundle_is_rejected_without_losing_checkpoint(tmp_path):
     with tarfile.open(path, "w") as archive:
         for name, content in {"repository.bundle": b"broken bundle",
                               "initial.json": b'{"initial_commit": "bad"}',
-                              "pushes.jsonl": b""}.items():
+                              "pushes.jsonl": b"",
+                              "checkpoint.json": b'{"version": 1, "run_identity": null, "generation": 1}'}.items():
             member = tarfile.TarInfo(name)
             member.size = len(content)
             archive.addfile(member, io.BytesIO(content))
@@ -299,5 +308,262 @@ async def test_worker_selects_durable_storage_and_revokes_stale_writer(tmp_path,
             assert checkpoint.path is None
             assert checkpoint.bucket.bucket_id == "ns/bucket"
             assert checkpoint.key == "run/_resources/local_repo/checkpoint.tar"
+    finally:
+        await client.aclose()
+
+
+def test_return_to_an_earlier_node_restores_newer_durable_state(tmp_path, serving_process):
+    snapshot = tmp_path / "durable.tar"
+    options = {"workspace": "/app"}
+    a, _, _ = serving_process(tmp_path / "node-a", snapshot, options)
+    a.kill()
+    a.wait(timeout=10)
+    b, url, token = serving_process(tmp_path / "node-b", snapshot, options)
+    work = tmp_path / "checkout"
+    header = f"http.extraHeader=X-World-Token: {token}"
+    git_out("-c", header, "clone", url, str(work))
+    git_out("-C", str(work), "commit", "--allow-empty", "-m", "Acknowledged on B")
+    git_out("-c", header, "-C", str(work), "push", "origin", "main")
+    latest = git_out("-C", str(work), "rev-parse", "HEAD")
+    b.kill()
+    b.wait(timeout=10)
+    serving_process(tmp_path / "node-a", snapshot, options)
+    assert git_out("-C", str(tmp_path / "node-a/repo.git"), "rev-parse", "main") == latest
+    with tarfile.open(snapshot) as archive:
+        bundle = tmp_path / "latest.bundle"
+        bundle.write_bytes(archive.extractfile("repository.bundle").read())
+    assert git_out("bundle", "list-heads", str(bundle), "refs/heads/main").split()[0] == latest
+
+
+@pytest.mark.parametrize("mismatch", ["seed", "run"])
+async def test_incompatible_checkpoint_never_installs_over_local_state(tmp_path, mismatch):
+    snapshot = tmp_path / "checkpoint.tar"
+    original = local_repo.Resource({"workspace": "/app"}, state_dir=tmp_path / "original",
+                                   agents=[], secrets=[])
+    original.checkpoint_store = RepoCheckpoint(path=snapshot, identity="launch-a")
+    await original.start()
+    await original.stop()
+    previous = snapshot.read_bytes()
+    options = {"workspace": "/app"}
+    if mismatch == "seed":
+        seed = tmp_path / "other-seed"
+        options |= {"seed_repository": str(seed), "seed_commit": make_seed(seed, {"x": "x"})}
+    state = tmp_path / "existing"
+    local = local_repo.Resource(options, state_dir=state, agents=[], secrets=[])
+    await local.start()
+    await local.stop()
+    initial = (state / "initial.json").read_bytes()
+    before = local_repo.refs(state / "repo.git")
+    restored = local_repo.Resource(options, state_dir=state, agents=[], secrets=[])
+    restored.checkpoint_store = RepoCheckpoint(
+        path=snapshot, identity="launch-b" if mismatch == "run" else "launch-a")
+    with pytest.raises(RuntimeError, match="checkpoint is corrupt or incompatible"):
+        await restored.start()
+    assert (state / "initial.json").read_bytes() == initial
+    assert local_repo.refs(state / "repo.git") == before
+    assert snapshot.read_bytes() == previous
+
+
+async def test_invalid_seed_is_refused_before_checkpointing(tmp_path):
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    git_out("-C", str(seed), "init", "--bare", "-b", "main")
+    tree = local_repo.git(seed, "hash-object", "-w", "-t", "tree", "--stdin", input=b"").stdout.strip()
+    commit = b"tree " + tree + (b"\nauthor test <test@invalid> 1000000000 +99999\n"
+                                b"committer test <test@invalid> 1000000000 +0000\n\nbad timezone\n")
+    sha = local_repo.git(seed, "hash-object", "-w", "-t", "commit", "--stdin", input=commit)
+    sha = sha.stdout.decode().strip()
+    git_out("-C", str(seed), "update-ref", "refs/heads/main", sha)
+    resource = local_repo.Resource({"workspace": "/app", "seed_repository": str(seed),
+                                    "seed_commit": sha}, state_dir=tmp_path / "state",
+                                   agents=[], secrets=[])
+    resource.checkpoint_store = RepoCheckpoint(path=tmp_path / "checkpoint.tar")
+    with pytest.raises(ValueError, match="seed failed Git validation"):
+        await resource.start()
+    assert not resource.checkpoint_store.path.exists()
+    assert not (resource.state_dir / "initial.json").exists()
+
+
+@pytest.mark.parametrize("writable", [True, False])
+async def test_stop_checkpoints_external_ref_changes_only_when_writable(tmp_path, writable):
+    bucket = DiskBucket(tmp_path / "bucket")
+    resource = local_repo.Resource({"workspace": "/app"}, state_dir=tmp_path / "state",
+                                   agents=[], secrets=[])
+    resource.checkpoint_store = RepoCheckpoint(bucket=bucket, key="repo.tar")
+    await resource.start()
+    before = bucket.files["repo.tar"]
+    git_out("-C", str(resource.repository), "update-ref", "refs/heads/side", resource.seed_commit)
+    resource.checkpoint_store.writable = writable
+    await resource.stop()
+    assert len(bucket.uploads) == (2 if writable else 1)
+    assert (bucket.files["repo.tar"] != before) is writable
+    if writable:
+        restored = local_repo.Resource({"workspace": "/app"}, state_dir=tmp_path / "replacement",
+                                       agents=[], secrets=[])
+        restored.checkpoint_store = RepoCheckpoint(bucket=bucket, key="repo.tar")
+        try:
+            await restored.start()
+            assert "refs/heads/side" in local_repo.refs(restored.repository)
+        finally:
+            await restored.stop()
+
+
+async def test_checkpoint_generation_prevents_older_upload_overwrite(tmp_path):
+    checkpoint = RepoCheckpoint(path=tmp_path / "durable.tar")
+    newer, older = tmp_path / "new.tar", tmp_path / "old.tar"
+    newer.write_bytes(b"newer snapshot")
+    older.write_bytes(b"older snapshot")
+    await checkpoint.publish(newer, 2, deadline=time.monotonic() + 10)
+    await checkpoint.publish(older, 1, deadline=time.monotonic() + 10)
+    assert checkpoint.path.read_bytes() == b"newer snapshot"
+
+
+async def test_slow_storage_does_not_hold_push_lock_and_is_killed_at_deadline(tmp_path, team):
+    bucket = DiskBucket(tmp_path / "bucket")
+    resource, url, _, _, as_agent = await team(
+        None, checkpoint=RepoCheckpoint(bucket=bucket, key="repo.tar"))
+    work = tmp_path / "checkout"
+    await as_agent(AGENTS[0], "clone", url, str(work))
+    git_out("-C", str(work), "commit", "--allow-empty", "-m", "New refs")
+    previous = bucket.files["repo.tar"]
+    (bucket.root / "delay").write_text("10")
+    (bucket.root / "started").unlink()
+    git_out("-C", str(resource.repository), "update-ref", "refs/heads/extra", resource.seed_commit)
+    pending = asyncio.create_task(resource.checkpoint(deadline=time.monotonic() + 3))
+    deadline = time.monotonic() + 2.5
+    while not (bucket.root / "started").exists():
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.02)
+    child = int((bucket.root / "started").read_text())
+    # A real receive-pack and both hooks must proceed while the snapshot upload is blocked.
+    await asyncio.to_thread(git_out, "-c", f"core.hooksPath={resource.hooks}", "-C", str(work),
+                            "push", str(resource.repository), "HEAD:refs/heads/parallel")
+    with pytest.raises(TimeoutError):
+        await pending
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+    assert bucket.files["repo.tar"] == previous
+    (bucket.root / "delay").unlink()
+    await resource.checkpoint()
+    assert bucket.files["repo.tar"] != previous
+
+
+async def test_push_lock_wait_has_a_deadline(tmp_path, team):
+    resource, _, _, _, _ = await team(None, checkpoint=RepoCheckpoint(path=tmp_path / "repo.tar"))
+    with (resource.state_dir / "push.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(TimeoutError):
+            await resource.checkpoint(deadline=time.monotonic() + 0.1)
+    await resource.checkpoint()
+
+
+async def test_checkpoint_load_retries_transient_bucket_errors(tmp_path):
+    bucket = DiskBucket(tmp_path / "bucket")
+    (bucket.root / "load-failures").write_text("2")
+    resource = local_repo.Resource({"workspace": "/app"}, state_dir=tmp_path / "state",
+                                   agents=[], secrets=[])
+    resource.checkpoint_store = RepoCheckpoint(bucket=bucket, key="repo.tar")
+    try:
+        await resource.start()
+        assert (bucket.root / "load-failures").read_text() == "0"
+        assert "repo.tar" in bucket.files
+    finally:
+        await resource.stop()
+
+
+@pytest.mark.parametrize("failure", ["storage", "timeout"])
+async def test_receive_advertisement_checkpoint_failures_return_503(tmp_path, team, monkeypatch,
+                                                                 caplog, failure):
+    bucket = DiskBucket(tmp_path / "bucket")
+    resource, url, tokens, _, _ = await team(
+        None, checkpoint=RepoCheckpoint(bucket=bucket, key="repo.tar"))
+    git_out("-C", str(resource.repository), "update-ref", "refs/heads/dirty", resource.seed_commit)
+    if failure == "storage":
+        bucket.unavailable = True
+    else:
+        (bucket.root / "delay").write_text("10")
+        monkeypatch.setattr(gateway, "GIT_TIMEOUT", 0.5)
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.get(url + "/info/refs", params={"service": "git-receive-pack"},
+                                        headers={"X-World-Token": tokens[AGENTS[0]]})
+        assert response.status_code == 503
+        assert response.json()["error"]["message"] == "repository checkpoint failed; retry the push"
+        assert response.headers["retry-after"] == "1"
+        assert "503 repository checkpoint failed; retry the push" in caplog.text
+        assert "Exception in ASGI application" not in caplog.text
+    finally:
+        bucket.unavailable = False
+        (bucket.root / "delay").unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("end", ["cancel", "revoke"])
+async def test_inflight_storage_client_is_reaped_on_cancellation_or_revocation(tmp_path, end):
+    bucket = DiskBucket(tmp_path / "bucket")
+    checkpoint = RepoCheckpoint(bucket=bucket, key="repo.tar")
+    snapshot = tmp_path / "snapshot.tar"
+    snapshot.write_bytes(b"good snapshot")
+    await checkpoint.publish(snapshot, 1, deadline=time.monotonic() + 10)
+    snapshot.write_bytes(b"pending snapshot")
+    (bucket.root / "delay").write_text("10")
+    (bucket.root / "started").unlink()
+    pending = asyncio.create_task(checkpoint.publish(snapshot, 2, deadline=time.monotonic() + 10))
+    try:
+        deadline = time.monotonic() + 5
+        while not (bucket.root / "started").exists():
+            assert time.monotonic() < deadline
+            await asyncio.sleep(0.02)
+        child = int((bucket.root / "started").read_text())
+        if end == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            checkpoint.writable = False
+            with pytest.raises(RuntimeError):
+                await pending
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+        assert bucket.files["repo.tar"] == b"good snapshot"
+        (bucket.root / "delay").unlink()
+        if end == "cancel":
+            await checkpoint.publish(snapshot, 3, deadline=time.monotonic() + 10)
+            assert bucket.files["repo.tar"] == b"pending snapshot"
+        else:
+            with pytest.raises(RuntimeError, match="replaced worker"):
+                await checkpoint.publish(snapshot, 3, deadline=time.monotonic() + 10)
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_missing_durable_copy_never_adopts_local_state_from_another_run(tmp_path):
+    state, snapshot = tmp_path / "state", tmp_path / "repo.tar"
+    first = local_repo.Resource({"workspace": "/app"}, state_dir=state, agents=[], secrets=[])
+    first.checkpoint_store = RepoCheckpoint(path=snapshot, identity="first-launch")
+    await first.start()
+    await first.stop()
+    snapshot.unlink()
+    second = local_repo.Resource({"workspace": "/app"}, state_dir=state, agents=[], secrets=[])
+    second.checkpoint_store = RepoCheckpoint(path=snapshot, identity="new-launch")
+    with pytest.raises(ValueError, match="local state belongs to another run"):
+        await second.start()
+    assert not snapshot.exists()
+
+
+async def test_worker_checkpoint_identity_survives_replacement_but_not_a_new_run(tmp_path, monkeypatch):
+    monkeypatch.delenv("LEGION_RESULTS_DIR", raising=False)
+    cfg = WorkerConfig.from_env({"LEGION_URL": "http://controller", "LEGION_TOKEN": "launch-token",
+                                 "WORKER_ID": "worker", "SWARM": "run", "TYPE": "agent",
+                                 "DEADLINE": "2030-01-01T00:00:00Z", "WORK_ROOT": str(tmp_path),
+                                 "BUCKET_ID": "ns/bucket"})
+    client = ControllerClient(cfg.url, cfg.token)
+    try:
+        first = Worker(cfg, client).harbor.repo_checkpoint
+        replacement = Worker(dataclasses.replace(cfg, incarnation="next-node"), client).harbor.repo_checkpoint
+        new_run = Worker(dataclasses.replace(cfg, token="fresh-launch-token"), client).harbor.repo_checkpoint
+        assert first.identity and first.identity == replacement.identity
+        assert first.identity != new_run.identity
     finally:
         await client.aclose()
