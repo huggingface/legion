@@ -162,7 +162,7 @@ An unreadable or corrupt checkpoint fails startup instead of seeding an empty re
 Checkpoint writes publish only complete archives, and a failed checkpoint returns no push
 success. Git may already have updated its refs locally. Retrying the push retries storage even when
 Git considers the push up to date. Storage errors return HTTP 503 with a retry message.
-Startup lists/downloads storage (retrying transient errors up to three times) and saves the
+Startup lists/downloads storage (up to three attempts for transient errors) and saves the
 seed if needed; persistent storage errors fail startup. Each changed checkpoint creates a
 full `git bundle --all` and uploads the complete archive, within the gateway's two-minute
 request deadline. Storage clients run in disposable processes capped at 90 seconds; cancellation
