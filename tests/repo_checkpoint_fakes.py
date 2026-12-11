@@ -5,6 +5,8 @@ import os
 import shutil
 import time
 
+import httpx
+
 
 class DiskBucket:
     """Fake bucket backed by files so real spawned storage clients share durable state."""
@@ -54,7 +56,17 @@ class DiskBucket:
         failures = self.root / "load-failures"
         if failures.exists() and (count := int(failures.read_text())) > 0:
             failures.write_text(str(count - 1))
-            raise OSError("transient listing failure")
+            status = self.root / "status"
+            if status.exists():
+                if (self.root / "status-in-text").exists():
+                    raise ConnectionError(f"HTTP status client error ({status.read_text()} "
+                                          "fake token=must-not-leak)")
+                request = httpx.Request("GET", "https://hub.invalid/?token=must-not-leak")
+                after = self.root / "retry-after"
+                response = httpx.Response(int(status.read_text()), request=request,
+                                          headers={"Retry-After": after.read_text() if after.exists() else "0"})
+                response.raise_for_status()
+            raise ConnectionError("transient listing failure")
         return [key for key in self.files if key.startswith(prefix)]
 
     def download(self, files):

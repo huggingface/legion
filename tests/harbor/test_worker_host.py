@@ -630,7 +630,14 @@ def test_secret_values_follow_templates_only_under_secret_names(monkeypatch):
     assert {"the-real-key-value", "literal-default-123", "plain-name-default"} <= found
 
 
-async def test_worker_host_supplies_checkpoint_store_before_local_repo_start(world, tmp_path):
+async def test_worker_host_supplies_checkpoint_store_before_local_repo_start(world, tmp_path,
+                                                                             monkeypatch):
+    # Fake the container engine, never pull images or retry a missing Docker installation.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "docker").write_text('#!/bin/sh\n[ "$1 $2" = "image inspect" ]\n')
+    (bin_dir / "docker").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     builtin = Path(legion.harbor.__file__).with_name("builtin")
     text = (SPEC.replace("resources_dir: resources", f"resources_dir: {builtin / 'resources'}")
             .replace("resources: {fake: {mount: MOUNT}}",

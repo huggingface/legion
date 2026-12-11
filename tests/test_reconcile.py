@@ -8,7 +8,7 @@ import pytest
 from pydantic import TypeAdapter
 
 from legion import status as fs
-from legion.controller.jobs import JobState
+from legion.controller.jobs import FakeJobsClient, JobState
 from legion.controller.reconcile import (
     BACKOFF_CAP,
     DRAIN_EXIT_GRACE,
@@ -773,3 +773,36 @@ def test_a_failed_batch_listing_skips_the_pass_without_inspecting(store, jobs, c
     tick()
     assert jobs.inspects == 0
     assert all(w["job_id"] for w in store.list_workers("demo"))  # nothing relaunched
+
+
+def test_run_identity_survives_replacement_and_auth_rotation(store, jobs, settings, clock, tick, tmp_path):
+    spec = make_spec()
+    store.put_swarm(spec, 0)
+    tick()
+    identity = jobs.launches[0]["env"]["LEGION_RUN_ID"]
+    assert len(identity) == 32
+    backup = tmp_path / "restored" / DB_NAME
+    backup.parent.mkdir()
+    store.backup_to(backup)
+    restored = Store(backup.parent)
+    try:
+        assert restored.get_control("demo", "run_identity") == identity
+    finally:
+        restored.close()
+    heartbeat(store, clock, W0, [("researcher-0000", "idle", None)])
+    settings.token = "rotated-api-token"
+    jobs.set_stage(jobs.job_for(W0), "ERROR", "NODE_FAIL")
+    clock.advance(100)
+    tick()
+    clock.advance(31)
+    tick()
+    assert jobs.launches[-1]["env"]["LEGION_RUN_ID"] == identity
+    assert jobs.launches[-1]["secrets"]["LEGION_TOKEN"] == "rotated-api-token"
+    fresh = Store(tmp_path / "new-run")
+    try:
+        fresh.put_swarm(spec, clock().timestamp())
+        new_jobs = FakeJobsClient()
+        reconcile(fresh, new_jobs, clock(), settings)
+        assert new_jobs.launches[0]["env"]["LEGION_RUN_ID"] != identity
+    finally:
+        fresh.close()

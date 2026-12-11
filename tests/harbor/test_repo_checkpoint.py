@@ -34,6 +34,17 @@ from .test_local_repo import (
 
 team = test_local_repo.team
 
+
+async def assert_reaped(pid):
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        assert time.monotonic() < deadline, f"storage child {pid} was not reaped"
+        await asyncio.sleep(0.01)
+
 # A separate process so SIGKILL bypasses every shutdown/export path, as NODE_FAIL does.
 SERVER = """
 import asyncio, json, sys
@@ -164,6 +175,7 @@ async def test_bucket_checkpoint_and_new_workspace_adoption(tmp_path, team):
     gw.git = replacement
     try:
         await replacement.start()
+        assert bucket.uploads == [[checkpoint.key], [checkpoint.key]]  # restore uploads nothing
         await gw.start()
         token = gw.bind(AGENTS[1])["env"]["LEGION_LOCAL_REPO_TOKEN"]
         portable = portable_tools(tmp_path)
@@ -371,14 +383,14 @@ async def test_invalid_seed_is_refused_before_checkpointing(tmp_path):
     tree = local_repo.git(seed, "hash-object", "-w", "-t", "tree", "--stdin", input=b"").stdout.strip()
     commit = b"tree " + tree + (b"\nauthor test <test@invalid> 1000000000 +99999\n"
                                 b"committer test <test@invalid> 1000000000 +0000\n\nbad timezone\n")
-    sha = local_repo.git(seed, "hash-object", "-w", "-t", "commit", "--stdin", input=commit)
+    sha = local_repo.git(seed, "hash-object", "--literally", "-w", "-t", "commit", "--stdin", input=commit)
     sha = sha.stdout.decode().strip()
     git_out("-C", str(seed), "update-ref", "refs/heads/main", sha)
     resource = local_repo.Resource({"workspace": "/app", "seed_repository": str(seed),
                                     "seed_commit": sha}, state_dir=tmp_path / "state",
                                    agents=[], secrets=[])
     resource.checkpoint_store = RepoCheckpoint(path=tmp_path / "checkpoint.tar")
-    with pytest.raises(ValueError, match="seed failed Git validation"):
+    with pytest.raises(ValueError, match="seed failed Git validation:.*badTimezone"):
         await resource.start()
     assert not resource.checkpoint_store.path.exists()
     assert not (resource.state_dir / "initial.json").exists()
@@ -440,8 +452,7 @@ async def test_slow_storage_does_not_hold_push_lock_and_is_killed_at_deadline(tm
                             "push", str(resource.repository), "HEAD:refs/heads/parallel")
     with pytest.raises(TimeoutError):
         await pending
-    with pytest.raises(ProcessLookupError):
-        os.kill(child, 0)
+    await assert_reaped(child)
     assert bucket.files["repo.tar"] == previous
     (bucket.root / "delay").unlink()
     await resource.checkpoint()
@@ -522,8 +533,7 @@ async def test_inflight_storage_client_is_reaped_on_cancellation_or_revocation(t
             checkpoint.writable = False
             with pytest.raises(RuntimeError):
                 await pending
-        with pytest.raises(ProcessLookupError):
-            os.kill(child, 0)
+        await assert_reaped(child)
         assert bucket.files["repo.tar"] == b"good snapshot"
         (bucket.root / "delay").unlink()
         if end == "cancel":
@@ -538,18 +548,32 @@ async def test_inflight_storage_client_is_reaped_on_cancellation_or_revocation(t
         await asyncio.gather(pending, return_exceptions=True)
 
 
-async def test_missing_durable_copy_never_adopts_local_state_from_another_run(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_missing_durable_copy_never_adopts_local_state_from_another_run(tmp_path, legacy, caplog):
     state, snapshot = tmp_path / "state", tmp_path / "repo.tar"
     first = local_repo.Resource({"workspace": "/app"}, state_dir=state, agents=[], secrets=[])
     first.checkpoint_store = RepoCheckpoint(path=snapshot, identity="first-launch")
     await first.start()
+    git_out("-C", str(first.repository), "update-ref", "refs/heads/old-run", first.seed_commit)
     await first.stop()
     snapshot.unlink()
+    if legacy:
+        marker = json.loads((state / "initial.json").read_text())
+        marker.pop("run_identity")
+        (state / "initial.json").write_text(json.dumps(marker))
+    (state / "pushes.jsonl").write_text("old run push log\n")
+    (state / "quota.json").write_text("old quota state")
     second = local_repo.Resource({"workspace": "/app"}, state_dir=state, agents=[], secrets=[])
     second.checkpoint_store = RepoCheckpoint(path=snapshot, identity="new-launch")
-    with pytest.raises(ValueError, match="local state belongs to another run"):
+    try:
         await second.start()
-    assert not snapshot.exists()
+        assert snapshot.is_file()
+        assert local_repo.refs(second.repository) == {"refs/heads/main": second.seed_commit}
+        assert not (state / "pushes.jsonl").exists()
+        assert json.loads((state / "quota.json").read_text())["pending"] == {}
+        assert "Discarding local_repo state from another run" in caplog.text
+    finally:
+        await second.stop()
 
 
 async def test_worker_checkpoint_identity_survives_replacement_but_not_a_new_run(tmp_path, monkeypatch):
@@ -557,13 +581,109 @@ async def test_worker_checkpoint_identity_survives_replacement_but_not_a_new_run
     cfg = WorkerConfig.from_env({"LEGION_URL": "http://controller", "LEGION_TOKEN": "launch-token",
                                  "WORKER_ID": "worker", "SWARM": "run", "TYPE": "agent",
                                  "DEADLINE": "2030-01-01T00:00:00Z", "WORK_ROOT": str(tmp_path),
-                                 "BUCKET_ID": "ns/bucket"})
+                                 "BUCKET_ID": "ns/bucket", "LEGION_RUN_ID": "launch-id"})
     client = ControllerClient(cfg.url, cfg.token)
     try:
         first = Worker(cfg, client).harbor.repo_checkpoint
         replacement = Worker(dataclasses.replace(cfg, incarnation="next-node"), client).harbor.repo_checkpoint
-        new_run = Worker(dataclasses.replace(cfg, token="fresh-launch-token"), client).harbor.repo_checkpoint
-        assert first.identity and first.identity == replacement.identity
+        rotated = Worker(dataclasses.replace(cfg, token="rotated-token"), client).harbor.repo_checkpoint
+        new_run = Worker(dataclasses.replace(cfg, run_id="fresh-launch-id"), client).harbor.repo_checkpoint
+        assert first.identity and first.identity == replacement.identity == rotated.identity
         assert first.identity != new_run.identity
     finally:
         await client.aclose()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+async def test_warning_level_seed_history_remains_usable(tmp_path, durable):
+    seed = tmp_path / "seed"
+    make_seed(seed, {"old.txt": "legacy"})
+    blob = git_out("-C", str(seed), "rev-parse", "HEAD:old.txt")
+    raw_tree = b"0100644 old.txt\0" + bytes.fromhex(blob)
+    tree = local_repo.git(seed, "hash-object", "--literally", "-w", "-t", "tree", "--stdin",
+                          input=raw_tree).stdout.strip()
+    raw_commit = b"tree " + tree + (b"\nauthor test <test@invalid> 1000000000 +0000\n"
+                                   b"committer test <test@invalid> 1000000000 +0000\n\nlegacy\n")
+    sha = local_repo.git(seed, "hash-object", "--literally", "-w", "-t", "commit", "--stdin",
+                         input=raw_commit).stdout.decode().strip()
+    git_out("-C", str(seed), "update-ref", "refs/heads/main", sha)
+    assert "zeroPaddedFilemode" in local_repo.git(seed, "fsck", "--full").stderr.decode()
+    options = {"workspace": "/app", "seed_repository": str(seed), "seed_commit": sha}
+    resource = local_repo.Resource(options, state_dir=tmp_path / "state", agents=[], secrets=[])
+    if durable:
+        resource.checkpoint_store = RepoCheckpoint(path=tmp_path / "repo.tar")
+    await resource.start()
+    await resource.stop()
+    if durable:
+        restored = local_repo.Resource(options, state_dir=tmp_path / "replacement", agents=[], secrets=[])
+        restored.checkpoint_store = RepoCheckpoint(path=tmp_path / "repo.tar")
+        try:
+            await restored.start()
+            assert git_out("-C", str(restored.repository), "rev-parse", "main") == sha
+        finally:
+            await restored.stop()
+
+
+async def test_receive_pack_timeout_is_not_reported_as_checkpoint_failure(tmp_path, team,
+                                                                        monkeypatch, caplog):
+    resource, url, _, _, as_agent = await team(
+        None, checkpoint=RepoCheckpoint(path=tmp_path / "repo.tar"))
+    work = tmp_path / "checkout"
+    await as_agent(AGENTS[0], "clone", url, str(work))
+    git_out("-C", str(work), "commit", "--allow-empty", "-m", "waiting for hook")
+    (Path(resource.hooks) / "pre-receive").write_text("#!/bin/sh\nsleep 3\nexit 1\n")
+    monkeypatch.setattr(gateway, "GIT_TIMEOUT", 0.5)
+    result = await as_agent(AGENTS[0], "-C", str(work), "push", "origin", "main", check=False)
+    assert result.returncode and "503" in result.stderr
+    assert "push timed out; retry the push" in caplog.text
+    assert "repository checkpoint failed" not in caplog.text
+
+
+async def test_cancelled_shared_disk_write_cleans_its_staging_directory(tmp_path):
+    checkpoint = RepoCheckpoint(path=tmp_path / "shared" / "repo.tar")
+    previous = tmp_path / "previous.tar"
+    previous.write_bytes(b"complete checkpoint")
+    await checkpoint.publish(previous, 1, deadline=time.monotonic() + 10)
+    blocked = tmp_path / "blocked.tar"
+    os.mkfifo(blocked)
+    with pytest.raises(TimeoutError):
+        await checkpoint.publish(blocked, 2, deadline=time.monotonic() + 0.5)
+    assert checkpoint.path.read_bytes() == b"complete checkpoint"
+    assert list(checkpoint.path.parent.glob("*.tmp")) == []
+
+
+async def test_old_shared_disk_staging_is_swept_without_touching_recent_work(tmp_path):
+    checkpoint = RepoCheckpoint(path=tmp_path / "shared" / "repo.tar")
+    checkpoint.path.parent.mkdir()
+    old = checkpoint.path.parent / "tmp-orphan.tmp"
+    recent = checkpoint.path.parent / ".repo.tar.active.tmp"
+    for folder in (old, recent):
+        folder.mkdir()
+        (folder / "snapshot.tar").write_bytes(b"partial")
+    os.utime(old, (time.time() - 1000, time.time() - 1000))
+    checkpoint.path.write_bytes(b"good")
+    destination = tmp_path / "download.tar"
+    assert await checkpoint.transfer("load", destination, deadline=time.monotonic() + 10)
+    assert destination.read_bytes() == b"good" and not old.exists()
+    assert recent.is_dir()
+
+
+@pytest.mark.parametrize(("status", "text_only"), [(429, False), (403, False), (403, True)])
+async def test_bucket_retry_after_and_redacted_status(tmp_path, status, text_only):
+    bucket = DiskBucket(tmp_path / "bucket")
+    (bucket.root / "status").write_text(str(status))
+    if text_only:
+        (bucket.root / "status-in-text").touch()
+    (bucket.root / "retry-after").write_text("1")
+    (bucket.root / "load-failures").write_text("1" if status == 429 else "2")
+    checkpoint = RepoCheckpoint(bucket=bucket, key="repo.tar")
+    started = time.monotonic()
+    if status == 429:
+        assert not await checkpoint.transfer("load", tmp_path / "download.tar", deadline=started + 10)
+        assert time.monotonic() - started >= 1
+        assert (bucket.root / "load-failures").read_text() == "0"
+    else:
+        with pytest.raises(RuntimeError, match="HTTP 403") as error:
+            await checkpoint.transfer("load", tmp_path / "download.tar", deadline=started + 10)
+        assert "must-not-leak" not in str(error.value) and "https://" not in str(error.value)
+        assert (bucket.root / "load-failures").read_text() == "1"  # permanent errors are not retried
