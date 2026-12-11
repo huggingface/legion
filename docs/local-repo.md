@@ -14,9 +14,11 @@ tools: [local_workspace.*, message_board.*]
 ```
 
 Without a seed, `main` starts as one commit of the empty tree, the same commit on every run.
-Each agent's starter files stay in its folder, untracked: none shows as deleted, and the team
-commits the ones the program needs. Git will not merge a teammate's file over an untracked
-file of the same name, so `sync` then asks the agent to commit its own copy first. Identical
+Each agent's starter files stay in its folder, untracked: none shows as deleted. Commit only
+your own checked changes for the submission; leave unchanged starter files and all reference
+executables untracked. These files do not prevent syncing teammates' work unless a teammate
+publishes a file of the same name. In that case, commit your copy only if it is your own work;
+otherwise preserve or move aside the starter/reference copy before syncing. Identical committed
 copies merge cleanly.
 
 To start from the task source instead, set both `seed_repository` and `seed_commit` (the spec
@@ -58,10 +60,31 @@ the folder (`/tmp/legion-team-git`). So the task's own `.git`, if any, is never 
 plain `git` elsewhere in the container is unaffected.
 
 Agents use these tools:
+
 - `commit` names files explicitly. It also completes a resolved merge.
 - `sync` fetches and merges `main`, and never resets or rebases.
-- `publish` merges, then fast-forwards `main`.
+- `publish` syncs, then fast-forwards `main` when there are unpublished commits.
 - `status` and `diff` show the checkout.
+
+Invoke these through bash with `legion-tool`, following the built-in tool examples:
+sync → edit and test → `local_workspace.commit` → `local_workspace.publish`. Do not run
+`git init` or plain `git commit` in the configured task folder: those use its task-local `.git`,
+not the shared team repository. Teammates only see published commits.
+
+`publish` succeeds with `ok: true`, the published `head`, and `commits_pushed`. A no-op returns
+`ok: false`, `stage: nothing_to_publish`, and `commits_pushed: 0`; this includes a clean,
+up-to-date checkout, which needs no further action. The result reports the team checkout's
+`head`, up to 20 file-status samples (`truncated` marks omitted entries), and whether a separate
+task-local `.git` exists (`stray_git`). Untracked file samples are information, not a request
+to commit starter/reference files. If the agent's commits are already on `main`, the detail
+explicitly says its work is already shared and should not be recreated.
+
+Untracked files and a task-local `.git` do not skip sync. Tracked or staged edits prevent sync;
+when there are no unpublished commits, this returns `nothing_to_publish` with `synced: false`
+and leaves the files untouched. Otherwise a no-op reports `synced: true`, after fetching and
+merging teammates' changes. Conflicts, blocked merges, and refused pushes return their own
+failure stage with recovery instructions. A returned `ok: false` can still have shell exit
+code 0, so inspect the JSON result.
 
 `status` also gives the shell form (`git --git-dir=... --work-tree=...`) for other Git
 commands.

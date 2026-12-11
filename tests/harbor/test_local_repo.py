@@ -4,6 +4,7 @@ gateway's /git route (smart HTTP, the token's agent as REMOTE_USER)."""
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from legion.harbor.builtin.resources import gateway, local_repo
+from legion.harbor.instructions import build_agent_instructions
 from legion.harbor.tools.bundle import build_tool_bundle
 
 TOOLS_DIR = Path(local_repo.__file__).parents[1] / "tools"
@@ -177,6 +179,18 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
     conflict = await workspace_tool(portable, eb, "publish")
     assert not conflict["ok"] and conflict["stage"] == "merge"
     assert "<<<<<<<" in (b / "data.txt").read_text()
+
+    # A shell_git merge can also be unresolved while HEAD already equals team/main.
+    # Publish must retain conflict recovery instead of reporting nothing_to_publish.
+    git_out(*shell, "merge", "--abort")
+    git_out(*shell, "branch", "pending", "HEAD")
+    git_out(*shell, "reset", "-q", "--hard", "refs/remotes/team/main")
+    conflicted = git_out(*shell, "-c", "core.editor=true", "merge", "--no-edit", "pending",
+                         check=False)
+    assert conflicted.returncode != 0
+    unresolved = await workspace_tool(portable, eb, "publish")
+    assert unresolved["stage"] == "conflict" and unresolved["commits_pushed"] == 0
+    assert unresolved["files"] == ["data.txt"]
     (b / "data.txt").write_text("from a and b\n")
     await workspace_tool(portable, eb, "commit", files=["data.txt"], message="Merge both")
     final = await workspace_tool(portable, eb, "publish")
@@ -190,7 +204,10 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
     undo = over["next"].split(": ", 1)[1].split(". Then", 1)[0]
     assert undo.endswith("reset refs/remotes/team/main")
     await asyncio.to_thread(subprocess.run, undo, shell=True, cwd=a, env=ea, check=True)
-    assert (a / "big.bin").is_file() and (await workspace_tool(portable, ea, "publish"))["ok"]
+    after_undo = await workspace_tool(portable, ea, "publish")
+    assert (a / "big.bin").is_file()
+    assert not after_undo["ok"] and after_undo["stage"] == "nothing_to_publish"
+    assert after_undo["commits_pushed"] == 0
 
     # Shell Git with a valid token still meets the server's policy: no rewrite, tag or delete.
     clone = tmp_path / "clone"
@@ -218,6 +235,136 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
                       ("agent-001", True), ("agent-002", True), ("agent-001", False),
                       ("agent-001", False), ("agent-001", False), ("agent-001", False)]
     assert metadata["pushes"][0]["changed"]["refs/heads/main"][0] == seed_commit
+
+
+async def test_publish_requires_team_commits(tmp_path, team):
+    source = {"app.py": "original\n", "staged.py": "original\n"}
+    resource, url, tokens, seed, _ = await team(source)
+    portable = portable_tools(tmp_path)
+    env, folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-001", source)
+    await workspace_tool(portable, env, "attach")
+    (folder / "app.py").write_text("changed\n")
+    (folder / "staged.py").write_text("staged\n")
+    git_out("--git-dir=" + env["LEGION_LOCAL_REPO_GIT_DIR"],
+            "--work-tree=" + str(folder), "add", "staged.py")
+    for i in range(25):
+        (folder / f"z{i:02}.txt").write_text("new\n")
+    result = await workspace_tool(portable, env, "publish")
+    assert result["ok"] is False and result["stage"] == "nothing_to_publish"
+    assert result["head"] == seed and result["commits_pushed"] == 0
+    assert " M app.py" in result["files"] and "M  staged.py" in result["files"]
+    assert "?? z00.txt" in result["files"]
+    assert result["stray_git"] is False
+    assert "local_workspace.commit" in result["next"] and "your own checked" in result["next"]
+    assert result["synced"] is False and "prevented sync" in result["detail"]
+    assert result["truncated"] and len(result["files"]) == 20
+    assert local_repo.refs(resource.repository)["refs/heads/main"] == seed
+    assert (folder / "app.py").read_text() == "changed\n"
+    assert (folder / "staged.py").read_text() == "staged\n"
+    assert (folder / "z00.txt").read_text() == "new\n"
+
+
+async def test_publish_warns_about_task_git_commits(tmp_path, team):
+    source = {"app.py": "original\n"}
+    resource, url, tokens, seed, _ = await team(source)
+    portable = portable_tools(tmp_path)
+    env, folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-001", source)
+    # A task-provided repo exists before the first tool attaches the team checkout.
+    git_out("-C", str(folder), "init", "-q", "-b", "master")
+    (folder / "app.py").write_text("changed\n")
+    (folder / "new.txt").write_text("new\n")
+    git_out("-C", str(folder), "add", "-A")
+    git_out("-C", str(folder), "commit", "-q", "-m", "Task-local changes")
+    task_head = git_out("-C", str(folder), "rev-parse", "HEAD")
+    assert git_out("-C", str(folder), "status", "--porcelain") == ""
+    result = await workspace_tool(portable, env, "publish")
+    assert result["ok"] is False and result["stage"] == "nothing_to_publish"
+    assert result["head"] == seed and result["commits_pushed"] == 0
+    assert result["stray_git"] is True and str(folder / ".git") in result["detail"]
+    assert any("app.py" in file for file in result["files"])
+    assert any("new.txt" in file for file in result["files"])
+    assert "local_workspace.commit" in result["next"] and "your own checked" in result["next"]
+    assert local_repo.refs(resource.repository)["refs/heads/main"] == seed
+    assert git_out("-C", str(folder), "rev-parse", "HEAD") == task_head
+
+    # The supported commit/publish workflow still works with the task's .git present.
+    committed = await workspace_tool(portable, env, "commit", files=["app.py", "new.txt"],
+                                     message="Share task changes")
+    published = await workspace_tool(portable, env, "publish")
+    assert published == {"ok": True, "head": committed["commit"], "commits_pushed": 1}
+    assert local_repo.refs(resource.repository)["refs/heads/main"] == committed["commit"]
+    assert git_out("-C", str(folder), "rev-parse", "HEAD") == task_head
+    clean = await workspace_tool(portable, env, "publish")
+    assert clean["stage"] == "nothing_to_publish" and clean["commits_pushed"] == 0
+    assert clean["files"] == [] and clean["stray_git"] is True
+
+
+async def test_publish_counts_commits_and_reports_clean_noops(tmp_path, team):
+    source = {"app.py": "original\n"}
+    resource, url, tokens, seed, _ = await team(source)
+    portable = portable_tools(tmp_path)
+    env, folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-001", source)
+    clean = await workspace_tool(portable, env, "publish")
+    assert clean["ok"] is False and clean["stage"] == "nothing_to_publish"
+    assert clean["head"] == seed and clean["commits_pushed"] == 0
+    assert clean["files"] == [] and not clean["stray_git"] and not clean["truncated"]
+    assert clean["synced"] is True and "no further action" in clean["next"]
+    for text in ("first\n", "second\n"):
+        (folder / "app.py").write_text(text)
+        committed = await workspace_tool(portable, env, "commit", files=["app.py"], message=text)
+    result = await workspace_tool(portable, env, "publish")
+    assert result == {"ok": True, "head": committed["commit"], "commits_pushed": 2}
+    assert local_repo.refs(resource.repository)["refs/heads/main"] == committed["commit"]
+    again = await workspace_tool(portable, env, "publish")
+    assert again["ok"] is False and again["commits_pushed"] == 0 and again["files"] == []
+
+    # A clean agent behind main fetches/merges before reporting no local commits to publish.
+    other, other_folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-002", source)
+    caught_up = await workspace_tool(portable, other, "publish")
+    assert caught_up["stage"] == "nothing_to_publish" and caught_up["commits_pushed"] == 0
+    assert caught_up["head"] == committed["commit"] and caught_up["files"] == []
+    assert (other_folder / "app.py").read_text() == "second\n"
+
+    # Recount after fetch: a stale tracking ref can say HEAD is ahead even though main
+    # already has the commits. This does not exercise a race during push itself.
+    git_out("--git-dir=" + other["LEGION_LOCAL_REPO_GIT_DIR"], "update-ref",
+            "refs/remotes/team/main", seed)
+    refreshed = await workspace_tool(portable, other, "publish")
+    assert refreshed["stage"] == "nothing_to_publish" and refreshed["commits_pushed"] == 0
+    assert refreshed["head"] == committed["commit"]
+    assert "already on the team's main" in refreshed["detail"]
+    assert "do not redo" in refreshed["detail"] and "no further action" in refreshed["next"]
+
+    git_out("--git-dir=" + other["LEGION_LOCAL_REPO_GIT_DIR"], "update-ref", "-d",
+            "refs/remotes/team/main")
+    restored = await workspace_tool(portable, other, "publish")
+    assert restored["stage"] == "nothing_to_publish" and restored["synced"] is True
+    assert restored["head"] == committed["commit"]
+
+
+async def test_workspace_instruction_examples_run_as_written(tmp_path, team):
+    source = {"app.py": "original\n"}
+    resource, url, tokens, _, _ = await team(source)
+    portable = portable_tools(tmp_path)
+    env, folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-001", source)
+    manifest = json.loads((portable / "manifest.json").read_text())
+    text = build_agent_instructions("agent-001", {"agent-001": None}, manifest)
+    assert "bash commands" in text and "not native tool calls" in text
+    assert text.count("Do not run `git init` or plain `git commit` in the task folder") == 1
+    assert text.count("not native tool calls") == 1 and "/workspace" not in text
+    assert "NOT the shared team repository" in text
+    assert "nothing_to_publish" in text and "needs no action" in text
+    assert "leave unchanged starter" in text
+    script = text.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    command = f"{shlex.quote(sys.executable)} -S {shlex.quote(str(portable / 'bin/legion-tool'))}"
+    result = await asyncio.to_thread(
+        subprocess.run, ["bash", "-ec", script.replace("legion-tool", command)],
+        cwd=folder, env={**env, "TMPDIR": str(tmp_path)}, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    synced, committed, published = map(json.loads, result.stdout.splitlines())
+    assert synced["ok"] is True
+    assert published == {"ok": True, "head": committed["commit"], "commits_pushed": 1}
+    assert (folder / "src/main.py").read_text() == 'print("Hello, world!")\n'
 
 
 async def test_program_tar_is_main_whatever_its_gitattributes(tmp_path, team):
@@ -409,7 +556,7 @@ async def test_options_and_reused_state_are_checked(tmp_path, team):
 
 async def test_an_empty_seed_leaves_the_starter_files_untracked(tmp_path, team):
     """Without a prepared seed, main starts as one empty-tree commit: a task folder that holds
-    starter files attaches with none of them deleted, and the team commits the ones it needs."""
+    starter files syncs teammates' work without publishing its starter/reference files."""
     resource, url, tokens, seed_commit, _ = await team(None)
     assert git_out("-C", str(resource.repository), "ls-tree", "-r", seed_commit) == ""
     assert git_out("-C", str(resource.repository), "rev-list", "--count", "main") == "1"
@@ -417,40 +564,71 @@ async def test_an_empty_seed_leaves_the_starter_files_untracked(tmp_path, team):
     assert local_repo.empty_seed(tmp_path / "x.git") == seed_commit  # the same on every run
     assert resource.metadata["seed_commit"] == resource.metadata["initial_commit"] == seed_commit
     assert resource.bind("agent-001")["env"]["LEGION_LOCAL_REPO_SEED"] == seed_commit
-    starter = {"main.py": "print('hi')\n", ".gitignore": "build/\n", "notes.txt": "todo\n"}
+    starter = {"main.py": "print('hi')\n", ".gitignore": "build/\n", "notes.txt": "todo\n",
+               "README.md": "Task instructions\n", "executable": "reference program\n"}
     portable = portable_tools(tmp_path)
     (ea, a), (eb, b) = (agent_env(tmp_path, portable, resource, url, tokens, name, starter)
                         for name in AGENTS)
+    git_out("-C", str(a), "init", "-q", "-b", "master")
+    git_out("-C", str(a), "add", "-A")
+    git_out("-C", str(a), "commit", "-q", "-m", "Task starter files")
+    task_head = git_out("-C", str(a), "rev-parse", "HEAD")
 
     attached = await workspace_tool(portable, ea, "attach")
     assert not attached["kept"] and attached["head"] == seed_commit
     status = (await workspace_tool(portable, ea, "status"))["status"].splitlines()
-    assert status[1:] == ["?? .gitignore", "?? main.py", "?? notes.txt"]  # nothing deleted
+    expected = [f"?? {name}" for name in sorted(starter)]
+    assert status[1:] == expected  # nothing deleted
     assert (await workspace_tool(portable, ea, "diff"))["diff"] == ""
+
+    # A's untracked starter/reference files and task-owned .git must not skip the merge.
+    (b / "shared.py").write_text("shared = True\n")
+    await workspace_tool(portable, eb, "commit", files=["shared.py"], message="Add shared code")
+    shared = await workspace_tool(portable, eb, "publish")
+    nothing = await workspace_tool(portable, ea, "publish")
+    assert nothing["stage"] == "nothing_to_publish" and nothing["commits_pushed"] == 0
+    assert nothing["synced"] is True and nothing["head"] == shared["head"]
+    assert nothing["files"] == expected and nothing["stray_git"] is True
+    assert "If any listed files are your own checked changes" in nothing["next"]
+    assert "starter files and all reference executables untracked" in nothing["next"]
+    assert (a / "shared.py").read_text() == "shared = True\n"
+    assert all((a / name).read_text() == text for name, text in starter.items())
+    assert git_out("-C", str(a), "rev-parse", "HEAD") == task_head
+    assert git_out("-C", str(resource.repository), "ls-tree", "--name-only", "main") == "shared.py"
+
+    # Publish only edited source/configuration files; leave the reference files alone.
+    edits = {"main.py": "print('hello')\n", ".gitignore": "# Generated files\nbuild/\n"}
+    for name, text in edits.items():
+        (a / name).write_text(text)
     await workspace_tool(portable, ea, "commit", files=["main.py", ".gitignore"], message="Start")
     assert (await workspace_tool(portable, ea, "publish"))["ok"]
 
-    # B's identical starter files are untracked: Git will not merge over them, so B commits
-    # them first, and the identical additions merge cleanly.
+    # B makes its own edits before committing; identical additions then merge cleanly.
     status = (await workspace_tool(portable, eb, "status"))["status"].splitlines()
-    assert status[1:] == ["?? .gitignore", "?? main.py", "?? notes.txt"]
+    assert status[1:] == expected
     blocked = await workspace_tool(portable, eb, "sync")
-    assert not blocked["ok"] and "untracked files" in blocked["next"]
+    assert not blocked["ok"] and "Untracked files" in blocked["next"]
+    assert "If they are your own checked work" in blocked["next"]
+    assert "reference executables untracked" in blocked["next"]
+    for name, text in edits.items():
+        (b / name).write_text(text)
     await workspace_tool(portable, eb, "commit", files=["main.py", ".gitignore"], message="B")
     assert (await workspace_tool(portable, eb, "sync"))["ok"]
-    (b / "main.py").write_text("print('hello')\n")
+    (b / "main.py").write_text("print('hello team')\n")
     await workspace_tool(portable, eb, "commit", files=["main.py"], message="Greet")
     final = await workspace_tool(portable, eb, "publish")
     assert final["ok"] and (await workspace_tool(portable, ea, "sync"))["ok"]
-    assert (a / "main.py").read_text() == "print('hello')\n"
+    assert (a / "main.py").read_text() == "print('hello team')\n"
     assert (a / "notes.txt").is_file()  # never committed, never touched
+    assert (a / "executable").read_text() == starter["executable"]
+    assert (a / "README.md").read_text() == starter["README.md"]
 
     files = await resource.export(tmp_path / "export")
     assert set(files) == {"repository", "metadata", "submission", "program"}
     commit = json.loads((tmp_path / "export/commit.json").read_text())
     assert (commit["commit"], commit["seed_commit"]) == (final["head"], seed_commit)
     with tarfile.open(tmp_path / "export/program.tar") as program:
-        assert sorted(program.getnames()) == [".gitignore", "main.py"]
+        assert sorted(program.getnames()) == [".gitignore", "main.py", "shared.py"]
     metadata = json.loads((tmp_path / "export/repository.json").read_text())
     assert metadata["seed_commit"] == metadata["initial_commit"] == seed_commit
     assert metadata["pushes"][0]["changed"]["refs/heads/main"][0] == seed_commit
