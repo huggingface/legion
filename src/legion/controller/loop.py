@@ -667,7 +667,10 @@ class LoopEngine:
                         st["turn_done"] = True
                     elif L.get("mode") == "controller":
                         transient = d.get("reason") in ("timeout", "model_transport")
-                        if status == "completed" or max_turns or budget_cut:
+                        # A worker's wall-clock turn limit is not a failed model request.
+                        # Stuck-agent recovery has its own bounded nudge allowance.
+                        turn_timeout = ev.type == "turn_interrupted" and d.get("reason") == "timeout"
+                        if status == "completed" or max_turns or budget_cut or turn_timeout:
                             st["errors"], st["transient_since"] = 0, None
                         elif not transient:
                             st["errors"] += 1
@@ -1171,7 +1174,8 @@ class LoopEngine:
             state = self.turn_state(a, workers.get(a["worker"]), now)
             # A stuck agent whose timed-out turn was killed and has no resume_prompt to come is
             # settled (mirrors localrun.Tracker.idle), so a timed-out solo turn still reaches quiet.
-            stuck_settled = state == AgentState.stuck and not can_resume(resume_text, a["nudges"], st)
+            stuck_settled = state == AgentState.stuck and not can_resume(
+                resume_text, a["nudges"], st, ts.max_nudges if ts else 0)
             if ((looping and (name in self._wakes or st.get("notices")
                               or (arm and not arm.get("used"))))
                     or (st["wstarted"] and not st["acked"])

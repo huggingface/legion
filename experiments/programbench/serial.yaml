@@ -24,6 +24,13 @@ workers:
   agents_per_worker: 1
   turn_timeout: 30m
 loop:
+  max_nudges: 12      # enough recovery attempts for six hours of 30-minute turns
+  resume_prompt: >-
+    Your previous turn was interrupted. Inspect your workspace and notes for unfinished
+    changes, then continue implementing and testing against the reference executable.
+    Check that `./compile.sh` still builds a self-contained `./executable`.
+    Finish a small, useful checkpoint and end this turn within 10 minutes; later loop
+    rounds will let you keep improving the program.
   start_prompt: >-
     Implement the program described in the task. `./compile.sh` should produce a self-contained
     `./executable` binary or standalone bundle rather than importing loose source files from

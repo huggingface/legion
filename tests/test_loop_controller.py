@@ -9,12 +9,14 @@ import json
 import threading
 from collections import Counter
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
 
 from legion.controller.api import create_app
 from legion.controller.localrun import release_when_over
+from legion.harbor.spec import Spec, compile_spec
 from legion.models import AgentHeartbeat, SwarmSpec, TokenUsage
 
 from .conftest import HB, PRICED, TOKEN, make_spec, wire
@@ -343,6 +345,58 @@ async def test_transport_stalls_count_after_the_transient_window(sim, monkeypatc
         assert (A0 in got) == (i < 5)
     st = (await sim.c.get("/swarms/demo/loop")).json()[0]["per_agent"][A0]
     assert (st["phase"], st["done_reason"], st["errors"]) == ("done", "errors", 3)
+
+
+@pytest.mark.parametrize("filename", ["team.yaml", "serial.yaml"])
+async def test_programbench_recovers_repeated_turn_timeouts_and_returns_to_loop(sim, filename):
+    path = Path(__file__).resolve().parents[1] / "experiments/programbench" / filename
+    spec = Spec.load(path, env={})
+    ts = compile_spec(spec, {"repo": "example", "selector": "task",
+                             "revision": spec.task.revision}).types["agent"]
+    loop = ts.loop.model_dump(mode="json")
+    loop["while"]["until"] = "6h"  # the long-run team override; serial already uses six hours
+    # max_working makes turn_end controller-managed too (the worker path has its own test).
+    await sim.apply(loop, resume_prompt=ts.resume_prompt, max_nudges=ts.max_nudges, max_working=2)
+    await sim.heartbeat()
+    sim.tick()
+    first = prompts(await sim.commands())
+    await sim.turn(A1, first[A1])
+    await sim.events(A0, ("loop_prompt", {"kind": "loop", "round": 1, "why": "start"}),
+                     ("turn_started", {}))
+    # No idle heartbeat between five consecutive 30-minute timeouts: exceeds the old cap
+    # and transient window, but neither is a failed model request.
+    for n in range(1, 6):
+        sim.clock.advance(1800)
+        await sim.events(A0, ("turn_interrupted", {"reason": "timeout"}))
+        await sim.heartbeat(stuck=(A0,))
+        sim.tick()
+        sim.reconcile()
+        assert A0 not in prompts(await sim.commands())
+        sim.clock.advance(59)
+        await sim.heartbeat(stuck=(A0,))
+        sim.reconcile()
+        assert A0 not in prompts(await sim.commands())
+        sim.clock.advance(1)
+        await sim.heartbeat(stuck=(A0,))
+        sim.reconcile()
+        resumed = prompts(await sim.commands())[A0]
+        assert resumed["text"] == ts.resume_prompt and resumed.get("loop") is None
+        assert sim.store.get_agent(A0)["nudges"] == n
+        await sim.events(A0, ("turn_started", {}))
+        await sim.heartbeat(working=(A0,))
+        sim.reconcile()  # observes the new turn and clears the previous stuck_since
+        sim.tick()
+        st = (await sim.c.get("/swarms/demo/loop")).json()[0]["per_agent"][A0]
+        assert (st["phase"], st["errors"]) == ("looping", 0)
+
+    await sim.turn(A0, resumed)
+    await sim.heartbeat()
+    sim.reconcile()
+    assert sim.store.get_agent(A0)["nudges"] == 0
+    sim.tick()
+    again = prompts(await sim.commands())[A0]
+    assert again["text"] == ts.loop.prompt
+    assert again["loop"]["kind"] == "loop" and again["loop"]["round"] == 2
 
 
 async def test_raising_until_reopens_a_loop_that_ended_on_it(sim):

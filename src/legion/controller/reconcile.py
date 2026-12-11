@@ -61,7 +61,6 @@ LIST_THRESHOLD = 10  # more non-fresh workers than this in a swarm: one list_job
 LAUNCH_TIMEOUT = 900.0  # s, a RUNNING job that never heartbeats in this long is a crash
 NUDGE_AFTER = 60.0  # s stuck before a stuck agent gets its type's resume_prompt
 NUDGE_EVERY = 1800.0  # s, min gap between resume prompts to one stuck agent
-NUDGE_MAX = 3  # resume prompts to one agent until it completes a turn
 RETIRE_GRACE = 120.0  # s past its Trials' verify wait an emptied worker gets to drain, then cancelled
 DRAIN_EXIT_GRACE = 30.0  # s, a drained worker gets this long to exit cleanly before scancel
 STABLE_AFTER = 600.0  # s, a heartbeat this long after launch resets the crash streak
@@ -520,7 +519,7 @@ def _reconcile_type(p: _Pass, spec: SwarmSpec, type_name: str, ts: TypeSpec | No
     # Placement: fill live slots in order, never move a placed agent, open new slots as needed.
     if ts is not None and not released:
         _place(p, spec, type_name, ts)
-        _nudge_stuck(p, spec.swarm, type_name, ts.resume_prompt)
+        _nudge_stuck(p, spec.swarm, type_name, ts.resume_prompt, ts.max_nudges)
 
     # Empty workers drain and are cancelled after a grace period.
     counts = Counter(a["worker"] for a in store.list_agents(spec.swarm, type_name))
@@ -599,16 +598,16 @@ def _place(p: _Pass, spec: SwarmSpec, type_name: str, ts: TypeSpec) -> None:
         fill(store.get_worker(wid))
 
 
-def can_resume(text: str | None, nudges: int, loop_st: dict | None) -> bool:
+def can_resume(text: str | None, nudges: int, loop_st: dict | None, max_nudges: int = 3) -> bool:
     """A stuck agent may still get its type's resume_prompt `text` (_nudge_stuck); False: it
     stays stuck until something else prompts it."""
-    return bool(text) and nudges < NUDGE_MAX and (loop_st or {}).get("phase") != "done"
+    return bool(text) and nudges < max_nudges and (loop_st or {}).get("phase") != "done"
 
 
-def _nudge_stuck(p: _Pass, swarm: str, type_name: str, text: str | None) -> None:
+def _nudge_stuck(p: _Pass, swarm: str, type_name: str, text: str | None, max_nudges: int) -> None:
     """A newly stuck agent (its turn timed out) gets an `agent.stuck` event. One stuck for
     NUDGE_AFTER gets the type's resume_prompt (when it has one), at
-    most every NUDGE_EVERY, NUDGE_MAX times until it completes a turn, and only with no prompt
+    most every NUDGE_EVERY, max_nudges times until an idle heartbeat, and only with no prompt
     pending, no pause hold, no budget stop and its loop (if any) not done."""
     store, pending = p.store, None
     flags, loops = store.swarm_flags(swarm), store.loop_agents(swarm, type_name)
@@ -622,7 +621,7 @@ def _nudge_stuck(p: _Pass, swarm: str, type_name: str, text: str | None) -> None
         nudges = 0 if a["hb_state"] == AgentState.idle.value else a["nudges"]  # turn completed
         if since != a["stuck_since"] or nudges != a["nudges"]:
             store.update_agent(a["name"], stuck_since=since, nudges=nudges)
-        if (not can_resume(text, nudges, loops.get(a["name"])) or since is None
+        if (not can_resume(text, nudges, loops.get(a["name"]), max_nudges) or since is None
                 or p.now - since < NUDGE_AFTER
                 or (a["nudged_at"] is not None and p.now - a["nudged_at"] < NUDGE_EVERY)
                 or flags.get("budget_stop") or store.held(a, flags)):
@@ -633,7 +632,7 @@ def _nudge_stuck(p: _Pass, swarm: str, type_name: str, text: str | None) -> None
         prompt = PromptCommand(agent=a["name"], prompt_id=uuid.uuid4().hex, text=text)
         store.add_prompt(a["name"], prompt.model_dump_json(), p.now)
         store.update_agent(a["name"], nudged_at=p.now, nudges=nudges + 1)
-        p.act("nudge", a["name"], f"stuck: resume_prompt queued ({nudges + 1}/{NUDGE_MAX})")
+        p.act("nudge", a["name"], f"stuck: resume_prompt queued ({nudges + 1}/{max_nudges})")
 
 
 def harbor_roster(store: Store, spec: SwarmSpec) -> dict[str, str | None]:

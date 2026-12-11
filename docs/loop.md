@@ -15,6 +15,8 @@ loop:                          # a Harbor spec's run loop; a role's own `agents.
   # or prompt_file: prompts/round.md (read by `legion launch`, relative to the spec)
   start_prompt: "Read the task, then claim and paint."   # optional: round 1's prompt instead
   every: turn_end            # turn_end (default) | a duration: 30s, 2m
+  resume_prompt: "Your previous turn was interrupted. Check your work and continue."
+  max_nudges: 3             # stuck-agent recovery attempts until an idle heartbeat; 0 disables them
   on: [message_board.mention]        # wake-ups from the board resource (see "Wake queue")
   wake:                      # how wake-ups spend rounds (all optional; these are the defaults)
     min_gap: 30s             # per agent, between two wake prompts; wakes in between coalesce
@@ -60,6 +62,22 @@ limits:
 | `final.timeout` | optional duration bounding how long the final round waits for lingering or stuck agents before sending `stop` to any still-working agent and finishing the loop (default `max(15m, 2 * turn_timeout + 3m)`) |
 
 Every field is optional except a prompt; a type without `loop:` is never re-prompted.
+
+In a Harbor spec, `loop.resume_prompt` compiles to the type's `resume_prompt`. Its default is
+"Your session was restarted. Check your notes and state, and continue your work." It is sent
+after restoring an interrupted turn and to recover a live agent whose turn exceeded
+`workers.turn_timeout`. The worker kills that turn and reports `stuck`; regular controller
+loop rounds and board wakes only prompt idle agents. After 60 seconds stuck, the controller
+queues the resume prompt, with at least 30 minutes between nudges and no prompt already pending.
+The next turn clears `stuck` to `working`, and its completion returns the agent to `idle`.
+
+`loop.max_nudges` compiles to the type's `max_nudges` (default 3). It bounds nudges since the
+last idle heartbeat, rather than over the whole run. A resumed turn that times out again
+consumes another attempt; a completed turn observed idle resets the count. Set an allowance
+that covers repeated long turns for the run's duration, and ask for short recovery checkpoints.
+No nudge is sent under a pause hold, a budget stop or after the agent's loop is done. Once
+the allowance is exhausted, the agent stays stuck until another prompt, such as the final round.
+Nudges have a separate allowance from `wake.max` and do not count as loop rounds.
 
 ### Placeholders
 
@@ -109,6 +127,8 @@ every turn is admitted under the provider's `max_working` like any other prompt.
   round whose prompt never started a turn (deferred by a draining worker, or lost) is sent again
   after 30 s. Turns that failed on the model transport do not count toward the 3 failed turns
   for 30 min after the first of them in a row; after that each one counts.
+  A worker's wall-clock `turn_timeout` interruption resets that error streak: it is bounded
+  by `max_nudges` and the loop's stopping conditions, rather than treated as a failed model request.
 
 In either mode, an agent whose harness fails to start 3 times in a row for the same reason on
 its worker's infrastructure, with no turn between, leaves the loop with that reason. The worker

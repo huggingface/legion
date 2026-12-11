@@ -1149,6 +1149,8 @@ class TypeSpec(BaseModel):
     workdir: WorkdirSpec | None = None  # None: WorkdirSpec() defaults
     worker: WorkerKnobs | None = None  # None: the worker's env, then built-in defaults
     resume_prompt: str | None = None
+    # Controller recovery attempts until an idle heartbeat; 0 disables stuck-agent nudges.
+    max_nudges: int = Field(default=3, ge=0, strict=True)
     # Tools from the swarm's tools folder: a list of function names, or "all".
     # `legion launch` refuses a name the folder does not define. None: no folder tools.
     tools: list[str] | Literal["all"] | None = None

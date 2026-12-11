@@ -38,6 +38,13 @@ workers:
   agents_per_worker: ${N:-4}
   turn_timeout: 30m
 loop:
+  max_nudges: 12      # enough recovery attempts for six hours of 30-minute turns
+  resume_prompt: >-
+    Your previous turn was interrupted. Read the board and inspect your workspace for
+    unfinished changes before syncing from main. Continue your claimed component, compile
+    and test before publishing, and do not post no-op status or heartbeat updates.
+    Finish a small, useful checkpoint and end this turn within 10 minutes; later loop
+    rounds will let you keep improving the program.
   prompt: >-
     Read the board and sync from main first. If you haven't posted yet, post a short plan
     (language, layout, and the component you claim) on #general. Publish small, compiled
