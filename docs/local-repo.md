@@ -34,7 +34,8 @@ resources:
 ```
 
 Prepare that seed model-free from the task's own environment, so it matches what agents start
-with. `seed_repository` is a path on the worker's host and nothing uploads it, so on Slurm or HF
+with. Prepared seeds and restored checkpoints must pass `git fsck --full --strict`.
+`seed_repository` is a path on the worker's host and nothing uploads it, so on Slurm or HF
 Jobs it must already be there; the empty seed needs nothing on the host.
 
 All agents must run on one worker, since each worker has its own repository. The spec refuses
@@ -135,7 +136,10 @@ The host needs Git 2.39.1 or newer.
 The bare repository and gateway run on the worker, outside the agents' containers. The
 controller does not host Git. Before acknowledging a push, the gateway checkpoints all refs
 and their complete history, the initial commit identity and the push log as one archive.
-Checkpoints use the same push lock as exports and are also attempted at resource shutdown.
+Snapshot creation uses the same push lock as exports; storage I/O runs after releasing that
+lock. Uploads are serialized separately and carry increasing generations. Changed state is
+also checkpointed during ordinary resource shutdown, with a 125-second shutdown budget.
+Preemption bypasses resource shutdown: recovery relies on the checkpoints already acknowledged.
 An empty-seed repository is checkpointed when it starts, before any agent publishes.
 
 On Slurm, the checkpoint is an atomic file replacement at
@@ -145,18 +149,35 @@ the worker's node-local `WORK_ROOT`. Without `LEGION_RESULTS_DIR`, a worker with
 hooks are included. Runs without either storage destination retain their repository only in
 the worker's state directory, as ordinary local Docker/Podman runs do.
 
-A worker with a fresh state directory restores and validates the checkpoint before serving
-Git. It needs no copy of the prepared seed repository to restore. Branches, tags and the seed
+Every worker restores and validates an existing durable checkpoint before serving Git, even
+when node-local state remains from an earlier incarnation. The archive records a run identity
+derived from the swarm and its per-run controller authentication token. A seed or run identity
+mismatch fails before installing any files; resuming a run requires its original controller
+token. A fresh initialization generates a new per-run token. The original prepared seed
+repository is not needed to restore. Branches, tags and the seed
 identity survive, and new agents attach at the seed and merge current `main` with `sync` or
 `publish`. Push policy still permits only fast-forward branch updates.
 
 An unreadable or corrupt checkpoint fails startup instead of seeding an empty repository.
 A checkpoint write failure keeps the previous complete snapshot and withholds the push result;
 Git may already have updated its refs locally. Retrying the push retries storage even when
-Git considers the push up to date. The gateway's two-minute Git timeout includes checkpointing.
+Git considers the push up to date. Storage errors return HTTP 503 with a retry message.
+Startup lists/downloads storage (retrying transient errors up to three times) and saves the
+seed if needed; persistent storage errors fail startup. Each changed checkpoint creates a
+full `git bundle --all` and uploads the complete archive, within the gateway's two-minute
+request deadline. Storage clients run in disposable processes capped at 90 seconds; cancellation
+kills the client and reaps it with up to one additional second for cleanup. Lock waits also
+have deadlines. A server can finish a request it accepted before the client was killed.
 These recovery archives are separate from the final exports above: `program.tar` and
 `legion export` retain their existing formats.
 
 The `message_board` resource has separate storage. A local board lives on the worker; a board
 configured with `url` or `space` lives at that service. Repository checkpoints do not save or
 restore a local board.
+
+Checkpoint ownership is advisory across worker incarnations. Detecting a stale worker revokes
+new writes and kills its active storage client. A partitioned worker can still write before
+it learns it is stale, and a bucket server can commit an already accepted request afterwards.
+The current bucket API has no conditional write primitive, so cross-worker compare-and-swap
+fencing is not provided. Deployments must retire the previous worker before running a
+replacement; intra-worker generation ordering does not replace that requirement.

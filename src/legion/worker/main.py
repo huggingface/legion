@@ -447,12 +447,14 @@ class Worker:
         self.client = client
         self.tools = tools or ToolsManager(tools_root(cfg.work_root), fetch=self._fetch_tools)
         checkpoint = None
+        repo_identity = hashlib.sha256(f"{cfg.swarm}\0{cfg.token}".encode()).hexdigest()
         if (results := results_dir()) is not None:
-            checkpoint = RepoCheckpoint(path=results / "_checkpoints" / "local_repo.tar")
+            checkpoint = RepoCheckpoint(path=results / "_checkpoints" / "local_repo.tar",
+                                        identity=repo_identity)
         elif cfg.bucket:
             checkpoint = RepoCheckpoint(
                 bucket=HubBucketStore(cfg.bucket, token=secret_env().get("HF_TOKEN") or None),
-                key=f"{cfg.swarm}/_resources/local_repo/checkpoint.tar")
+                key=f"{cfg.swarm}/_resources/local_repo/checkpoint.tar", identity=repo_identity)
         # harness harbor: what its agents' Trials share on this worker (legion.worker.harbor)
         self.harbor = HarborHost(cfg.work_root / "_harbor" / "_worker", emit=self._resource_event,
                                  folders=self.tools.folder, controller=self.controller_call,
