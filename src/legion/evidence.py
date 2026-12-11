@@ -599,10 +599,12 @@ def select_teams(rows: list[dict], sizes: list[int], *, prefill_rate: float = la
     `legion.selector.select_cohorts` with `options`. The rows gain the fields a controller record
     gives them, so `summarize` scores Select(Team@k) the same way for both: `selection`, the
     selector's tokens, and `latency_s`, the team's critical path (its latest agent clock) plus the
-    replayed selector calls. A team that cannot be chosen from (an infrastructure failure, a
-    missing Trial or grade) is marked as selecting with no choice, so its Select(Team@k) is
-    unscored. Returns the new rows and the number of K-agent teams with a selection, replayed
-    or the controller's."""
+    replayed selector calls. Completed teams whose selector never ran are eligible for replay;
+    without a replay they are excluded from scores under `selector_missing`. Recorded legacy
+    null attempts are preserved and counted as `unscored` (zero accuracy, unknown reward).
+    Incomplete teams remain excluded and increment neither counter. Returns the new rows and
+    the number of eligible-size teams processed, including preserved attempts and incomplete
+    teams, whether or not a choice was recorded."""
     from legion.selector import select_cohorts  # Selection is optional and may call a model.
 
     latency_module.validate_rates(prefill_rate, decode_rate)

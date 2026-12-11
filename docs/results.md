@@ -126,8 +126,10 @@ that ran. A winning clock requires its own session and any peer evidence it depe
 A fully graded race with no winner uses the largest worker clock.
 Incomplete evidence leaves the affected task metrics unscored. Each task has equal weight
 in the arm summary. After two replies without a valid choice, the selector picks the first
-candidate in prompt order and records `selection.fallback: first_candidate`. Prompt order is
-deterministic and does not use verifier grades. Select summary counters count tasks after
+candidate in prompt order and records `selection.fallback: first_candidate`. Both attempts
+use the same resolved `max_output` budget, regardless of reasoning effort. An invalid first
+reply gets one corrective retry. Prompt order is deterministic and does not use verifier
+grades. Select summary counters count tasks after
 alignment across repeated cohorts; tasks with an incomplete repeat do not contribute counters.
 `fallback` counts scored tasks with at least one fallback choice. `unscored` counts completed
 tasks whose selector ran (`selector_called: true`) but recorded no choice: these legacy parse
@@ -243,15 +245,14 @@ itself may be one (`enabled: ${SELECT:-false}`).
 `--selector-spec` resolves an enabled block as the controller does; a spec without one falls
 back to the workers' model and inference.
 
-With `selector.enabled: true` and no `model` or `inference`, the first call uses the workers' explicit `inference.max_tokens` when
+With `selector.enabled: true` and no `model` or `inference`, each attempt uses the workers' explicit `inference.max_tokens` when
 set. The fallback is the loop's per-agent output budget or 32,768 tokens, capped at half the
 known context window. A selector with its own `inference` but no `max_tokens`, and an offline
 `--select` replay whose inference sets none, get a worker's single-turn default the same way:
 32,768 tokens, at most half a known window, so a thinking model is not cut short and the
 candidates keep the other half. Selector requests use the worker turn timeout, with a minimum of 120
-seconds. If the first response needs correction, the selector asks for the choice alone and
-caps the second response at 128 tokens when thinking is disabled; a thinking model keeps its
-full budget.
+seconds. If the first response needs correction, the selector asks once more for the choice
+alone. Both attempts keep the same resolved output budget, including when thinking is disabled.
 
 Selector requests sample as the workers do: with the workers' block, the `temperature`, `top_p`
 and `top_k` their controller pinned ([sampling](open-models.md#sampling)); with

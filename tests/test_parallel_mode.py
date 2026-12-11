@@ -300,7 +300,7 @@ def test_remote_selector_inherits_generation_budget_and_turn_timeout(remote_run,
     assert response.json()['selected']
     requests = [call.request for call in route.calls]
     first, retry = [json.loads(request.content) for request in requests]
-    assert (first['max_tokens'], retry['max_tokens']) == (32768, 1024)
+    assert (first['max_tokens'], retry['max_tokens']) == (32768, 32768)
     assert all(request.extensions['timeout']['read'] == 360 for request in requests)
     assert retry['messages'][-1]['content'] == (
         'Do not explain further. Finish with only <choice>k</choice> for an integer k from 1 to 2.')

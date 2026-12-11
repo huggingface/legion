@@ -14,7 +14,7 @@ from legion.cli import app
 from legion.evidence import load_paths
 from legion.harbor.results import safe_error
 from legion.models import DEFAULT_PI_MAX_TOKENS, Inference
-from legion.selector import _prompt_budget, cache_config, choose, extract, select
+from legion.selector import _prompt_budget, cache_config, choose, extract, select, select_cohorts
 from legion.selector_config import from_run, from_spec, selector_timeout
 from tests.conftest import make_spec
 from tests.evidence_helpers import row
@@ -244,7 +244,7 @@ def test_small_selector_context_leaves_room_for_candidate_text():
 
 @respx.mock
 @pytest.mark.parametrize('effort,window,first,retry', [
-    ('off', 16384, 8192, 1024),  # a corrective retry leaves room for a short explanation
+    ('off', 16384, 8192, 8192),  # both attempts keep the resolved output budget
     (None, 16384, 8192, 8192),  # a thinking model keeps its full budget on the retry too
     (None, None, DEFAULT_PI_MAX_TOKENS, DEFAULT_PI_MAX_TOKENS),
 ])
@@ -306,7 +306,7 @@ def test_selector_halves_context_without_spending_a_choice_attempt():
     usage = []
     assert choose(candidates, model='m', inference=inference, usage=usage) == 1
     requests = [json.loads(call.request.content) for call in route.calls]
-    assert [r['max_tokens'] for r in requests] == [2048, 2048, 2048, 1024, 1024]
+    assert [r['max_tokens'] for r in requests] == [2048, 2048, 2048, 2048, 2048]
     main = [r['messages'][1]['content'] for r in requests]
     assert all(2 * len(new) == pytest.approx(len(old), abs=50) for old, new in zip(
         main[:3], [*main[1:3], main[4]], strict=True))
@@ -719,7 +719,7 @@ def test_reward_metric_scores_solo_selection_by_the_chosen_runs_reward(tmp_path)
 @pytest.mark.parametrize('reply', [
     '<choice>2</choice>', '2', '<choice>2</choice><choice>2</choice>',
     'Format: <choice>k</choice>\n<choice>2</choice>',
-    '<choice>all</choice><choice>Candidate 2</choice><choice>0</choice>', '<choice>Candidate 2</choice>', '<choice>#2</choice>',
+    '<choice>all</choice><choice>Candidate 2</choice>', '<choice>Candidate 2</choice>', '<choice>#2</choice>',
     '<choice>2.</choice>', 'Candidate 2', 'I choose Candidate 2.', 'The best candidate is 2.',
     '<think>Candidate 1</think>Candidate 2',
 ])
@@ -741,6 +741,10 @@ def test_selector_accepts_one_unambiguous_pick(reply):
     '<choice>1, 2</choice>', '<choice>3</choice>', '<choice>1</choice><choice>2</choice>',
     'Candidate 1 or Candidate 2', 'Candidate 2 is wrong', '1.5', '-1', '2 candidates',
     '<choice>2', '<think>Candidate 2', 'I do not choose Candidate 2.',
+    '<choice>1</choice> <choice>2', '<choice>2</choice><choice',
+    '<choice>0</choice><choice>2</choice>', '<choice>3</choice><choice>2</choice>',
+    '<choice>1, 2</choice><choice>2</choice>', '<choice>-1</choice><choice>2</choice>',
+    '<choice>all</choice><choice>Candidate 2</choice><choice>0</choice>',
 ])
 @respx.mock
 def test_selector_rejects_ambiguous_or_invalid_picks(reply):
@@ -788,6 +792,10 @@ def test_selector_fallback_cache_and_reply_diagnostics_are_bounded_and_scrubbed(
     ('Bash', {'command': 'legion-tool message_board.read\n'}),
     ('exec_command', {'cmd': 'legion-tool message_board.wait 2>&1'}),
     ('shell', ['bash', '-lc', 'legion-tool message_board.read']),
+    ('shell', ['sh', '-c', 'legion-tool message_board.read']),
+    ('shell', ['zsh', '-lc', 'legion-tool message_board.read']),
+    ('shell', ['/bin/bash', '-c', 'legion-tool message_board.read']),
+    ('shell', ['legion-tool', 'message_board.read', '--json', '{"channel": "general"}']),
     ('shell', {'command': ['bash', '-lc', 'legion-tool message_board.read']}),
     ('Bash', json.dumps({'command': 'legion-tool message_board.read'})),
     ('exec_command', json.dumps({'cmd': 'legion-tool message_board.wait'})),
@@ -855,3 +863,67 @@ def test_atif_poll_only_and_mixed_observations(tmp_path, mixed, plain):
     assert ('OWN-WORK-OUTPUT' in candidate) == mixed
     assert ('BOARD-ONLY' in candidate) == (plain and mixed)
     assert 'My reasoning' in candidate and candidate.endswith('Final answer: final')
+
+
+@pytest.mark.parametrize('arguments', [
+    ['cat', 'legion-tool message_board.read'],
+    ['python', '-c', 'legion-tool message_board.read'],
+    ['bash', 'script.sh', 'legion-tool message_board.read'],
+    ['bash', '-lc', 'printf own-work', 'legion-tool message_board.read'],
+    {'command': ['cat', 'legion-tool message_board.read']},
+    json.dumps(['cat', 'legion-tool message_board.read']),
+])
+def test_atif_non_shell_argv_retains_observation(tmp_path, arguments):
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'agent', 'tool_calls': [
+            {'tool_call_id': 'work', 'function_name': 'shell', 'arguments': arguments}],
+         'observation': {'results': [{'source_call_id': 'work', 'content': 'ARGV-OWN-OUTPUT'}]}}
+    ]}))
+    candidate, _ = extract(tmp_path, 'final', [])
+    assert 'Tool observation shell: ARGV-OWN-OUTPUT' in candidate
+
+
+@pytest.mark.parametrize('name', ['bash', 'Bash', 'exec_command', 'shell', 'calculate'])
+@pytest.mark.parametrize('arguments', ['[' * 2000 + '0' + ']' * 2000, 'not JSON'])
+def test_atif_unparseable_arguments_preserve_observations(tmp_path, name, arguments):
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'agent', 'tool_calls': [
+            {'tool_call_id': 'work', 'function_name': name, 'arguments': arguments}],
+         'observation': {'results': [{'source_call_id': 'work', 'content': 'UNPARSED-OUTPUT'}]}}
+    ]}))
+    candidate, _ = extract(tmp_path, 'final', [])
+    assert f'Tool observation {name}: UNPARSED-OUTPUT' in candidate
+
+
+@pytest.mark.parametrize('kind', ['solo', 'cohort'])
+@respx.mock
+def test_null_cached_choice_refills_live_and_names_cache_offline(tmp_path, kind):
+    cache = tmp_path / 'choices.jsonl'
+    inference = Inference(urls=['http://test/v1'])
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '2'}}],
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+
+    def run(offline=False):
+        options = {} if offline else {'model': 'm', 'inference': inference}
+        if kind == 'cohort':
+            return select_cohorts([{'task': 'task', 'name': 'run',
+                                    'candidates': [('one', None), ('two', None)]}],
+                                  cache=cache, offline=offline, **options)
+        return select(_solo_pool(), sizes=[2], draws=1, cache=cache, offline=offline, **options)
+
+    run()
+    records = [json.loads(line) for line in cache.read_text().splitlines()]
+    records[-1]['value']['index'] = None
+    cache.write_text(''.join(json.dumps(record) + '\n' for record in records))
+    with pytest.raises(ValueError, match='cached selector choice is missing') as error:
+        run(offline=True)
+    assert str(error.value).startswith(f'{cache}:')
+    assert route.call_count == 1
+    route.respond(200, json={'choices': [{'message': {'content': '1'}}],
+                            'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+    live = run()
+    assert route.call_count == 2
+    assert json.loads(cache.read_text().splitlines()[-1])['value']['index'] == 1
+    assert run(offline=True) == live
+    assert route.call_count == 2

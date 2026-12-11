@@ -76,10 +76,12 @@ def _tool_call(name: str, arguments) -> str:
 def _board_poll(name: str | None, arguments=None) -> bool:
     if name in ('message_board.read', 'message_board.wait'):
         return True
+    if name not in ('bash', 'Bash', 'exec_command', 'shell'):
+        return False
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
-        except ValueError:
+        except (ValueError, RecursionError):
             return False
     if name in ('bash', 'Bash'):
         command = arguments.get('command') if isinstance(arguments, dict) else None
@@ -87,7 +89,15 @@ def _board_poll(name: str | None, arguments=None) -> bool:
         command = arguments.get('cmd') if isinstance(arguments, dict) else None
     elif name == 'shell':
         command = arguments.get('command') if isinstance(arguments, dict) else arguments
-        command = command[-1] if isinstance(command, list) and command else None
+        if not isinstance(command, list) or not all(isinstance(arg, str) for arg in command):
+            return False
+        if len(command) >= 2 and command[:2] in (
+                ['legion-tool', 'message_board.read'], ['legion-tool', 'message_board.wait']):
+            return True  # Direct argv runs the poll without a shell interpreting its arguments.
+        if (len(command) != 3 or Path(command[0]).name not in ('bash', 'sh', 'zsh')
+                or command[1] not in ('-c', '-lc')):
+            return False
+        command = command[2]
     else:
         return False
     if not isinstance(command, str):
@@ -535,7 +545,16 @@ def _parse_choice(reply: str, size: int) -> tuple[int | None, str]:
         return None, 'invalid'
 
     if re.search(r'</?choice\b', clean, flags=re.IGNORECASE):
-        valid = [value for tag in tags if (value := pick(tag))[0] is not None]
+        remaining = re.sub(r'<choice>.*?</choice>', '', clean, flags=re.DOTALL | re.IGNORECASE)
+        if re.search(r'<choice', remaining, flags=re.IGNORECASE):
+            return None, 'invalid'
+        valid = []
+        for tag in tags:
+            value = pick(tag)
+            if value[0] is not None:
+                valid.append(value)
+            elif any(char.isnumeric() for char in tag):
+                return None, 'invalid'
         if valid and len({index for index, _ in valid}) == 1:
             return valid[0][0], 'exact' if all(status == 'exact' for _, status in valid) else 'loose'
         return None, 'invalid'
@@ -569,8 +588,7 @@ def _choose(client: httpx.Client, endpoints: list[str], offset: int, key: str, m
     messages = _messages(candidates, budget)
     correction = []
     for attempt in range(2):
-        limit = min(max_output, 1024) if attempt and inference.reasoning_effort == 'off' else max_output
-        payload = {'model': inference.request_model(model), 'max_tokens': limit,
+        payload = {'model': inference.request_model(model), 'max_tokens': max_output,
                    **inference.sampling_params()}
         if (kwargs := inference.thinking_template_kwargs()) is not None:
             payload['chat_template_kwargs'] = kwargs
@@ -714,7 +732,7 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                         rng.shuffle(candidates)
                         texts = [r['candidate'] for r in candidates]
                         messages = _messages(texts, budget_chars)
-                        identity = {'version': 7, **cache_identity, 'messages': messages, 'task': task,
+                        identity = {'version': 8, **cache_identity, 'messages': messages, 'task': task,
                                     'size': n, 'draw': draw, 'seed': seed, 'sampling': SAMPLING}
                         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
                         offset = request_number
@@ -725,7 +743,9 @@ def select(solos: list[dict], *, sizes: list[int], seed: int = 0,
                             if result is not None and result['size'] != n:
                                 raise ValueError(f'{cache}: cached selector size does not match draw')
                             if result is not None and result['index'] is None:
-                                raise ValueError('cached selector choice is missing; refill the cache live')
+                                if offline:
+                                    raise ValueError(f'{cache}: cached selector choice is missing; refill the cache live')
+                                result = None
                             if result is None:
                                 if offline:
                                     raise ValueError(f'{cache}: missing selector draw for {task}, size {n}; run selection live to fill the cache')
@@ -815,7 +835,7 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
     for cohort in cohorts:
         messages = _messages(cohort['candidates'], budget)
         keys.append(hashlib.sha256(json.dumps({
-            'version': 3, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
+            'version': 4, 'kind': 'cohort', **identity, 'messages': messages, 'task': cohort['task'],
             'size': len(cohort['candidates']), 'sampling': SAMPLING}, sort_keys=True).encode()).hexdigest())
     with (nullcontext(None) if offline else httpx.Client(timeout=timeout, headers=headers, limits=limits)) as client, \
             ThreadPoolExecutor(max_workers=workers) as executor:
@@ -825,7 +845,9 @@ def select_cohorts(cohorts: list[dict], *, model: str | None = None, inference: 
             if result is not None and result['size'] != size:
                 raise ValueError(f'{cache}: cached selector size does not match the cohort')
             if result is not None and result['index'] is None:
-                raise ValueError('cached selector choice is missing; refill the cache live')
+                if offline:
+                    raise ValueError(f'{cache}: cached selector choice is missing; refill the cache live')
+                result = None
             if result is None:
                 if offline:
                     raise ValueError(f"{cache}: missing selection for {cohort['task']} ({cohort['name']}); "
