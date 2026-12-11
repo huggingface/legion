@@ -4,6 +4,7 @@ gateway's /git route (smart HTTP, the token's agent as REMOTE_USER)."""
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from legion.harbor.builtin.resources import gateway, local_repo
+from legion.harbor.instructions import build_agent_instructions
 from legion.harbor.tools.bundle import build_tool_bundle
 
 TOOLS_DIR = Path(local_repo.__file__).parents[1] / "tools"
@@ -190,7 +192,10 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
     undo = over["next"].split(": ", 1)[1].split(". Then", 1)[0]
     assert undo.endswith("reset refs/remotes/team/main")
     await asyncio.to_thread(subprocess.run, undo, shell=True, cwd=a, env=ea, check=True)
-    assert (a / "big.bin").is_file() and (await workspace_tool(portable, ea, "publish"))["ok"]
+    after_undo = await workspace_tool(portable, ea, "publish")
+    assert (a / "big.bin").is_file()
+    assert not after_undo["ok"] and after_undo["stage"] == "nothing_to_publish"
+    assert after_undo["commits_pushed"] == 0
 
     # Shell Git with a valid token still meets the server's policy: no rewrite, tag or delete.
     clone = tmp_path / "clone"
@@ -218,6 +223,131 @@ async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, t
                       ("agent-001", True), ("agent-002", True), ("agent-001", False),
                       ("agent-001", False), ("agent-001", False), ("agent-001", False)]
     assert metadata["pushes"][0]["changed"]["refs/heads/main"][0] == seed_commit
+
+
+@pytest.mark.parametrize("kind", ["modified", "staged", "untracked", "many_untracked"])
+async def test_publish_requires_team_commits(tmp_path, team, kind):
+    source = {"app.py": "original\n"}
+    resource, url, tokens, seed, _ = await team(source)
+    portable = portable_tools(tmp_path)
+    env, folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-001", source)
+    await workspace_tool(portable, env, "attach")
+    if kind in ("modified", "staged"):
+        (folder / "app.py").write_text("changed\n")
+        expected = "app.py"
+        if kind == "staged":
+            git_out("--git-dir=" + env["LEGION_LOCAL_REPO_GIT_DIR"],
+                    "--work-tree=" + str(folder), "add", "app.py")
+    else:
+        (folder / "new.txt").write_text("new\n")
+        expected = "new.txt"
+        if kind == "many_untracked":
+            for i in range(25):
+                (folder / f"z{i:02}.txt").write_text("new\n")
+    result = await workspace_tool(portable, env, "publish")
+    assert result["ok"] is False and result["stage"] == "nothing_to_publish"
+    assert result["head"] == seed and result["commits_pushed"] == 0
+    assert any(expected in file for file in result["files"])
+    assert result["stray_git"] is False
+    assert "local_workspace.commit" in result["next"] and "plain git commit" in result["next"]
+    assert result["truncated"] == (kind == "many_untracked")
+    assert len(result["files"]) <= 20
+    assert local_repo.refs(resource.repository)["refs/heads/main"] == seed
+    assert (folder / expected).read_text() == ("changed\n" if kind in ("modified", "staged")
+                                              else "new\n")
+
+
+@pytest.mark.parametrize("branch", ["master", "main"])
+async def test_publish_warns_about_task_git_commits(tmp_path, team, branch):
+    source = {"app.py": "original\n"}
+    resource, url, tokens, seed, _ = await team(source)
+    portable = portable_tools(tmp_path)
+    env, folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-001", source)
+    # A task-provided repo exists before the first tool attaches the team checkout.
+    git_out("-C", str(folder), "init", "-q", "-b", branch)
+    (folder / "app.py").write_text("changed\n")
+    (folder / "new.txt").write_text("new\n")
+    git_out("-C", str(folder), "add", "-A")
+    git_out("-C", str(folder), "commit", "-q", "-m", "Task-local changes")
+    task_head = git_out("-C", str(folder), "rev-parse", "HEAD")
+    assert git_out("-C", str(folder), "status", "--porcelain") == ""
+    result = await workspace_tool(portable, env, "publish")
+    assert result["ok"] is False and result["stage"] == "nothing_to_publish"
+    assert result["head"] == seed and result["commits_pushed"] == 0
+    assert result["stray_git"] is True and str(folder / ".git") in result["detail"]
+    assert any("app.py" in file for file in result["files"])
+    assert any("new.txt" in file for file in result["files"])
+    assert "local_workspace.commit" in result["next"] and "plain git commit" in result["next"]
+    assert local_repo.refs(resource.repository)["refs/heads/main"] == seed
+    assert git_out("-C", str(folder), "rev-parse", "HEAD") == task_head
+
+    # The supported commit/publish workflow still works with the task's .git present.
+    committed = await workspace_tool(portable, env, "commit", files=["app.py", "new.txt"],
+                                     message="Share task changes")
+    published = await workspace_tool(portable, env, "publish")
+    assert published == {"ok": True, "head": committed["commit"], "commits_pushed": 1}
+    assert local_repo.refs(resource.repository)["refs/heads/main"] == committed["commit"]
+    assert git_out("-C", str(folder), "rev-parse", "HEAD") == task_head
+    clean = await workspace_tool(portable, env, "publish")
+    assert clean["stage"] == "nothing_to_publish" and clean["commits_pushed"] == 0
+    assert clean["files"] == [] and clean["stray_git"] is True
+
+
+async def test_publish_counts_commits_and_reports_clean_noops(tmp_path, team):
+    source = {"app.py": "original\n"}
+    resource, url, tokens, seed, _ = await team(source)
+    portable = portable_tools(tmp_path)
+    env, folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-001", source)
+    clean = await workspace_tool(portable, env, "publish")
+    assert clean["ok"] is False and clean["stage"] == "nothing_to_publish"
+    assert clean["head"] == seed and clean["commits_pushed"] == 0
+    assert clean["files"] == [] and not clean["stray_git"] and not clean["truncated"]
+    assert "clean and up to date" in clean["next"]
+    for text in ("first\n", "second\n"):
+        (folder / "app.py").write_text(text)
+        committed = await workspace_tool(portable, env, "commit", files=["app.py"], message=text)
+    result = await workspace_tool(portable, env, "publish")
+    assert result == {"ok": True, "head": committed["commit"], "commits_pushed": 2}
+    assert local_repo.refs(resource.repository)["refs/heads/main"] == committed["commit"]
+    again = await workspace_tool(portable, env, "publish")
+    assert again["ok"] is False and again["commits_pushed"] == 0 and again["files"] == []
+
+    # A clean agent behind main fetches/merges before reporting no local commits to publish.
+    other, other_folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-002", source)
+    caught_up = await workspace_tool(portable, other, "publish")
+    assert caught_up["stage"] == "nothing_to_publish" and caught_up["commits_pushed"] == 0
+    assert caught_up["head"] == committed["commit"] and caught_up["files"] == []
+    assert (other_folder / "app.py").read_text() == "second\n"
+
+    # A stale tracking ref can say HEAD is ahead even though main already has the commits.
+    git_out("--git-dir=" + other["LEGION_LOCAL_REPO_GIT_DIR"], "update-ref",
+            "refs/remotes/team/main", seed)
+    refreshed = await workspace_tool(portable, other, "publish")
+    assert refreshed["stage"] == "nothing_to_publish" and refreshed["commits_pushed"] == 0
+    assert refreshed["head"] == committed["commit"]
+
+
+async def test_workspace_instruction_examples_run_as_written(tmp_path, team):
+    source = {"app.py": "original\n"}
+    resource, url, tokens, _, _ = await team(source)
+    portable = portable_tools(tmp_path)
+    env, folder = agent_env(tmp_path, portable, resource, url, tokens, "agent-001", source)
+    manifest = json.loads((portable / "manifest.json").read_text())
+    text = build_agent_instructions("agent-001", {"agent-001": None}, manifest)
+    assert "bash commands" in text and "not native tool calls" in text
+    assert "Do not run `git init` or plain `git commit` in /workspace" in text
+    assert "NOT the shared team repository" in text
+    assert "ok: false" in text and "nothing_to_publish" in text
+    script = text.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    command = f"{shlex.quote(sys.executable)} -S {shlex.quote(str(portable / 'bin/legion-tool'))}"
+    result = await asyncio.to_thread(
+        subprocess.run, ["bash", "-ec", script.replace("legion-tool", command)],
+        cwd=folder, env={**env, "TMPDIR": str(tmp_path)}, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    synced, committed, published = map(json.loads, result.stdout.splitlines())
+    assert synced["ok"] is True
+    assert published == {"ok": True, "head": committed["commit"], "commits_pushed": 1}
+    assert (folder / "team-notes.txt").read_text() == "Checked the task source.\n"
 
 
 async def test_program_tar_is_main_whatever_its_gitattributes(tmp_path, team):

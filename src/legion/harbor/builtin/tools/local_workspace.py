@@ -103,6 +103,11 @@ def attach() -> dict:
 def status() -> dict:
     """Show your branch, edits not yet committed, and recent team commits.
 
+    Run in bash: `legion-tool local_workspace.status --json '{}'`. These are bash commands,
+    not native tool calls. Do not run `git init` or plain `git commit` in the task folder
+    (for example, /workspace): those use its local .git, NOT the shared team repository,
+    whose Git metadata lives outside the task folder. Teammates only see published commits.
+
     For other Git commands on the team checkout, use the shell_git form it returns (explicit
     --git-dir/--work-tree); plain git in other directories is unaffected. Sync and publish with
     these tools.
@@ -123,6 +128,9 @@ def diff() -> dict:
 def commit(files: list[str], message: str) -> dict:
     """Commit explicitly named files of the task folder. After a conflicted sync, this also
     completes the merge once every conflicted file is resolved and named.
+
+    Use `legion-tool local_workspace.commit` in bash, not plain `git commit` in the task
+    folder: plain Git uses the task's .git, NOT the shared team repository.
 
     Args:
         files: individual paths relative to the task folder, including tracked deletions
@@ -154,6 +162,19 @@ def commit(files: list[str], message: str) -> dict:
 def sync() -> dict:
     """Fetch the team's main and merge it into your checkout.
 
+    Workflow in bash: sync, edit and test, commit explicitly named files, then publish.
+    For example, to add a new team-notes.txt file:
+
+    ```sh
+    legion-tool local_workspace.sync --json '{}'
+    printf '%s\\n' 'Checked the task source.' > team-notes.txt
+    legion-tool local_workspace.commit --json '{"files": ["team-notes.txt"], "message": "Record checked task source"}'
+    legion-tool local_workspace.publish --json '{}'
+    ```
+
+    Check each JSON result before continuing; `ok: false` needs action even if bash exits 0.
+    Do not run `git init` or plain `git commit` in /workspace: those write to /workspace/.git,
+    NOT the shared team repository. Always commit team changes via local_workspace.commit.
     Commit your checked edits first. On a conflict, edit the marked regions keeping useful changes
     from both sides, test, then commit them; never reset or discard a whole side.
     """
@@ -178,21 +199,56 @@ def sync() -> dict:
     return {"ok": True, "head": _out("rev-parse", "HEAD")}
 
 
+def _nothing_to_publish():
+    files = _git("status", "--porcelain", "--untracked-files=all").stdout.splitlines()
+    stray = _workspace() / ".git"
+    stray_git = stray.exists() or stray.is_symlink()
+    detail = "0 commits pushed: no team commits are ahead of team/main."
+    if stray_git:
+        detail += f" Found a separate task Git repository at {stray}; its commits are not team commits."
+    hint = ("Commit checked changes via local_workspace.commit (bash: legion-tool "
+            "local_workspace.commit --json '{\"files\": [\"path/to/file\"], "
+            "\"message\": \"Describe the change\"}'), then run local_workspace.publish. "
+            "Do not run git init or plain git commit in the task folder: those write to its "
+            ".git, NOT the shared team repository.")
+    if not files and not stray_git:
+        hint = "The workspace is clean and up to date; nothing was published. " + hint
+    return {"ok": False, "stage": "nothing_to_publish", "commits_pushed": 0,
+            "head": _out("rev-parse", "HEAD"), "files": files[:20],
+            "truncated": len(files) > 20, "stray_git": stray_git, "detail": detail, "next": hint}
+
+
 def publish() -> dict:
     """Merge the team's latest main, then push your commits to the team's main (never forced).
 
     The team's final main is the submitted program. A refused push means a teammate published
     first (publish again to merge their work) or a limit refused it (the result says what to do).
+    Run in bash: `legion-tool local_workspace.publish --json '{}'`, after committing with
+    local_workspace.commit. Success includes commits_pushed; nothing_to_publish returns
+    ok=false and commits_pushed=0, including when the workspace is clean and up to date.
     """
+    _attach()
+    ahead = int(_out("rev-list", "--count", f"refs/remotes/{REMOTE}/main..HEAD"))
+    if not ahead:
+        empty = _nothing_to_publish()
+        # Diagnose work in the wrong repository before sync can refuse the dirty tree.
+        # Keep sync's conflict recovery when a previous merge is unresolved.
+        if (empty["files"] or empty["stray_git"]) and not _out(
+                "diff", "--name-only", "--diff-filter=U"):
+            return empty
     result = sync()
     if not result["ok"]:
-        return result
+        return {**result, "commits_pushed": 0}
+    ahead = int(_out("rev-list", "--count", f"refs/remotes/{REMOTE}/main..HEAD"))
+    if not ahead:
+        return _nothing_to_publish()
     checked = _git("diff", "--check", f"refs/remotes/{REMOTE}/main", "HEAD", check=False)
     markers = [line for line in checked.stdout.splitlines() if "leftover conflict marker" in line]
     if markers:
-        return {"ok": False, "stage": "conflict_markers", "detail": markers,
+        return {"ok": False, "stage": "conflict_markers", "commits_pushed": 0, "detail": markers,
                 "next": "Resolve the marked regions, test and commit before publishing."}
-    pushed = _git("push", REMOTE, "HEAD:refs/heads/main", check=False)
+    pushed = _git("-c", "core.abbrev=40", "push", "--porcelain", REMOTE,
+                  "HEAD:refs/heads/main", check=False)
     if pushed.returncode:
         detail = (pushed.stdout + pushed.stderr)[-4000:]
         if "local_repo policy" in detail or "HTTP 413" in detail:  # a hook's limit, upload_max
@@ -203,9 +259,18 @@ def publish() -> dict:
                     "files) and publish again.")
         else:
             hint = "A teammate may have published first (see detail): publish again."
-        return {"ok": False, "stage": "push", "detail": detail, "next": hint}
-    return {"ok": True, "head": _out("rev-parse", "HEAD")}
+        return {"ok": False, "stage": "push", "commits_pushed": 0, "detail": detail, "next": hint}
+    for line in pushed.stdout.splitlines():
+        if line.startswith("=\t"):
+            return _nothing_to_publish()  # a teammate pushed the same commits after our fetch
+        if line.startswith(" \t"):
+            # Count the accepted update: a teammate may have pushed some of our commits
+            # between fetch and push, leaving fewer new commits than the earlier count.
+            ahead = int(_out("rev-list", "--count", line.split("\t", 2)[2]))
+    return {"ok": True, "head": _out("rev-parse", "HEAD"), "commits_pushed": ahead}
 
+
+EXAMPLES = {"commit": {"files": ["team-notes.txt"], "message": "Record checked task source"}}
 
 TOOLS = {"attach": attach, "status": status, "diff": diff, "commit": commit,
          "sync": sync, "publish": publish}
