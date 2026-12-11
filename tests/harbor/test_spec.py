@@ -10,8 +10,8 @@ from legion.controller.jobs import HubJobsClient
 from legion.controller.reconcile import reconcile
 from legion.harbor.config import HOST_ALIASES, Config, reasoning_effort
 from legion.harbor.resources import for_backend
-from legion.harbor.spec import Spec, compile_spec, substitute
-from legion.models import SwarmSpec, load_spec_yaml, loop_refusals
+from legion.harbor.spec import Loop, Spec, compile_spec, substitute
+from legion.models import DEFAULT_MAX_NUDGES, SwarmSpec, TypeSpec, load_spec_yaml, loop_refusals
 from legion.ops import UNENFORCED, SpecError, check_spec, keep_pins, role_lines
 
 EXAMPLES = Path(__file__).parent / "examples"
@@ -29,6 +29,20 @@ def test_upstream_configs_load_unchanged(example):
     upstream, spec = Config.load(example), Spec.load(example, env={})
     assert within(upstream.model_dump(), spec.model_dump())
     assert spec.loop is None and spec.agents.roster() == upstream.agents.roster()
+
+
+@pytest.mark.parametrize("max_nudges", [-1, 1.5, True])
+def test_recovery_limit_requires_a_nonnegative_integer(max_nudges):
+    with pytest.raises(ValidationError, match="max_nudges"):
+        Loop.model_validate({"prompt": "work", "max_nudges": max_nudges})
+    with pytest.raises(ValidationError, match="max_nudges"):
+        TypeSpec(harness="harbor", model="m", harbor={"task": {}, "config": {"task": {}}},
+                 max_nudges=max_nudges)
+
+
+def test_recovery_defaults_share_the_controller_allowance():
+    ts = TypeSpec(harness="harbor", model="m", harbor={"task": {}, "config": {"task": {}}})
+    assert Loop(prompt="work").max_nudges == ts.max_nudges == DEFAULT_MAX_NUDGES
 
 
 LANES = """

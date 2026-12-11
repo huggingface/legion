@@ -183,7 +183,7 @@ team's final round included). Its choice and token counts form a
 dependent stream in the run's latency evidence. See [tasks](tasks.md#independent-trials).
 Each type sets `harness: harbor`, its `harbor:` block (written by the compile step), its model
 (and optionally its own `inference` and its `pricing`), `replicas`, packing (`agents_per_worker` 50, `max_working_per_worker` 20), lifetime, `workdir`,
-`worker` knobs, `loop`, `spawn` and `resume_prompt`. The blocks inside the spec are `extra: forbid`
+`worker` knobs, `loop`, `spawn`, `resume_prompt` and `max_nudges`. The blocks inside the spec are `extra: forbid`
 (an unknown key is refused); `SwarmSpec` and `TypeSpec` themselves drop unknown keys.
 
 `namespace` is the optional billing account for worker/controller Jobs, hf-sandbox and

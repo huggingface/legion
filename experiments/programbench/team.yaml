@@ -38,7 +38,7 @@ workers:
   agents_per_worker: ${N:-4}
   turn_timeout: 30m
 loop:
-  max_nudges: 12      # enough recovery attempts for six hours of 30-minute turns
+  max_nudges: 12      # also covers a team run extended to six hours (see README.md)
   resume_prompt: >-
     Your previous turn was interrupted. Read the board and inspect your workspace for
     unfinished changes before syncing from main. Continue your claimed component, compile

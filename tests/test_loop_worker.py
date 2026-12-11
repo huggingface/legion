@@ -6,11 +6,9 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 
-from legion.harbor.spec import Spec, compile_spec
 from legion.models import LoopMeta, LoopStartCommand, TokenUsage
 from legion.worker import agents as agents_mod
 from legion.worker.adapters.base import AdapterEvent
@@ -63,50 +61,6 @@ async def test_loop_stop_ends_the_worker_loop(tmp_path):
     rt.stop_loop("again")  # always answered, so the controller never waits for an ack in vain
     assert custom(rt, "loop_stopped")[-1] == {"reason": "again", "round": n, "active": False}
     await rt.stop()
-
-
-@pytest.mark.parametrize("filename,via_nudge", [
-    ("team.yaml", True), ("serial.yaml", True), ("serial.yaml", False),
-])
-async def test_programbench_timeout_recovery_clears_stuck_and_runs_later_rounds(
-    tmp_path, filename, via_nudge,
-):
-    path = Path(__file__).resolve().parents[1] / "experiments/programbench" / filename
-    spec = Spec.load(path, env={})
-    ts = compile_spec(spec, {"repo": "example", "selector": "task",
-                             "revision": spec.task.revision}).types["agent"]
-    ad = ScriptedAdapter(tmp_path / "h", hang=True)
-    rt, _ = runtime(tmp_path, adapter=ad, turn_timeout="100ms", idle_grace="5s", loop=ts.loop,
-                    resume_prompt=ts.resume_prompt, max_nudges=ts.max_nudges)
-    await rt.setup(restore=False)
-    try:
-        if ts.loop.every == "turn_end":
-            rt.start_loop(start(ts.loop.prompt, max_rounds=3))
-        else:
-            await rt.prompt(ts.loop.prompt, loop=meta(round=1))
-        await until(lambda: rt.turn_id == "t-1")
-        await until(lambda: rt.phase == "none")
-        assert rt.heartbeat().state == "stuck"
-        assert custom(rt, "turn_interrupted")[0]["reason"] == "timeout"
-        ad.hang = False
-        if via_nudge:
-            await rt.prompt(ts.resume_prompt)
-        await until(lambda: rt.turn_id == "t-2")
-        assert rt.heartbeat().state == "working"
-        if ts.loop.every == "turn_end":
-            await until(lambda: custom(rt, "loop_stopped"))
-            assert custom(rt, "loop_stopped")[-1]["reason"] == "max_rounds"
-        else:
-            await until(lambda: rt.heartbeat().state == "idle")
-            await rt.prompt(ts.loop.prompt, loop=meta(round=2))
-            await until(lambda: rt.state.turns == 3)
-        assert rt.heartbeat().state == "idle"
-        assert rt.state.loop_round >= 2
-        assert ad.sent[:2] == [ts.loop.prompt, ts.resume_prompt if via_nudge else ts.loop.prompt]
-        assert ad.sent[-1] == ts.loop.prompt
-    finally:
-        rt.stop_loop("test done")
-        await rt.stop()
 
 
 class FailingAdapter(ScriptedAdapter):

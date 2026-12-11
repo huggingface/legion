@@ -24,7 +24,8 @@ workers:
   agents_per_worker: 1
   turn_timeout: 30m
 loop:
-  max_nudges: 12      # enough recovery attempts for six hours of 30-minute turns
+  # Fallback if controller-managed; the default worker loop retries with its regular prompt.
+  max_nudges: 12      # covers the six-hour loop with 30-minute turns
   resume_prompt: >-
     Your previous turn was interrupted. Inspect your workspace and notes for unfinished
     changes, then continue implementing and testing against the reference executable.

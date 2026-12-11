@@ -598,7 +598,7 @@ def _place(p: _Pass, spec: SwarmSpec, type_name: str, ts: TypeSpec) -> None:
         fill(store.get_worker(wid))
 
 
-def can_resume(text: str | None, nudges: int, loop_st: dict | None, max_nudges: int = 3) -> bool:
+def can_resume(text: str | None, nudges: int, loop_st: dict | None, max_nudges: int) -> bool:
     """A stuck agent may still get its type's resume_prompt `text` (_nudge_stuck); False: it
     stays stuck until something else prompts it."""
     return bool(text) and nudges < max_nudges and (loop_st or {}).get("phase") != "done"
@@ -607,8 +607,8 @@ def can_resume(text: str | None, nudges: int, loop_st: dict | None, max_nudges: 
 def _nudge_stuck(p: _Pass, swarm: str, type_name: str, text: str | None, max_nudges: int) -> None:
     """A newly stuck agent (its turn timed out) gets an `agent.stuck` event. One stuck for
     NUDGE_AFTER gets the type's resume_prompt (when it has one), at
-    most every NUDGE_EVERY, max_nudges times until an idle heartbeat, and only with no prompt
-    pending, no pause hold, no budget stop and its loop (if any) not done."""
+    most every NUDGE_EVERY, max_nudges times until a non-timeout turn ends or an idle heartbeat,
+    and only with no prompt pending, no pause hold, no budget stop and its loop (if any) not done."""
     store, pending = p.store, None
     flags, loops = store.swarm_flags(swarm), store.loop_agents(swarm, type_name)
     for a in store.list_agents(swarm, type_name):

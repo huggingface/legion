@@ -65,8 +65,8 @@ WAKE_DEBOUNCE = 2.0  # s of quiet after the last wake before the prompt goes out
 WAKE_MAX_DELAY = 10.0  # s, a wake is never held longer than this by a stream of new wakes
 STALL_AFTER = 30.0  # s idle in a worker-side loop with nothing in flight: send loop_start again
 ACK_TIMEOUT = 60.0  # s to wait for a worker's loop_stopped before the final prompt goes anyway
-ERROR_LIMIT = 3  # failed loop turns in a row (not max_turns) end an agent's loop (both sides)
-# s since the first of a run of timeout / model_transport turns during which they do not count
+ERROR_LIMIT = 3  # counted failures end the loop; worker turn timeouts have transient retries
+# s since the first of a run of model-transport failures during which they do not count
 # toward ERROR_LIMIT (about the worker side's retry span); after it each one counts, so a model
 # server that stays down still ends the loop
 TRANSIENT_FOR = 1800.0
@@ -670,8 +670,10 @@ class LoopEngine:
                         # A worker's wall-clock turn limit is not a failed model request.
                         # Stuck-agent recovery has its own bounded nudge allowance.
                         turn_timeout = ev.type == "turn_interrupted" and d.get("reason") == "timeout"
-                        if status == "completed" or max_turns or budget_cut or turn_timeout:
+                        if status == "completed" or max_turns or budget_cut:
                             st["errors"], st["transient_since"] = 0, None
+                        elif turn_timeout:
+                            pass  # neither a failure nor evidence that earlier failures recovered
                         elif not transient:
                             st["errors"] += 1
                         elif st.get("transient_since") is None:
