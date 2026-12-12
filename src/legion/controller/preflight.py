@@ -14,12 +14,13 @@ call: Pi takes only the API's structured calls. A block with `preflight: false` 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -30,16 +31,21 @@ from legion.controller.inference import (
     auth_headers,
     context_window,
 )
+from legion.hub_retry import jittered_delay
 from legion.models import (
     ApiFormat,
+    PreflightFailure,
     PreflightReport,
     PreflightResult,
     ResolvedModel,
     SwarmSpec,
     wire_api_format,
 )
+from legion.redact import scrub
 
 DEFAULT_TIMEOUT_S = 60.0
+PROBE_BUDGET_S = 120.0
+PROBE_ATTEMPTS = 3
 MAX_OUTPUT_TOKENS = 1024
 PROMPT = (
     "This is a connectivity check. Call the get_time tool with timezone set to UTC. "
@@ -74,6 +80,10 @@ class ProbeError(Exception):
     pass
 
 
+class ProviderOverload(ProbeError):
+    """A provider explicitly reported overload in an otherwise successful HTTP response."""
+
+
 class NoToolCall(ProbeError):
     """A server answered turn one without a tool call."""
 
@@ -81,14 +91,19 @@ class NoToolCall(ProbeError):
 async def _post(client, url, body, headers, timeout) -> dict[str, Any]:
     """One non-streamed call -> its JSON object."""
     resp = await client.post(url, json=body, headers=headers, timeout=timeout)
-    if resp.status_code >= 400:
-        raise ProbeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+    resp.raise_for_status()
     try:
         data = resp.json()
     except ValueError as e:
-        raise ProbeError(f"not JSON: {resp.text[:200]}") from e
+        raise ProbeError("not JSON") from e
     if not isinstance(data, dict):
-        raise ProbeError(f"not a JSON object: {resp.text[:200]}")
+        raise ProbeError("not a JSON object")
+    error = data.get("error")
+    if isinstance(error, dict) and any(
+        error.get(name) in ("overloaded_error", "server_overloaded", "rate_limit_exceeded")
+        for name in ("type", "code")
+    ):
+        raise ProviderOverload("provider reported overload")
     return data
 
 
@@ -102,7 +117,7 @@ async def _chat_turn(client, url, body, headers, timeout) -> tuple[dict[str, Any
     data = await _post(client, url, body, headers, timeout)
     choices = data.get("choices")
     if not choices:
-        raise ProbeError(f"no choices in the reply: {json.dumps(data)[:300]}")
+        raise ProbeError("no choices in the reply")
     tokens = _tokens(data.get("usage"), "prompt_tokens", "completion_tokens")
     return choices[0].get("message") or {}, tokens
 
@@ -118,23 +133,6 @@ def visible(content: Any) -> Any:
     if m := _THINK.match(content):
         return content[m.end():]
     return "" if content.lstrip().startswith("<think>") else content
-
-
-async def _probe_all(client, r: ResolvedModel, key: str | None, result: PreflightResult,
-                     timeout: float) -> int:
-    """Two turns on every server, on the block's API; returns tokens reported. Raises
-    ProbeError (NoToolCall: a server made no tool call). With several `urls`, the error names
-    the server that failed."""
-    urls, total = r.inference.endpoints, 0
-    at = PROBES[wire_api_format(r.inference.api_format)]
-    for base in urls:
-        try:
-            total += await at(client, base, r, key, result, timeout)
-        except ProbeError as e:
-            if len(urls) == 1:
-                raise
-            raise type(e)(f"{base}: {e}") from e
-    return total
 
 
 async def _probe_chat_at(client, base: str, r: ResolvedModel, key: str | None,
@@ -171,10 +169,13 @@ def responses_request(r: ResolvedModel) -> dict[str, Any]:
 
 def _response_output(data: dict[str, Any]) -> list[dict[str, Any]]:
     if data.get("status") != "completed" or data.get("error") or data.get("incomplete_details"):
-        raise ProbeError(f"response did not complete: {json.dumps(data)[:300]}")
+        status = data.get("status")
+        if status in ("failed", "incomplete"):
+            raise ProbeError(f"response did not complete ({status})")
+        raise ProbeError("response did not complete")
     output = data.get("output")
     if not isinstance(output, list) or not all(isinstance(item, dict) for item in output):
-        raise ProbeError(f"no output in the reply: {json.dumps(data)[:300]}")
+        raise ProbeError("no output in the reply")
     return output
 
 
@@ -218,7 +219,7 @@ async def _probe_messages_at(client, base: str, r: ResolvedModel, key: str | Non
     data = await _post(client, url, body, headers, timeout)
     content = data.get("content")
     if not isinstance(content, list):
-        raise ProbeError(f"no content in the reply: {json.dumps(data)[:300]}")
+        raise ProbeError("no content in the reply")
     calls = [c for c in content if isinstance(c, dict) and c.get("type") == "tool_use"]
     result.tool_call_seen = bool(calls)
     if not calls:
@@ -230,7 +231,7 @@ async def _probe_messages_at(client, base: str, r: ResolvedModel, key: str | Non
                                        "content": TOOL_RESULT} for c in calls]}]}
     data2 = await _post(client, url, body2, headers, timeout)
     if not isinstance(data2.get("content"), list):
-        raise ProbeError(f"no content in the reply: {json.dumps(data2)[:300]}")
+        raise ProbeError("no content in the reply")
     return sum(_tokens(d.get("usage"), "input_tokens", "output_tokens") for d in (data, data2))
 
 
@@ -251,7 +252,7 @@ def _candidate_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
         isinstance(candidates[0], dict) else None
     parts = content.get("parts") if isinstance(content, dict) else None
     if not isinstance(parts, list):
-        raise ProbeError(f"no content in the reply: {json.dumps(data)[:300]}")
+        raise ProbeError("no content in the reply")
     return [p for p in parts if isinstance(p, dict)]
 
 
@@ -278,7 +279,7 @@ async def _probe_generate_content_at(client, base: str, r: ResolvedModel, key: s
     candidates = data2.get("candidates")
     first = candidates[0] if isinstance(candidates, list) and candidates else None
     if not isinstance(first, dict) or first.get("finishReason") not in ("STOP", "MAX_TOKENS"):
-        raise ProbeError(f"the reply did not finish: {json.dumps(data2)[:300]}")
+        raise ProbeError("the reply did not finish")
     return sum(_tokens(d.get("usageMetadata"), "promptTokenCount", "candidatesTokenCount",
                        "thoughtsTokenCount") for d in (data, data2))
 
@@ -325,39 +326,115 @@ async def probe(
         result.warning = (f"unverified: secret {p.key_env} is not set on the controller, "
                           "so the model was not probed")
         return result
-    timeout = DEFAULT_TIMEOUT_S
+    if not p.endpoints and p.hf_jobs:
+        result.unverified = True
+        result.warning = "unverified: managed inference will be probed after server startup"
+        return result
+    if not p.endpoints:
+        result.failures = [PreflightFailure.configuration]
+        result.error = "no inference endpoints are available to probe"
+        return result
+
     t0 = time.monotonic()
-    tok2 = 0
-    try:
-        context_window(p, r.model_id,
-                       {u: await aget(client, p, u, key, r.model_id) for u in p.endpoints},
-                       r.provider_name)
-        tok1 = await _probe_all(client, r, key, result, timeout)
-    except InferenceError as e:
-        result.latency_ms = int((time.monotonic() - t0) * 1000)
-        result.error = str(e)[:400]
-        return result
-    except NoToolCall as e:
-        result.latency_ms = int((time.monotonic() - t0) * 1000)
-        result.error = str(e)[:400] + hint(r)
-        return result
-    except ProbeError as e:
-        result.latency_ms = int((time.monotonic() - t0) * 1000)
-        turn = "follow-up turn (tool result sent back)" if result.tool_call_seen else "first turn"
-        result.error = f"{turn}: {e}"[:400] + hint(r)
-        return result
-    except (httpx.HTTPError, ValueError, KeyError) as e:
-        result.latency_ms = int((time.monotonic() - t0) * 1000)
-        result.error = f"{type(e).__name__}: {e}"[:300]
-        return result
+    outcomes = await asyncio.gather(*(_probe_endpoint(client, r, key, base, result)
+                                      for base in p.endpoints))
     result.latency_ms = int((time.monotonic() - t0) * 1000)
+    failed = [(base, outcome) for base, outcome in zip(p.endpoints, outcomes, strict=True)
+              if not outcome.ok]
+    if failed:
+        result.tool_call_seen = all(outcome.tool_call_seen for _, outcome in failed)
+        result.failures = list(dict.fromkeys(kind for _, outcome in failed for kind in outcome.failures))
+        errors = [outcome.error if len(p.endpoints) == 1 else f"{_endpoint_label(base)}: {outcome.error}"
+                  for base, outcome in failed]
+        result.error = " | ".join(errors)[:800]
+        return result
+    result.tool_call_seen = True
     result.follow_up_ok = result.ok = True
-    result.usage_reported = (tok1 + tok2) > 0
+    result.usage_reported = any(outcome.usage_reported for outcome in outcomes)
     if not result.usage_reported:
         result.warning = "; ".join(filter(None, [result.warning, (
             "the server reported zero token usage on streamed requests; "
             "legion cannot count this model's cost")]))
     return result
+
+
+def _endpoint_label(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}{parts.path}"
+
+
+def _failure(exc: Exception) -> tuple[PreflightFailure, str]:
+    kind = PreflightFailure
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in (429, 529):
+            return kind.overloaded, f"HTTP {status}"
+        if status == 408:
+            return kind.timeout, f"HTTP {status}"
+        if status in (500, 502, 503, 504):
+            return kind.server_error, f"HTTP {status}"
+        if status in (401, 403):
+            return kind.authentication, f"HTTP {status}"
+        return kind.configuration, f"HTTP {status}"
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return kind.timeout, "request timed out"
+    if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError)):
+        return kind.connection, f"connection failed ({type(exc).__name__})"
+    if isinstance(exc, ProviderOverload):
+        return kind.overloaded, str(exc)
+    if isinstance(exc, InferenceError):
+        return kind.configuration, str(exc)
+    if isinstance(exc, ProbeError):
+        return kind.tool_calling, str(exc)
+    return kind.configuration, f"invalid provider request or reply ({type(exc).__name__})"
+
+
+async def _probe_endpoint(client, r, key, base, result):
+    """Retry this endpoint only, with one deadline for metadata, both turns and sleeps."""
+    deadline = time.monotonic() + PROBE_BUDGET_S
+    p = r.inference if not r.inference.urls else r.inference.model_copy(update={"urls": [base]})
+    # Validate the context window on every endpoint, including the smallest one in a pool.
+    for attempt in range(PROBE_ATTEMPTS):
+        outcome = result.model_copy()
+        metadata = True
+        try:
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                listing = await aget(client, p, base, key, r.model_id)
+                context_window(p, r.model_id, {base: listing}, r.provider_name)
+                metadata = False
+                call = PROBES[wire_api_format(p.api_format)]
+                tokens = await call(client, base, r, key, outcome, DEFAULT_TIMEOUT_S)
+        except (InferenceError, ProbeError, httpx.HTTPError, TimeoutError, ValueError, KeyError,
+                TypeError, AttributeError) as exc:
+            kind, detail = _failure(exc)
+            detail = detail.replace(base, _endpoint_label(base))
+            detail = scrub(detail.encode(), [key] if key else []).decode()[:400]
+            if metadata:
+                error = detail if isinstance(exc, InferenceError) else f"model metadata: {detail}"
+            elif isinstance(exc, NoToolCall):
+                error = detail + hint(r)
+            else:
+                turn = "follow-up turn (tool result sent back)" if outcome.tool_call_seen else "first turn"
+                error = f"{turn}: {detail}" + ("" if kind.transient else hint(r))
+            outcome.error, outcome.failures = error, [kind]
+            if not kind.transient or attempt + 1 == PROBE_ATTEMPTS:
+                return outcome
+            delay = jittered_delay(exc, attempt)
+            if time.monotonic() + delay >= deadline:
+                return outcome
+            await asyncio.sleep(delay)
+        else:
+            outcome.ok = True
+            outcome.usage_reported = tokens > 0
+            return outcome
+
+
+def probe_key(r: ResolvedModel, key: str | None) -> str:
+    """Fingerprint what the probe sends and validates, including the authentication identity."""
+    settings = r.inference.held().model_dump(mode="json")
+    return hashlib.sha256(json.dumps(
+        [settings, r.model_id, r.request_model, r.reasoning, r.headers, key], sort_keys=True
+    ).encode()).hexdigest()
 
 
 def models_to_probe(spec: SwarmSpec) -> list[tuple[ResolvedModel, list[str]]]:
@@ -367,17 +444,17 @@ def models_to_probe(spec: SwarmSpec) -> list[tuple[ResolvedModel, list[str]]]:
         r = ts.resolved_model
         if r is None:
             continue
-        key = (r.provider_name, r.model_id, r.reasoning, r.inference.api_format)
+        key = (r.provider_name, probe_key(r, None))
         seen.setdefault(key, (r, []))[1].append(type_name)
     return list(seen.values())
 
 
 async def run_preflight(
-    spec: SwarmSpec, secrets: Mapping[str, str], client: httpx.AsyncClient
+    spec: SwarmSpec, secrets: Mapping[str, str], client: httpx.AsyncClient, *, resolve=None
 ) -> PreflightReport:
     results = await asyncio.gather(*(
-        probe(client, r, secrets.get(r.inference.key_env) if r.inference.key_env else None,
-              types)
+        (resolve or probe)(client, r, secrets.get(r.inference.key_env) if r.inference.key_env else None,
+                           types)
         for r, types in models_to_probe(spec)
     ))
     return PreflightReport(swarm=spec.swarm, ok=all(x.ok or x.unverified for x in results),

@@ -729,3 +729,126 @@ def test_final_push_uploads_a_rewritten_event_file_whole(tmp_path):
     assert (tmp_path / "bucket/events/demo/researcher-0000.jsonl").read_bytes() == path.read_bytes()
     assert not (tmp_path / "bucket/events/demo/researcher-0000.jsonl.tail").exists()
     store.close()
+
+
+async def test_state_sync_keeps_one_immutable_generation(tmp_path):
+    bucket = FakeBucket(tmp_path / "bucket")
+    data = tmp_path / "data"
+    store = Store(data)
+    sync = StateSync(bucket, data)
+    store.put_swarm(make_spec(), 1.0)
+    targets = ["metrics/demo/latest.json", "states/demo/latest.json", "metrics/demo/segment.jsonl"]
+    for rel in targets:
+        path = data / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"old\n")
+    entered, proceed = threading.Event(), threading.Event()
+    original = bucket.upload
+
+    def delayed(files):
+        if any(rel == targets[0] for _, rel in files) and not entered.is_set():
+            entered.set()
+            assert proceed.wait(3)
+        original(files)
+
+    bucket.upload = delayed
+    task = asyncio.create_task(asyncio.to_thread(sync.push, store))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        for rel in targets[:2]:
+            path = data / rel
+            st = path.stat()
+            replacement = path.with_suffix(".tmp")
+            replacement.write_bytes(b"new\n")
+            os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))  # identical size and mtime
+            replacement.replace(path)
+        with (data / targets[2]).open("ab") as out:
+            out.write(b"new\n")
+    finally:
+        proceed.set()
+        await task
+    assert [(bucket.root / rel).read_bytes() for rel in targets] == [b"old\n"] * 3
+    assert await asyncio.to_thread(sync.push, store) == 3
+    assert [(bucket.root / rel).read_bytes() for rel in targets] == [b"new\n", b"new\n", b"old\nnew\n"]
+    store.close()
+
+
+async def test_final_push_hands_off_a_cancelled_periodic_publisher(tmp_path, monkeypatch, caplog):
+    from legion.controller import main
+
+    bucket = FakeBucket(tmp_path / "bucket")
+    monkeypatch.setattr(main, "state_sync_from_env", lambda env, d: StateSync(bucket, d, events=False))
+    built = _built(tmp_path, LEGION_FINAL_PUSH_TIMEOUT="2")
+    built.store.put_swarm(make_spec(), 1.0)
+    latest = built.store.data_dir / "metrics/demo/latest.json"
+    latest.parent.mkdir(parents=True)
+    latest.write_text("first")
+    first, release = threading.Event(), threading.Event()
+    observed = []
+    original = bucket.upload
+
+    def delayed(files):
+        for path, rel in files:
+            if rel != "metrics/demo/latest.json":
+                continue
+            if not first.is_set():
+                first.set()
+                assert release.wait(3)
+            observed.append(path.read_text())
+        original(files)
+
+    bucket.upload = delayed
+    periodic = asyncio.create_task(asyncio.to_thread(
+        built.state.push, built.store, budget=built.state.periodic_budget()
+    ))
+    try:
+        assert await asyncio.to_thread(first.wait, 3)
+        periodic.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await periodic
+        latest.write_text("final")
+        built.halt()
+        with pytest.raises(TimeoutError):
+            await asyncio.to_thread(built.state.push, built.store)
+        final = asyncio.create_task(main.final_push(built))
+        await asyncio.sleep(0.03)
+        assert not final.done()
+    finally:
+        release.set()
+    assert await final
+    assert observed == ["first", "final"]
+    assert (bucket.root / "metrics/demo/latest.json").read_text() == "final"
+    built.store.close()
+
+
+async def test_health_close_waits_for_a_cancelled_sampler_thread(tmp_path, monkeypatch):
+    from legion.controller.health import Health
+
+    store = Store(tmp_path)
+    store.put_swarm(make_spec(), 1)
+    health = Health(store)
+    entered, release = threading.Event(), threading.Event()
+    list_swarms = store.list_swarms
+
+    def blocked():
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(3)
+        return list_swarms()
+
+    monkeypatch.setattr(store, "list_swarms", blocked)
+    sample = asyncio.create_task(asyncio.to_thread(health.tick, 100.0))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        sample.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sample
+        close = asyncio.create_task(asyncio.to_thread(health.close, 101.0))
+        await asyncio.sleep(0.03)
+        assert not close.done()
+    finally:
+        release.set()
+    await close
+    health.tick(102.0)
+    assert '"status": "ended"' in (tmp_path / "run.json").read_text()
+    store.close()

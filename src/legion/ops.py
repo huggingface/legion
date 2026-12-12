@@ -552,6 +552,7 @@ def _launch(api, spec, spec_file, bundle, done, source, types, agents, preflight
     if preflight is None:
         preflight = provider_backed(spec)
     if preflight:
+        # The controller retries transient probes locally with its own endpoints and credentials.
         rep = done["preflight"] = api.preflight(spec)
         if not rep["ok"] or (strict and int(rep.get("unverified") or 0)):
             refuse("preflight failed: not launching (fix the provider or pass --skip-preflight)")
@@ -1009,7 +1010,26 @@ def _up_hf(api: Client, spec: SwarmSpec, vals: Mapping[str, str], say) -> dict:
     return {"jobs": {"controller": job}, "url": url}
 
 
-def down(api: Client, swarm: str, spec: dict | None = None) -> dict[str, Any]:
+
+class CheckpointError(SpecError):
+    """The controller did not acknowledge a checkpoint before teardown."""
+
+
+def checkpoint(api: Client, swarm: str, *, timeout: float = 70) -> int:
+    try:
+        files = api.checkpoint(timeout=timeout)["files"]
+        if type(files) is not int or files < 0:
+            raise ValueError("invalid checkpoint acknowledgement")
+        return files
+    except (ClientError, ValueError, KeyError, TypeError) as e:
+        detail = str(e) if isinstance(e, ClientError) else "invalid checkpoint acknowledgement"
+        raise CheckpointError([f"final checkpoint failed: {detail}",
+                               "nothing was ended: the controller keeps the only copy of its state",
+                               f"fix it, then `legion stop {swarm} --release` again"]) from None
+
+
+def down(api: Client, swarm: str, spec: dict | None = None, *,
+         checkpoint_files: int | None = None) -> dict[str, Any]:
     """End what serves `swarm` once it is released (`legion stop --release`) or deleted (then
     `spec` is the spec it had), in this order:
     1. a final controller checkpoint (POST /checkpoint). When it fails, SpecError and nothing
@@ -1026,12 +1046,7 @@ def down(api: Client, swarm: str, spec: dict | None = None) -> dict[str, Any]:
     if kept := _kept(api, swarm, spec):
         return {"kept": kept}
     kind, d = spec["compute"]["kind"], _run_dir(api)
-    try:
-        files = api.checkpoint()["files"]
-    except ClientError as e:
-        raise SpecError([f"final checkpoint failed: {e}",
-                         "nothing was ended: the controller keeps the only copy of its state",
-                         f"fix it, then `legion stop {swarm} --release` again"]) from None
+    files = checkpoint(api, swarm) if checkpoint_files is None else checkpoint_files
     ended: list[str] = []
     if kind == "slurm":
         world, ctl, note = _job_name("world", d), _job_name("controller", d), ""

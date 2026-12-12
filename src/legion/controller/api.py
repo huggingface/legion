@@ -51,6 +51,7 @@ from legion.controller.spawn import (
 )
 from legion.controller.spawn import spawn as spawn_child
 from legion.controller.store import Row, Store, agent_tokens
+from legion.hub_retry import bucket_budget
 from legion.live import diff_specs, keep_replicas
 from legion.models import (
     AgentState,
@@ -906,7 +907,11 @@ def create_app(
             raise HTTPException(409, "no checkpoint: this controller has no state sync "
                                      "(LEGION_STATE_URL)")
         try:
-            return {"files": await asyncio.to_thread(checkpoint)}
+            with bucket_budget() as budget:
+                files = await asyncio.wait_for(asyncio.to_thread(checkpoint), budget.remaining())
+            return {"files": files}
+        except TimeoutError:
+            raise HTTPException(500, "checkpoint failed: state publication deadline expired") from None
         except Exception as e:  # noqa: BLE001 - any push failure is the caller's answer
             raise HTTPException(500, f"checkpoint failed: {type(e).__name__}: {e}") from None
 

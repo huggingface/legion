@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
+from legion.hub_retry import DEFAULT_BUCKET_TIMEOUT, BucketBudget, jittered_delay, transient
 from legion.models import (
     INFRA_STOP_REASONS,
     VERIFY_WAIT,
@@ -861,7 +862,7 @@ class AgentRuntime:
             log.warning("%s: close failed: %s", self.name, e)
             self.emit("error", {"error": f"close failed: {type(e).__name__}: {e}"})
 
-    async def sync_now(self, reason: str) -> None:
+    async def sync_now(self, reason: str, *, timeout: float = DEFAULT_BUCKET_TIMEOUT) -> None:
         """Push the agent to the bucket; every push path (periodic, drain, preempt, unassign)
         goes through here. Before setup() finished its restore nothing is pushed: the bucket
         copy is the truth and the half-restored workdir must not overwrite it."""
@@ -871,17 +872,29 @@ class AgentRuntime:
             log.warning("%s: %s sync skipped, the agent's restore has not finished; "
                         "the bucket copy stays as it is", self.name, reason)
             return
+        budget = BucketBudget(timeout, stop=self.sync.stop_periodic if reason == "periodic" else None)
         self.emit("sync", {"reason": reason})
         self.save_state()
-        # the last push before a worker exits (drain, unassign) is retried once
-        for attempt in range(2 if reason in ("drain", "unassign") else 1):
+        # Drain/unassign may build a fresh plan once more after a transient failure.
+        # Spot uses its own shorter deadline and never restarts an agent publication.
+        attempts = 2 if reason in ("drain", "unassign") else 1
+        for attempt in range(attempts):
             try:
-                await self.sync.push(self, rebase=reason == "periodic")
+                await self.sync.push(self, rebase=reason == "periodic", budget=budget)
                 self.last_sync, self.dirty, self.unsynced = utcnow(), False, None
                 return
             except Exception as e:  # noqa: BLE001 - reported in the heartbeat, never dropped
                 self.unsynced = f"{reason} sync failed: {type(e).__name__}: {e}"[:300]
                 log.warning("%s: %s (attempt %d)", self.name, self.unsynced, attempt + 1)
+                if attempt + 1 == attempts or not transient(e):
+                    return
+                delay = jittered_delay(e, attempt)
+                try:
+                    if delay >= budget.remaining():
+                        return
+                except TimeoutError:
+                    return
+                await asyncio.sleep(delay)
 
     def heartbeat(self) -> AgentHeartbeat:
         working = self.turn_id is not None or self.awaiting or (self.phase == "starting" and bool(self.buffer))

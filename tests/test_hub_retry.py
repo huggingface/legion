@@ -193,3 +193,52 @@ def test_suppressed_context_and_nested_stop_are_not_transient():
     wrapper = RuntimeError("wrapped stop")
     wrapper.__cause__ = hub_retry.HubStopped("stopped")
     assert not hub_retry.transient(wrapper)
+
+
+def test_bucket_retry_uses_one_budget_and_full_jitter(monkeypatch):
+    now = 0.0
+    waits = []
+
+    def sleep(delay):
+        nonlocal now
+        waits.append(delay)
+        now += delay
+
+    monkeypatch.setattr(hub_retry.time, "monotonic", lambda: now)
+    monkeypatch.setattr(hub_retry.time, "sleep", sleep)
+    monkeypatch.setattr(hub_retry.random, "uniform", lambda low, high: low + (high - low) * 0.5)
+    request = hf_httpx.Request("POST", "https://example.invalid")
+    response = hf_httpx.Response(429, headers={"Retry-After": "2"}, request=request)
+    budget = hub_retry.BucketBudget(6)
+
+    def send():
+        nonlocal now
+        now += 0.75  # transfer time
+        response.raise_for_status()
+
+    now += 1  # queued before the first request
+    with pytest.raises(hf_httpx.HTTPStatusError):
+        hub_retry.bucket_retry(send, budget)
+    assert waits == [2.125]  # next Retry-After plus jitter would use the remaining budget
+    assert now == 4.625
+
+
+def test_xet_deadline_aborts_its_group_and_waits_for_ownership_to_end():
+    done = Event()
+
+    class NativeTransfer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            assert done.wait(2)
+
+        def abort(self):
+            done.set()
+
+    budget = hub_retry.BucketBudget(0.02)
+    with hub_retry._xet_group(NativeTransfer(), budget):
+        pass
+    assert done.is_set()
+    with pytest.raises(TimeoutError):
+        budget.remaining()

@@ -247,7 +247,7 @@ def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, 
     monkeypatch.setattr(sources, "verify_waits", verify_waits)
     monkeypatch.setenv("HF_TOKEN", "test-only")
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
-    monkeypatch.setattr(rundir, "check_providers", lambda spec, env: rundir.Check("providers", True))
+    monkeypatch.setattr(rundir, "check_providers", lambda spec, env, **kwargs: rundir.Check("providers", True))
     match_tokens = matrix.parent / "team" if matched else None
     if match_tokens is not None:
         match_tokens.mkdir()
@@ -620,7 +620,7 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
 
 def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
                   managed: bool = False, account_failure: bool = False,
-                  sampling: dict | None = None) -> dict[str, list[dict]]:
+                  sampling: dict | None = None, checkpoint=None) -> dict[str, list[dict]]:
     """A fresh sweep attempt's world, faked where tests cannot reach: the Hub (the task pin, the
     bucket check), the model probe, Slurm (each job up at once) and the run's controller, whose
     swarm runs one agent to a 0 reward at once. `crash`: r0's worker crashes. `egress`: r0's
@@ -631,7 +631,7 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
     monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
 
-    async def preflight(s, secrets, client):
+    async def preflight(s, secrets, client, **kwargs):
         return PreflightReport(swarm=s.swarm, ok=True, results=[])
 
     monkeypatch.setattr("legion.controller.preflight.run_preflight", preflight)
@@ -639,7 +639,7 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
     jobs: set[str] = set()  # live Slurm job names
     server_rows = {}
 
-    def http(request):
+    def http(request, env):
         path, parts = request.url.path, request.url.path.split("/")
         name = parts[2] if len(parts) > 2 and parts[1] == "swarms" else None
         if path == "/healthz":
@@ -711,9 +711,12 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
             swarms[name]["released"] = True
             return httpx.Response(200, json={})
         if path == "/swarms":
-            return httpx.Response(200, json=[{"swarm": n, "released": s["released"]}
-                                             for n, s in swarms.items()])
+            run = Path(env["LEGION_RUN_DIR"]).name
+            return httpx.Response(200, json=[{"swarm": run, "released": swarms[run]["released"]}]
+                                  if run in swarms else [])
         if path == "/checkpoint":
+            if checkpoint is not None:
+                return checkpoint(Path(env["LEGION_RUN_DIR"]))
             return httpx.Response(200, json={"files": 1})
         pytest.fail(f"unexpected controller call {request.method} {path}")
 
@@ -731,8 +734,8 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
             stdout = 'worker-1|555|FAILED|1:0\n' if account_failure else 'worker-1|555|COMPLETED|0:0\n'
         return CompletedProcess(argv, 0, stdout, "")
 
-    monkeypatch.setattr(client, "connect", lambda _: httpx.Client(
-        base_url="https://controller.example", transport=httpx.MockTransport(http)))
+    monkeypatch.setattr(client, "connect", lambda env: httpx.Client(
+        base_url="https://controller.example", transport=httpx.MockTransport(lambda r: http(r, env))))
     monkeypatch.setattr(ops, "_slurm", slurm)
     return server_rows
 
@@ -1197,7 +1200,7 @@ def test_lost_controller_retries_attempt_without_pausing_other_cells(matrix, tmp
     monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
 
-    async def preflight(s, secrets, client):
+    async def preflight(s, secrets, client, **kwargs):
         return PreflightReport(swarm=s.swarm, ok=True, results=[])
 
     monkeypatch.setattr("legion.controller.preflight.run_preflight", preflight)
@@ -1783,7 +1786,7 @@ def test_controller_death_during_final_checkpoint_recovers_cell_without_stopping
     monkeypatch.setattr(sources, "task_configs", fake_worker.task_configs)
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
 
-    async def preflight(s, secrets, client):
+    async def preflight(s, secrets, client, **kwargs):
         return PreflightReport(swarm=s.swarm, ok=True, results=[])
 
     monkeypatch.setattr("legion.controller.preflight.run_preflight", preflight)
@@ -2379,7 +2382,7 @@ def test_yaml_profile_compute_shorthand_through_prepare(matrix, tmp_path, monkey
     monkeypatch.setattr(sources, 'resolve_task', fake_worker.resolve)
     monkeypatch.setattr(sources, 'task_configs', fake_worker.task_configs)
 
-    async def preflight(spec, secrets, client):
+    async def preflight(spec, secrets, client, **kwargs):
         return PreflightReport(swarm=spec.swarm, ok=True, results=[])
 
     monkeypatch.setattr('legion.controller.preflight.run_preflight', preflight)
@@ -2681,3 +2684,96 @@ def test_attempt_retry_at_never_undershoots_shared_cooldown(monkeypatch):
     assert sweep._attempt_retry_at(cooldown, 3) == 101.0
     fresh = hub_retry.HubCooldown(100.25, "offline")
     assert sweep._attempt_retry_at(fresh, 3) == 102.0
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_checkpoint_retry_is_local_to_its_live_attempt(matrix, tmp_path, monkeypatch, recover):
+    matrix.write_text(matrix.read_text().replace("max_runs: 1", "max_runs: 2")
+                      + "\ninfrastructure_retries: 1\n")
+    plan = make_plan(matrix)
+    cell_a, cell_b = plan.cells
+    root = tmp_path / "runs"
+    live_checks = []
+    def checkpoint(run):
+        if run.parent.name == cell_a.key:
+            live_checks.append(run.name)
+            receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+            assert receipt.phase == "draining" and not receipt.drained
+            if len(live_checks) == 1 or not recover:
+                return httpx.Response(500, json={"detail": "checkpoint unavailable"})
+        return httpx.Response(200, json={"files": 1})
+
+    _fake_cluster(monkeypatch, root, crash=False, checkpoint=checkpoint)
+    monkeypatch.setattr(sweep, "retry_delay", lambda *_: 0)
+    monkeypatch.setattr(sweep, "_CHECKPOINT_ATTEMPTS", 2)
+    rows = {row["cell"]: row for row in sweep.execute(plan, root)}
+    assert rows[cell_b.key]["status"] == "completed"
+    assert rows[cell_a.key]["status"] == ("completed" if recover else "draining")
+    assert len(live_checks) == 2 and len(set(live_checks)) == 1
+    [receipt] = (root / cell_a.key).glob("*/attempt.json")
+    attempt = Attempt.model_validate_json(receipt.read_text())
+    assert attempt.drained == recover
+    assert attempt.checkpoint_blocked != recover
+    if not recover:
+        assert (receipt.parent / "hosts/controller.host").exists()
+        assert ops._state(f"legion-ctl-{receipt.parent.name}")
+        # Reconcile sees the persisted hold before it can consider a successor to this attempt.
+        resumed = {row["cell"]: row for row in sweep.execute(plan, root)}
+        assert resumed[cell_b.key]["status"] == "completed"
+        assert resumed[cell_a.key]["status"] == "draining"
+        assert len(live_checks) == 2
+        assert list((root / cell_a.key).glob("*/attempt.json")) == [receipt]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_driver_preflight_failure_only_retries_proven_transient_zero_job_attempts(matrix, tmp_path, monkeypatch, mixed):
+    from legion.models import PreflightFailure, PreflightResult
+
+    matrix.write_text("infrastructure_retries: 1\nrun_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
+                      "      task:\n        selector: task-a\n")
+    plan = make_plan(matrix)
+    root = tmp_path / "runs"
+    _fake_cluster(monkeypatch, root, crash=False)
+    submitted = []
+    slurm = ops._slurm
+
+    def record(*args):
+        if args[0] == "sbatch":
+            submitted.append(Path(args[-1]).name)
+        return slurm(*args)
+
+    async def preflight(spec, env, client, **kwargs):
+        if spec.swarm.endswith("-r1"):
+            return PreflightReport(swarm=spec.swarm, ok=True, results=[])
+        failures = [PreflightFailure.timeout]
+        if mixed:
+            failures.append(PreflightFailure.authentication)
+        return PreflightReport(swarm=spec.swarm, ok=False, results=[
+            PreflightResult(model="test-model", provider="inference", types=["agent"],
+                            api="chat_completions", ok=False, error="redacted detail", failures=failures),
+        ])
+
+    monkeypatch.setattr(ops, "_slurm", record)
+    monkeypatch.setattr("legion.controller.preflight.run_preflight", preflight)
+    [row] = sweep.execute(plan, root)
+    failed = row["attempts"][0]
+    assert "redacted detail" in failed["note"]
+    if mixed:
+        assert row["status"] == "setup_failed" and not submitted
+    else:
+        assert failed["status"] == "infrastructure_failure"
+        assert failed["failure"] == "provider_preflight_transient"
+        assert row["status"] == "completed"
+        assert len(submitted) == 1 and submitted[0].endswith("-r1")
+
+
+def test_initial_reconcile_keeps_blocked_attempt_and_admits_independent_cell(matrix, tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    plan, blocked = _record(root, matrix, "draining")
+    write_json(blocked / "attempt.json", Attempt(phase="draining", checkpoint_attempts=3,
+                                                checkpoint_blocked=True, note="checkpoint held").model_dump())
+    _fake_cluster(monkeypatch, root, crash=False)
+    rows = {row["cell"]: row for row in sweep.execute(plan, root)}
+    assert rows[plan.cells[0].key]["status"] == "draining"
+    assert rows[plan.cells[0].key]["attempts"][0]["note"] == "checkpoint held"
+    assert rows[plan.cells[1].key]["status"] == "completed"

@@ -207,11 +207,11 @@ class Client:
         r = self._send("GET", path)
         return r.json() if r.status_code == 200 else None
 
-    def _send(self, method: str, path: str, **kw) -> httpx.Response:
+    def _send(self, method: str, path: str, *, retry: bool = True, **kw) -> httpx.Response:
         """One request (retried); no answer at all raises `ClientError(unreachable(...))`."""
         with connect(self.env) as c:
             try:
-                return _request(c, method, path, **kw)
+                return _request(c, method, path, **kw) if retry else c.request(method, path, **kw)
             except httpx.TransportError:
                 raise ClientError(unreachable(str(c.base_url).rstrip("/"), self.env)) from None
 
@@ -231,10 +231,10 @@ class Client:
             return False
         return isinstance(body, dict) and "ok" in body and "process" in body
 
-    def checkpoint(self) -> dict:
+    def checkpoint(self, *, timeout: float = 70) -> dict:
         """Push the controller's state to its bucket now: {"files": n}. ClientError 409 when it
         has no state sync, 500 when the push failed."""
-        return self._call("POST", "/checkpoint", timeout=300)
+        return self._call("POST", "/checkpoint", timeout=timeout, retry=False)
 
     @property
     def as_agent(self) -> bool:

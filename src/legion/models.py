@@ -2648,6 +2648,20 @@ class LoopRequest(BaseModel):
     final: bool = True  # stop: run the final round (if the type has one)
 
 
+class PreflightFailure(StrEnum):
+    timeout = "timeout"
+    connection = "connection"
+    overloaded = "overloaded"
+    server_error = "server_error"
+    authentication = "authentication"
+    configuration = "configuration"
+    tool_calling = "tool_calling"
+
+    @property
+    def transient(self) -> bool:
+        return self in (self.timeout, self.connection, self.overloaded, self.server_error)
+
+
 class PreflightResult(BaseModel):
     """One provider-backed model probed with a tool call and a follow-up turn."""
 
@@ -2667,6 +2681,7 @@ class PreflightResult(BaseModel):
     latency_ms: int | None = None  # both turns
     error: str | None = None
     warning: str | None = None
+    failures: list[PreflightFailure] = Field(default_factory=list)
 
 
 class PreflightReport(BaseModel):

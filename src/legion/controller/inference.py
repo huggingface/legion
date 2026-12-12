@@ -255,10 +255,8 @@ async def aget(client: httpx.AsyncClient, inference: Inference, url: str,
                key: str | None, model: str) -> Any:
     """Fetch model metadata for preflight."""
     models = _models_endpoint(inference, url, model)
-    try:
-        r = await client.get(models, headers=auth_headers(inference, key), timeout=TIMEOUT_S)
-    except httpx.HTTPError as e:
-        raise InferenceError(f"GET {models}: {type(e).__name__}: {e}") from None
+    r = await client.get(models, headers=auth_headers(inference, key), timeout=TIMEOUT_S)
+    r.raise_for_status()
     return _model_reply(inference, models, model, r)
 
 
@@ -284,7 +282,7 @@ def _reply(models: str, r: httpx.Response) -> Any:
     try:
         return r.json()
     except ValueError:
-        raise InferenceError(f"GET {models}: not JSON: {r.text[:200]}") from None
+        raise InferenceError(f"GET {models}: not JSON") from None
 
 
 def check(spec: SwarmSpec, secrets: Mapping[str, str],
