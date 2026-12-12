@@ -9,8 +9,8 @@ overrides:
   compute:
     kind: slurm
     partition: ${SLURM_PARTITION:-}
-    cpus: 2
-    mem: 3800M
+    cpus: 4
+    mem: 6G
   bucket_id: ${BUCKET_ID:-}
   inference:
     context_window: 262144

@@ -233,6 +233,18 @@ def test_aops_smallmath_parity_and_full_task_list():
                for entry in full.values())
 
 
+@pytest.mark.parametrize("benchmark,mode,mem,cpus", [
+    (benchmark, mode, mem, cpus)
+    for benchmark in ("aops-math", "smallmath")
+    for mode, mem, cpus in (("serial", "6G", 4), ("parallel", "12G", 7), ("team", "12G", 7))
+] + [("programbench", "serial", "16G", 9), ("programbench", "team", "32G", 17)])
+def test_sweep_worker_resources(benchmark, mode, mem, cpus):
+    sweep = yaml.safe_load((ROOT / benchmark / f"sweep-{mode}.yaml").read_text())
+    compute = sweep["overrides"]["compute"]
+    assert (compute["mem"], compute["cpus"]) == (mem, cpus)
+    assert cpus * 2000 >= int(mem.removesuffix("G")) * 1024
+
+
 @pytest.mark.parametrize("benchmark", ["aops-math", "smallmath"])
 @pytest.mark.parametrize("mode", ["team", "parallel", "serial"])
 def test_math_cli_model_overrides(benchmark, mode, monkeypatch):
