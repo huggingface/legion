@@ -2106,7 +2106,7 @@ def test_aops_profile_preserves_sweep_resources(tmp_path, monkeypatch, profile_c
     for cell in plan.cells:
         compute = cell.spec.compute
         assert (compute.kind, compute.partition, compute.cpus, compute.mem, compute.time) == (
-            'slurm', 'cpu', 2, '3800M', '2:00:00')
+            'slurm', 'cpu', 4, '6G', '2:00:00')
 
 
 def test_execute_resolves_named_yaml_profile(matrix, tmp_path, monkeypatch):

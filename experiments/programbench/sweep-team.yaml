@@ -7,7 +7,7 @@ overrides:
   compute:
     kind: slurm
     partition: ${SLURM_PARTITION:-}
-    cpus: 16
+    cpus: 17
     mem: 32G
   bucket_id: ${BUCKET_ID:-}
   inference:
