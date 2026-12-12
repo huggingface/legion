@@ -5,6 +5,7 @@ name: mini-swarm-urls
 model: Qwen/Qwen3.5-0.8B                  # the name the server serves
 naming: consecutive-id                              # agent-001..003: the task's test expects agent-NNN
 inference:
+  revision: ${MODEL_REVISION:-main}
   urls:
     - ${SERVER_URL:-http://localhost:8000/v1}       # localhost: podman agents reach it as host.containers.internal
 task:

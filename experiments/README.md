@@ -40,6 +40,10 @@ experiments/<exp>/
   a dataset download (`../../<dataset>/...`): the experiment then depends on where someone
   downloaded it and on files the pinned revision doesn't cover. Copy the team text and prompts
   here; tools go in the built-in tools.
+- Self-hosted Hub models use `inference.revision: ${MODEL_REVISION:-main}`: set `MODEL_REVISION`
+  or pass `--inference.revision` for a checkpoint. `main` is a moving branch, not an immutable
+  commit. For an external server, start it at the same revision; the spec cannot enforce that.
+  HF Router providers serve their own copies and do not accept a revision.
 - Task text and `team.md` don't name tool commands (`legion-tool ...`); legion's agent
   instructions describe the tools.
 - Each folder is a stand-alone, current example: describe what the experiment does now, not past

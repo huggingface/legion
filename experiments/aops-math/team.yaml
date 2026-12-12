@@ -6,6 +6,7 @@ compute:
 model: Qwen/Qwen3.5-9B
 naming: consecutive-id
 inference:
+  revision: ${MODEL_REVISION:-main}
   api_format: vllm_chat_completions
   urls: ${SERVER_URL:-http://localhost:8000/v1}
   api_key_env: ${INFERENCE_API_KEY_ENV:-}

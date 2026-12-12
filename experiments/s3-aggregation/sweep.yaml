@@ -13,6 +13,7 @@ overrides:
   bucket_id: ${BUCKET_ID}
   model: ${MODEL:-Qwen/Qwen3.5-2B}
   inference:
+    revision: ${MODEL_REVISION:-main}
     hf_router: null
     api_key_env: null
     urls:

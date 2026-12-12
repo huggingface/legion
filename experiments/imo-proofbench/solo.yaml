@@ -2,6 +2,7 @@ name: imo-proofbench-solo
 model: Qwen/Qwen3.8-27B
 naming: consecutive-id
 inference:
+  revision: ${MODEL_REVISION:-main}
   api_format: vllm_chat_completions
   urls:
     - ${SERVER_URL}

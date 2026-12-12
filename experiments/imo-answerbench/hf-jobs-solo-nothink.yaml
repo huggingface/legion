@@ -2,6 +2,7 @@ name: imo-answerbench-solo
 model: Qwen/Qwen3.8-27B
 naming: consecutive-id
 inference:
+  revision: ${MODEL_REVISION:-main}
   hf_jobs:
     flavor: h200
     tool_call_parser: qwen3_coder

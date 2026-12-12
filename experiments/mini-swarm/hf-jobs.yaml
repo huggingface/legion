@@ -6,6 +6,7 @@ name: mini-swarm-hf-jobs-1
 model: Qwen/Qwen3.8-27B
 naming: consecutive-id                              # agent-001..003: the task's test expects agent-NNN
 inference:
+  revision: ${MODEL_REVISION:-main}
   hf_jobs:
     flavor: h200                   # 3 agents at 128k: an a100-large holds 2.1 (README.md)
     tool_call_parser: qwen3_coder
