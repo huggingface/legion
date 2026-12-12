@@ -157,28 +157,36 @@ async def test_sigusr1_preempts_within_budget_and_restart_restores(tmp_path, mon
     assert await asyncio.wait_for(run2, 10) == 0
 
 
-async def test_a_preemption_during_a_drain_finishes_its_sync(tmp_path):
-    """SIGUSR1 while a drain waits for a turn: the cut drain does not end the run. run() waits
+@pytest.mark.parametrize("drain_reason, signal_name", [("deadline", "SIGTERM"), ("memory", "SIGUSR1")])
+async def test_a_preemption_during_a_drain_finishes_its_sync(tmp_path, monkeypatch, drain_reason, signal_name):
+    """A signal while a drain waits for a turn: the cut drain does not end the run. run() waits
     for preempt() to sync the agent and write its marker, and the last heartbeat says
     preempted."""
+    monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
+    monkeypatch.setenv("SWARM", "sw")
     store = SlowStore(delay=0.5)
     ctrl = FakeController()
     ctrl.batches = [[AssignCommand(agent="researcher-0000", type="researcher",
                                    spec=spec(turn_timeout="10m"), restore=False),
                      PromptCommand(agent="researcher-0000", prompt_id="p", text="long")]]
-    worker, _, sync = make(tmp_path, ctrl, store, turn_time=600)
+    worker, _, sync = make(tmp_path, ctrl, store, turn_time=600, incarnation="inc-1")
     run = asyncio.create_task(worker.run())
     await until(lambda: "researcher-0000" in worker.agents
                 and worker.agents["researcher-0000"].turn_id, timeout=5)
-    draining = asyncio.create_task(worker.drain("deadline"))
+    draining = asyncio.create_task(worker.drain(drain_reason))
     await until(lambda: worker.draining)
     await asyncio.sleep(0.1)  # the drain waits for the turn
-    os.kill(os.getpid(), signal.SIGUSR1)
+    first = json.loads(worker.record.path.read_text())
+    assert first["exit_reason"] == drain_reason and first["exit"] is None
+    os.kill(os.getpid(), getattr(signal, signal_name))
     assert await asyncio.wait_for(run, 25) == PREEMPT_EXIT
     assert worker.preempt_synced and set(sync.pushed) == {"researcher-0000"}
     assert f"sw/_workers/{WID}/preempted.json" in store.files
     assert ctrl.heartbeats[-1].preempted is True
     await asyncio.wait_for(draining, 5)
+    final = json.loads(worker.record.path.read_text())
+    assert final["exit"] == "preempted" and final["preempt_reason"] == signal_name
+    assert final["exit_requested_at"] == first["exit_requested_at"] < final["preempt_requested_at"]
 
 
 async def test_preempt_is_bounded_by_the_budget(tmp_path):
@@ -338,7 +346,7 @@ async def _ladder_worker(tmp_path, n=2):
     from .test_worker_cgroup import v2
 
     leaf = v2(tmp_path / "fs", parent_max=str(10000 * 1024 * 1024))  # 10000 MB
-    worker, _, _ = make(tmp_path, FakeController(), MemoryStore(), turn_time=600)
+    worker, _, _ = make(tmp_path, FakeController(), MemoryStore(), turn_time=600, incarnation="inc-1")
     worker.cgroup = CgroupMem(tmp_path / "fs", env={})
     s = spec(idle_grace="30s", turn_timeout="10m")
     for name in names(n):
@@ -379,12 +387,14 @@ async def test_memory_ladder_wants_rotation_then_drains_then_preempts(tmp_path, 
     assert len(rungs) == 3  # each rung logged once
 
 
-async def test_oom_kill_delta_preempts(tmp_path):
+async def test_oom_kill_delta_preempts(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
     worker, leaf = await _ladder_worker(tmp_path, n=1)
     await _step(worker, leaf, 2000, oom_kill=2)
     assert not worker.preempted
     await _step(worker, leaf, 2000, oom_kill=3)  # a kill in our cgroup, whatever the level
     await until(lambda: worker.preempted)
+    assert json.loads(worker.record.path.read_text())["preempt_reason"] == "oom_kill"
 
 
 def test_mem_thresholds_spec_over_env_over_default(tmp_path, monkeypatch):

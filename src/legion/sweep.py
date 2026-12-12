@@ -25,12 +25,15 @@ from threading import Event
 from typing import Any, Literal
 
 import httpx
+import httpx2
 import yaml
+from huggingface_hub.errors import HfHubHTTPError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from legion import ops, results, rundir
+from legion.buckets import bucket_url
 from legion.client import Client, ClientError
-from legion.controller.slurm import PREEMPT_EXIT, PREEMPTED, RUNNING, SCHEDULING
+from legion.controller.slurm import PREEMPT_EXIT, RUNNING, SCHEDULING
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
 from legion.hub_retry import HubCooldown, HubStopped, _chain, retry_at, retry_delay, transient
@@ -42,12 +45,13 @@ from legion.models import (
     load_spec_yaml,
 )
 from legion.profiles import is_sensitive_env_key, is_yaml, overlay, profile_path, yaml_profile
-from legion.redact import MIN_SECRET
+from legion.redact import MIN_SECRET, safe_file
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specrender import read_env_file
 
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _POLL = 5.0
+_ACCOUNTING_TIMEOUT = 60.0
 _DRAIN_TIMEOUT = 15 * 60.0
 _CONTROLLER_LOST_GRACE = 60.0  # s to wait when a running controller stops answering while its job is still listed
 _PREP_TIMEOUT = 300.0
@@ -461,12 +465,12 @@ class WorkerAllocation(SlurmExit):
     ended_at: str | None = None
     batch: list[SlurmExit] = Field(default_factory=list)
 
-    @property
-    def cancelled(self) -> bool:
+    def clean_cancellation(self, *, terminated_by_controller: bool = False) -> bool:
         return (self.status == "CANCELLED" and re.fullmatch(r"0:\d+", self.exit_code) is not None
                 and len(self.batch) <= 1
                 and all(step.completed or (step.status == "CANCELLED" and re.fullmatch(r"0:\d+", step.exit_code))
-                        or (step.status == "FAILED" and re.fullmatch(r"0:[1-9]\d*", step.exit_code))
+                        or (step.status == "FAILED" and (re.fullmatch(r"0:[1-9]\d*", step.exit_code)
+                            or (terminated_by_controller and step.exit_code == f"{PREEMPT_EXIT}:0")))
                         for step in self.batch))
 
 
@@ -482,7 +486,9 @@ class Attempt(BaseModel):
     failure: str | None = None
     failure_detail: str | None = None
     failure_job_id: str | None = None
+    failure_at: float | None = None
     selector_recorded: bool = False
+    cancelled_peers: list[str] = Field(default_factory=list)
     note: str | None = None
     input_hash: str | None = None
     retry_at: float | None = None  # persisted so a driver restart honors Retry-After
@@ -1013,41 +1019,50 @@ def _account_workers(run: Path, attempt: Attempt, stop: Event, *,
         if time.monotonic() >= deadline:
             raise _Paused("attempt jobs have not finished draining")
         _check_stop(stop, _POLL)
+    # Slurm's accounting DB can lag the queue after workers leave it.
+    names = _attempt_worker_names(run, attempt)
     incarnations = results._incarnations(run / "results" / run.name / results.WORKERS)
-    expected = {name: records[0].job_id for name, records in incarnations.items()
-                if len(records) == 1 and records[0].recorded and (records[0].job_id or "").isdecimal()}
-    expected.update(attempt.workers)
+    expected = dict(attempt.workers)
+    for name, records in incarnations.items():
+        if len(records) == 1 and records[0].recorded and (records[0].job_id or "").isdecimal():
+            expected.setdefault(name, records[0].job_id)
+    deadline = time.monotonic() + _ACCOUNTING_TIMEOUT
     while True:
         rows = _accounting_rows(attempt, names)
-        if all(any(job.job_id == job_id and job.status not in SCHEDULING | RUNNING
+        if all(any(job.job_id == job_id and job.status not in SCHEDULING | RUNNING | {"", "UNKNOWN"}
                    for job in rows.get(name, ())) for name, job_id in expected.items()):
             return rows
         if time.monotonic() >= deadline:
-            return rows
+            raise _Paused("worker accounting is incomplete; resume to reconcile the attempt")
         _check_stop(stop, _POLL)
 
 
-_WORKER_CAUSES = ("worker_oom", "node_fail", "worker_memory_pressure", "worker_preempted")
+_WORKER_CAUSES = ("worker_oom", "node_fail", "worker_memory_pressure", "worker_preempted", "worker_terminated")
 _WORKER_SYMPTOMS = {"worker_crash", "worker_replacement", "worker_unavailable", "unsynced_workers",
                     "worker_accounting_failed", "worker_record_missing", "worker_exit_missing"}
 
 
-def _before_cancellation(run: Path, attempt: Attempt, job_id: str, observed: float | None) -> bool:
-    cutoff = attempt.cleanup_started_at
-    # The controller also asks Slurm to cancel a job after receiving its terminal
-    # heartbeat. A record timestamp before this marker can identify the original exit.
+def _cancelled_at(run: Path, job_id: str) -> float | None:
     try:
-        cancelled = (run / "launch" / "cancelled" / job_id).stat().st_mtime
+        return (run / "launch" / "cancelled" / job_id).stat().st_mtime
     except FileNotFoundError:
-        pass
-    else:
-        cutoff = cancelled if cutoff is None else min(cutoff, cancelled)
-    return cutoff is None or (observed is not None and observed < cutoff)
+        return None
+
+
+def _record_time(when: datetime | None) -> float | None:
+    return (when if when.tzinfo else when.replace(tzinfo=UTC)).timestamp() if when else None
+
+
+def _before_cancellation(run: Path, attempt: Attempt, job_id: str, observed: float | None) -> bool:
+    # The controller may cancel a job after receiving its terminal heartbeat. A record
+    # timestamp before the marker can identify the original exit.
+    cutoffs = [t for t in (attempt.cleanup_started_at, _cancelled_at(run, job_id)) if t is not None]
+    return not cutoffs or (observed is not None and observed < min(cutoffs))
 
 
 def _diagnose_workers(run: Path, attempt: Attempt, rows: dict[str, list[WorkerAllocation]],
                       records: dict[str, list[results.Incarnation]]) -> None:
-    """Promote concrete causes over controller symptoms. Keep a cause already identified."""
+    """Promote concrete causes over controller symptoms and keep the earliest evidenced cause."""
     if attempt.failure and attempt.failure not in _WORKER_CAUSES and attempt.failure not in _WORKER_SYMPTOMS:
         return
     causes = []
@@ -1075,47 +1090,62 @@ def _diagnose_workers(run: Path, attempt: Attempt, rows: dict[str, list[WorkerAl
                 add("worker_oom", worker, job.job_id, detail, ended)
             elif "NODE_FAIL" in states:
                 add("node_fail", worker, job.job_id, detail, ended)
-            elif states & PREEMPTED or (
-                tempfail
+            elif states & {"PREEMPTED", "REQUEUED"}:
+                add("worker_preempted", worker, job.job_id, detail, ended)
+            elif tempfail and _before_cancellation(
+                run, attempt, job.job_id, ended + 1 if ended is not None else None
+            ):
                 # Slurm's End has second precision. A cancellation in the same second
                 # cannot corroborate a preceding exit.
-                and _before_cancellation(run, attempt, job.job_id, ended + 1 if ended is not None else None)
-            ):
-                add("worker_preempted", worker, job.job_id, detail, ended)
+                add("worker_terminated", worker, job.job_id, detail, ended)
 
     for worker, launches in records.items():
         for record in launches:
             if not record.recorded or not (record.job_id or "").isdecimal() or record.worker not in (None, worker):
                 continue
             job_id = record.job_id
-            memory = record.exit_reason == "memory"
-            if record.exit != "preempted" and not (
-                record.exit is None and memory and (worker, job_id) in tempfail_jobs
-            ):
+            reason = record.preemption_reason
+            # A preemption request can outlive a worker killed before its terminal write.
+            pending = record.exit is None and (
+                record.preempt_reason is not None or reason in {"SIGUSR1", "SIGTERM", "oom_kill"}
+                or (reason == "memory" and (worker, job_id) in tempfail_jobs)
+            )
+            if record.exit != "preempted" and not pending:
                 continue
-            # The terminal record can be present before the allocation reaches sacct. An
-            # exit requested during cleanup is ambiguous, even if the script returns 75.
-            ended = record.exit_requested_at or record.ended_at
-            stamp = (ended if ended.tzinfo else ended.replace(tzinfo=UTC)).timestamp() if ended else None
-            if not _before_cancellation(run, attempt, job_id, stamp):
+            stamp = _record_time(record.preemption_requested_at)
+            if reason != "oom_kill" and not _before_cancellation(run, attempt, job_id, stamp):
                 continue
-            cause = "worker_memory_pressure" if memory else "worker_preempted"
+            cause = {"oom_kill": "worker_oom", "memory": "worker_memory_pressure",
+                     "SIGUSR1": "worker_preempted"}.get(reason, "worker_terminated")
             add(cause, worker, job_id, f"incarnation {record.id} reported {record.exit or 'exit requested'}"
-                + (f" ({record.exit_reason})" if record.exit_reason else ""), stamp)
+                + (f" ({reason})" if reason else ""), stamp)
     if causes:
         # Slurm End and the worker's timestamp can differ for the same exit. Classify that
         # allocation by its strongest evidence, then compare distinct allocations by time.
         by_job = {}
         for observation in sorted(causes, key=lambda item: (item[1], item)):
-            by_job.setdefault(observation[2:4], observation)
-        options = by_job.values()
+            key = observation[2:4]
+            strongest = by_job.setdefault(key, observation)
+            by_job[key] = (min(strongest[0], observation[0]), *strongest[1:])
+        options = list(by_job.values())
         if attempt.failure in _WORKER_CAUSES:
-            # Accounting may appear after the worker record. Refine the same job's
-            # diagnosis without replacing the initiating failure with a peer's exit.
-            options = [c for c in options if c[3] == attempt.failure_job_id
-                       and c[1] < _WORKER_CAUSES.index(attempt.failure)]
+            prior_rank = _WORKER_CAUSES.index(attempt.failure)
+            prior_time = attempt.failure_at if attempt.failure_at is not None else math.inf
+            # Refine the same job first, then compare it with late evidence from other
+            # jobs. Require a timestamp on both sides before reordering different jobs.
+            same_job = next((c for c in options if c[3] == attempt.failure_job_id), None)
+            if same_job:
+                stamp, rank, worker, job, cause, detail = same_job
+                if stamp < prior_time:
+                    attempt.failure_at = stamp
+                if rank < prior_rank or (rank == prior_rank and stamp < prior_time):
+                    attempt.failure = cause
+                    attempt.failure_detail = f"{worker}, job {job}: {detail}"
+            options = [c for c in options if c[3] != attempt.failure_job_id
+                       and attempt.failure_at is not None and c[0] < attempt.failure_at]
         if options:
-            _, _, worker, job, attempt.failure, detail = min(options)
+            stamp, _, worker, job, attempt.failure, detail = min(options)
+            attempt.failure_at = stamp if math.isfinite(stamp) else None
             attempt.failure_job_id = job
             attempt.failure_detail = f"{worker}, job {job}: {detail}"
 
@@ -1143,6 +1173,37 @@ def _cleanup_lost_controller(run: Path, attempt: Attempt, stop: Event) -> None:
     _teardown_attempt_jobs(run, attempt, stop)
 
 
+def _note_memory_drain(attempt: Attempt, records: dict[str, list[results.Incarnation]]) -> None:
+    if attempt.failure != "worker_replacement":
+        return
+    for worker, launches in records.items():
+        ids = {job.job_id for job in attempt.worker_accounting.get(worker, ())}
+        first = attempt.workers.get(worker)
+        if first:
+            ids.add(first)
+        if len(launches) > 1 or len(ids) > 1:
+            for record in launches:
+                if record.exit == "drained" and record.exit_reason == "memory":
+                    info = f"{worker}, job {record.job_id}: drained for memory pressure before replacement"
+                    if info not in (attempt.failure_detail or ""):
+                        attempt.failure_detail = " / ".join(filter(None, (attempt.failure_detail, info)))
+                    return
+
+
+def _controller_terminated_peer(run: Path, worker: str, job: WorkerAllocation,
+                                records: list[results.Incarnation]) -> bool:
+    """A peer handled the controller's cancellation after an accepted win."""
+    if job.status != "CANCELLED" or len(records) != 1:
+        return False
+    record = records[0]
+    if (not record.recorded or record.worker not in (None, worker) or record.job_id != job.job_id
+            or record.exit not in (None, "preempted") or record.preemption_reason != "SIGTERM"):
+        return False
+    cancelled = _cancelled_at(run, job.job_id)
+    requested = _record_time(record.preempt_requested_at or record.exit_requested_at)
+    return cancelled is not None and requested is not None and requested >= cancelled
+
+
 def _verify_cohort(run: Path, attempt: Attempt, stop: Event, expected: int,
                    *, wait_for_controller: bool) -> None:
     rows = _account_workers(run, attempt, stop, wait_for_controller=wait_for_controller)
@@ -1156,6 +1217,7 @@ def _verify_cohort(run: Path, attempt: Attempt, stop: Event, expected: int,
     evidence = results._slurm_artifacts(run, run.name)
     _diagnose_workers(run, attempt, attempt.worker_accounting, evidence.records)
     if attempt.failure:
+        _note_memory_drain(attempt, evidence.records)
         _save(run, attempt)
         return
 
@@ -1164,6 +1226,7 @@ def _verify_cohort(run: Path, attempt: Attempt, stop: Event, expected: int,
         ids.setdefault(name, set()).add(job)
     owners: dict[str, str] = {}
     cancelled_peers = set()
+    terminated_peers = set()
     for name, job_ids in sorted(ids.items()):
         for job_id in job_ids:
             if owners.setdefault(job_id, name) != name:
@@ -1171,30 +1234,81 @@ def _verify_cohort(run: Path, attempt: Attempt, stop: Event, expected: int,
                 attempt.failure_detail = f"job {job_id} appears under multiple worker names"
                 _save(run, attempt)
                 return
-    for name, jobs in rows.items():
-        if (attempt.success and len(jobs) == 1 and jobs[0].cancelled
-                and name not in attempt.placements.get(attempt.success["agent"], ())):
-            cancelled_peers.add(name)
+    if attempt.success:
+        winner = attempt.success["agent"]
+        for name, jobs in rows.items():
+            records = evidence.records.get(name, [])
+            if (len(jobs) != 1 or name in attempt.placements.get(winner, ())
+                    or any(winner in record.agents for record in records)):
+                continue
+            job = jobs[0]
+            terminated = _controller_terminated_peer(run, name, job, records)
+            if job.clean_cancellation(terminated_by_controller=terminated):
+                cancelled_peers.add(name)
+                if terminated:
+                    terminated_peers.add(name)
     if failure := results._sweep_artifact_failure(
-        evidence, ids, attempt.agents, expected, attempt.placements, attempt.success, cancelled_peers
+        evidence, ids, attempt.agents, expected, attempt.placements, attempt.success,
+        cancelled_peers, terminated_peers
     ):
         attempt.failure, attempt.failure_detail = failure
     else:
         for name in sorted(ids.keys() | evidence.records.keys()):
             jobs = rows.get(name, [])
             observed = attempt.worker_accounting.get(name, [])
-            if len(jobs) == 1 and all(job.completed or job.cancelled for job in observed):
+            if len(jobs) == 1 and all(
+                job.completed or job.clean_cancellation(terminated_by_controller=name in terminated_peers)
+                for job in observed
+            ):
                 continue
             attempt.failure = "worker_accounting_failed"
             attempt.failure_detail = (f"{name}: " + (", ".join(f"{j.job_id} {j.state} {j.exit_code}"
                                                                for j in jobs) or "no matching allocation"))
             break
+    _note_memory_drain(attempt, evidence.records)
     if not attempt.failure:
+        attempt.cancelled_peers = sorted(cancelled_peers)
         for name, jobs in rows.items():
             attempt.workers.setdefault(name, jobs[0].job_id)
         attempt.agents = sorted(set(attempt.agents) | {agent for records in evidence.records.values()
                                                      for record in records for agent in record.agents})
     _save(run, attempt)
+
+
+def _recorded_selection(run: Path, agents: list[str]) -> bool:
+    """Recover an in-run selector record from a retained run or the controller's bucket."""
+    # Latency replay is needed only for a selector whose receipt was interrupted.
+    from legion import latency
+
+    def valid(path: Path) -> bool:
+        try:
+            header = latency.read_selector(path)[0]
+        except (OSError, ValueError):
+            return False
+        selected = header.get("selected")
+        if (set(header["after"]) != set(agents) or not selected
+                or type(header.get("sources")) is not int or header["sources"] <= 0):
+            return False
+        trials = results._trials(run, run / "results" / run.name).get(selected["agent"], [])
+        return bool(trials and trials[-1].name == selected["trial"] and trials[-1].outcome.completed)
+
+    if (path := safe_file(run, latency.RECORD)) and valid(path):
+        return True
+    if (bucket := safe_file(run, "hosts/bucket_id")) is None:
+        return False
+    api = _client(run)
+    env = ops.environment(api, api.env_files)
+    store = rundir.bucket_store(bucket_url(bucket.read_text().strip()), env.get("HF_TOKEN") or None)
+    remote = f"{run.name}/{latency.RECORD}"
+    try:
+        if store.first(remote) != remote:
+            return False
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / latency.RECORD
+            store.download([(remote, path)])
+            return valid(path)
+    except (HfHubHTTPError, httpx2.HTTPError, httpx2.StreamError, OSError):
+        raise _Paused("could not read the saved in-run selection; resume to reconcile the attempt") from None
 
 
 def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None,
@@ -1332,8 +1446,10 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         if attempt.failure != "controller_lost":
             _verify_cohort(run, attempt, stop, cell.agents, wait_for_controller=not attempt.selector_server_held)
         if not attempt.failure and cell.spec.selector is not None and not attempt.selector_recorded:
-            attempt.failure = "selector_incomplete"
-            attempt.failure_detail = "no recorded in-run selection before controller shutdown"
+            attempt.selector_recorded = _recorded_selection(run, attempt.agents)
+            if not attempt.selector_recorded:
+                attempt.failure = "selector_incomplete"
+                attempt.failure_detail = "no recorded in-run selection before controller shutdown"
         if attempt.failure and attempt.selector_server_held:
             _release_selector_server(run, attempt)
         if attempt.failure == "worker_launch_refused":

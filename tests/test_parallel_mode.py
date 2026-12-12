@@ -27,7 +27,7 @@ from legion import (
     selector_config,
     sweep,
 )
-from legion.client import Client
+from legion.client import RETRY_ATTEMPTS, Client
 from legion.controller.api import create_app
 from legion.controller.main import SELECTION_ATTEMPTS, _release_when_over
 from legion.controller.reconcile import reconcile
@@ -737,12 +737,14 @@ def test_stop_reports_failed_selection_and_still_ends_controller(drain_api):
     assert ended == [f'legion-ctl-{run.name}']
 
 
-@pytest.mark.parametrize('stuck', [False, True])
-def test_sweep_drains_and_retries_failed_selection_without_pausing(drain_api, monkeypatch, stuck):
+@pytest.mark.parametrize("stuck, code", [(False, 409), (True, 409), (False, 503)])
+def test_sweep_drains_and_retries_failed_selection_without_pausing(drain_api, monkeypatch, stuck, code):
     run, api, status, selector_call, ended = drain_api
     if stuck:
         status['types']['agent']['loop']['state'] = 'final'
     monkeypatch.setattr(sweep, '_client', lambda _: api)
+    monkeypatch.setattr("legion.client._sleep", lambda _: None)
+    selector_call.respond(code, json={'detail': 'selector unavailable' if code == 503 else 'no finished, graded Trial'})
     monkeypatch.setattr(ops, '_slurm', lambda *argv: CompletedProcess(argv, 0, 'w|555|COMPLETED|0:0\n', ''))
     agents = ['agent-001', 'agent-002']
     for name in agents:
@@ -756,10 +758,10 @@ def test_sweep_drains_and_retries_failed_selection_without_pausing(drain_api, mo
     sweep._drain(run, attempt, Event(), select=True, expected=len(agents))
     assert attempt.drained
     assert ended == [f'legion-ctl-{run.name}']
-    assert selector_call.call_count == (0 if stuck else 1)
+    assert selector_call.call_count == (0 if stuck else RETRY_ATTEMPTS if code == 503 else 1)
     if not stuck:
         assert selector_call.calls[0].request.extensions['timeout']['read'] > 2 * 1200
-    assert attempt.failure == 'selector_incomplete'
+    assert attempt.failure == ('selector_failed' if code == 503 else 'selector_incomplete')
 
 
 async def test_automatic_selection_caps_retries_and_recovers_from_store_error(

@@ -99,6 +99,7 @@ RECEIPT_FAILURES = {
     "node_fail": Outcome.WORKER_LOST,
     "worker_memory_pressure": Outcome.WORKER_LOST,
     "worker_preempted": Outcome.PREEMPTED,
+    "worker_terminated": Outcome.WORKER_LOST,
     "selector_incomplete": Outcome.HARNESS_ERROR,
     "selector_failed": Outcome.HARNESS_ERROR,
     "controller_lost": Outcome.WORKER_LOST,
@@ -139,8 +140,19 @@ class Incarnation(BaseModel):
     exit: Literal["drained", "preempted"] | None = None  # None: no exit recorded
     exit_reason: str | None = None
     exit_requested_at: datetime | None = None
+    preempt_reason: str | None = None
+    preempt_requested_at: datetime | None = None
     agents: list[str] = Field(default_factory=list)
     recorded: bool = True  # False: known from a launch env file only
+
+    @property
+    def preemption_reason(self) -> str | None:
+        """The preemption trigger, with a fallback for records that only wrote exit_reason."""
+        return self.preempt_reason or self.exit_reason
+
+    @property
+    def preemption_requested_at(self) -> datetime | None:
+        return self.preempt_requested_at or self.exit_requested_at or self.ended_at
 
 
 class WorkerResult(BaseModel):
@@ -157,7 +169,8 @@ class WorkerResult(BaseModel):
 def _infra(incarnations: list[Incarnation], crashes: int = 0) -> Outcome | None:
     """What the worker launches an agent ran on say: preempted, relaunched (two launches: its
     Trial names were reused), or a launch that never recorded its exit."""
-    if any(i.exit == "preempted" and i.exit_reason == "memory" for i in incarnations):
+    if any(i.exit == "preempted" and i.preemption_reason in {"memory", "oom_kill", "SIGTERM"}
+           for i in incarnations):
         return Outcome.WORKER_LOST
     if any(i.exit == "preempted" for i in incarnations):
         return Outcome.PREEMPTED
@@ -358,12 +371,15 @@ def _incarnations(folder: Path) -> dict[str, list[Incarnation]]:
     return out
 
 
-def _agent(name: str, trials: list[TrialResult], workers: list[WorkerResult]) -> AgentResult:
+def _agent(name: str, trials: list[TrialResult], workers: list[WorkerResult],
+           cancelled_peers: set[str] | None = None) -> AgentResult:
     """Its infrastructure outcome, from every worker launch it was placed on (a re-placed agent
     restarts its Trial names on the new worker too), else its latest Trial's."""
     held = [w for w in workers if name in w.agents]
     incs, crashes = [], 0
     for w in held:  # each worker on its own evidence
+        if cancelled_peers and w.id in cancelled_peers:
+            continue  # the completed sweep verified that the winner's release cancelled this peer
         if mine := [i for i in w.incarnations if i.recorded and name in i.agents]:
             # the launches it was placed on (crashes before it arrived are not its own), and
             # any whose record is unreadable: it may have held the agent too
@@ -391,7 +407,7 @@ def _receipt(root: Path, workers: list[WorkerResult]) -> tuple[Outcome, str, boo
     detail = receipt.get("failure_detail") or receipt.get("note")
     if isinstance(detail, str) and detail:
         why += f" ({detail})"
-    primary = (failure in ("worker_oom", "node_fail", "worker_memory_pressure", "worker_preempted")
+    primary = (failure in ("worker_oom", "node_fail", "worker_memory_pressure", "worker_preempted", "worker_terminated")
                or (receipt.get("cleanup_started_at") is not None and str(failure) in RECEIPT_FAILURES))
     if failure == "worker_crash" and any(len(w.incarnations) > 1 or w.crashes for w in workers):
         return Outcome.WORKER_REPLACED, why, primary
@@ -594,7 +610,8 @@ def _slurm_artifacts(root: Path, swarm: str) -> _SlurmArtifacts:
 
 def _sweep_artifact_failure(
     evidence: _SlurmArtifacts, jobs: dict[str, set[str]], agents: list[str], expected: int,
-    placements: dict[str, list[str]], success: dict[str, str] | None, cancelled_peers: set[str],
+    placements: dict[str, list[str]], success: dict[str, str] | None,
+    cancelled_peers: set[str], terminated_peers: set[str],
 ) -> tuple[str, str] | None:
     """Verify a fixed cohort independently of the receipt's phase. The accepted winner
     still needs a graded Trial and unambiguous placement when peers were cut short."""
@@ -618,11 +635,11 @@ def _sweep_artifact_failure(
                     return "worker_replacement", f"{agent}: placement changed across worker slots"
                 held[agent] = worker
             if record.exit == "drained":
-                if set(evidence.launches.get(worker, ())) - {record.id}:
+                if not ids and set(evidence.launches.get(worker, ())) - {record.id}:
                     return "worker_accounting_failed", f"{worker}: launch file without a matching incarnation"
                 drained.update(record.agents)
                 continue
-            if record.exit is not None:
+            if record.exit is not None and worker not in terminated_peers:
                 return "worker_accounting_failed", f"{worker}: incarnation exited {record.exit}"
         elif records:
             return "worker_record_invalid", f"{worker}: unreadable incarnation record"
@@ -690,7 +707,12 @@ def _slurm(root: Path) -> RunResult:
             incs += [Incarnation(id=i, recorded=False) for i in launches.get(wid, []) if i not in known]
         workers[wid] = WorkerResult(id=wid, incarnations=incs,
                                     agents=sorted({a for i in incs for a in i.agents}))
-    reasons += _unattributed(workers.values())  # an older run: no records name its agents
+    receipt = _read(root / RECEIPT)
+    success = receipt.get("success") if isinstance(receipt, dict) and receipt.get("phase") == "completed" else None
+    winner = success.get("agent") if isinstance(success, dict) else None
+    peers = receipt.get("cancelled_peers") if winner else None
+    cancelled_peers = {w for w in peers if isinstance(w, str)} if isinstance(peers, list) else set()
+    reasons += _unattributed(w for name, w in workers.items() if name not in cancelled_peers)
     planned = names = None
     if spec is not None:
         planned = None if spec.spawn else sum(r.count for r in spec.roles().values())
@@ -710,7 +732,8 @@ def _slurm(root: Path) -> RunResult:
         mode=spec.mode if spec else None, stop_on_success=bool(spec and spec.stop_on_success),
         selector_configured=bool(spec and spec.selector is not None),
         planned_agents=planned,
-        agents=[_agent(n, trials.get(n, []), list(workers.values())) for n in names],
+        agents=[_agent(n, trials.get(n, []), list(workers.values()),
+                       cancelled_peers if n != winner else None) for n in names],
         workers=list(workers.values()),
         exports=[e for d in sorted(base.glob("*/resources")) if not d.parent.name.startswith("_")
                  for e in _exports(root, d, d.parent.name)])

@@ -35,6 +35,7 @@ from .conftest import HARBOR, make_spec
 from .harbor import fake_worker
 from .test_export import trial_result
 from .test_rundir import FakeBucket
+from .worker_fakes import MemoryStore
 
 
 @pytest.fixture
@@ -472,6 +473,8 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     ("serial", 1, 1, None, 1.0),
     ("team", 1, 1, "replaced-winner", None),
     ("team", 1, 1, "cancelled-allocation", 1.0),
+    ("team", 2, 1, "cancelled-worker", 1.0),
+    ("team", 2, 1, "externally-terminated-worker", None),
     ("team", 1, 1, "peer-node-fail", None),
 ])
 def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, started,
@@ -481,6 +484,7 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
     experiment = shutil.copytree(source, tmp_path / "experiment")
     matrix = experiment / f"sweep-{mode}.yaml"
     data = yaml.safe_load(matrix.read_text())
+    data["infrastructure_retries"] = 0
     data["matrix"]["problem"] = {"maze-t01": {"task": {"selector": "maze-t01"}}}
     matrix.write_text(yaml.safe_dump(data))
     monkeypatch.setenv("SERVER_URL", "http://model.example/v1")
@@ -504,6 +508,7 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
     accounted = False
     stopped = False
     worker_reads = 0
+    terminated_peer = peer_error in {"cancelled-worker", "externally-terminated-worker"}
 
     def keep_results():
         for index, agent in enumerate(names[:started]):
@@ -512,10 +517,11 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
                 trial.mkdir(parents=True)
                 write_json(trial / "config.json", {})
             elif peer_error and index == 1:
-                trial_result(trial, trial.name, reward=None, error=peer_error)
+                error = "CancelledError" if peer_error.endswith("-worker") else peer_error
+                trial_result(trial, trial.name, reward=None, error=error)
             else:
                 trial_result(trial, trial.name, reward=winner_reward if index == 0 else 0)
-        peer_slot = peer_error in {"cancelled-allocation", "peer-node-fail"}
+        peer_slot = terminated_peer or peer_error in {"cancelled-allocation", "peer-node-fail"}
         _worker_record(run, agents=names[:1] if peer_slot else names)
         if peer_error == "replaced-winner":
             _worker_record(run, agents=[winner], job="554", incarnation="old")
@@ -523,6 +529,16 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
             launch = run / "launch" / f"worker-2-{'a' * 32}.env"
             launch.parent.mkdir(parents=True)
             launch.write_text("WORKER_ID=worker-2\n")
+        if terminated_peer:
+            marker = run / "launch/cancelled/556"
+            marker.parent.mkdir()
+            marker.touch()
+            cancelled = datetime.fromtimestamp(marker.stat().st_mtime, UTC)
+            requested = cancelled + timedelta(seconds=1 if peer_error == "cancelled-worker" else -1)
+            _worker_record(run, worker="worker-2", job="556", agents=names[1:],
+                           incarnation="a" * 32, exit="preempted", exit_reason="command",
+                           exit_requested_at=(cancelled - timedelta(seconds=20)).isoformat(),
+                           preempt_reason="SIGTERM", preempt_requested_at=requested.isoformat())
 
     if drained:
         keep_results()
@@ -544,8 +560,11 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
             if not drained and worker_reads == 3:
                 keep_results()
                 drained = True
-            return httpx.Response(200, json=[{"id": "worker-1", "crashes": 0, "agents": names,
-                                             "job_id": None if drained else "555"}])
+            workers = [{"id": "worker-1", "crashes": 0, "agents": names[:1] if terminated_peer else names,
+                        "job_id": None if drained else "555"}]
+            if terminated_peer:
+                workers.append({"id": "worker-2", "crashes": 0, "agents": names[1:], "job_id": None})
+            return httpx.Response(200, json=workers)
         if route == "/swarms":
             return httpx.Response(200, json=[{"swarm": run.name, "released": True}])
         if route == "/checkpoint":
@@ -565,13 +584,14 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
         assert argv[0] == "sacct" and stopped
         if "-X" not in argv:
             assert argv[argv.index("--jobs") + 1] == "556.batch"
-            return CompletedProcess(argv, 0, "", "")
+            step = "556.batch|FAILED|75:0" if peer_error and peer_error.endswith("-worker") else ""
+            return CompletedProcess(argv, 0, step, "")
         assert "worker-1" in argv[argv.index("--name") + 1].split(",")
         accounted = True
         rows = "worker-1|555|COMPLETED|0:0\n"
-        if peer_error in {"cancelled-allocation", "peer-node-fail"}:
+        if peer_error in {"cancelled-allocation", "peer-node-fail", "cancelled-worker", "externally-terminated-worker"}:
             assert "worker-2" in argv[argv.index("--name") + 1].split(",")
-            state = "CANCELLED by 1000" if peer_error == "cancelled-allocation" else "NODE_FAIL"
+            state = "NODE_FAIL" if peer_error == "peer-node-fail" else "CANCELLED by 1000"
             rows += f"worker-2|556|{state}|0:0\n"
         return CompletedProcess(argv, 0, rows, "")
 
@@ -583,7 +603,8 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
     assert stopped and accounted
     attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
     assert attempt.success == {"agent": winner, "trial_id": task_success["trial_id"]}
-    failure = {"replaced-winner": "worker_replacement", "peer-node-fail": "node_fail"}.get(peer_error)
+    failure = {"replaced-winner": "worker_replacement", "peer-node-fail": "node_fail",
+               "externally-terminated-worker": "worker_terminated"}.get(peer_error)
     assert attempt.failure == (failure or ("missing_or_failed_trials" if expected is None else None))
     if expected is not None:
         arm = "Team@4" if mode == "team" else "serial"
@@ -1316,6 +1337,87 @@ def test_sweep_abandon_cancels_jobs_and_marks_attempt_abandoned(matrix, tmp_path
     assert results.load(run).outcome is Outcome.WORKER_LOST
 
 
+@pytest.mark.parametrize("polled", [True, False])
+@pytest.mark.parametrize("lagging_row", ["", "worker-1|555|COMPLETING|0:0\n"])
+def test_accounting_lag_keeps_attempt_open_until_the_allocation_settles(
+    matrix, tmp_path, monkeypatch, polled, lagging_row,
+):
+    matrix.write_text("matrix:\n  trial:\n    a: {}\n")
+    root = tmp_path / "runs"
+    _, run = _record(root, matrix, "draining")
+    write_json(run / "attempt.json", Attempt(
+        phase="draining", workers={"worker-1": "555"} if polled else {},
+    ).model_dump())
+    trial_result(run / "results" / run.name / "agent-001" / "trials/t1", "t1", reward=1)
+    _worker_record(run, incarnation="a" * 32)
+    launch = run / "launch"
+    launch.mkdir()
+    for incarnation in ("a" * 32, "b" * 32):
+        (launch / f"worker-1-{incarnation}.env").write_text("WORKER_ID=worker-1\n")
+
+    def slurm(*argv):
+        return CompletedProcess(argv, 0, lagging_row if argv[0] == "sacct" else "", "")
+
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    monkeypatch.setattr(sweep, "_ACCOUNTING_TIMEOUT", 0)
+    command = ["sweep", str(matrix), "--root", str(root)]
+    paused = CliRunner().invoke(app, command)
+    assert paused.exit_code == 1, paused.output
+    receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert receipt.phase == "draining" and receipt.failure is None
+    assert "worker accounting is incomplete" in receipt.note
+
+    lagging_row = "worker-1|555|COMPLETED|0:0\n"
+    resumed = CliRunner().invoke(app, command)
+    assert resumed.exit_code == 0, resumed.output
+    receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert receipt.phase == "completed" and receipt.failure is None
+    assert results.load(run).outcome is Outcome.COMPLETED
+
+
+@pytest.mark.parametrize("record_location", ["local", "bucket", "wrong-cohort", "wrong-trial", "missing"])
+def test_resume_recovers_a_recorded_selector_without_the_receipt_flag(
+    matrix, tmp_path, monkeypatch, record_location,
+):
+    matrix.write_text("matrix:\n  trial:\n    a: {}\n")
+    spec = matrix.parent / "spec.yaml"
+    spec.write_text(spec.read_text().replace("count: 1", "count: 2")
+                    + "mode: parallel\nselector:\n  enabled: true\n")
+    root = tmp_path / "runs"
+    _, run = _record(root, matrix, "draining")
+    agents = ["agent-001", "agent-002"]
+    for name in agents:
+        trial_result(run / "results" / run.name / name / "trials/t1", "t1", reward=1)
+    _worker_record(run, agents=agents)
+    record = latency.dumps([{
+        "format": latency.FORMAT, "agent": latency.SELECTOR, "model": "judge", "sources": 1, "skipped": 0,
+        "after": agents[:1] if record_location == "wrong-cohort" else agents,
+        "selected": {"agent": agents[0], "trial": "t0" if record_location == "wrong-trial" else "t1"},
+    }])
+    if record_location == "local":
+        (run / latency.RECORD).write_text(record)
+    else:
+        store = MemoryStore()
+        bucket = run / "hosts/bucket_id"
+        bucket.parent.mkdir()
+        bucket.write_text("example/sweep\n")
+        if record_location != "missing":
+            store.files[f"{run.name}/{latency.RECORD}"] = record.encode()
+        monkeypatch.setattr(rundir, "bucket_store", lambda url, token: store)
+
+    def slurm(*argv):
+        return CompletedProcess(argv, 0, "worker-1|555|COMPLETED|0:0\n" if argv[0] == "sacct" else "", "")
+
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    valid = record_location in {"local", "bucket"}
+    assert result.exit_code == int(not valid), result.output
+    receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert receipt.selector_recorded is valid
+    assert receipt.phase == ("completed" if valid else "infrastructure_failure")
+    assert receipt.failure == (None if valid else "selector_incomplete")
+
+
 @pytest.mark.parametrize("phase, recorded, added_slot, failure", [
     ("draining", True, None, None),
     ("draining", False, None, "worker_record_missing"),
@@ -1378,12 +1480,19 @@ def test_resume_after_clean_down_and_legacy_receipts(
 @pytest.mark.parametrize("sacct_row, records, batch, graded, expected_failure", [
     ("COMPLETED|0:0", [("555", "drained")], "", True, None),
     ("COMPLETED|0:0", [("555", "drained", "memory")], "", True, None),
-    ("COMPLETED|0:0", [("555", "preempted")], "", True, "worker_preempted"),
+    ("COMPLETED|0:0", [("555", "preempted")], "", True, "worker_terminated"),
+    ("COMPLETED|0:0", [("555", "preempted", "SIGUSR1")], "", True, "worker_preempted"),
+    ("COMPLETED|0:0", [("555", "preempted", "memory", {"preempt_reason": "SIGUSR1"})],
+     "", True, "worker_preempted"),
+    ("COMPLETED|0:0", [("555", "preempted", "memory", {"preempt_reason": "SIGTERM"})],
+     "", True, "worker_terminated"),
+    ("CANCELLED by 0|0:9", [("555", None, "SIGUSR1")], "", True, "worker_preempted"),
     ("COMPLETED|0:0", [("555", None)], "", True, "worker_exit_missing"),
-    ("COMPLETED|0:0", [("554", "preempted"), ("555", "drained")], "", True, "worker_preempted"),
+    ("COMPLETED|0:0", [("554", "preempted"), ("555", "drained")], "", True, "worker_terminated"),
+    ("COMPLETED|0:0", [("554", "drained", "memory"), ("555", "drained")], "", True, "worker_replacement"),
     ("COMPLETED|0:0", [("554", "drained"), ("555", "drained")], "", True, "worker_replacement"),
     ("COMPLETED|0:0", [None], "", True, "worker_record_invalid"),
-    ("COMPLETED|0:0", [("555", "drained", None, "other-worker")], "", True, "worker_identity_conflict"),
+    ("COMPLETED|0:0", [("555", "drained", None, {"worker": "other-worker"})], "", True, "worker_identity_conflict"),
     ("CANCELLED by 1000|0:15", [("555", "drained")], "", True, None),
     ("CANCELLED+|0:0", [("555", "drained")], "999.batch|FAILED|75:0", True, None),
     ("CANCELLED by 1000|0:0", [("555", "drained")], "555.batch|FAILED|1:0", True, "worker_accounting_failed"),
@@ -1392,7 +1501,10 @@ def test_resume_after_clean_down_and_legacy_receipts(
     ("CANCELLED by 1000|0:15", [("555", None)], "", True, "worker_exit_missing"),
     ("CANCELLED by 0|0:0", [("555", "preempted", "SIGTERM")],
      "554.batch|OUT_OF_MEMORY|0:125\n555.extern|OUT_OF_MEMORY|0:125\n555.batch|FAILED|75:0",
-     True, "worker_preempted"),
+     True, "worker_terminated"),
+    ("CANCELLED by 0|0:0", [], "555.batch|FAILED|75:0", True, "worker_terminated"),
+    ("FAILED|75:0", [], "", True, "worker_terminated"),
+    ("FAILED|75:0", [("555", None, "oom_kill")], "", True, "worker_oom"),
     ("CANCELLED by 0|0:0", [("555", "preempted", "memory")],
      "555.batch|FAILED|75:0", True, "worker_memory_pressure"),
     ("CANCELLED by 0|0:0", [("555", None, "memory")],
@@ -1449,10 +1561,9 @@ def test_worker_settlement_requires_graded_trials_clean_accounting_and_a_single_
                         continue
                     job, exit, *extra = record
                     reason = extra[0] if extra else None
-                    worker = extra[1] if len(extra) > 1 else "worker-1"
                     path = _worker_record(run, job=job, exit=exit, exit_reason=reason, incarnation=f"inc-{i}")
-                    if worker != "worker-1":
-                        write_json(path, json.loads(path.read_text()) | {"worker": worker})
+                    if len(extra) > 1:
+                        write_json(path, json.loads(path.read_text()) | extra[1])
                     if reason == "SIGTERM":
                         # The controller asked Slurm to cancel only after the worker signalled.
                         write_json(path, json.loads(path.read_text()) | {
@@ -1480,7 +1591,7 @@ def test_worker_settlement_requires_graded_trials_clean_accounting_and_a_single_
     else:
         assert not loaded.outcome.completed, loaded
         assert expected_failure in loaded.run_reasons[0]
-    if expected_failure in {"worker_oom", "worker_memory_pressure", "node_fail"}:
+    if expected_failure in {"worker_oom", "worker_memory_pressure", "node_fail", "worker_terminated"}:
         assert loaded.outcome is Outcome.WORKER_LOST
     if expected_failure == "worker_preempted":
         assert loaded.outcome is Outcome.PREEMPTED
@@ -1489,20 +1600,24 @@ def test_worker_settlement_requires_graded_trials_clean_accounting_and_a_single_
         [allocation] = receipt.worker_accounting["worker-1"]
         [step] = allocation.batch
         assert (step.state, step.exit_code) == ("FAILED", "75:0")
-        assert loaded.workers[0].incarnations[0].exit_reason == records[0][2]
+        if records:
+            assert loaded.workers[0].incarnations[0].exit_reason == records[0][2]
+    if expected_failure == "worker_replacement" and any(r and len(r) > 2 and r[2] == "memory" for r in records):
+        assert "drained for memory pressure" in attempt_row["note"]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("oom", [False, True])
+@pytest.mark.parametrize("failure", ["crash", "oom", "late-oom"])
 def test_first_worker_cause_survives_unsynced_teardown_and_late_cancellation(
-    matrix, tmp_path, monkeypatch, reverse, oom,
+    matrix, tmp_path, monkeypatch, reverse, failure,
 ):
     matrix.write_text("matrix:\n  trial:\n    a: {}\n")
     root = tmp_path / "runs"
     _fake_cluster(monkeypatch, root, crash=True)
     connect_fake, slurm_fake = client.connect, ops._slurm
     interrupted = False
-    cause = "worker_oom" if oom else "worker_crash"
+    cause = "worker_crash" if failure == "crash" else "worker_oom"
+    before = "worker_preempted" if failure == "late-oom" else cause
 
     def connect(env):
         transport = connect_fake(env)._transport
@@ -1521,7 +1636,7 @@ def test_first_worker_cause_survives_unsynced_teardown_and_late_cancellation(
                 name = route.split("/")[2]
                 run = next(root.glob(f"*/{name}"))
                 saved = Attempt.model_validate_json((run / "attempt.json").read_text())
-                assert saved.failure == cause and saved.cleanup_started_at is not None
+                assert saved.failure == before and saved.cleanup_started_at is not None
                 interrupted = True
                 _worker_record(run, exit="preempted", exit_reason="SIGTERM")
             if route.startswith("/swarms/") and route.count("/") == 2 and interrupted:
@@ -1538,10 +1653,18 @@ def test_first_worker_cause_survives_unsynced_teardown_and_late_cancellation(
         if "-X" not in argv:
             # The worker's exit 75 is observable only after the driver's interruption.
             return CompletedProcess(argv, 0, "555.batch|FAILED|75:0\n" if interrupted else "", "")
-        state = "CANCELLED by 1000|0:0" if interrupted else (
-            "NODE_FAIL|0:0|2026-12-12T11:02:00" if oom else "RUNNING|0:0")
-        failed = "OUT_OF_MEMORY|0:125|2026-12-12T11:01:00" if oom else "COMPLETED|0:0"
-        allocations = [f"worker-1|555|{state}", f"worker-2|556|{failed}"]
+        state = {
+            "crash": "RUNNING|0:0", "oom": "NODE_FAIL|0:0|2026-12-12T11:02:00",
+            "late-oom": "PREEMPTED|0:0|2026-12-12T11:02:00",
+        }[failure]
+        if interrupted:
+            state = "CANCELLED by 1000|0:0"
+        failed = "COMPLETED|0:0"
+        if failure == "oom" or (failure == "late-oom" and interrupted):
+            failed = "OUT_OF_MEMORY|0:125|2026-12-12T11:01:00"
+        allocations = [f"worker-1|555|{state}"]
+        if failure != "late-oom" or interrupted:
+            allocations.append(f"worker-2|556|{failed}")
         return CompletedProcess(argv, 0, "\n".join(allocations[::-1] if reverse else allocations), "")
 
     monkeypatch.setattr(client, "connect", connect)
@@ -1552,7 +1675,8 @@ def test_first_worker_cause_survives_unsynced_teardown_and_late_cancellation(
     attempt = Attempt.model_validate_json(receipt.read_text())
     assert (attempt.phase, attempt.failure) == ("infrastructure_failure", cause)
     assert results.load(receipt.parent).outcome is Outcome.WORKER_LOST
-    if oom:
+    if cause == "worker_oom":
+        assert attempt.failure_at == datetime.fromisoformat("2026-12-12T11:01:00").timestamp()
         [allocation] = attempt.worker_accounting["worker-2"]
         assert (allocation.job_id, allocation.state, allocation.exit_code) == ("556", "OUT_OF_MEMORY", "0:125")
 
