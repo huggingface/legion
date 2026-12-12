@@ -484,6 +484,7 @@ class Worker:
         self._terminating = False
         self.preempted = False  # the preemption handler started (no new turns)
         self.preempt_synced = False  # it finished: the heartbeat may say `preempted` now
+        self._drain_reason: str | None = None
         self._drain_done = False  # drain() finished: every agent synced (or named in unsynced)
         self.drained = False  # the last heartbeat says so (set once nothing else will be sent)
         self._interrupted: set[str] = set()  # agents whose turn a preemption cut
@@ -961,6 +962,7 @@ class Worker:
         # no early heartbeat: `preempted` tells the controller to relaunch, which must wait
         # until the bucket has this worker's last state
         self.preempted = self._terminating = self.draining = True
+        self.record.write(exit_reason=reason)
         if self.sync:
             self.sync.stop_rebase = True  # a workdir base build must not eat the budget
         agents = list(self.agents.values())
@@ -1024,6 +1026,9 @@ class Worker:
             return
         log.info("draining (%s)", reason)
         self.draining = True
+        self._drain_reason = reason
+        if reason == "memory":
+            self.record.write(exit_reason=reason)
         if self.sync:
             self.sync.stop_rebase = True
         self._wake_heartbeat.set()
@@ -1111,7 +1116,7 @@ class Worker:
             await self.harbor.close(self.sync.store if push else None,
                                     f"{self.cfg.swarm}/_workers/{self.cfg.worker_id}")
             if self._drain_done:  # its Trials ended, verified and kept; terminate() and
-                self.record.write(exit="drained")  # abandon() cancel them: no exit recorded
+                self.record.write(exit="drained", exit_reason=self._drain_reason)  # abandon() cancel them: no exit recorded
             # the loops are stopped: the heartbeat after the events flush is the last one
             self.drained = self._drain_done
             await self._final_reports()

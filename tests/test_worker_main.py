@@ -342,6 +342,7 @@ async def test_the_incarnation_record_says_drained_only_after_a_drain(tmp_path, 
     record = json.loads((tmp_path / "results/sw/_workers" / WID / "inc-1.json").read_text())
     assert (record["exit"], record["agents"]) == (
         "drained" if end == "drain" else None, ["researcher-0001"])
+    assert record["exit_reason"] == ("test" if end == "drain" else None)
 
 
 @pytest.mark.parametrize("end", ["terminate", "abandon"])

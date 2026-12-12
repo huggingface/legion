@@ -34,6 +34,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from fnmatch import fnmatchcase
@@ -89,6 +90,17 @@ RECEIPT_FAILURES = {
     "released_before_completion": Outcome.WORKER_LOST,
     "unsynced_workers": Outcome.WORKER_LOST,
     "worker_accounting_failed": Outcome.WORKER_LOST,
+    "worker_record_missing": Outcome.WORKER_LOST,
+    "worker_record_invalid": Outcome.WORKER_LOST,
+    "worker_exit_missing": Outcome.WORKER_LOST,
+    "worker_identity_conflict": Outcome.WORKER_LOST,
+    "worker_placement_unknown": Outcome.WORKER_LOST,
+    "worker_oom": Outcome.WORKER_LOST,
+    "node_fail": Outcome.WORKER_LOST,
+    "worker_memory_pressure": Outcome.WORKER_LOST,
+    "worker_preempted": Outcome.PREEMPTED,
+    "selector_incomplete": Outcome.HARNESS_ERROR,
+    "selector_failed": Outcome.HARNESS_ERROR,
     "controller_lost": Outcome.WORKER_LOST,
     "abandoned": Outcome.WORKER_LOST,
     "egress_probe_failed": Outcome.WORKER_LOST,  # its worker's Trials could not start (INFRA_STOP_REASONS)
@@ -120,10 +132,13 @@ class Incarnation(BaseModel):
 
     id: str
     job_id: str | None = None
+    worker: str | None = None
     host: str | None = None
     started_at: datetime | None = None
     ended_at: datetime | None = None
     exit: Literal["drained", "preempted"] | None = None  # None: no exit recorded
+    exit_reason: str | None = None
+    exit_requested_at: datetime | None = None
     agents: list[str] = Field(default_factory=list)
     recorded: bool = True  # False: known from a launch env file only
 
@@ -142,6 +157,8 @@ class WorkerResult(BaseModel):
 def _infra(incarnations: list[Incarnation], crashes: int = 0) -> Outcome | None:
     """What the worker launches an agent ran on say: preempted, relaunched (two launches: its
     Trial names were reused), or a launch that never recorded its exit."""
+    if any(i.exit == "preempted" and i.exit_reason == "memory" for i in incarnations):
+        return Outcome.WORKER_LOST
     if any(i.exit == "preempted" for i in incarnations):
         return Outcome.PREEMPTED
     if len(incarnations) > 1 or crashes:
@@ -337,7 +354,7 @@ def _incarnations(folder: Path) -> dict[str, list[Incarnation]]:
                 incs.append(Incarnation(id=path.stem, recorded=False))
         if incs:
             out[worker.name] = sorted(incs, key=lambda i: (
-                i.started_at is None, i.started_at or datetime.min.replace(tzinfo=UTC)))
+                i.started_at is None, _time(i.started_at.isoformat()) if i.started_at else None))
     return out
 
 
@@ -362,7 +379,7 @@ def _agent(name: str, trials: list[TrialResult], workers: list[WorkerResult]) ->
                        tokens=accounting.add([t.tokens for t in trials]))
 
 
-def _receipt(root: Path, workers: list[WorkerResult]) -> tuple[Outcome, str] | None:
+def _receipt(root: Path, workers: list[WorkerResult]) -> tuple[Outcome, str, bool] | None:
     """What a sweep attempt's receipt says went wrong, in its own words; None: nothing. A
     crash is a relaunch only where a worker shows another incarnation (a second launch or
     record, a counted crash)."""
@@ -371,14 +388,17 @@ def _receipt(root: Path, workers: list[WorkerResult]) -> tuple[Outcome, str] | N
         return None
     phase, failure = str(receipt.get("phase")), receipt.get("failure")
     why = f"{RECEIPT}: {phase}" + (f", {failure}" if failure else "")
-    if isinstance(receipt.get("note"), str) and receipt["note"]:
-        why += f" ({receipt['note']})"
+    detail = receipt.get("failure_detail") or receipt.get("note")
+    if isinstance(detail, str) and detail:
+        why += f" ({detail})"
+    primary = (failure in ("worker_oom", "node_fail", "worker_memory_pressure", "worker_preempted")
+               or (receipt.get("cleanup_started_at") is not None and str(failure) in RECEIPT_FAILURES))
     if failure == "worker_crash" and any(len(w.incarnations) > 1 or w.crashes for w in workers):
-        return Outcome.WORKER_REPLACED, why
+        return Outcome.WORKER_REPLACED, why, primary
     if failure:
-        return RECEIPT_FAILURES.get(str(failure), Outcome.UNKNOWN), why
+        return RECEIPT_FAILURES.get(str(failure), Outcome.UNKNOWN), why, primary
     # no failure code: a setup that failed (legion init, the launch), or an attempt not settled
-    return (Outcome.HARNESS_ERROR if phase == "setup_failed" else Outcome.UNKNOWN), why
+    return (Outcome.HARNESS_ERROR if phase == "setup_failed" else Outcome.UNKNOWN), why, False
 
 
 def _missing_agents(result: RunResult) -> bool:
@@ -425,7 +445,7 @@ def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]],
                      accounting.add([a.tokens for a in result.agents] + (extra_tokens or [])))
     own = list(run_reasons)  # the run's own, not one agent's
     if (receipt := _receipt(result.root, result.workers)) is not None:
-        own.append(receipt)
+        own.append(receipt[:2])
         for a in result.agents:
             if a.outcome is Outcome.UNKNOWN:
                 a.outcome = receipt[0]
@@ -451,6 +471,10 @@ def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]],
             why += f"; see {RECEIPT}" if receipt is not None and a.outcome is receipt[0] else ""
         reasons.append((a.outcome, f"{a.name}: {a.outcome.value}, {why}"))
     reasons.sort(key=lambda r: _ORDER.index(r[0]))
+    # A diagnosed cause takes precedence over secondary exits during teardown.
+    if receipt is not None and receipt[2]:
+        reasons.remove(receipt[:2])
+        reasons.insert(0, receipt[:2])
     result.outcome = reasons[0][0] if reasons else Outcome.COMPLETED
     result.reasons = [why for _, why in reasons]
     return result
@@ -547,6 +571,91 @@ def _local(root: Path, run: dict) -> RunResult:
 # --------------------------------------------------------------------------- slurm
 
 
+@dataclass
+class _SlurmArtifacts:
+    trials: dict[str, list[TrialResult]]
+    records: dict[str, list[Incarnation]]
+    launches: dict[str, list[str]]
+
+
+def _slurm_launches(root: Path) -> dict[str, list[str]]:
+    launches: dict[str, list[str]] = {}
+    for path in sorted((root / "launch").glob("*.env")):
+        if match := _LAUNCH.fullmatch(path.name):
+            launches.setdefault(match[1], []).append(match[2])
+    return launches
+
+
+def _slurm_artifacts(root: Path, swarm: str) -> _SlurmArtifacts:
+    """Read Trial, placement and launch evidence without consulting a sweep receipt."""
+    base = root / "results" / swarm
+    return _SlurmArtifacts(_trials(root, base), _incarnations(base / WORKERS), _slurm_launches(root))
+
+
+def _sweep_artifact_failure(
+    evidence: _SlurmArtifacts, jobs: dict[str, set[str]], agents: list[str], expected: int,
+    placements: dict[str, list[str]], success: dict[str, str] | None, cancelled_peers: set[str],
+) -> tuple[str, str] | None:
+    """Verify a fixed cohort independently of the receipt's phase. The accepted winner
+    still needs a graded Trial and unambiguous placement when peers were cut short."""
+    held: dict[str, str] = {}
+    drained: set[str] = set()
+    winner = success["agent"] if success else None
+    for worker, launches in sorted(evidence.launches.items()):
+        if len(launches) > 1 and worker not in jobs and worker not in evidence.records:
+            return "worker_accounting_failed", f"{worker}: multiple launch files without allocation evidence"
+    for worker in sorted(jobs.keys() | evidence.records.keys()):
+        records = evidence.records.get(worker, [])
+        ids = jobs.get(worker, set())
+        if len(records) > 1 or len(ids) > 1:
+            return "worker_replacement", f"{worker}: multiple incarnations or allocation IDs"
+        if records and (record := records[0]).recorded:
+            if (record.worker not in (None, worker) or not (record.job_id or "").isdecimal()
+                    or (ids and record.job_id not in ids)):
+                return "worker_identity_conflict", f"{worker}: incarnation does not match allocation identity"
+            for agent in record.agents:
+                if (agent in held and held[agent] != worker) or set(placements.get(agent, ())) - {worker}:
+                    return "worker_replacement", f"{agent}: placement changed across worker slots"
+                held[agent] = worker
+            if record.exit == "drained":
+                if set(evidence.launches.get(worker, ())) - {record.id}:
+                    return "worker_accounting_failed", f"{worker}: launch file without a matching incarnation"
+                drained.update(record.agents)
+                continue
+            if record.exit is not None:
+                return "worker_accounting_failed", f"{worker}: incarnation exited {record.exit}"
+        elif records:
+            return "worker_record_invalid", f"{worker}: unreadable incarnation record"
+        if worker in cancelled_peers and winner not in (records[0].agents if records else ()):
+            continue
+        if records:
+            return "worker_exit_missing", f"{worker}: incarnation has no recorded exit"
+        return "worker_record_missing", f"{worker}: no incarnation record"
+
+    trials = {name: own for name, own in evidence.trials.items() if own}
+    roster = set(agents) | held.keys()
+    missing = ("missing_or_failed_trials", "the required cohort has missing or ungraded Trials")
+    if not trials or trials.keys() - roster or len(roster) > expected:
+        return missing
+    ungraded = {name: own[-1] for name, own in trials.items() if not own[-1].outcome.completed}
+    if success is None:
+        if ungraded or len(trials) != expected or trials.keys() != roster:
+            return missing
+    else:
+        accepted = next((trial for trial in trials.get(winner, ())
+                         if trial.name == success["trial_id"] and trial.outcome.completed), None)
+        if accepted is None or winner in ungraded:
+            return missing
+        if ((len(trials) != expected or ungraded)
+                and (accepted.reward is None or accepted.reward < 1
+                     or any(trial.exception_type != "CancelledError" and trial.result_sha256 is not None
+                            for trial in ungraded.values()))):
+            return missing
+    if unplaced := (trials.keys() - ungraded.keys()) - drained:
+        return "worker_placement_unknown", f"no drained placement for {', '.join(sorted(unplaced))}"
+    return None
+
+
 def _slurm(root: Path) -> RunResult:
     # deferred: Spec imports Harbor, which the `legion` CLI does not load at start
     from legion.harbor.spec import Spec
@@ -571,14 +680,8 @@ def _slurm(root: Path) -> RunResult:
     swarms = sorted(p.name for p in results.iterdir() if p.is_dir()) if results.is_dir() else []
     swarm = spec.name if spec and spec.name else swarms[0] if len(swarms) == 1 else root.name
     base = results / swarm
-    trials = _trials(root, base)
-    records = _incarnations(base / WORKERS)
-    # A launch env file is written before sbatch, also for a submission that fails: a worker with
-    # records is read from them, one without (an older run, a failed write) from its launches
-    launches: dict[str, list[str]] = {}
-    for path in sorted((root / "launch").glob("*.env")):
-        if m := _LAUNCH.fullmatch(path.name):
-            launches.setdefault(m[1], []).append(m[2])
+    artifacts = _slurm_artifacts(root, swarm)
+    trials, records, launches = artifacts.trials, artifacts.records, artifacts.launches
     workers = {}
     for wid in sorted(set(records) | set(launches)):
         incs = list(records.get(wid, []))

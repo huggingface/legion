@@ -7,6 +7,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 from pathlib import Path
+from subprocess import CompletedProcess
 from threading import Event, Thread
 
 import httpx
@@ -742,15 +743,23 @@ def test_sweep_drains_and_retries_failed_selection_without_pausing(drain_api, mo
     if stuck:
         status['types']['agent']['loop']['state'] = 'final'
     monkeypatch.setattr(sweep, '_client', lambda _: api)
-    monkeypatch.setattr(sweep, '_jobs_active', lambda _: True)
-    attempt = sweep.Attempt(phase='draining', stuck_ended=stuck)
-    sweep._drain(run, attempt, Event(), select=True)
+    monkeypatch.setattr(ops, '_slurm', lambda *argv: CompletedProcess(argv, 0, 'w|555|COMPLETED|0:0\n', ''))
+    agents = ['agent-001', 'agent-002']
+    for name in agents:
+        write(run / 'results' / run.name / name / 'trials/t1/result.json', json.dumps({
+            'exception_info': None, 'verifier_result': {'rewards': {'reward': 0}},
+        }))
+    write(run / 'results' / run.name / '_workers/w/inc.json', json.dumps({
+        'worker': 'w', 'job_id': '555', 'exit': 'drained', 'agents': agents,
+    }))
+    attempt = sweep.Attempt(phase='draining', stuck_ended=stuck, agents=agents, workers={'w': '555'})
+    sweep._drain(run, attempt, Event(), select=True, expected=len(agents))
     assert attempt.drained
     assert ended == [f'legion-ctl-{run.name}']
     assert selector_call.call_count == (0 if stuck else 1)
     if not stuck:
         assert selector_call.calls[0].request.extensions['timeout']['read'] > 2 * 1200
-    assert attempt.failure == (None if stuck else 'selector_failed')
+    assert attempt.failure == 'selector_incomplete'
 
 
 async def test_automatic_selection_caps_retries_and_recovers_from_store_error(

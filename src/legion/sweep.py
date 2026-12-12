@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from legion import ops, results, rundir
 from legion.client import Client, ClientError
+from legion.controller.slurm import PREEMPT_EXIT, PREEMPTED, RUNNING, SCHEDULING
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
 from legion.hub_retry import HubCooldown, HubStopped, _chain, retry_at, retry_delay, transient
@@ -46,7 +47,6 @@ from legion.secrets_file import SecretsFileError, read_file
 from legion.specrender import read_env_file
 
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
-_LAUNCH_ENV = re.compile(r"(.+)-([0-9a-f]{32})\.env")
 _POLL = 5.0
 _DRAIN_TIMEOUT = 15 * 60.0
 _CONTROLLER_LOST_GRACE = 60.0  # s to wait when a running controller stops answering while its job is still listed
@@ -443,13 +443,46 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
     return Plan(config, source, cells, fingerprint, source_hash, credentials, deepcopy(overrides), token_evidence)
 
 
+class SlurmExit(BaseModel):
+    state: str
+    exit_code: str
+
+    @property
+    def status(self) -> str:
+        return self.state.split()[0].rstrip("+") if self.state else ""
+
+    @property
+    def completed(self) -> bool:
+        return self.status == "COMPLETED" and self.exit_code == "0:0"
+
+
+class WorkerAllocation(SlurmExit):
+    job_id: str
+    ended_at: str | None = None
+    batch: list[SlurmExit] = Field(default_factory=list)
+
+    @property
+    def cancelled(self) -> bool:
+        return (self.status == "CANCELLED" and re.fullmatch(r"0:\d+", self.exit_code) is not None
+                and len(self.batch) <= 1
+                and all(step.completed or (step.status == "CANCELLED" and re.fullmatch(r"0:\d+", step.exit_code))
+                        or (step.status == "FAILED" and re.fullmatch(r"0:[1-9]\d*", step.exit_code))
+                        for step in self.batch))
+
+
 class Attempt(BaseModel):
     phase: Literal["preparing", "launching", "running", "draining",
                    "completed", "infrastructure_failure", "setup_failed"] = "preparing"
     started: float = Field(default_factory=time.time)
     workers: dict[str, str] = Field(default_factory=dict)
     agents: list[str] = Field(default_factory=list)
+    placements: dict[str, list[str]] = Field(default_factory=dict)
+    worker_accounting: dict[str, list[WorkerAllocation]] = Field(default_factory=dict)
+    cleanup_started_at: float | None = None
     failure: str | None = None
+    failure_detail: str | None = None
+    failure_job_id: str | None = None
+    selector_recorded: bool = False
     note: str | None = None
     input_hash: str | None = None
     retry_at: float | None = None  # persisted so a driver restart honors Retry-After
@@ -573,13 +606,10 @@ def _control_jobs(run: Path) -> list[str]:
 
 
 def _attempt_worker_names(run: Path, attempt: Attempt) -> list[str]:
-    names = set(attempt.workers)
-    launch = run / "launch"
-    if launch.is_dir():
-        for path in launch.glob("*.env"):
-            if match := _LAUNCH_ENV.fullmatch(path.name):
-                names.add(match[1])
-    return sorted(names)
+    records = run / "results" / run.name / results.WORKERS
+    names = {path.name for path in records.iterdir() if path.is_dir()} if records.is_dir() else set()
+    return sorted(names | attempt.workers.keys() | results._slurm_launches(run).keys()
+                  | attempt.worker_accounting.keys())
 
 
 def _teardown_attempt_jobs(
@@ -755,14 +785,23 @@ def _retry_launch(plan, cell, run, api, fresh, stop, attempt, cache):
 
 
 def _remember(run: Path, attempt: Attempt, api: Client) -> None:
+    crashed = replaced = False
     for worker in api.workers(run.name):
-        if worker["crashes"]:
-            attempt.failure = "worker_crash"
+        crashed |= bool(worker["crashes"])
+        name = worker["id"]
         if job := worker["job_id"]:
-            old = attempt.workers.setdefault(worker["id"], job)
-            if old != job:
-                attempt.failure = "worker_replacement"
-        attempt.agents = sorted(set(attempt.agents) | set(worker["agents"]))
+            replaced |= attempt.workers.setdefault(name, job) != job
+        for agent in worker["agents"]:
+            seen = attempt.placements.setdefault(agent, [])
+            if name not in seen:
+                seen.append(name)
+            replaced |= len(seen) > 1
+    attempt.agents = sorted(set(attempt.agents) | attempt.placements.keys())
+    if not attempt.failure:
+        if replaced:
+            attempt.failure = "worker_replacement"
+        elif crashed:
+            attempt.failure = "worker_crash"
     _save(run, attempt)
 
 
@@ -842,20 +881,24 @@ def drain_wait(spec: SwarmSpec | None) -> float:
     return max(_DRAIN_TIMEOUT, spec.stop_grace + DRAIN_HEADROOM_S)
 
 
-def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = False, select: bool = False) -> None:
+def _drain(run: Path, attempt: Attempt, stop: Event, *, expected: int,
+           keep_servers: bool = False, select: bool = False) -> None:
     if attempt.failure == "controller_lost":
-        _teardown_attempt_jobs(run, attempt, stop)
+        _cleanup_lost_controller(run, attempt, stop)
         return
     if _already_drained(run, attempt):
+        # A legacy open receipt may already have been torn down with a worker failure.
+        if attempt.failure:
+            attempt.cleanup_started_at = attempt.cleanup_started_at or 0.0
         return
     api = _client(run)
     status = _wait_controller_status(api, run, stop)
     if status is None:
         if _already_drained(run, attempt):
+            if attempt.failure:
+                attempt.cleanup_started_at = attempt.cleanup_started_at or 0.0
             return
-        attempt.failure = attempt.failure or "controller_lost"
-        _save(run, attempt)
-        _teardown_attempt_jobs(run, attempt, stop)
+        _cleanup_lost_controller(run, attempt, stop)
         return
     live_spec = ops.live_spec(api, run.name)
     deadline = time.monotonic() + drain_wait(live_spec)
@@ -866,6 +909,8 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
             raise _Paused("workers are still draining; resume to check again")
 
     try:
+        if attempt.failure or attempt.stuck_ended:
+            _before_cleanup(run, attempt)
         if not status.get("released") and not attempt.success:
             api.stop(
                 run.name,
@@ -874,19 +919,28 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
                 reason="stuck_agent" if attempt.stuck_ended and not attempt.failure else "sweep",
             )
         if ops.release_wait(api, run.name, progress=progress):
-            attempt.failure = "unsynced_workers"
+            attempt.failure = attempt.failure or "unsynced_workers"
             _save(run, attempt)
-        if select and not attempt.failure and not attempt.stuck_ended:
-            try:
-                worker = next(iter(live_spec.types.values()), None) if live_spec else None
-                result = api.finalize_selection(run.name, turn_timeout=worker.turn_timeout if worker else None)
-                if not result.get("recorded"):
-                    raise ClientError("the controller did not record selector calls")
-            except ClientError as exc:
-                # The client retries transient gateway failures first. A failed selector then
-                # takes the sweep's infrastructure retry path, after cleanly ending this attempt.
-                attempt.failure = "selector_failed"
-                attempt.note = exc.detail or str(exc)
+        if select and not attempt.failure:
+            _verify_cohort(run, attempt, stop, expected, wait_for_controller=False)
+            if not attempt.failure and not attempt.selector_recorded:
+                try:
+                    if attempt.stuck_ended:
+                        released = api.swarm(run.name)["status"]
+                        if not released.get("released") or any(
+                            (row.get("loop") or {}).get("state") != "done"
+                            for row in released["types"].values() if row.get("replicas", 1)
+                        ):
+                            raise ClientError("selection requires release and finished loops", status=409)
+                    worker = next(iter(live_spec.types.values()), None) if live_spec else None
+                    result = api.finalize_selection(run.name, turn_timeout=worker.turn_timeout if worker else None)
+                    if not result.get("recorded"):
+                        raise ClientError("the controller did not record selector calls", status=409)
+                    attempt.selector_recorded = True
+                except ClientError as exc:
+                    # The controller checks release, loops, sync and the bucket's graded Trials.
+                    attempt.failure = "selector_incomplete" if exc.status == 409 else "selector_failed"
+                    attempt.failure_detail = exc.detail or str(exc)
                 _save(run, attempt)
         if keep_servers and not attempt.failure:
             attempt.selector_server_held = True
@@ -902,135 +956,245 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
         if isinstance(exc, ops.SpecError) and "final checkpoint failed" not in str(exc):
             raise
         if _wait_controller_status(_client(run), run, stop) is None:
-            attempt.failure = attempt.failure or "controller_lost"
-            _save(run, attempt)
-            _teardown_attempt_jobs(run, attempt, stop)
+            _cleanup_lost_controller(run, attempt, stop)
             return
         raise
 
 
-def _drained_job(run: Path, worker: str, job_id: str) -> bool:
-    """True when `worker`'s single incarnation record shows a clean drain for `job_id`."""
-    folder = run / "results" / run.name / results.WORKERS / worker
-    if not folder.is_dir():
-        return False
-    paths = sorted(folder.glob("*.json"))
-    if len(paths) != 1:
-        return False
-    try:
-        doc = json.loads(paths[0].read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return (isinstance(doc, dict)
-            and doc.get("exit") == "drained"
-            and doc.get("job_id") == job_id
-            and doc.get("worker") in (None, worker))
-
-
-def _worker_accounted(run: Path, worker: str, job_id: str,
-                      jobs: dict[str, tuple[str, str]]) -> bool:
-    """A worker's Slurm accounting is clean when it ran one job (`job_id`) that ended
-    COMPLETED 0:0, or CANCELLED after its incarnation record recorded `exit: drained`."""
-    if set(jobs) != {job_id}:
-        return False
-    state, code = jobs[job_id]
-    if (state, code) == ("COMPLETED", "0:0"):
-        return True
-    word = state.split()[0].rstrip("+") if state else ""
-    return word == "CANCELLED" and _drained_job(run, worker, job_id)
-
-
-def _drained_job(run: Path, worker: str, job_id: str) -> bool:
-    """True when `worker`'s single incarnation record shows a clean drain for `job_id`."""
-    folder = run / "results" / run.name / results.WORKERS / worker
-    if not folder.is_dir():
-        return False
-    paths = sorted(folder.glob("*.json"))
-    if len(paths) != 1:
-        return False
-    try:
-        doc = json.loads(paths[0].read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return (isinstance(doc, dict)
-            and doc.get("exit") == "drained"
-            and doc.get("job_id") == job_id
-            and doc.get("worker") in (None, worker))
-
-
-def _worker_accounted(run: Path, worker: str, job_id: str,
-                      jobs: dict[str, tuple[str, str]]) -> bool:
-    """A worker's Slurm accounting is clean when it ran one job (`job_id`) that ended
-    COMPLETED 0:0, or CANCELLED after its incarnation record recorded `exit: drained`."""
-    if set(jobs) != {job_id}:
-        return False
-    state, code = jobs[job_id]
-    if (state, code) == ("COMPLETED", "0:0"):
-        return True
-    word = state.split()[0].rstrip("+") if state else ""
-    return word == "CANCELLED" and _drained_job(run, worker, job_id)
-
-
-def _account_workers(run: Path, attempt: Attempt, stop: Event) -> bool:
-    names = list(attempt.workers)
-    deadline = time.monotonic() + 60
+def _accounting_rows(attempt: Attempt, names: list[str]) -> dict[str, list[WorkerAllocation]]:
+    """Keep allocation identity separate from optional evidence from its exact batch step."""
+    if not names:
+        return {}
     since = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(attempt.started - 60))
-    while True:
-        active_names = names if attempt.selector_server_held else [*_control_jobs(run), *names]
-        if not _jobs_active(active_names):
-            break
+    output = ops._slurm("sacct", "-X", "-n", "-P", "--user", getpass.getuser(), "--starttime", since,
+                        "--name", ",".join(names), "--format", "JobName%128,JobIDRaw,State%40,ExitCode,End").stdout
+    rows: dict[str, list[WorkerAllocation]] = {}
+    for line in output.splitlines():
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) < 4:
+            continue
+        name, job, state, code = parts[:4]
+        if name in names and job.isdecimal():
+            row = WorkerAllocation(job_id=job, state=state, exit_code=code,
+                                   ended_at=parts[4] if len(parts) > 4 else None)
+            if row not in rows.setdefault(name, []):
+                rows[name].append(row)
+
+    # Query steps only for suspect allocations. With -X the cancelled parent can report
+    # 0:0 even when its batch script returned EX_TEMPFAIL (75).
+    batch_ids = {f"{job.job_id}.batch" for jobs in rows.values() for job in jobs
+                 if job.status not in SCHEDULING | RUNNING and not job.completed}
+    if batch_ids:
+        try:
+            output = ops._slurm("sacct", "-n", "-P", "--jobs", ",".join(sorted(batch_ids)),
+                                "--format", "JobIDRaw,State%40,ExitCode").stdout
+        except ops.SpecError:
+            return rows  # optional corroboration, parent and records are still evidence
+        steps: dict[str, list[SlurmExit]] = {}
+        for line in output.splitlines():
+            parts = [part.strip() for part in line.split("|")]
+            if len(parts) >= 3 and parts[0] in batch_ids:
+                step = SlurmExit(state=parts[1], exit_code=parts[2])
+                if step not in steps.setdefault(parts[0], []):
+                    steps[parts[0]].append(step)
+        for jobs in rows.values():
+            for job in jobs:
+                job.batch = steps.get(f"{job.job_id}.batch", [])
+    return rows
+
+
+def _account_workers(run: Path, attempt: Attempt, stop: Event, *,
+                     wait_for_controller: bool) -> dict[str, list[WorkerAllocation]]:
+    """Wait for known allocations to settle and include records from slots the driver missed."""
+    names = _attempt_worker_names(run, attempt)
+    active = [*_control_jobs(run), *names] if wait_for_controller else names
+    deadline = time.monotonic() + 60
+    while _jobs_active(active):
         if time.monotonic() >= deadline:
             raise _Paused("attempt jobs have not finished draining")
         _check_stop(stop, _POLL)
-    if not names:
-        return False
+    incarnations = results._incarnations(run / "results" / run.name / results.WORKERS)
+    expected = {name: records[0].job_id for name, records in incarnations.items()
+                if len(records) == 1 and records[0].recorded and (records[0].job_id or "").isdecimal()}
+    expected.update(attempt.workers)
     while True:
-        output = ops._slurm("sacct", "-X", "-n", "-P", "--user", getpass.getuser(), "--starttime", since,
-                            "--name", ",".join(names), "--format", "JobName%128,JobIDRaw,State,ExitCode").stdout
-        rows: dict[str, dict[str, tuple[str, str]]] = {name: {} for name in names}
-        for line in output.splitlines():
-            parts = [part.strip() for part in line.split("|")]
-            if len(parts) < 4:
-                continue
-            name, job, state, code = parts[:4]
-            if name in rows:
-                rows[name][job] = (state, code)
-        if all(job in rows[name] for name, job in attempt.workers.items()):
-            return all(_worker_accounted(run, name, attempt.workers[name], jobs)
-                       for name, jobs in rows.items())
+        rows = _accounting_rows(attempt, names)
+        if all(any(job.job_id == job_id and job.status not in SCHEDULING | RUNNING
+                   for job in rows.get(name, ())) for name, job_id in expected.items()):
+            return rows
         if time.monotonic() >= deadline:
-            raise _Paused("worker accounting is incomplete; resume to reconcile the attempt")
+            return rows
         _check_stop(stop, _POLL)
 
 
-def _recover_success_workers(run: Path, attempt: Attempt) -> None:
-    """A success can drain a worker before the driver first sees its Slurm job ID."""
-    for worker, launches in results._incarnations(run / "results" / run.name / results.WORKERS).items():
-        if len(launches) == 1 and launches[0].exit == "drained" and launches[0].job_id:
-            launch = launches[0]
-            attempt.workers.setdefault(worker, launch.job_id)
-            attempt.agents = sorted(set(attempt.agents) | set(launch.agents))
+_WORKER_CAUSES = ("worker_oom", "node_fail", "worker_memory_pressure", "worker_preempted")
+_WORKER_SYMPTOMS = {"worker_crash", "worker_replacement", "worker_unavailable", "unsynced_workers",
+                    "worker_accounting_failed", "worker_record_missing", "worker_exit_missing"}
+
+
+def _before_cancellation(run: Path, attempt: Attempt, job_id: str, observed: float | None) -> bool:
+    cutoff = attempt.cleanup_started_at
+    # The controller also asks Slurm to cancel a job after receiving its terminal
+    # heartbeat. A record timestamp before this marker can identify the original exit.
+    try:
+        cancelled = (run / "launch" / "cancelled" / job_id).stat().st_mtime
+    except FileNotFoundError:
+        pass
+    else:
+        cutoff = cancelled if cutoff is None else min(cutoff, cancelled)
+    return cutoff is None or (observed is not None and observed < cutoff)
+
+
+def _diagnose_workers(run: Path, attempt: Attempt, rows: dict[str, list[WorkerAllocation]],
+                      records: dict[str, list[results.Incarnation]]) -> None:
+    """Promote concrete causes over controller symptoms. Keep a cause already identified."""
+    if attempt.failure and attempt.failure not in _WORKER_CAUSES and attempt.failure not in _WORKER_SYMPTOMS:
+        return
+    causes = []
+
+    def add(cause: str, worker: str, job_id: str, detail: str, ended: float | None) -> None:
+        causes.append((ended if ended is not None else math.inf, _WORKER_CAUSES.index(cause),
+                       worker, job_id, cause, detail))
+
+    tempfail_jobs = set()
+    for worker, jobs in rows.items():
+        for job in jobs:
+            try:
+                ended = datetime.fromisoformat(job.ended_at).timestamp() if job.ended_at else None
+            except ValueError:
+                ended = None
+            exits = [job, *job.batch]
+            states = {e.status for e in exits}
+            tempfail = any(e.exit_code == f"{PREEMPT_EXIT}:0" for e in exits)
+            if tempfail:
+                tempfail_jobs.add((worker, job.job_id))
+            detail = f"{job.state} {job.exit_code}"
+            if job.batch:
+                detail += " (batch: " + ", ".join(f"{e.state} {e.exit_code}" for e in job.batch) + ")"
+            if "OUT_OF_MEMORY" in states:
+                add("worker_oom", worker, job.job_id, detail, ended)
+            elif "NODE_FAIL" in states:
+                add("node_fail", worker, job.job_id, detail, ended)
+            elif states & PREEMPTED or (
+                tempfail
+                # Slurm's End has second precision. A cancellation in the same second
+                # cannot corroborate a preceding exit.
+                and _before_cancellation(run, attempt, job.job_id, ended + 1 if ended is not None else None)
+            ):
+                add("worker_preempted", worker, job.job_id, detail, ended)
+
+    for worker, launches in records.items():
+        for record in launches:
+            if not record.recorded or not (record.job_id or "").isdecimal() or record.worker not in (None, worker):
+                continue
+            job_id = record.job_id
+            memory = record.exit_reason == "memory"
+            if record.exit != "preempted" and not (
+                record.exit is None and memory and (worker, job_id) in tempfail_jobs
+            ):
+                continue
+            # The terminal record can be present before the allocation reaches sacct. An
+            # exit requested during cleanup is ambiguous, even if the script returns 75.
+            ended = record.exit_requested_at or record.ended_at
+            stamp = (ended if ended.tzinfo else ended.replace(tzinfo=UTC)).timestamp() if ended else None
+            if not _before_cancellation(run, attempt, job_id, stamp):
+                continue
+            cause = "worker_memory_pressure" if memory else "worker_preempted"
+            add(cause, worker, job_id, f"incarnation {record.id} reported {record.exit or 'exit requested'}"
+                + (f" ({record.exit_reason})" if record.exit_reason else ""), stamp)
+    if causes:
+        # Slurm End and the worker's timestamp can differ for the same exit. Classify that
+        # allocation by its strongest evidence, then compare distinct allocations by time.
+        by_job = {}
+        for observation in sorted(causes, key=lambda item: (item[1], item)):
+            by_job.setdefault(observation[2:4], observation)
+        options = by_job.values()
+        if attempt.failure in _WORKER_CAUSES:
+            # Accounting may appear after the worker record. Refine the same job's
+            # diagnosis without replacing the initiating failure with a peer's exit.
+            options = [c for c in options if c[3] == attempt.failure_job_id
+                       and c[1] < _WORKER_CAUSES.index(attempt.failure)]
+        if options:
+            _, _, worker, job, attempt.failure, detail = min(options)
+            attempt.failure_job_id = job
+            attempt.failure_detail = f"{worker}, job {job}: {detail}"
+
+
+def _before_cleanup(run: Path, attempt: Attempt) -> None:
+    """Save discoverable causes before initiating cancellation, including across resume."""
+    if attempt.cleanup_started_at is not None:
+        return
+    records = results._incarnations(run / "results" / run.name / results.WORKERS)
+    names = _attempt_worker_names(run, attempt)
+    try:
+        rows = _accounting_rows(attempt, names)
+    except ops.SpecError:
+        rows = attempt.worker_accounting  # cancellation must still proceed if sacct is unavailable
+    _diagnose_workers(run, attempt, rows, records)
+    attempt.worker_accounting = rows
+    attempt.cleanup_started_at = time.time()
     _save(run, attempt)
 
 
-def _results_present(run: Path, agents: list[str], expected: int,
-                     success: dict[str, str] | None = None) -> bool:
-    trials = {name: own for name, own in results._trials(run, run / "results" / run.name).items() if own}
-    if not trials or trials.keys() - set(agents) or len(trials) > expected:
-        return False
-    ungraded = {agent: own[-1] for agent, own in trials.items() if not own[-1].outcome.completed}
-    if success is None:
-        return not ungraded and len(trials) == expected and trials.keys() == set(agents)
-    winner = next((trial for trial in trials.get(success["agent"], ())
-                   if trial.name == success["trial_id"] and trial.outcome.completed), None)
-    if winner is None or success["agent"] in ungraded:
-        return False
-    if len(trials) == expected and not ungraded:
-        return True
-    # An actual win can end peers before their Trials start or while they are being cancelled.
-    return (winner.reward is not None and winner.reward >= 1
-            and all(trial.exception_type == "CancelledError" or trial.result_sha256 is None
-                    for trial in ungraded.values()))
+def _cleanup_lost_controller(run: Path, attempt: Attempt, stop: Event) -> None:
+    attempt.failure = attempt.failure or "controller_lost"
+    _save(run, attempt)
+    _before_cleanup(run, attempt)
+    _teardown_attempt_jobs(run, attempt, stop)
+
+
+def _verify_cohort(run: Path, attempt: Attempt, stop: Event, expected: int,
+                   *, wait_for_controller: bool) -> None:
+    rows = _account_workers(run, attempt, stop, wait_for_controller=wait_for_controller)
+    # An older row can become temporarily unavailable. Retain it as evidence of a launch,
+    # while requiring this query to corroborate clean allocation state.
+    for name, jobs in rows.items():
+        present = {job.job_id for job in jobs}
+        older = [job for job in attempt.worker_accounting.get(name, ())
+                 if job.job_id not in present or (job.status not in SCHEDULING | RUNNING and job not in jobs)]
+        attempt.worker_accounting[name] = [*older, *jobs]
+    evidence = results._slurm_artifacts(run, run.name)
+    _diagnose_workers(run, attempt, attempt.worker_accounting, evidence.records)
+    if attempt.failure:
+        _save(run, attempt)
+        return
+
+    ids = {name: {job.job_id for job in jobs} for name, jobs in attempt.worker_accounting.items()}
+    for name, job in attempt.workers.items():
+        ids.setdefault(name, set()).add(job)
+    owners: dict[str, str] = {}
+    cancelled_peers = set()
+    for name, job_ids in sorted(ids.items()):
+        for job_id in job_ids:
+            if owners.setdefault(job_id, name) != name:
+                attempt.failure = "worker_identity_conflict"
+                attempt.failure_detail = f"job {job_id} appears under multiple worker names"
+                _save(run, attempt)
+                return
+    for name, jobs in rows.items():
+        if (attempt.success and len(jobs) == 1 and jobs[0].cancelled
+                and name not in attempt.placements.get(attempt.success["agent"], ())):
+            cancelled_peers.add(name)
+    if failure := results._sweep_artifact_failure(
+        evidence, ids, attempt.agents, expected, attempt.placements, attempt.success, cancelled_peers
+    ):
+        attempt.failure, attempt.failure_detail = failure
+    else:
+        for name in sorted(ids.keys() | evidence.records.keys()):
+            jobs = rows.get(name, [])
+            observed = attempt.worker_accounting.get(name, [])
+            if len(jobs) == 1 and all(job.completed or job.cancelled for job in observed):
+                continue
+            attempt.failure = "worker_accounting_failed"
+            attempt.failure_detail = (f"{name}: " + (", ".join(f"{j.job_id} {j.state} {j.exit_code}"
+                                                               for j in jobs) or "no matching allocation"))
+            break
+    if not attempt.failure:
+        for name, jobs in rows.items():
+            attempt.workers.setdefault(name, jobs[0].job_id)
+        attempt.agents = sorted(set(attempt.agents) | {agent for records in evidence.records.values()
+                                                     for record in records for agent in record.agents})
+    _save(run, attempt)
 
 
 def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None,
@@ -1096,8 +1260,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 controller = _control_jobs(run)[0]
                 if (fresh and "ended before it came up" in str(exc)
                         and not _jobs_active([controller]) and not _client(run).answers()):
-                    _teardown_attempt_jobs(run, attempt, stop)
-                    attempt.failure = "controller_lost"
+                    _cleanup_lost_controller(run, attempt, stop)
                     attempt.phase = "infrastructure_failure"
                     _clear_preparation(attempt)
                     attempt.note = None
@@ -1130,27 +1293,28 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 ):
                     attempt.stuck_ended = True
                     finished = True
-                if any(t["health"] == "launch_refused" for t in status["types"].values()):
-                    attempt.failure = "worker_launch_refused"
-                elif any(t["health"] == "crashlooping" for t in status["types"].values()):
-                    attempt.failure = "worker_unavailable"
-                elif infra := _infra_stopped(api, run, status):
-                    attempt.failure = infra
-                elif not finished and time.time() - attempt.started > plan.config.run_timeout:
-                    attempt.failure = "run_timeout"
-                elif status.get("released") and not finished:
-                    attempt.failure = "released_before_completion"
-                elif finished and not attempt.success and any(
-                    agent.get("done_reason") == "errors"
-                    for loop in api.loops(run.name) for agent in (loop.get("per_agent") or {}).values()
-                ):
-                    attempt.failure = "agent_execution_error"
+                if not attempt.failure:
+                    if any(t["health"] == "launch_refused" for t in status["types"].values()):
+                        attempt.failure = "worker_launch_refused"
+                    elif any(t["health"] == "crashlooping" for t in status["types"].values()):
+                        attempt.failure = "worker_unavailable"
+                    elif infra := _infra_stopped(api, run, status):
+                        attempt.failure = infra
+                    elif not finished and time.time() - attempt.started > plan.config.run_timeout:
+                        attempt.failure = "run_timeout"
+                    elif status.get("released") and not finished:
+                        attempt.failure = "released_before_completion"
+                    elif finished and not attempt.success and any(
+                        agent.get("done_reason") == "errors"
+                        for loop in api.loops(run.name) for agent in (loop.get("per_agent") or {}).values()
+                    ):
+                        attempt.failure = "agent_execution_error"
             except _ControllerLost:
-                attempt.failure = "controller_lost"
+                attempt.failure = attempt.failure or "controller_lost"
                 finished = False
             except ClientError as exc:
                 if exc.status is None and _wait_controller_status(_client(run), run, stop) is None:
-                    attempt.failure = "controller_lost"
+                    attempt.failure = attempt.failure or "controller_lost"
                     finished = False
                 else:
                     raise
@@ -1162,28 +1326,24 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         managed = any(block and block.hf_jobs for block in
                       [cell.spec.inference, *(r.inference for r in cell.spec.roles().values())])
         solo_cells = _selector_cells(plan.config.selector, plan.cells)[0] if plan.config.selector else []
-        _drain(run, attempt, stop, keep_servers=bool(managed and cell in solo_cells and not attempt.failure),
+        _drain(run, attempt, stop, expected=cell.agents,
+               keep_servers=bool(managed and cell in solo_cells and not attempt.failure),
                select=cell.spec.selector is not None)
-        if attempt.failure == "controller_lost":
-            _teardown_attempt_jobs(run, attempt, stop)
-        else:
-            if attempt.success:
-                _recover_success_workers(run, attempt)
-            clean = _account_workers(run, attempt, stop)
-            if not attempt.failure and not clean:
-                attempt.failure = "worker_accounting_failed"
-            if not attempt.failure and not _results_present(run, attempt.agents, cell.agents, attempt.success):
-                attempt.failure = "missing_or_failed_trials"
-            if attempt.failure and attempt.selector_server_held:
-                _release_selector_server(run, attempt)
+        if attempt.failure != "controller_lost":
+            _verify_cohort(run, attempt, stop, cell.agents, wait_for_controller=not attempt.selector_server_held)
+        if not attempt.failure and cell.spec.selector is not None and not attempt.selector_recorded:
+            attempt.failure = "selector_incomplete"
+            attempt.failure_detail = "no recorded in-run selection before controller shutdown"
+        if attempt.failure and attempt.selector_server_held:
+            _release_selector_server(run, attempt)
         if attempt.failure == "worker_launch_refused":
             attempt.phase = "setup_failed"
         else:
             attempt.phase = "infrastructure_failure" if attempt.failure else "completed"
         _clear_preparation(attempt)
-        if attempt.failure != "selector_failed":
-            attempt.note = ("ended stuck agent(s) after loop stopped"
-                            if not attempt.failure and attempt.stuck_ended else None)
+        attempt.note = attempt.failure_detail
+        if not attempt.failure and attempt.stuck_ended:
+            attempt.note = "ended stuck agent(s) after loop stopped"
         _save(run, attempt)
         return True
     except Exception as exc:
@@ -1195,8 +1355,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         if isinstance(exc, ClientError) and exc.status is None and attempt.selector_server_held:
             try:
                 if _wait_controller_status(_client(run), run, stop) is None:
-                    _teardown_attempt_jobs(run, attempt, stop)
-                    attempt.failure = 'controller_lost'
+                    _cleanup_lost_controller(run, attempt, stop)
                     attempt.phase = 'infrastructure_failure'
                     _clear_preparation(attempt)
                     attempt.note = None
@@ -1286,10 +1445,8 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event,
                 raise _ControllerLost("the draining controller is no longer reachable")
         attempt.note = None
     except _ControllerLost:
-        attempt.failure = attempt.failure or "controller_lost"
-        _save(run, attempt)
         try:
-            _teardown_attempt_jobs(run, attempt, stop)
+            _cleanup_lost_controller(run, attempt, stop)
         except (_Paused, ops.SpecError, OSError, TypeError, ValueError) as exc:
             attempt.note = _sweep_error(exc, plan.credentials)
             _save(run, attempt)

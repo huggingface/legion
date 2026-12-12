@@ -6,6 +6,7 @@ import shutil
 import sys
 import time
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from subprocess import CompletedProcess, check_output
 from threading import Event
@@ -19,7 +20,7 @@ from huggingface_hub.utils import httpx as hf_httpx
 from typer.testing import CliRunner
 
 import legion
-from legion import client, evidence, export, hub_retry, ops, results, rundir, sweep
+from legion import client, evidence, export, hub_retry, latency, ops, results, rundir, sweep
 from legion.cli import app
 from legion.controller.preflight import PreflightReport
 from legion.harbor import sources
@@ -84,6 +85,14 @@ def _record(root, matrix, phase):
     run.mkdir(parents=True)
     write_json(run / "attempt.json", Attempt(phase=phase).model_dump())
     return plan, run
+
+
+def _worker_record(run, *, worker="worker-1", agents=("agent-001",), job="555",
+                   incarnation="inc-1", exit="drained", **extra):
+    path = run / "results" / run.name / results.WORKERS / worker / f"{incarnation}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, {"worker": worker, "job_id": job, "exit": exit, "agents": list(agents), **extra})
+    return path
 
 
 def test_plan_resolves_variants_without_creating_run_directories(matrix, tmp_path):
@@ -376,6 +385,7 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     if scenario == "failed_step":
         trial["step_results"] = [{"exception_info": {"exception_type": "AgentTimeoutError"}}]
     write_json(artifact, trial)
+    _worker_record(run)
     released, ended = False, False
 
     def http(request):
@@ -460,6 +470,9 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     ("team", 4, 1, "not-started", 1.0),
     ("team", 4, 0, "CancelledError", None),
     ("serial", 1, 1, None, 1.0),
+    ("team", 1, 1, "replaced-winner", None),
+    ("team", 1, 1, "cancelled-allocation", 1.0),
+    ("team", 1, 1, "peer-node-fail", None),
 ])
 def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, started,
                                                   winner_reward, peer_error, expected):
@@ -502,9 +515,14 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
                 trial_result(trial, trial.name, reward=None, error=peer_error)
             else:
                 trial_result(trial, trial.name, reward=winner_reward if index == 0 else 0)
-        record = base / results.WORKERS / "worker-1/incarnation.json"
-        record.parent.mkdir(parents=True)
-        write_json(record, {"worker": "worker-1", "job_id": "555", "exit": "drained", "agents": names})
+        peer_slot = peer_error in {"cancelled-allocation", "peer-node-fail"}
+        _worker_record(run, agents=names[:1] if peer_slot else names)
+        if peer_error == "replaced-winner":
+            _worker_record(run, agents=[winner], job="554", incarnation="old")
+        if peer_slot:
+            launch = run / "launch" / f"worker-2-{'a' * 32}.env"
+            launch.parent.mkdir(parents=True)
+            launch.write_text("WORKER_ID=worker-2\n")
 
     if drained:
         keep_results()
@@ -544,9 +562,18 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
             assert controller in argv and drained
             stopped = True
             return CompletedProcess(argv, 0, "", "")
-        assert argv[0] == "sacct" and stopped and "worker-1" in argv
+        assert argv[0] == "sacct" and stopped
+        if "-X" not in argv:
+            assert argv[argv.index("--jobs") + 1] == "556.batch"
+            return CompletedProcess(argv, 0, "", "")
+        assert "worker-1" in argv[argv.index("--name") + 1].split(",")
         accounted = True
-        return CompletedProcess(argv, 0, "worker-1|555|COMPLETED|0:0\n", "")
+        rows = "worker-1|555|COMPLETED|0:0\n"
+        if peer_error in {"cancelled-allocation", "peer-node-fail"}:
+            assert "worker-2" in argv[argv.index("--name") + 1].split(",")
+            state = "CANCELLED by 1000" if peer_error == "cancelled-allocation" else "NODE_FAIL"
+            rows += f"worker-2|556|{state}|0:0\n"
+        return CompletedProcess(argv, 0, rows, "")
 
     monkeypatch.setattr(client, "connect", lambda _: httpx.Client(
         base_url="https://controller.example", transport=httpx.MockTransport(http)))
@@ -556,7 +583,8 @@ def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, st
     assert stopped and accounted
     attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
     assert attempt.success == {"agent": winner, "trial_id": task_success["trial_id"]}
-    assert attempt.failure == ("missing_or_failed_trials" if expected is None else None)
+    failure = {"replaced-winner": "worker_replacement", "peer-node-fail": "node_fail"}.get(peer_error)
+    assert attempt.failure == (failure or ("missing_or_failed_trials" if expected is None else None))
     if expected is not None:
         arm = "Team@4" if mode == "team" else "serial"
         out = tmp_path / "export"
@@ -617,6 +645,8 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
             swarms[name] = {"released": False, 'spec': submitted, 'count': count}
             if egress and name.endswith("-r0"):
                 return httpx.Response(200, json={})
+            run = root / name.rsplit("-", 2)[1] / name
+            _worker_record(run, agents=[f"agent-{n:03d}" for n in range(1, count + 1)])
             for number in range(1, count + 1):
                 agent = f'agent-{number:03d}'
                 trial = Path(root, name.rsplit("-", 2)[1], name, "results", name, agent,
@@ -1010,31 +1040,40 @@ def test_an_attempt_keeps_shell_values_but_never_secrets(matrix, tmp_path, monke
     assert values["CTL_NO_REQUEUE"] == "1" and values["LEGION_END_CHECK_S"] == "0"  # sweep ends it
 
 
-def test_sweep_ends_stuck_agent_after_loop_stopped_and_scores_completed(matrix, tmp_path, monkeypatch):
-    """Once every loop has stopped past stuck_timeout and the remaining agent is still working
-    in a stuck turn (or already stuck), the sweep interrupts and drains cleanly, records a
-    completed receipt with a clear note, and legion.results scores it as completed."""
-    from datetime import UTC, datetime, timedelta
-
+@pytest.mark.parametrize("selector_state, expected", [
+    (None, None),
+    ("ready", None),
+    ("final", "selector_incomplete"),
+    ("unrecorded", "selector_incomplete"),
+    ("replacement", "worker_replacement"),
+])
+def test_sweep_settles_stuck_ended_runs_after_drain(matrix, tmp_path, monkeypatch, selector_state, expected):
     matrix.write_text(
         "run_timeout: 2h\nstuck_timeout: 15m\nmatrix:\n  trial:\n    a:\n"
         "      task:\n        selector: task-a\n"
     )
+    count = 2 if selector_state else 1
+    if selector_state:
+        spec = matrix.parent / "spec.yaml"
+        spec.write_text(spec.read_text().replace("count: 1", "count: 2")
+                        + "mode: parallel\nselector:\n  enabled: true\n")
     root = tmp_path / "runs"
     _, run = _record(root, matrix, "running")
     host = run / "hosts" / "controller.host"
     host.parent.mkdir()
     host.write_text("https://controller.example")
-    trial_dir = run / "results" / run.name / "agent-001" / "trials" / f"{run.name}-agent-001-t1"
-    trial_dir.mkdir(parents=True)
-    write_json(trial_dir / "result.json", {
-        "task_name": "task-a", "exception_info": None,
-        "verifier_result": {"rewards": {"reward": 1.0}},
-    })
-    (trial_dir / "verifier").mkdir()
-    write_json(trial_dir / "verifier" / "grade.json", {"submission": "42"})
+    agents = [f"agent-{n:03d}" for n in range(1, count + 1)]
+    for agent in agents:
+        trial_dir = run / "results" / run.name / agent / "trials" / f"{run.name}-{agent}-t1"
+        trial_result(trial_dir, trial_dir.name, reward=1)
+        (trial_dir / "verifier").mkdir()
+        write_json(trial_dir / "verifier/grade.json", {"submission": "42"})
+    _worker_record(run, agents=agents)
+    if selector_state == "replacement":
+        _worker_record(run, agents=agents, job="554", incarnation="old")
     stopped_at = (datetime.now(UTC) - timedelta(minutes=20)).isoformat()
     pause_calls: list[dict] = []
+    selection = []
     released, ended = False, False
 
     def http(request):
@@ -1044,18 +1083,19 @@ def test_sweep_ends_stuck_agent_after_loop_stopped_and_scores_completed(matrix, 
             return httpx.Response(200, json={"ok": True, "process": 1})
         if path == f"/swarms/{run.name}":
             return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
-                "agents_total": 1, "pending_prompts": 0,
+                "agents_total": count, "pending_prompts": 0,
                 "released": {"unsynced": {}} if released else None,
                 "types": {"role": {
-                    "loop": {"state": "done", "stopped_at": stopped_at},
-                    "replicas": 1, "health": "ok",
-                    "agents_by_state": {"working": 1},
+                    "loop": {"state": "final" if selector_state == "final" else "done",
+                             "stopped_at": stopped_at},
+                    "replicas": count, "health": "ok",
+                    "agents_by_state": {"working": count},
                 }},
             }})
         if path == "/workers":
             return httpx.Response(200, json=[{
                 "id": "worker-1", "job_id": None if released else "555",
-                "agents": ["agent-001"], "crashes": 0,
+                "agents": agents, "crashes": 0,
             }])
         if path == f"/swarms/{run.name}/loop":
             return httpx.Response(200, json=[{"per_agent": {"agent-001": {"done_reason": "until"}}}])
@@ -1063,6 +1103,17 @@ def test_sweep_ends_stuck_agent_after_loop_stopped_and_scores_completed(matrix, 
             pause_calls.append(json.loads(request.content))
             released = True
             return httpx.Response(200, json={})
+        if path == f"/swarms/{run.name}/selection":
+            assert released and not ended and selector_state in {"ready", "unrecorded"}
+            selection.append(path)
+            if selector_state == "unrecorded":
+                return httpx.Response(200, json={"recorded": False})
+            selected = {"agent": agents[0], "trial": f"{run.name}-{agents[0]}-t1"}
+            (run / latency.RECORD).write_text(latency.dumps([{
+                "format": latency.FORMAT, "agent": latency.SELECTOR, "after": agents,
+                "model": "judge", "sources": 1, "skipped": 0, "selected": selected,
+            }]))
+            return httpx.Response(200, json={"recorded": True, "selected": selected})
         if path == "/swarms":
             return httpx.Response(200, json=[{"swarm": run.name, "released": released}])
         if path == "/checkpoint":
@@ -1073,8 +1124,9 @@ def test_sweep_ends_stuck_agent_after_loop_stopped_and_scores_completed(matrix, 
         nonlocal ended
         controller = ops._job_name("controller", run)
         stdout = ""
-        if argv[0] == "squeue" and controller in argv[argv.index("-n") + 1].split(",") and not ended:
-            stdout = "RUNNING\n"
+        if argv[0] == "squeue":
+            if controller in argv[argv.index("-n") + 1].split(",") and not ended:
+                stdout = "RUNNING\n"
         elif argv[0] == "scancel":
             ended = True
         elif argv[0] == "sacct":
@@ -1086,18 +1138,25 @@ def test_sweep_ends_stuck_agent_after_loop_stopped_and_scores_completed(matrix, 
     ))
     monkeypatch.setattr(ops, "_slurm", slurm)
     result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
-    assert result.exit_code == 0, result.output
-    assert len(pause_calls) == 1
+    assert result.exit_code == int(expected is not None), result.output
+    assert len(pause_calls) == 1 and ended
     assert (pause_calls[0]["release"], pause_calls[0]["interrupt"], pause_calls[0]["reason"]) == (
         True, True, "stuck_agent",
     )
-    receipt = json.loads((run / "attempt.json").read_text())
-    assert receipt["phase"] == "completed" and receipt["stuck_ended"] is True
-    assert "stuck agent" in receipt["note"]
+    receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert receipt.stuck_ended and receipt.failure == expected
+    assert len(selection) == int(selector_state in {"ready", "unrecorded"})
+    assert receipt.selector_recorded is (selector_state == "ready")
+    if selector_state == "ready":
+        assert latency.read_selector(run / latency.RECORD)[0]["sources"] == 1
     loaded = results.load(run)
-    assert loaded.outcome is Outcome.COMPLETED
-    vote = results.majority_vote([loaded], by="run", k=1)
-    assert vote.scored == 1 and vote.maj_at_k == 1.0
+    if expected:
+        assert receipt.phase == "infrastructure_failure" and not loaded.outcome.completed
+    else:
+        assert receipt.phase == "completed" and "stuck agent" in receipt.note
+        assert loaded.outcome is Outcome.COMPLETED
+        vote = results.majority_vote([loaded], by="run", k=count)
+        assert vote.scored == 1 and vote.maj_at_k == 1.0
 
 
 def test_lost_controller_retries_attempt_without_pausing_other_cells(matrix, tmp_path, monkeypatch):
@@ -1147,6 +1206,7 @@ def test_lost_controller_retries_attempt_without_pausing_other_cells(matrix, tmp
                          "trials", f"{name}-agent-001-t1", "result.json")
             trial.parent.mkdir(parents=True)
             write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 1}}})
+            _worker_record(trial.parents[5], worker=f"{name}-worker-1")
             jobs.add(f"{name}-worker-1")
             return httpx.Response(200, json={})
         if path == f"/swarms/{name}" and name in swarms:
@@ -1256,10 +1316,19 @@ def test_sweep_abandon_cancels_jobs_and_marks_attempt_abandoned(matrix, tmp_path
     assert results.load(run).outcome is Outcome.WORKER_LOST
 
 
-def test_resume_draining_after_clean_down_completes_without_controller_lost(matrix, tmp_path, monkeypatch):
-    """If the driver stopped after ops.down() removed controller.host and ended the controller,
-    resuming the `draining` attempt verifies worker accounting and results instead of marking
-    it controller_lost."""
+@pytest.mark.parametrize("phase, recorded, added_slot, failure", [
+    ("draining", True, None, None),
+    ("draining", False, None, "worker_record_missing"),
+    ("draining", True, "attempted", None),
+    ("draining", True, "ambiguous", "worker_accounting_failed"),
+    ("draining", True, "allocated", "worker_record_missing"),
+    ("draining", True, "placed", "worker_replacement"),
+    ("completed", False, None, None),
+])
+def test_resume_after_clean_down_and_legacy_receipts(
+    matrix, tmp_path, monkeypatch, phase, recorded, added_slot, failure,
+):
+    """Resume checks worker evidence for open receipts. Historical completed receipts stay scoreable."""
     root = tmp_path / "runs"
     plan, run = _record(root, matrix, "draining")
     other = root / plan.cells[1].key / f"sweep-test-{plan.cells[1].key}-r0"
@@ -1267,48 +1336,80 @@ def test_resume_draining_after_clean_down_completes_without_controller_lost(matr
     write_json(other / "attempt.json", Attempt(phase="completed").model_dump())
     write_json(
         run / "attempt.json",
-        Attempt(phase="draining", workers={"worker-1": "555"}, agents=["agent-001"]).model_dump(),
+        Attempt(phase=phase, workers={"worker-1": "555"}, agents=["agent-001"]).model_dump(),
     )
     trial = run / "results" / run.name / "agent-001" / "trials" / "t1" / "result.json"
     trial.parent.mkdir(parents=True)
     write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 1.0}}})
 
+    if recorded:
+        _worker_record(run)
+    if added_slot:
+        launch = run / "launch" / f"worker-2-{'b' * 32}.env"
+        launch.parent.mkdir()
+        launch.write_text("WORKER_ID=worker-2\n")
+        if added_slot == "ambiguous":
+            launch.with_name(f"worker-2-{'c' * 32}.env").write_text("WORKER_ID=worker-2\n")
+    if added_slot == "placed":
+        _worker_record(run, worker="worker-2", job="556", incarnation="b" * 32)
+
     def slurm(*argv):
-        stdout = "worker-1|555|COMPLETED|0:0\n" if argv[0] == "sacct" else ""
+        assert phase != "completed", "historical completed receipts must not query Slurm"
+        stdout = ""
+        if argv[0] == "sacct":
+            names = argv[argv.index("--name") + 1].split(",")
+            assert ("worker-2" in names) == bool(added_slot)
+            stdout = "worker-1|555|COMPLETED|0:0\n"
+            if added_slot in {"allocated", "placed"}:
+                stdout += "worker-2|556|COMPLETED|0:0\n"
         return CompletedProcess(argv, 0, stdout, "")
 
     monkeypatch.setattr(ops, "_slurm", slurm)
     result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == int(failure is not None), result.output
     receipt = json.loads((run / "attempt.json").read_text())
-    assert receipt["phase"] == "completed" and receipt["failure"] is None
-    assert results.load(run).outcome is Outcome.COMPLETED
+    assert receipt["phase"] == ("infrastructure_failure" if failure else "completed")
+    assert receipt["failure"] == failure
+    expected_outcome = {None: Outcome.COMPLETED, "worker_replacement": Outcome.WORKER_REPLACED,
+                        "worker_accounting_failed": Outcome.WORKER_REPLACED}
+    assert results.load(run).outcome is expected_outcome.get(failure, Outcome.WORKER_LOST)
 
 
-@pytest.mark.parametrize("sacct_row, records, graded, expected_failure", [
-    # Drained then cancelled by controller (after exit grace or race): clean when Trials graded.
-    ("CANCELLED by 1000|0:15", [("inc-1", "555", "drained")], True, None),
-    ("CANCELLED+|0:0", [("inc-1", "555", "drained")], True, None),
-    ("CANCELLED by 1000|0:0", [("inc-1", "555", "drained")], False, "missing_or_failed_trials"),
-    # Cancelled before drain (no record, no exit, preempted, wrong job_id, or relaunched): infra.
-    ("CANCELLED by 1000|0:15", [], True, "worker_accounting_failed"),
-    ("CANCELLED by 1000|0:15", [("inc-1", "555", None)], True, "worker_accounting_failed"),
-    ("CANCELLED by 0|0:0", [("inc-1", "555", "preempted")], True, "worker_accounting_failed"),
-    ("CANCELLED by 1000|0:0", [("inc-1", "554", "drained")], True, "worker_accounting_failed"),
-    ("CANCELLED by 1000|0:0", [("inc-1", "554", None), ("inc-2", "555", "drained")], True,
-     "worker_accounting_failed"),
-    # Preemption, OOM, node failure and timeout stay infra failures regardless of incarnation record.
-    ("PREEMPTED|0:75", [("inc-1", "555", "preempted")], True, "worker_accounting_failed"),
-    ("OUT_OF_MEMORY|0:125", [("inc-1", "555", "drained")], True, "worker_accounting_failed"),
-    ("NODE_FAIL|0:0", [("inc-1", "555", "drained")], True, "worker_accounting_failed"),
-    ("TIMEOUT|0:0", [("inc-1", "555", "drained")], True, "worker_accounting_failed"),
+@pytest.mark.parametrize("sacct_row, records, batch, graded, expected_failure", [
+    ("COMPLETED|0:0", [("555", "drained")], "", True, None),
+    ("COMPLETED|0:0", [("555", "drained", "memory")], "", True, None),
+    ("COMPLETED|0:0", [("555", "preempted")], "", True, "worker_preempted"),
+    ("COMPLETED|0:0", [("555", None)], "", True, "worker_exit_missing"),
+    ("COMPLETED|0:0", [("554", "preempted"), ("555", "drained")], "", True, "worker_preempted"),
+    ("COMPLETED|0:0", [("554", "drained"), ("555", "drained")], "", True, "worker_replacement"),
+    ("COMPLETED|0:0", [None], "", True, "worker_record_invalid"),
+    ("COMPLETED|0:0", [("555", "drained", None, "other-worker")], "", True, "worker_identity_conflict"),
+    ("CANCELLED by 1000|0:15", [("555", "drained")], "", True, None),
+    ("CANCELLED+|0:0", [("555", "drained")], "999.batch|FAILED|75:0", True, None),
+    ("CANCELLED by 1000|0:0", [("555", "drained")], "555.batch|FAILED|1:0", True, "worker_accounting_failed"),
+    ("CANCELLED by 1000|0:0", [("555", "drained")], "", False, "missing_or_failed_trials"),
+    ("CANCELLED by 1000|0:15", [], "", True, "worker_record_missing"),
+    ("CANCELLED by 1000|0:15", [("555", None)], "", True, "worker_exit_missing"),
+    ("CANCELLED by 0|0:0", [("555", "preempted", "SIGTERM")],
+     "554.batch|OUT_OF_MEMORY|0:125\n555.extern|OUT_OF_MEMORY|0:125\n555.batch|FAILED|75:0",
+     True, "worker_preempted"),
+    ("CANCELLED by 0|0:0", [("555", "preempted", "memory")],
+     "555.batch|FAILED|75:0", True, "worker_memory_pressure"),
+    ("CANCELLED by 0|0:0", [("555", None, "memory")],
+     "555.batch|FAILED|75:0", True, "worker_memory_pressure"),
+    ("CANCELLED by 0|0:0", [],
+     "555.batch|OUT_OF_MEMORY|0:125", True, "worker_oom"),
+    ("CANCELLED by 1000|0:0", [("554", "drained")], "", True, "worker_identity_conflict"),
+    ("CANCELLED by 1000|0:0", [("554", None), ("555", "drained")], "", True, "worker_replacement"),
+    ("PREEMPTED|0:75", [("555", "preempted")], "", True, "worker_preempted"),
+    ("OUT_OF_MEMORY|0:125", [], "", True, "worker_oom"),
+    ("OUT_OF_MEMORY|0:125", [("555", "preempted", "memory")], "", True, "worker_oom"),
+    ("NODE_FAIL|0:0", [("555", "drained")], "", True, "node_fail"),
+    ("TIMEOUT|0:0", [("555", "drained")], "", True, "worker_accounting_failed"),
 ])
-def test_worker_accounting_distinguishes_drained_cancel_from_failures(
-    matrix, tmp_path, monkeypatch, sacct_row, records, graded, expected_failure,
+def test_worker_settlement_requires_graded_trials_clean_accounting_and_a_single_drain(
+    matrix, tmp_path, monkeypatch, sacct_row, records, batch, graded, expected_failure,
 ):
-    """A CANCELLED worker counts as clean only when its single incarnation record says
-    `exit: drained` for the same job_id (and its Trials were graded); any cancellation before
-    drain, replacement, preemption, OOM, node failure or timeout stays an infrastructure failure."""
     matrix.write_text("run_timeout: 10s\nmatrix:\n  trial:\n    a:\n"
                       "      task:\n        selector: task-a\n")
     root = tmp_path / "runs"
@@ -1316,8 +1417,12 @@ def test_worker_accounting_distinguishes_drained_cancel_from_failures(
     real_slurm = ops._slurm
 
     def slurm(*argv):
-        if argv[0] == "sacct":
+        if argv[0] == "sacct" and "-X" in argv:
+            assert "--jobs" not in argv
             return CompletedProcess(argv, 0, f"worker-1|555|{sacct_row}\n", "")
+        if argv[0] == "sacct":
+            assert argv[argv.index("--jobs") + 1] == "555.batch"
+            return CompletedProcess(argv, 0, batch, "")
         return real_slurm(*argv)
 
     monkeypatch.setattr(ops, "_slurm", slurm)
@@ -1331,20 +1436,31 @@ def test_worker_accounting_distinguishes_drained_cancel_from_failures(
             response = transport.handle_request(request)
             if request.method == "PUT" and request.url.path.startswith("/swarms/"):
                 name = request.url.path.split("/")[2]
-                attempt_dir = root / name.rsplit("-", 2)[1] / name
+                run = root / name.rsplit("-", 2)[1] / name
                 if not graded:
-                    trial = (attempt_dir / "results" / name / "agent-001" / "trials"
+                    trial = (run / "results" / name / "agent-001" / "trials"
                              / f"{name}-agent-001-t1" / "result.json")
                     write_json(trial, {"exception_info": {"exception_type": "RuntimeError"}})
-                for inc, job_id, exit_reason in records:
-                    rec_path = (attempt_dir / "results" / name / "_workers" / "worker-1"
-                                / f"{inc}.json")
-                    rec_path.parent.mkdir(parents=True, exist_ok=True)
-                    write_json(
-                        rec_path,
-                        {"worker": "worker-1", "job_id": job_id, "exit": exit_reason,
-                         "agents": ["agent-001"]},
-                    )
+                path = run / "results" / name / results.WORKERS / "worker-1/inc-1.json"
+                path.unlink()
+                for i, record in enumerate(records, 1):
+                    if record is None:
+                        path.write_text("{incomplete")
+                        continue
+                    job, exit, *extra = record
+                    reason = extra[0] if extra else None
+                    worker = extra[1] if len(extra) > 1 else "worker-1"
+                    path = _worker_record(run, job=job, exit=exit, exit_reason=reason, incarnation=f"inc-{i}")
+                    if worker != "worker-1":
+                        write_json(path, json.loads(path.read_text()) | {"worker": worker})
+                    if reason == "SIGTERM":
+                        # The controller asked Slurm to cancel only after the worker signalled.
+                        write_json(path, json.loads(path.read_text()) | {
+                            "exit_requested_at": (datetime.now(UTC) - timedelta(seconds=10)).isoformat(),
+                        })
+                        marker = run / "launch/cancelled" / job
+                        marker.parent.mkdir(parents=True, exist_ok=True)
+                        marker.touch()
             return response
 
         return httpx.Client(base_url="https://controller.example",
@@ -1363,6 +1479,82 @@ def test_worker_accounting_distinguishes_drained_cancel_from_failures(
         assert loaded.outcome is Outcome.COMPLETED, loaded.reasons
     else:
         assert not loaded.outcome.completed, loaded
+        assert expected_failure in loaded.run_reasons[0]
+    if expected_failure in {"worker_oom", "worker_memory_pressure", "node_fail"}:
+        assert loaded.outcome is Outcome.WORKER_LOST
+    if expected_failure == "worker_preempted":
+        assert loaded.outcome is Outcome.PREEMPTED
+    if batch and "555.batch|FAILED|75:0" in batch:
+        receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
+        [allocation] = receipt.worker_accounting["worker-1"]
+        [step] = allocation.batch
+        assert (step.state, step.exit_code) == ("FAILED", "75:0")
+        assert loaded.workers[0].incarnations[0].exit_reason == records[0][2]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("oom", [False, True])
+def test_first_worker_cause_survives_unsynced_teardown_and_late_cancellation(
+    matrix, tmp_path, monkeypatch, reverse, oom,
+):
+    matrix.write_text("matrix:\n  trial:\n    a: {}\n")
+    root = tmp_path / "runs"
+    _fake_cluster(monkeypatch, root, crash=True)
+    connect_fake, slurm_fake = client.connect, ops._slurm
+    interrupted = False
+    cause = "worker_oom" if oom else "worker_crash"
+
+    def connect(env):
+        transport = connect_fake(env)._transport
+
+        def respond(request):
+            nonlocal interrupted
+            route = request.url.path
+            response = transport.handle_request(request)
+            if route == "/workers":
+                workers = response.json()
+                workers.append({"id": "worker-2", "job_id": None if interrupted else "556",
+                                "agents": [], "crashes": 0})
+                return httpx.Response(200, json=workers[::-1] if reverse else workers)
+            if route.endswith("/pause"):
+                assert json.loads(request.content)["interrupt"] is True
+                name = route.split("/")[2]
+                run = next(root.glob(f"*/{name}"))
+                saved = Attempt.model_validate_json((run / "attempt.json").read_text())
+                assert saved.failure == cause and saved.cleanup_started_at is not None
+                interrupted = True
+                _worker_record(run, exit="preempted", exit_reason="SIGTERM")
+            if route.startswith("/swarms/") and route.count("/") == 2 and interrupted:
+                data = response.json()
+                data["status"]["released"]["unsynced"] = {"agent-001": "interrupted"}
+                return httpx.Response(200, json=data)
+            return response
+
+        return httpx.Client(base_url="https://controller.example", transport=httpx.MockTransport(respond))
+
+    def slurm(*argv):
+        if argv[0] != "sacct":
+            return slurm_fake(*argv)
+        if "-X" not in argv:
+            # The worker's exit 75 is observable only after the driver's interruption.
+            return CompletedProcess(argv, 0, "555.batch|FAILED|75:0\n" if interrupted else "", "")
+        state = "CANCELLED by 1000|0:0" if interrupted else (
+            "NODE_FAIL|0:0|2026-12-12T11:02:00" if oom else "RUNNING|0:0")
+        failed = "OUT_OF_MEMORY|0:125|2026-12-12T11:01:00" if oom else "COMPLETED|0:0"
+        allocations = [f"worker-1|555|{state}", f"worker-2|556|{failed}"]
+        return CompletedProcess(argv, 0, "\n".join(allocations[::-1] if reverse else allocations), "")
+
+    monkeypatch.setattr(client, "connect", connect)
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(root)])
+    assert result.exit_code == 1, result.output
+    [receipt] = root.glob("*/*/attempt.json")
+    attempt = Attempt.model_validate_json(receipt.read_text())
+    assert (attempt.phase, attempt.failure) == ("infrastructure_failure", cause)
+    assert results.load(receipt.parent).outcome is Outcome.WORKER_LOST
+    if oom:
+        [allocation] = attempt.worker_accounting["worker-2"]
+        assert (allocation.job_id, allocation.state, allocation.exit_code) == ("556", "OUT_OF_MEMORY", "0:125")
 
 
 @pytest.mark.parametrize(("verify_wait", "wait"), [
@@ -1495,6 +1687,7 @@ def test_controller_death_during_final_checkpoint_recovers_cell_without_stopping
                          "trials", f"{name}-agent-001-t1", "result.json")
             trial.parent.mkdir(parents=True)
             write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 1}}})
+            _worker_record(trial.parents[5], worker=f"{name}-worker-1")
             jobs.add(f"{name}-worker-1")
             return httpx.Response(200, json={})
         if path == f"/swarms/{name}" and name in swarms:

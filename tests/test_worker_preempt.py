@@ -61,12 +61,12 @@ def fast_backoff(monkeypatch):
     monkeypatch.setattr(wmain, "_retry_delay", lambda attempt, retry_after: 0.01)
 
 
-def make(tmp_path, ctrl, store, *, budget=20.0, turn_time=0.05, adapters=None):
+def make(tmp_path, ctrl, store, *, budget=20.0, turn_time=0.05, adapters=None, incarnation=None):
     cfg = WorkerConfig(url="http://controller", token="tok", worker_id=WID, swarm="sw",
                        type="researcher", deadline=utcnow() + timedelta(hours=1), bucket=None,
                        work_root=tmp_path / "agents", heartbeat_interval=0.1,
                        flush_interval=0.05, sync_interval=3600, poll_min_interval=0.02,
-                       drain_budget=budget)
+                       drain_budget=budget, incarnation=incarnation)
     adapters = adapters if adapters is not None else {}
 
     def factory(name, sp):
@@ -82,7 +82,9 @@ def names(n=N_AGENTS):
     return [f"researcher-{i:04d}" for i in range(n)]
 
 
-async def test_sigusr1_preempts_within_budget_and_restart_restores(tmp_path):
+async def test_sigusr1_preempts_within_budget_and_restart_restores(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
+    monkeypatch.setenv("SWARM", "sw")
     store = SlowStore()
     ctrl = FakeController()
     s = spec(idle_grace="10s", turn_timeout="10m")
@@ -90,7 +92,7 @@ async def test_sigusr1_preempts_within_budget_and_restart_restores(tmp_path):
         [AssignCommand(agent=n, type="researcher", spec=s, restore=False) for n in names()],
         [PromptCommand(agent="researcher-0000", prompt_id="p1", text="a very long turn")],
     ]
-    worker, adapters, sync = make(tmp_path, ctrl, store, turn_time=600)
+    worker, adapters, sync = make(tmp_path, ctrl, store, turn_time=600, incarnation="inc-1")
     run = asyncio.create_task(worker.run())
     await until(lambda: len(adapters) == N_AGENTS and worker.agents["researcher-0000"].turn_id,
                 timeout=5)
@@ -101,7 +103,15 @@ async def test_sigusr1_preempts_within_budget_and_restart_restores(tmp_path):
 
     t0 = time.monotonic()
     os.kill(os.getpid(), signal.SIGUSR1)
+    await until(lambda: worker.preempted)
+    path = tmp_path / "results/sw/_workers" / WID / "inc-1.json"
+    record = json.loads(path.read_text())
+    assert record["exit"] is None and record["exit_reason"] == "SIGUSR1"
+    assert record["exit_requested_at"]
+
     code = await asyncio.wait_for(run, 25)
+    record = json.loads(path.read_text())
+    assert (record["exit"], record["exit_reason"]) == ("preempted", "SIGUSR1")
     took = time.monotonic() - t0
 
     assert code == PREEMPT_EXIT

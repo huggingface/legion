@@ -262,12 +262,15 @@ class IncarnationRecord:
         self.doc: dict[str, Any] = {
             "worker": worker, "job_id": os.environ.get("SLURM_JOB_ID"),
             "host": socket.gethostname(), "started_at": datetime.now(UTC).isoformat(),
-            "ended_at": None, "exit": None, "agents": []}
+            "ended_at": None, "exit": None, "exit_reason": None, "agents": []}
 
-    def write(self, agents: Iterable[str] = (), exit: str | None = None) -> None:
+    def write(self, agents: Iterable[str] = (), exit: str | None = None,
+              *, exit_reason: str | None = None) -> None:
         if self.path is None:
             return
         self.doc["agents"] = sorted(set(self.doc["agents"]) | set(agents))
+        if exit_reason is not None and self.doc["exit_reason"] is None:
+            self.doc.update(exit_reason=exit_reason, exit_requested_at=datetime.now(UTC).isoformat())
         if exit is not None:
             self.doc.update(exit=exit, ended_at=datetime.now(UTC).isoformat())
         try:
