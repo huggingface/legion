@@ -40,8 +40,12 @@ four solutions, giving S1, Vote@4, Pass@4 and Select@4 in the results. After the
 final round, the team selector reads each agent's latest Trial the same way and picks one,
 giving Team@4 and Select(Team@4). Select(Team@4)'s latency is the team's critical path plus
 the selector's calls, and its tokens are the team's plus the selector's. Export the team
-results before starting the serial sweep to match its output budget per problem. Without
-`--match-tokens`, serial uses its configured budget.
+results before starting the serial sweep to match its output budget per problem.
+`serial.yaml` defaults to 78,810 total output tokens, including the 2,048-token final turn,
+matching the Base Qwen/Qwen3.5-9B Team@4 realised mean across all 400 tasks. For other
+models (such as SFT checkpoints), override `--loop.while.agent_output_tokens <N>` on
+`legion sweep` or `legion launch`; for per-problem matching, use `--match-tokens <team-export>`
+on `legion sweep`.
 
 ```sh
 for mode in team parallel serial; do
