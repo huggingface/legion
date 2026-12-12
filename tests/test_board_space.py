@@ -35,6 +35,9 @@ class FakeApi:
     def __init__(self, board: Board):
         self.board, self.spaces, self.calls = board, set(), []
 
+    def bucket_info(self, bucket_id):
+        pass
+
     def repo_exists(self, repo_id, repo_type=None):
         return repo_id in self.spaces
 

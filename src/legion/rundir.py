@@ -630,6 +630,12 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
             nonlocal bucket_id, phase
             bucket_id = (cache.resolve_bucket(spec.bucket_id, spec.namespace, token) if cache else
                          retry(lambda: resolve_bucket_id(spec.bucket_id, spec.namespace, hub_api(token))))
+            try:
+                retry(lambda: hub_api(token).bucket_info(bucket_id), stop=cache.stop if cache else None)
+            except HfHubHTTPError as exc:
+                if getattr(exc.response, "status_code", None) == 404:
+                    return bucket_id, False
+                raise
             store = bucket_store(bucket_id, token)
             probe = f"{PROBE}-{secrets.token_hex(16)}"
             phase = "upload"

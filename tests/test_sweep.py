@@ -38,6 +38,11 @@ from .test_rundir import FakeBucket
 from .worker_fakes import MemoryStore
 
 
+@pytest.fixture(autouse=True)
+def fake_bucket_info(monkeypatch):
+    monkeypatch.setattr(huggingface_hub.HfApi, "bucket_info", lambda self, bucket_id: None)
+
+
 @pytest.fixture
 def matrix(tmp_path):
     experiment = tmp_path / "experiment"

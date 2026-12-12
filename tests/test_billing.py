@@ -267,7 +267,7 @@ def test_init_reports_a_missing_bucket_without_creating_it(monkeypatch):
         raise HfHubHTTPError("missing", response=httpx.Response(
             404, request=httpx.Request("POST", "https://huggingface.co/api/buckets/launcher/runs")))
 
-    monkeypatch.setattr(hub, "batch_bucket_files", missing)
+    monkeypatch.setattr(hub, "bucket_info", missing, raising=False)
     spec = SwarmSpec.model_validate({**make_spec().model_dump(), "namespace": "",
                                      "bucket_id": "runs"})
     check = rundir.check_bucket(spec, {"HF_TOKEN": "infrastructure-key"}, rundir.InitReport())

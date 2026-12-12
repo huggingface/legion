@@ -43,6 +43,7 @@ def offline(monkeypatch):
     """No Hub token from this machine; the network checks report what they would."""
     monkeypatch.setattr("huggingface_hub.get_token", lambda: None)
     monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr("huggingface_hub.HfApi.bucket_info", lambda self, bucket_id: None)
 
 
 def _folder(tmp_path, spec=SPEC):
@@ -276,6 +277,50 @@ def test_bucket_writable_reused_and_read_only(tmp_path, monkeypatch):
     c = rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rep)
     assert c.ok is False and "403" in c.detail
     assert rundir.check_bucket(spec, {}, rep).ok is None
+
+
+def test_missing_bucket_metadata_skips_upload_and_is_cached(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    calls = []
+
+    def missing(self, bucket_id):
+        calls.append((bucket_id, self.token))
+        request = hf_httpx.Request("GET", "https://huggingface.co/api/buckets/ns/sh")
+        raise HfHubHTTPError("missing", response=hf_httpx.Response(404, request=request))
+
+    monkeypatch.setattr("huggingface_hub.HfApi.bucket_info", missing)
+    monkeypatch.setattr(rundir, "bucket_store", lambda *args: pytest.fail("Xet was touched"))
+    cache = rundir.InitCache()
+    for _ in range(2):
+        check = rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport(), cache)
+        assert check.ok and "missing; will be created private" in check.detail
+    assert calls == [("ns/sh", "t")]
+
+
+@pytest.mark.parametrize("status", [401, 403, 500])
+def test_bucket_metadata_errors_fail_without_upload(tmp_path, monkeypatch, status):
+    def fail(self, bucket_id):
+        request = hf_httpx.Request("GET", "https://huggingface.co/api/buckets/ns/sh")
+        raise HfHubHTTPError(f"HTTP {status}", response=hf_httpx.Response(status, request=request))
+
+    monkeypatch.setattr("huggingface_hub.HfApi.bucket_info", fail)
+    monkeypatch.setattr("legion.hub_retry.time.sleep", lambda delay: None)
+    monkeypatch.setattr(rundir, "bucket_store", lambda *args: pytest.fail("Xet was touched"))
+    check = rundir.check_bucket(_spec(tmp_path), {"HF_TOKEN": "t"}, rundir.InitReport())
+    assert check.ok is False and f"HTTP {status}" in check.detail
+
+
+def test_xet_connection_404_is_reported_as_failure(tmp_path, monkeypatch):
+    bucket = FakeBucket()
+
+    def fail(files):
+        raise ConnectionError("HTTP status client error (404 Not Found), domain: /xet-write-token")
+
+    monkeypatch.setattr(bucket, "upload", fail)
+    monkeypatch.setattr(rundir, "bucket_store", lambda *args: bucket)
+    check = rundir.check_bucket(_spec(tmp_path), {"HF_TOKEN": "t"}, rundir.InitReport())
+    assert check.ok is False and "ConnectionError" in check.detail and "404" in check.detail
+    assert not bucket.ops
 
 
 def test_sweep_bucket_cache_keeps_each_swarm_collision_check(tmp_path, monkeypatch):
