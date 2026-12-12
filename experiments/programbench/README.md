@@ -33,7 +33,7 @@ uv run legion export .legion/team-4-YYYYMMDD-HHMMSS --output_dir exports/team
 uv run legion results exports/team --metric reward
 ```
 
-For the 160 tasks, configure a [Slurm profile](../../docs/slurm.md), export `VENV` and `BUCKET_ID`, and use the same profile, endpoint and output root when resuming. The team sweep runs 16 CPUs and 32G per worker, the serial sweep 8 CPUs and 16G. Each sweep's `run_timeout` (4 hours for the team, 8 hours for `serial`) leaves 30 minutes past `run_timeout_seconds` for startup and grading. Export the team results before starting the serial sweep: `--match-tokens` caps each serial task's output tokens at the team's total output tokens on that task, with the 6-hour limit still in force. Without `--match-tokens`, only the 6-hour limit bounds `serial`.
+For the 160 tasks, configure a [Slurm profile](../../docs/slurm.md), export `VENV` and `BUCKET_ID`, and use the same profile, endpoint and output root when resuming. The team sweep runs 17 CPUs and 32G per worker, the serial sweep 9 CPUs and 16G. Each sweep's `run_timeout` (4 hours for the team, 8 hours for `serial`) leaves 30 minutes past `run_timeout_seconds` for startup and grading. Export the team results before starting the serial sweep: `--match-tokens` caps each serial task's output tokens at the team's total output tokens on that task, with the 6-hour limit still in force. Without `--match-tokens`, only the 6-hour limit bounds `serial`.
 
 ```sh
 sweep_mode() {
