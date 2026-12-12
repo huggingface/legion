@@ -66,6 +66,16 @@ cancels that attempt's lingering Slurm jobs, marks only that attempt
 `infrastructure_failure` (`controller_lost`), retries it up to
 `infrastructure_retries`, and keeps the other attempts running.
 
+A failed checkpoint keeps the current attempt in `draining`, with its controller
+and any retained selector servers still owning their slots. The sweep retries
+checkpoint acknowledgement with backoff; other cells can use the available slots.
+On exhaustion, the attempt entry in `rows.jsonl` and `attempt.json` shows
+`checkpoint_blocked: true`. Run the same sweep command to re-arm recovery for
+that attempt. If both the controller and Slurm confirm the controller is gone,
+resume settles it as `controller_lost`. An explicit `--abandon` tries a
+checkpoint on a reachable controller before cancelling the attempt and reports
+when uncheckpointed state will be discarded.
+
 An agent whose worker cannot start its Trials leaves its loop with an infrastructure reason
 after 3 failed starts in a row ([loop](loop.md)). An example is `egress_probe_failed`, when
 Harbor's egress kernel probe keeps failing on that worker. The sweep ends the attempt at once

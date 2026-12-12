@@ -145,6 +145,9 @@ class Health:
         self.loops: Any = None  # the LoopEngine (pause / resume), set by create_app
         self.stuck_s = float(secrets.get("LEGION_STUCK_MIN", STUCK_S / 60)) * 60
         self._lock = threading.Lock()  # post_events (request threads) vs tick (a thread)
+        self._tick_lock = threading.Lock()
+        self._closed_sampler = False
+        self._last_tick = 0.0
         self._since: float | None = None  # first tick: "no event since" baseline after a restart
         self._last_event: dict[str, float] = {}  # agent -> when its last event arrived
         self._open: dict[str, dict[str, dict[str, int]]] = {}  # agent -> model -> message usage
@@ -358,15 +361,24 @@ class Health:
 
     def close(self, now: float) -> None:
         """At shutdown: a last snapshot, the open hour's rollups, run.json as ended."""
-        self.tick(now)
-        self._write_open_hour(now)
-        self.write_run(now, ended=True)
+        with self._tick_lock:
+            self._closed_sampler = True
+            now = max(now, self._last_tick)
+            self._tick(now)
+            self._write_open_hour(now)
+            self.write_run(now, ended=True)
 
     # ------------------------------------------------------------------ snapshots
     def tick(self, now: float) -> None:
         """One snapshot per swarm: kept in memory (30 s, 6 h) and as metrics/<swarm>/latest.json;
         every 5 min also stored slim (48 h) and appended to metrics/<swarm>/<date>T<HH>.jsonl,
         and the open hour's rollups rewritten."""
+        with self._tick_lock:
+            if not self._closed_sampler:
+                self._tick(now)
+
+    def _tick(self, now: float) -> None:
+        self._last_tick = now
         with self._lock:
             if self._since is None:
                 self._since = now

@@ -30,7 +30,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
+from concurrent.futures import Future, wait
 from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -39,6 +41,7 @@ from pathlib import Path
 from string import Template
 from threading import Lock
 from typing import Any
+from urllib.request import getproxies
 
 import yaml
 from harbor.utils.env import is_sensitive_env_key
@@ -46,10 +49,20 @@ from huggingface_hub.utils import HfHubHTTPError
 from pydantic import ValidationError
 
 from legion.buckets import bucket_url, resolve_bucket_id
-from legion.hub_retry import HubCooldown, HubStopped, retry, retry_delay, transient
+from legion.hub_retry import (
+    BucketBudget,
+    HubCooldown,
+    HubStopped,
+    bucket_budget,
+    retry,
+    retry_delay,
+    transient,
+)
 from legion.hub_retry import _chain as _causes
 from legion.models import (
     CommsSpec,
+    PreflightFailure,
+    PreflightResult,
     SwarmSpec,
     board_url_default,
     load_spec_yaml,
@@ -70,6 +83,7 @@ TOKENS = ("LEGION_TOKEN", "LEGION_WORLD_TOKEN", ADMIN_TOKEN_ENV)  # per-run, gen
 CTL_PORT = 7860  # what an old host-only controller.host means; host:port as written wins
 PROBE = ".legion-init-check"  # the bucket write probe, deleted again
 BOARD_ENV = "board.env"
+PROVIDER_COOLDOWN_S = 2.0  # share an exhausted probe across near-simultaneous preparations
 BOARD_WAIT_S = 900.0  # s init waits for a new board Space to build and answer
 _sleep = time.sleep  # tests replace it
 # The generic job scripts: in the wheel (pyproject force-include), else the checkout's scripts/slurm
@@ -85,6 +99,7 @@ class Check:
     detail: str = ""
     lines: list[str] = field(default_factory=list)
     warn: bool = False  # ok, but worth a look (e.g. Spot capacity short right now)
+    failures: list[PreflightFailure] = field(default_factory=list)
 
 
 @dataclass
@@ -99,13 +114,16 @@ class InitReport:
 
 
 class InitCache:
-    """Successful sweep-scoped task and bucket checks, protected across preparations."""
+    """Sweep-scoped task, bucket and provider checks, shared across preparations."""
 
     def __init__(self, stop=None, sweep_id=None):
         self.lock = Lock()
         self.values = {}
         self.locks = {}
         self.cooldowns = {}
+        self.provider_success: OrderedDict = OrderedDict()
+        self.provider_cooldowns: OrderedDict = OrderedDict()
+        self.provider_inflight: dict[tuple, Future[PreflightResult]] = {}
         self.stop = stop
         self.sweep_prefix = f"sweep-{sweep_id}-" if sweep_id else None
 
@@ -154,6 +172,50 @@ class InitCache:
             with self.lock:
                 self.values[cache_key] = value
             return deepcopy(value)
+
+    def provider(self, key, resolve) -> PreflightResult:
+        """Share a probe across cells. Store only verified successes in the success cache."""
+        if self.stop is not None and self.stop.is_set():
+            raise HubStopped("sweep stopped")
+        with self.lock:
+            for entries in (self.provider_success, self.provider_cooldowns):
+                if key in entries:
+                    expires, result = entries.pop(key)
+                    if time.monotonic() < expires:
+                        entries[key] = (expires, result)
+                        return result.model_copy(deep=True)
+            flight = self.provider_inflight.get(key)
+            owner = flight is None
+            if owner:
+                flight = self.provider_inflight[key] = Future()
+        if not owner:
+            while True:
+                if self.stop is not None and self.stop.is_set():
+                    raise HubStopped("sweep stopped")
+                done, _ = wait([flight], timeout=0.1)
+                if done:
+                    return flight.result().model_copy(deep=True)
+        try:
+            result = resolve()
+            with self.lock:
+                if result.ok:
+                    entries, ttl = self.provider_success, 60
+                elif result.failures and all(kind.transient for kind in result.failures):
+                    entries, ttl = self.provider_cooldowns, PROVIDER_COOLDOWN_S
+                else:
+                    return result
+                entries[key] = (time.monotonic() + ttl, result)
+                if len(entries) > 256:
+                    entries.popitem(last=False)
+            return result.model_copy(deep=True)
+        except BaseException as exc:
+            flight.set_exception(exc)
+            raise
+        finally:
+            with self.lock:
+                if not flight.done():
+                    flight.set_result(result)
+                self.provider_inflight.pop(key)
 
     def invalidate_missing_bucket(self, key):
         with self.acquire("bucket", key), self.lock:
@@ -531,6 +593,24 @@ def bucket_store(url: str, token: str):
     return HubBucketStore(url, token=token)
 
 
+def _bucket_call(store, call, cache: InitCache | None):
+    """The Hub store owns its retries. Other stores may provide single-shot operations."""
+    from legion.worker.sync import HubBucketStore
+
+    stop = cache.stop if cache else None
+    if isinstance(store, HubBucketStore):
+        if stop is not None and stop.is_set():
+            raise HubStopped("sweep stopped")
+        with bucket_budget(BucketBudget(stop=stop)):
+            try:
+                return call()
+            except TimeoutError as exc:
+                if stop is not None and stop.is_set():
+                    raise HubStopped("sweep stopped") from exc
+                raise
+    return retry(call, stop=stop)
+
+
 def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
                  cache: InitCache | None = None) -> Check:
     if not spec.bucket_id:
@@ -555,7 +635,7 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
             phase = "upload"
             try:
                 with tempfile.NamedTemporaryFile() as f:
-                    retry(lambda: store.upload([(Path(f.name), probe)]), stop=cache.stop if cache else None)
+                    _bucket_call(store, lambda: store.upload([(Path(f.name), probe)]), cache)
             except HfHubHTTPError as exc:
                 if getattr(exc.response, "status_code", None) == 404 and "/" in bucket_id:
                     return bucket_id, False
@@ -573,7 +653,7 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
                     retried |= transient(exc)
                     raise
 
-            retry(delete_probe, stop=cache.stop if cache else None)
+            _bucket_call(store, delete_probe, cache)
             return bucket_id, True
 
         if cache is None:
@@ -587,10 +667,10 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
         phase = "list"
         if cache and cache.sweep_prefix and spec.swarm.startswith(cache.sweep_prefix):
             paths = cache.get("prefix", (bucket_id, token, cache.sweep_prefix),
-                              lambda: retry(lambda: b.top_folders(cache.sweep_prefix), stop=cache.stop))
+                              lambda: _bucket_call(b, lambda: b.top_folders(cache.sweep_prefix), cache))
             found = spec.swarm if spec.swarm in paths else None
         else:
-            found = retry(lambda: b.first(f"{spec.swarm}/"), stop=cache.stop if cache else None)
+            found = _bucket_call(b, lambda: b.first(f"{spec.swarm}/"), cache)
     except HfHubHTTPError as e:
         if isinstance(e, HubStopped) or cache is not None and transient(e):
             raise
@@ -623,25 +703,43 @@ def check_tokens(data: Any, values: Mapping[str, str]) -> Check:
     return Check("tokens", True, f"{', '.join(names)} set in {RUN_ENV}")
 
 
-def check_providers(spec: SwarmSpec, env: Mapping[str, str]) -> Check:
+def check_providers(spec: SwarmSpec, env: Mapping[str, str], *, cache: InitCache | None = None) -> Check:
     import httpx
 
-    from legion.controller.preflight import run_preflight
+    from legion.controller.preflight import probe, probe_key, run_preflight
     from legion.ops import preflight_lines, provider_backed
 
     if not provider_backed(spec):
         return Check("providers", None, "no provider-backed models")
 
+    # The cache lives only in this driver process. A controller may use a different proxy,
+    # route or key, so its launch preflight must still run after its servers are ready.
+    reachability = (tuple(sorted(getproxies().items())), os.getenv("SSL_CERT_FILE"), os.getenv("SSL_CERT_DIR"))
+
+    async def shared(_client, model, key, types):
+        async def verify():
+            async with httpx.AsyncClient() as client:
+                return await probe(client, model, key, [])
+
+        result = await asyncio.to_thread(cache.provider, (reachability, probe_key(model, key)),
+                                         lambda: asyncio.run(verify()))
+        return result.model_copy(update={"model": model.qualified, "provider": model.provider_name,
+                                         "types": types})
+
     async def go():
         async with httpx.AsyncClient() as client:
-            return await run_preflight(spec, env, client)
+            if cache is None:
+                return await run_preflight(spec, env, client)
+            return await run_preflight(spec, env, client, resolve=shared)
 
     rep = asyncio.run(go())
     lines = preflight_lines([r.model_dump() for r in rep.results])
     unv = sum(r.unverified for r in rep.results)
     bad = sum(not r.ok and not r.unverified for r in rep.results)
+    failures = [cause for result in rep.results if not result.ok and not result.unverified
+                for cause in (result.failures or [PreflightFailure.configuration])]
     return Check("providers", rep.ok, f"{len(rep.results) - unv - bad} answered a tool call, "
-                 f"{unv} unverified (no key), {bad} failed", lines)
+                 f"{unv} unverified, {bad} failed", lines, failures=failures)
 
 
 def check_board(spec: SwarmSpec, env: Mapping[str, str], *, cache: InitCache | None = None) -> Check:
@@ -1057,9 +1155,8 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
         store = bucket_store(d.registry, token)
         with tempfile.TemporaryDirectory() as t:
             def load_rows():
-                got = [(r, Path(t) / r) for r in retry(lambda: store.list("runs/"),
-                                                      stop=cache.stop if cache else None) if r.endswith(".json")]
-                retry(lambda: store.download(got), stop=cache.stop if cache else None)
+                got = [(r, Path(t) / r) for r in _bucket_call(store, lambda: store.list("runs/"), cache) if r.endswith(".json")]
+                _bucket_call(store, lambda: store.download(got), cache)
                 return {r: json.loads(p.read_text(encoding="utf-8")) for r, p in got}
 
             # Other sweep processes can register a board while this sweep is running.
@@ -1073,7 +1170,7 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
                                  or datetime.now(UTC).isoformat(timespec="seconds"))
             f = Path(t) / "row.json"
             f.write_text(json.dumps(row, indent=1) + "\n", encoding="utf-8")
-            retry(lambda: store.upload([(f, rel)]), stop=cache.stop if cache else None)
+            _bucket_call(store, lambda: store.upload([(f, rel)]), cache)
     except Exception as e:
         if isinstance(e, HubStopped) or raise_transient and transient(e):
             raise
@@ -1338,7 +1435,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
         rep.checks.append(Check("roles", True, f"{len(roles)} Harbor role(s)", roles))
     secret_env = {**env, **values}
     rep.checks += [check_slots(spec), check_task(spec), check_bucket(spec, secret_env, rep, cache),
-                   check_providers(spec, secret_env), check_board(spec, secret_env, cache=cache),
+                   check_providers(spec, secret_env, cache=cache), check_board(spec, secret_env, cache=cache),
                    check_venv(secret_env), check_world(spec, secret_env, d)]
     # The duplicate-board check and dashboard write must remain atomic within this sweep.
     with cache.acquire("dashboard", spec.dashboard.registry) if cache and spec.dashboard else nullcontext():

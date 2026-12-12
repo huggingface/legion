@@ -316,8 +316,20 @@ the type's `resume_prompt`. Without the flag (a hard kill), the unrequested `CAN
 (after `compute.worker_unknown_after` of silence, 90 s by default); `TIMEOUT` is planned as
 before.
 
-The controller and `python -m legion.world serve` treat SIGUSR1 like SIGTERM, once (one final state push
-for the controller).
+The controller batch shell forwards a Spot SIGUSR1 to the controller. The controller
+uses `LEGION_SPOT_PUSH_TIMEOUT` (10 s by default) for its last state push, leaving time
+for the watcher and requeue. An orderly SIGTERM uses `LEGION_FINAL_PUSH_TIMEOUT` (30 s
+by default). Both budgets include publisher handoff and the last health sample.
+An explicit `legion stop --release` checkpoints before cancelling the Slurm job.
+When sending SIGTERM directly, allow for the final push and the controller's additional
+5 s request drain in the scheduler's shutdown window.
+
+Workers stop scheduling periodic publications when drain or preemption begins.
+Each agent's final publication follows any publisher already using its bucket paths.
+Orderly transfers can continue while they make progress, with bounded control-plane
+retries. Spot transfers use the remaining preemption budget.
+
+The world server handles SIGUSR1 and SIGTERM with the same once-only shutdown.
 
 ## Memory
 

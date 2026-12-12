@@ -254,7 +254,7 @@ async def test_a_trials_grading_and_the_exports_outlive_the_worker(world, tmp_pa
 
 
 async def test_a_failed_export_push_does_not_stop_the_worker(world, tmp_path):
-    """Two failed uploads (one retry) are logged; the host still closes."""
+    """A failed store upload is logged and the host still closes."""
     (tmp_path / "resources" / "exporting.py").write_text(EXPORTING)
     (tmp_path / "outside.txt").write_text("not an export")
     host, (a, *_) = agents(tmp_path, resources="\n  fake:\n    mount: false\n  exporting: {}")
@@ -268,7 +268,7 @@ async def test_a_failed_export_push_does_not_stop_the_worker(world, tmp_path):
 
     store = Down()
     await asyncio.wait_for(host.close(store, "host/_workers/w"), 30)
-    assert len(store.uploads) == 2 and store.files == {}
+    assert len(store.uploads) == 1 and store.files == {}
 
 
 async def test_one_task_per_agent_gives_each_trial_only_its_own(world, tmp_path, monkeypatch):

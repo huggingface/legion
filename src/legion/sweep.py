@@ -9,6 +9,7 @@ import itertools
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -28,7 +29,7 @@ import httpx
 import httpx2
 import yaml
 from huggingface_hub.errors import HfHubHTTPError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from legion import ops, results, rundir
 from legion.buckets import bucket_url
@@ -36,7 +37,15 @@ from legion.client import Client, ClientError
 from legion.controller.slurm import PREEMPT_EXIT, RUNNING, SCHEDULING
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
-from legion.hub_retry import HubCooldown, HubStopped, _chain, retry_at, retry_delay, transient
+from legion.hub_retry import (
+    HubCooldown,
+    HubStopped,
+    _chain,
+    retry_at,
+    retry_delay,
+    server_delay,
+    transient,
+)
 from legion.models import (
     DRAIN_HEADROOM_S,
     INFRA_STOP_REASONS,
@@ -56,6 +65,8 @@ _DRAIN_TIMEOUT = 15 * 60.0
 _CONTROLLER_LOST_GRACE = 60.0  # s to wait when a running controller stops answering while its job is still listed
 _PREP_TIMEOUT = 300.0
 _PREP_FAILURES = 4
+_CHECKPOINT_ATTEMPTS = 3
+_CHECKPOINT_BUDGET = 240.0
 _TEARDOWN_TIMEOUT = 60.0  # s to confirm cancelled attempt jobs leave squeue before settling
 _OPEN = {"preparing", "launching", "running", "draining"}
 
@@ -487,7 +498,8 @@ class Attempt(BaseModel):
     failure_detail: str | None = None
     failure_job_id: str | None = None
     failure_at: float | None = None
-    selector_recorded: bool = False
+    selector_recorded: bool = Field(default=False, validation_alias=AliasChoices(
+        "selector_recorded", "selection_recorded"))
     cancelled_peers: list[str] = Field(default_factory=list)
     note: str | None = None
     input_hash: str | None = None
@@ -500,9 +512,25 @@ class Attempt(BaseModel):
     stuck_ended: bool = False  # ended by stuck_timeout after every loop stopped (scoreable if verified)
     success: dict[str, str] | None = None  # the controller's accepted agent and Trial ID
     drained: bool = False  # worker release and drain completed
+    checkpoint_files: int | None = None
+    checkpoint_attempts: int = 0
+    checkpoint_deadline: float | None = None
+    checkpoint_retry_at: float | None = None
+    checkpoint_blocked: bool = False
     selector_server_held: bool = False  # the controller must remain live until selection
     selector_server_jobs: list[str] = Field(default_factory=list)
     selector_servers_cancelled: list[str] = Field(default_factory=list)
+
+
+    @property
+    def checkpoint_pending(self) -> bool:
+        return self.checkpoint_files is None and (
+            self.checkpoint_deadline is not None or self.checkpoint_attempts > 0 or self.checkpoint_blocked
+        )
+
+
+class _TransientProviderSetup(ValueError):
+    """The only failed init check was an exhausted transient provider probe."""
 
 
 class _Paused(Exception):
@@ -554,8 +582,14 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
         else:
             stage.rename(target)
     report = rundir.init(run, profile=None if is_yaml(profile) else profile, secrets_file=secrets_file, cache=cache)
-    if report.failed:
-        raise ValueError("legion init failed: " + ", ".join(c.name for c in report.checks if c.ok is False))
+    if failed := [c for c in report.checks if c.ok is False]:
+        kind = ValueError
+        if (len(failed) == 1 and failed[0].name == "providers" and failed[0].failures
+                and all(cause.transient for cause in failed[0].failures)):
+            kind = _TransientProviderSetup
+        details = [line for check in failed if check.name == "providers" for line in check.lines]
+        raise kind("legion init failed: " + ", ".join(c.name for c in failed)
+                   + (" (" + " | ".join(details) + ")" if details else ""))
     _keep_exported(plan, cell, run, secrets_file)
     api = _client(run)
     spec = ops.read_spec(str(target / "spec.yaml"), api.env_files, task_cache=cache)
@@ -646,6 +680,8 @@ def _teardown_attempt_jobs(
 def _already_drained(run: Path, attempt: Attempt) -> bool:
     """True when `ops.down()` already shut down this attempt's controller cleanly."""
     if attempt.failure == "controller_lost":
+        return False
+    if attempt.checkpoint_pending:
         return False
     return attempt.drained or (
         not _jobs_active(_control_jobs(run))
@@ -887,25 +923,68 @@ def drain_wait(spec: SwarmSpec | None) -> float:
     return max(_DRAIN_TIMEOUT, spec.stop_grace + DRAIN_HEADROOM_S)
 
 
-def _drain(run: Path, attempt: Attempt, stop: Event, *, expected: int,
-           keep_servers: bool = False, select: bool = False) -> None:
-    if attempt.failure == "controller_lost":
-        _cleanup_lost_controller(run, attempt, stop)
-        return
-    if _already_drained(run, attempt):
-        # A legacy open receipt may already have been torn down with a worker failure.
-        if attempt.failure:
-            attempt.cleanup_started_at = attempt.cleanup_started_at or 0.0
-        return
-    api = _client(run)
+def _checkpoint_delay(exc: ops.CheckpointError, failures: int) -> float:
+    base = min(40.0, 20.0 * 2 ** (failures - 1))
+    return max(base, server_delay(exc)) + random.uniform(0, base / 2)
+
+
+def _checkpoint_controller_gone(api: Client, run: Path) -> bool:
+    if api.answers():
+        return False
+    try:
+        return not _jobs_active([_control_jobs(run)[0]])
+    except (ops.SpecError, OSError):
+        return False  # An unavailable Slurm view cannot disprove ownership.
+
+
+def _checkpoint_attempt(api: Client, run: Path, attempt: Attempt, stop: Event,
+                        credentials: tuple[str, ...]) -> bool:
+    if attempt.checkpoint_files is not None:
+        return True
+    if attempt.checkpoint_deadline is None:
+        attempt.checkpoint_deadline = time.time() + _CHECKPOINT_BUDGET
+    while (attempt.checkpoint_attempts < _CHECKPOINT_ATTEMPTS
+           and time.time() < attempt.checkpoint_deadline):
+        if attempt.checkpoint_retry_at:
+            wake = min(attempt.checkpoint_retry_at, attempt.checkpoint_deadline)
+            while (remaining := wake - time.time()) > 0:
+                _check_stop(stop, min(remaining, 60))
+        _check_stop(stop)
+        remaining = attempt.checkpoint_deadline - time.time()
+        if remaining <= 0:
+            break
+        attempt.checkpoint_attempts += 1
+        _save(run, attempt)
+        try:
+            attempt.checkpoint_files = ops.checkpoint(api, run.name, timeout=min(70, remaining))
+        except ops.CheckpointError as exc:
+            if _checkpoint_controller_gone(api, run):
+                raise _ControllerLost("controller ended during checkpoint") from exc
+            attempt.checkpoint_retry_at = time.time() + _checkpoint_delay(exc, attempt.checkpoint_attempts)
+            attempt.note = _sweep_error(exc, credentials)
+            _save(run, attempt)
+        else:
+            attempt.checkpoint_retry_at = attempt.note = None
+            _save(run, attempt)
+            return True
+    if _checkpoint_controller_gone(api, run):
+        raise _ControllerLost("controller ended during checkpoint recovery")
+    attempt.checkpoint_blocked = True
+    attempt.note = "checkpoint retry budget exhausted; resume the sweep to retry the same attempt" + (
+        f" ({attempt.note})" if attempt.note else "")
+    _save(run, attempt)
+    return False
+
+
+def _release_for_checkpoint(api: Client, run: Path, attempt: Attempt, stop: Event, *,
+                            expected: int, select: bool) -> bool:
     status = _wait_controller_status(api, run, stop)
     if status is None:
         if _already_drained(run, attempt):
             if attempt.failure:
                 attempt.cleanup_started_at = attempt.cleanup_started_at or 0.0
-            return
-        _cleanup_lost_controller(run, attempt, stop)
-        return
+            return False
+        raise _ControllerLost("draining controller is no longer reachable")
     live_spec = ops.live_spec(api, run.name)
     deadline = time.monotonic() + drain_wait(live_spec)
 
@@ -914,56 +993,80 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, expected: int,
         if time.monotonic() >= deadline:
             raise _Paused("workers are still draining; resume to check again")
 
-    try:
-        if attempt.failure or attempt.stuck_ended:
-            _before_cleanup(run, attempt)
-        if not status.get("released") and not attempt.success:
-            api.stop(
-                run.name,
-                release=True,
-                interrupt=bool(attempt.failure or attempt.stuck_ended),
-                reason="stuck_agent" if attempt.stuck_ended and not attempt.failure else "sweep",
-            )
-        if ops.release_wait(api, run.name, progress=progress):
-            attempt.failure = attempt.failure or "unsynced_workers"
+    if attempt.failure or attempt.stuck_ended:
+        _before_cleanup(run, attempt)
+    if not status.get("released") and not attempt.success:
+        api.stop(
+            run.name,
+            release=True,
+            interrupt=bool(attempt.failure or attempt.stuck_ended),
+            reason="stuck_agent" if attempt.stuck_ended and not attempt.failure else "sweep",
+        )
+    if ops.release_wait(api, run.name, progress=progress):
+        attempt.failure = attempt.failure or "unsynced_workers"
+        _save(run, attempt)
+    if select and not attempt.failure:
+        _verify_cohort(run, attempt, stop, expected, wait_for_controller=False)
+        if not attempt.failure and not attempt.selector_recorded:
+            try:
+                if attempt.stuck_ended:
+                    released = api.swarm(run.name)["status"]
+                    if not released.get("released") or any(
+                        (row.get("loop") or {}).get("state") != "done"
+                        for row in released["types"].values() if row.get("replicas", 1)
+                    ):
+                        raise ClientError("selection requires release and finished loops", status=409)
+                worker = next(iter(live_spec.types.values()), None) if live_spec else None
+                result = api.finalize_selection(run.name, turn_timeout=worker.turn_timeout if worker else None)
+                if not result.get("recorded"):
+                    raise ClientError("the controller did not record selector calls", status=409)
+                attempt.selector_recorded = True
+            except ClientError as exc:
+                # The controller checks release, loops, sync and the bucket's graded Trials.
+                attempt.failure = "selector_incomplete" if exc.status == 409 else "selector_failed"
+                attempt.failure_detail = exc.detail or str(exc)
             _save(run, attempt)
-        if select and not attempt.failure:
-            _verify_cohort(run, attempt, stop, expected, wait_for_controller=False)
-            if not attempt.failure and not attempt.selector_recorded:
-                try:
-                    if attempt.stuck_ended:
-                        released = api.swarm(run.name)["status"]
-                        if not released.get("released") or any(
-                            (row.get("loop") or {}).get("state") != "done"
-                            for row in released["types"].values() if row.get("replicas", 1)
-                        ):
-                            raise ClientError("selection requires release and finished loops", status=409)
-                    worker = next(iter(live_spec.types.values()), None) if live_spec else None
-                    result = api.finalize_selection(run.name, turn_timeout=worker.turn_timeout if worker else None)
-                    if not result.get("recorded"):
-                        raise ClientError("the controller did not record selector calls", status=409)
-                    attempt.selector_recorded = True
-                except ClientError as exc:
-                    # The controller checks release, loops, sync and the bucket's graded Trials.
-                    attempt.failure = "selector_incomplete" if exc.status == 409 else "selector_failed"
-                    attempt.failure_detail = exc.detail or str(exc)
-                _save(run, attempt)
+    return True
+
+
+def _drain(run: Path, attempt: Attempt, stop: Event, *, expected: int, keep_servers: bool = False,
+           select: bool = False, credentials: tuple[str, ...] = ()) -> bool:
+    if attempt.checkpoint_blocked:
+        return False
+    if attempt.failure == "controller_lost":
+        _cleanup_lost_controller(run, attempt, stop)
+        return True
+    if _already_drained(run, attempt):
+        # A legacy open receipt may already have been torn down with a worker failure.
+        if attempt.failure:
+            attempt.cleanup_started_at = attempt.cleanup_started_at or 0.0
+        return True
+    api = _client(run)
+    try:
+        # A saved checkpoint attempt was written after worker release and selection.
+        if (attempt.checkpoint_files is None and not attempt.checkpoint_pending
+                and not _release_for_checkpoint(api, run, attempt, stop, expected=expected, select=select)):
+            return True
+        if not _checkpoint_attempt(api, run, attempt, stop, credentials):
+            return False
         if keep_servers and not attempt.failure:
             attempt.selector_server_held = True
         elif attempt.selector_server_held:
-            _release_selector_server(run, attempt)
+            _release_selector_server(run, attempt, checkpoint_files=attempt.checkpoint_files)
         else:
-            ops.down(api, run.name)
+            ops.down(api, run.name, checkpoint_files=attempt.checkpoint_files)
         attempt.drained = True
         _save(run, attempt)
-    except (ClientError, ops.SpecError) as exc:
-        if isinstance(exc, ClientError) and exc.status is not None:
-            raise
-        if isinstance(exc, ops.SpecError) and "final checkpoint failed" not in str(exc):
+        return True
+    except _ControllerLost:
+        _cleanup_lost_controller(run, attempt, stop)
+        return True
+    except ClientError as exc:
+        if exc.status is not None:
             raise
         if _wait_controller_status(_client(run), run, stop) is None:
             _cleanup_lost_controller(run, attempt, stop)
-            return
+            return True
         raise
 
 
@@ -1168,6 +1271,7 @@ def _before_cleanup(run: Path, attempt: Attempt) -> None:
 
 def _cleanup_lost_controller(run: Path, attempt: Attempt, stop: Event) -> None:
     attempt.failure = attempt.failure or "controller_lost"
+    attempt.checkpoint_blocked = False
     _save(run, attempt)
     _before_cleanup(run, attempt)
     _teardown_attempt_jobs(run, attempt, stop)
@@ -1311,6 +1415,18 @@ def _recorded_selection(run: Path, agents: list[str]) -> bool:
         raise _Paused("could not read the saved in-run selection; resume to reconcile the attempt") from None
 
 
+def _zero_job_preparation(run: Path, attempt: Attempt) -> bool:
+    """Preparing is saved before launch. Check for conflicting ownership evidence on disk and Slurm."""
+    try:
+        return (attempt.phase == "preparing" and not attempt.workers and not attempt.selector_server_held
+                and not _attempt_worker_names(run, attempt)
+                and not (run / "hosts" / "controller.host").exists()
+                and not _jobs_active(_control_jobs(run)))
+    except (ops.SpecError, OSError):
+        return False
+
+
+
 def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None,
                  stop: Event, cache: rundir.InitCache) -> bool:
     """True if settled. False leaves the receipt at its current phase for reconciliation."""
@@ -1319,6 +1435,12 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         fresh = attempt.phase == "preparing"
         if fresh:
             _check_stop(stop)
+            if attempt.attempt and attempt.retry_at is None:
+                previous = run.with_name(f"{run.name.rsplit('-r', 1)[0]}-r{attempt.attempt - 1}")
+                if (previous / "attempt.json").is_file():
+                    prior = _load(previous)
+                    if prior.failure == "provider_preflight_transient":
+                        attempt.retry_at = prior.retry_at
             attempt.preparation_deadline = time.time() + _PREP_TIMEOUT
             attempt.preparation_failures = 0
             _save(run, attempt)
@@ -1353,8 +1475,15 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     _check_stop(stop)
                     if not isinstance(exc, (OSError, TypeError, ValueError, ops.SpecError)):
                         raise
-                    attempt.phase = "setup_failed"
+                    if isinstance(exc, _TransientProviderSetup) and _zero_job_preparation(run, attempt):
+                        attempt.phase = "infrastructure_failure"
+                        attempt.failure = "provider_preflight_transient"
+                    else:
+                        attempt.phase = "setup_failed"
                     _clear_preparation(attempt)
+                    if attempt.failure == "provider_preflight_transient":
+                        # The successor must get a fresh probe, not spend its retry on this cooldown.
+                        attempt.retry_at = time.time() + rundir.PROVIDER_COOLDOWN_S
                     attempt.note = _sweep_error(exc, plan.credentials)
                     _save(run, attempt)
                     return True
@@ -1440,9 +1569,10 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         managed = any(block and block.hf_jobs for block in
                       [cell.spec.inference, *(r.inference for r in cell.spec.roles().values())])
         solo_cells = _selector_cells(plan.config.selector, plan.cells)[0] if plan.config.selector else []
-        _drain(run, attempt, stop, expected=cell.agents,
-               keep_servers=bool(managed and cell in solo_cells and not attempt.failure),
-               select=cell.spec.selector is not None)
+        if not _drain(run, attempt, stop, expected=cell.agents,
+                      keep_servers=bool(managed and cell in solo_cells and not attempt.failure),
+                      select=cell.spec.selector is not None, credentials=plan.credentials):
+            return True  # This cell still owns its controller and holds its slot.
         if attempt.failure != "controller_lost":
             _verify_cohort(run, attempt, stop, cell.agents, wait_for_controller=not attempt.selector_server_held)
         if not attempt.failure and cell.spec.selector is not None and not attempt.selector_recorded:
@@ -1451,7 +1581,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 attempt.failure = "selector_incomplete"
                 attempt.failure_detail = "no recorded in-run selection before controller shutdown"
         if attempt.failure and attempt.selector_server_held:
-            _release_selector_server(run, attempt)
+            _release_selector_server(run, attempt, checkpoint_files=attempt.checkpoint_files)
         if attempt.failure == "worker_launch_refused":
             attempt.phase = "setup_failed"
         else:
@@ -1499,7 +1629,8 @@ def _rows(root: Path, plan: Plan) -> list[dict]:
             attempt = _load(run)
             attempts.append({"run": str(run.relative_to(root)), "attempt_id": run.name,
                              "status": attempt.phase, "failure": attempt.failure,
-                             "note": attempt.note})
+                             "note": attempt.note,
+                             **({"checkpoint_blocked": True} if attempt.checkpoint_blocked else {})})
         selected = attempts[-1] if attempts else {}
         artifacts = None
         if selected.get("status") == "completed":
@@ -1551,6 +1682,17 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event,
         if attempt.phase == "running":
             _running_status(_client(run), run, stop)
         if attempt.phase == "draining":
+            if attempt.checkpoint_pending:
+                if _checkpoint_controller_gone(api, run):
+                    raise _ControllerLost("controller ended while checkpoint was pending")
+                now = time.time()
+                if attempt.checkpoint_blocked or (attempt.checkpoint_deadline or 0) <= now:
+                    attempt.checkpoint_blocked = False
+                    attempt.checkpoint_attempts = 0
+                    attempt.checkpoint_deadline = now + _CHECKPOINT_BUDGET
+                    attempt.note = None
+                    _save(run, attempt)
+                return None
             if attempt.failure == "controller_lost":
                 raise _ControllerLost("the draining controller was lost")
             if (
@@ -1612,8 +1754,19 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
                 if attempt.phase not in _OPEN:
                     raise ValueError(f"{aid}: attempt is already settled ({attempt.phase})")
                 try:
-                    if attempt.selector_server_held:
-                        _release_selector_server(run, attempt)
+                    if attempt.checkpoint_pending:
+                        api = _client(run)
+                        if api.answers():
+                            try:
+                                attempt.checkpoint_files = ops.checkpoint(api, run.name, timeout=70)
+                            except ops.CheckpointError:
+                                pass
+                            else:
+                                _save(run, attempt)
+                        if attempt.checkpoint_pending:
+                            say(f"{aid}: checkpoint unconfirmed. Abandoning discards uncheckpointed controller state.")
+                    if attempt.selector_server_held and not attempt.checkpoint_pending:
+                        _release_selector_server(run, attempt, checkpoint_files=attempt.checkpoint_files)
                     _teardown_attempt_jobs(run, attempt)
                 except (_Paused, ops.SpecError, ClientError, OSError, ValueError) as exc:
                     attempt.note = _sweep_error(exc, plan.credentials)
@@ -1621,6 +1774,7 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
                     raise ValueError(f"{aid}: {attempt.note}") from None
                 attempt.phase = "infrastructure_failure"
                 attempt.failure = "abandoned"
+                attempt.checkpoint_blocked = False
                 _clear_preparation(attempt)
                 attempt.note = reason
                 _save(run, attempt)
@@ -1706,14 +1860,28 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
     if reconciled_settled:
         _write_rows(root, plan)
         pending = _pending(root, plan)
+    blocked = []
+    resumable = []
+    for item in pending:
+        cell, run, _ = item
+        attempt = _load(run) if run else None
+        if attempt is not None and attempt.checkpoint_blocked:
+            blocked.append(cell)
+            say(f"{run.name}: {attempt.note}")
+        else:
+            resumable.append(item)
+    pending = resumable
     with ThreadPoolExecutor(max_workers=plan.config.max_runs) as pool:
         try:
             while active or (pending and not stop.is_set()):
                 while pending and not stop.is_set() and len(active) < plan.config.max_runs:
+                    used = sum(item[0].agents for item in active.values()) + sum(cell.agents for cell in blocked)
+                    room = plan.config.max_agents
+                    occupied = len(active) + len(blocked)
                     cell, run, index = pending[0]
-                    if plan.config.max_agents is not None and (
-                        sum(item[0].agents for item in active.values()) + cell.agents > plan.config.max_agents
-                    ):
+                    owns_slot = run is not None and _load(run).phase != "preparing"
+                    if not owns_slot and (occupied >= plan.config.max_runs
+                                          or (room is not None and used + cell.agents > room)):
                         break
                     pending.pop(0)
                     if run is None:
@@ -1730,8 +1898,11 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
                 for future in done:
                     cell, run, index = active.pop(future)
                     attempt = _load(run)
-                    say(f"{run.name}: {attempt.failure or attempt.note or attempt.phase}")
-                    if not future.result():
+                    say(f"{run.name}: {attempt.note if attempt.checkpoint_blocked else attempt.failure or attempt.note or attempt.phase}")
+                    settled = future.result()
+                    if attempt.checkpoint_blocked:
+                        blocked.append(cell)
+                    elif not settled:
                         stop.set()
                     elif attempt.phase == "infrastructure_failure" and index < plan.config.infrastructure_retries:
                         pending.append((cell, None, index + 1))
@@ -1970,7 +2141,7 @@ def _stop_managed_direct(run: Path, attempt: Attempt) -> None:
     attempt.selector_server_held = False
     _save(run, attempt)
 
-def _release_selector_server(run: Path, attempt: Attempt) -> None:
+def _release_selector_server(run: Path, attempt: Attempt, *, checkpoint_files: int | None = None) -> None:
     """Cancel a retained server, keeping its controller if cancellation is uncertain."""
     api = _client(run)
     if not api.env.get('LEGION_URL'):
@@ -1995,7 +2166,7 @@ def _release_selector_server(run: Path, attempt: Attempt) -> None:
         raise ValueError('managed server cancellation was not confirmed; controller retained for retry')
     attempt.selector_servers_cancelled = sorted(confirmed)
     _save(run, attempt)  # A failed controller shutdown must not lose confirmed cancellations.
-    ops.down(api, run.name)
+    ops.down(api, run.name, checkpoint_files=checkpoint_files)
     attempt.selector_server_held = False
     _save(run, attempt)
 
@@ -2007,10 +2178,12 @@ def _release_selector_servers(plan: Plan, root: Path, *, credentials: tuple[str,
         for path in _attempts(root, cell):
             run = path.parent
             attempt = _load(run)
-            if not attempt.selector_server_held or (attempt.phase in _OPEN and not attempt.drained):
+            if not attempt.selector_server_held or attempt.checkpoint_blocked or (
+                attempt.phase in _OPEN and not attempt.drained
+            ):
                 continue  # In-flight attempts retain their servers for resume or explicit abandon.
             try:
-                _release_selector_server(run, attempt)
+                _release_selector_server(run, attempt, checkpoint_files=attempt.checkpoint_files)
             except (ClientError, ops.SpecError, OSError, ValueError) as exc:
                 failures.append(f'{run.name}: {_sweep_error(exc, (*plan.credentials, *credentials))}')
     if failures:

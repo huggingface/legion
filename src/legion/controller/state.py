@@ -36,9 +36,17 @@ import sqlite3
 import tempfile
 import threading
 from pathlib import Path
+from typing import BinaryIO
 
 from legion.controller.store import DB_NAME, Store
-from legion.worker.sync import BucketStore
+from legion.hub_retry import BucketBudget, bucket_budget
+from legion.worker.sync import (
+    BucketStore,
+    copy_generation,
+    generation_signature,
+    staged_generation,
+    upload_committed,
+)
 
 log = logging.getLogger("legion.state")
 
@@ -50,11 +58,11 @@ MIRRORED = ("metrics", "rollups", "states", "run.json")  # health files, uploade
 _CHECK = 4096  # bytes before the uploaded end that must still match for a tail upload
 
 
-def _end_hash(path: Path, end: int) -> str:
-    """Hash of the `_CHECK` bytes before `end`: the uploaded prefix is still the same file."""
-    with path.open("rb") as f:
-        f.seek(max(0, end - _CHECK))
-        return hashlib.sha256(f.read(end - max(0, end - _CHECK))).hexdigest()
+def _end_hash(source: BinaryIO, end: int) -> str:
+    """Hash of the `_CHECK` bytes before `end` on the captured file descriptor."""
+    start = max(0, end - _CHECK)
+    source.seek(start)
+    return hashlib.sha256(source.read(end - start)).hexdigest()
 
 
 def _tail_name(offset: int) -> str:
@@ -98,12 +106,14 @@ class StateSync:
         self.events = events
         self._pushed_at_change: int | None = None  # store.changes() at the last push
         self._lock = threading.Lock()  # the periodic push and the final push never overlap
+        self._stopping = threading.Event()
         self.pushes = 0
         # What the bucket holds of each event file: (bytes, mtime_ns, _end_hash at those bytes).
         # None until the first push (or a restore) establishes it.
         self._uploaded: dict[str, tuple[int, int, str]] | None = None
         self._remote_tails: dict[str, list[str]] = {}  # tail parts in the bucket, per file
-        self._mirrored: dict[str, tuple[int, int]] = {}  # health file -> (bytes, mtime_ns) sent
+        self._obsolete_tails: set[str] = set()
+        self._mirrored: dict[str, tuple[int, int, int, int, int]] = {}  # captured health generation
         self._restored = False
 
     def restore(self) -> bool:
@@ -152,15 +162,18 @@ class StateSync:
             self.bucket.delete(files)
         return len(files)
 
-    def _scan_mirrored(self) -> list[tuple[str, tuple[int, int]]]:
+    def _scan_mirrored(self) -> list[tuple[str, tuple[int, int, int, int, int]]]:
         out = []
         for name in MIRRORED:
             root = self.data_dir / name
             for path in [root] if root.is_file() else root.rglob("*") if root.is_dir() else []:
                 if path.is_file() and not path.name.endswith(".tmp"):
-                    st = path.stat()
+                    try:
+                        st = path.stat()
+                    except FileNotFoundError:
+                        continue
                     out.append((path.relative_to(self.data_dir).as_posix(),
-                                (st.st_size, st.st_mtime_ns)))
+                                generation_signature(st)))
         return out
 
     @staticmethod
@@ -168,87 +181,134 @@ class StateSync:
         out = {}
         for path in events_dir.rglob("*"):
             if path.is_file():
-                st = path.stat()
-                rel = f"{EVENTS}/{path.relative_to(events_dir).as_posix()}"
-                out[rel] = (path, (st.st_size, st.st_mtime_ns, _end_hash(path, st.st_size)))
+                with path.open("rb") as source:
+                    st = os.fstat(source.fileno())
+                    rel = f"{EVENTS}/{path.relative_to(events_dir).as_posix()}"
+                    out[rel] = (path, (st.st_size, st.st_mtime_ns, _end_hash(source, st.st_size)))
         return out
 
-    def push(self, store: Store, *, force: bool = False, final: bool = False) -> int:
-        """Snapshot the DB and mirror the event files. Blocking; run it in a thread. Returns
-        the number of files pushed (the DB plus the event files), 0 when nothing changed.
-        `final` (the shutdown push): upload only the bytes appended to each event file."""
-        with self._lock:
-            if self.pushes == 0 and not self._restored and not store.list_swarms():
-                return 0  # a fresh, empty controller never overwrites a checkpoint it did not restore
-            changes = store.changes()
-            files = 0
-            # health files change without the DB (in-memory samples): sent on their own
-            changed = [(rel, rec) for rel, rec in self._scan_mirrored()
-                       if self._mirrored.get(rel) != rec]
-            if changed:
-                self.bucket.upload([(self.data_dir / rel, rel) for rel, _ in changed])
-                self._mirrored.update(changed)
-                files += len(changed)
-            if not force and changes == self._pushed_at_change:
-                return files
-            snap = self.data_dir / (STATE_DB + ".snapshot")
-            store.backup_to(snap)
-            try:
-                self.bucket.upload([(snap, STATE_DB)])
-            finally:
-                snap.unlink(missing_ok=True)
-            files += 1
-            events_dir = self.data_dir / EVENTS
-            if self.events and events_dir.is_dir():
-                files += self._push_events(events_dir, final)
-            self._pushed_at_change = changes
-            self.pushes += 1
-            return files
+    def periodic_budget(self) -> BucketBudget:
+        return BucketBudget(stop=self._stopping)
 
-    def _push_events(self, events_dir: Path, final: bool) -> int:
-        if self._uploaded is None:
-            self.bucket.sync_up(events_dir, EVENTS)  # also drops remote files missing here
-            self._uploaded = {rel: rec for rel, (_, rec) in self._scan(events_dir).items()}
-            self._remote_tails = {}
-            return len(self._uploaded)
-        whole: list[tuple[Path, str]] = []
-        n = 0
-        with tempfile.TemporaryDirectory(prefix="legion-tails-", dir=self.data_dir) as tmp:
-            parts: list[tuple[Path, str]] = []
-            records: dict[str, tuple[int, int, str]] = {}
-            for path in events_dir.rglob("*"):
-                if not path.is_file():
-                    continue
-                rel = f"{EVENTS}/{path.relative_to(events_dir).as_posix()}"
-                st = path.stat()
-                old = self._uploaded.get(rel)
+    def stop_periodic(self) -> None:
+        """Close periodic admission and interrupt its backoff or active Xet transfer."""
+        self._stopping.set()
+
+    def push(self, store: Store, *, force: bool = False, final: bool = False,
+             budget: BucketBudget | None = None) -> int:
+        """Publish an owned generation. The lock stays with the blocking publisher, including
+        when its async waiter is cancelled. A later publisher must acquire it within its budget."""
+        with bucket_budget(budget, stop=None if final else self._stopping) as limit:
+            if not final and self._stopping.is_set():
+                raise TimeoutError("state publisher stopped")
+            if not self._lock.acquire(timeout=limit.remaining()):
+                raise TimeoutError("waiting for the previous state publisher")
+            try:
+                limit.remaining()
+                if not final and self._stopping.is_set():
+                    raise TimeoutError("state publisher stopped")
+                return self._push(store, force, final, limit)
+            finally:
+                self._lock.release()
+
+    def _push(self, store: Store, force: bool, final: bool, budget: BucketBudget) -> int:
+        if self.pushes == 0 and not self._restored and not store.list_swarms():
+            return 0  # a fresh, empty controller never overwrites a checkpoint it did not restore
+        changes = store.changes()
+        commit_db = force or changes != self._pushed_at_change
+        if not commit_db:
+            return self._push_mirrors()
+        with tempfile.TemporaryDirectory(prefix="legion-state-", dir=self.data_dir) as tmp:
+            snap = Path(tmp) / STATE_DB
+            event_root = Path(tmp) / EVENTS
+            events_dir = self.data_dir / EVENTS
+            with budget.transfer():
+                store.backup_to(snap)
+                events = (self._stage_events(events_dir, event_root, final)
+                          if self.events and events_dir.is_dir() else None)
+            budget.remaining()
+            self.bucket.upload([(snap, STATE_DB)])
+            files = 1
+            if events is not None:
+                files += self._publish_events(event_root, *events)
+        self._pushed_at_change = changes
+        self.pushes += 1
+
+        # The DB and event generation have been acknowledged. An unsuccessful
+        # mirror is retried on a later push, even if the DB stays unchanged.
+        try:
+            remaining = budget.remaining() - 0.1  # leave time to return the acknowledgement
+            if remaining > 0:
+                with bucket_budget(BucketBudget(min(5.0, remaining), stop=budget.stop, hard=True)):
+                    files += self._push_mirrors()
+        except Exception:
+            log.warning("state: health mirror publication failed after checkpoint", exc_info=True)
+        return files
+
+    def _push_mirrors(self) -> int:
+        changed = [(self.data_dir / rel, rel) for rel, rec in self._scan_mirrored()
+                   if self._mirrored.get(rel) != rec]
+        if not changed:
+            return 0
+        with staged_generation(changed, directory=self.data_dir, skip_missing=True, trim_jsonl=True) as (
+            mirrors, captured
+        ):
+            if mirrors:
+                self.bucket.upload(mirrors)
+                self._mirrored.update({rel: captured[path] for path, rel in changed if path in captured})
+            return len(mirrors)
+
+    def _stage_events(self, events_dir: Path, target: Path, final: bool):
+        whole, parts, records, tails = [], [], {}, {}
+        target.mkdir()
+        for path in events_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = f"{EVENTS}/{path.relative_to(events_dir).as_posix()}"
+            with path.open("rb") as source:
+                st = os.fstat(source.fileno())
+                old = (self._uploaded or {}).get(rel)
                 if old is not None and (st.st_size, st.st_mtime_ns) == old[:2]:
                     continue
-                if final and old is not None and st.st_size > old[0] and _end_hash(path, old[0]) == old[2]:
-                    with path.open("rb") as f:
-                        f.seek(old[0])
-                        data = f.read(st.st_size - old[0])
-                    local = Path(tmp) / f"{len(parts)}"
-                    local.write_bytes(data)
-                    name = f"{rel}{TAIL}/{_tail_name(old[0])}"
-                    parts.append((local, name))
-                    end = old[0] + len(data)
-                    records[rel] = (end, st.st_mtime_ns, _end_hash(path, end))
-                    self._remote_tails.setdefault(rel, []).append(name)
-                else:
-                    whole.append((path, rel))
-                    records[rel] = (st.st_size, st.st_mtime_ns, _end_hash(path, st.st_size))
-            if parts:
-                self.bucket.upload(parts)
-                n += len(parts)
-        if whole:
-            self.bucket.upload(whole)
-            n += len(whole)
-            stale = [t for _, rel in whole for t in self._remote_tails.pop(rel, [])]
-            if stale:
-                self.bucket.delete(stale)
-        self._uploaded.update(records)
-        return n
+                offset = 0
+                remote = rel
+                if final and old and st.st_size > old[0] and _end_hash(source, old[0]) == old[2]:
+                    offset = old[0]
+                    remote = tails[rel] = f"{rel}{TAIL}/{_tail_name(offset)}"
+                local = target.parent / remote
+                copy_generation(source, st, local, offset=offset)
+                records[rel] = (st.st_size, st.st_mtime_ns, _end_hash(source, st.st_size))
+                (parts if rel in tails else whole).append((local, remote))
+        return whole, parts, records, tails
+
+    def _publish_events(self, event_root, whole, parts, records, tails) -> int:
+        if self._uploaded is None:
+            self.bucket.sync_up(event_root, EVENTS)  # also drops remote files missing here
+            self._uploaded = records
+            self._remote_tails = {}
+            return len(records)
+        rel_by_tail = {tail: rel for rel, tail in tails.items()}
+
+        def record_parts(paths):
+            for name in paths:
+                rel = rel_by_tail[name]
+                sent = self._remote_tails.setdefault(rel, [])
+                if name not in sent:
+                    sent.append(name)
+                self._obsolete_tails.discard(name)
+                self._uploaded[rel] = records[rel]
+
+        def record_whole(paths):
+            for rel in paths:
+                self._obsolete_tails.update(self._remote_tails.pop(rel, ()))
+                self._uploaded[rel] = records[rel]
+
+        upload_committed(self.bucket, parts, record_parts)
+        upload_committed(self.bucket, whole, record_whole)
+        if self._obsolete_tails:
+            self.bucket.delete(sorted(self._obsolete_tails))
+            self._obsolete_tails.clear()
+        return len(whole) + len(parts)
 
 
 def snapshot_summary(path: str | Path) -> dict:

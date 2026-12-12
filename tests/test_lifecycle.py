@@ -9,6 +9,7 @@ from collections import defaultdict
 
 import pytest
 from fastapi.testclient import TestClient
+from huggingface_hub.utils import httpx as hf_httpx
 from typer.testing import CliRunner
 
 from legion import cli, ops
@@ -44,7 +45,9 @@ class FlakySync(RecordingSync):
         self.at_exit.append((rt.name, self.exited()))
         if rt.name == self.bad:
             self.pushed.append(rt.name)
-            raise OSError("bucket 503")
+            request = hf_httpx.Request("POST", "https://hub.example/batch")
+            response = hf_httpx.Response(503, request=request)
+            raise hf_httpx.HTTPStatusError("bucket 503", request=request, response=response)
         return await super().push(rt, **kw)
 
 
@@ -74,7 +77,7 @@ async def test_release_drain_syncs_every_agent_before_exit_and_reports_a_failed_
         "researcher-0001", "researcher-0002", "researcher-0003"}
     for n in ("researcher-0001", "researcher-0002"):
         assert bucket.list(f"sw/researcher/{n}/"), n
-    assert "researcher-0003: drain sync failed: OSError: bucket 503 (attempt 2)" in caplog.text
+    assert "researcher-0003: drain sync failed: HTTPStatusError: bucket 503 (attempt 2)" in caplog.text
     last = ctrl.heartbeats[-1]
     assert last.draining and list(last.unsynced) == ["researcher-0003"]
     assert "bucket 503" in last.unsynced["researcher-0003"]

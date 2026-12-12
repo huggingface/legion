@@ -50,6 +50,7 @@ import httpx
 
 from legion.harbor.repo_checkpoint import RepoCheckpoint
 from legion.home import homeless_defaults
+from legion.hub_retry import BucketBudget, bucket_budget, sync_interval
 from legion.models import (
     HEARTBEAT_INTERVAL,
     STOP_SLACK_S,
@@ -813,8 +814,10 @@ class Worker:
         if self.sync is None:
             return
         loop = asyncio.get_running_loop()
-        while True:
-            await asyncio.sleep(self.cfg.sync_interval)
+        initial = True
+        while not self.draining:
+            await asyncio.sleep(sync_interval(self.cfg.sync_interval, initial=initial))
+            initial = False
             # an agent still in setup() (restoring) is never pushed: it would mirror a
             # half-restored workdir over its bucket copy (legion.worker.sync, "Push safety")
             due = [rt for rt in list(self.agents.values())
@@ -823,6 +826,8 @@ class Worker:
                 continue
             t0, snap = loop.time(), self.sync.stats.snapshot()
             for rt in due:
+                if self.draining:
+                    break
                 await rt.sync_now("periodic")
             log.info("sync cycle: %d of %d agents in %.1f s; bucket %s", len(due), len(self.agents),
                      loop.time() - t0, self.sync.stats.since(snap))
@@ -963,6 +968,7 @@ class Worker:
         self.preempted = self._terminating = self.draining = True
         self.record.write(preempt_reason=reason)
         if self.sync:
+            self.sync.stop_periodic.set()
             self.sync.stop_rebase = True  # a workdir base build must not eat the budget
         agents = list(self.agents.values())
         for rt in agents:
@@ -983,7 +989,7 @@ class Worker:
             closing = asyncio.ensure_future(rt.close(0))
             await rt.stop("preempted")
             await asyncio.wait({closing}, timeout=max(0.5, (t0 + budget - loop.time()) / 2))
-            await rt.sync_now("preempt")
+            await rt.sync_now("preempt", timeout=max(0, t0 + budget - loop.time()))
             await closing
 
         snap = self.sync.stats.snapshot() if self.sync else {}
@@ -1006,17 +1012,19 @@ class Worker:
 
         body = json.dumps({"worker": self.cfg.worker_id, "reason": reason,
                            "at": utcnow().isoformat(), "agents": sorted(self.agents)})
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            f.write(body)
-        path = Path(f.name)
         dest = f"{self.cfg.swarm}/_workers/{self.cfg.worker_id}/preempted.json"
+        budget = BucketBudget(timeout, hard=True)
+
+        def publish():
+            with bucket_budget(budget), tempfile.TemporaryDirectory(prefix="legion-preempt-") as tmp:
+                path = Path(tmp) / "marker.json"
+                path.write_text(body)
+                self.sync.store.upload([(path, dest)])
+
         try:
-            await asyncio.wait_for(asyncio.to_thread(self.sync.store.upload, [(path, dest)]),
-                                   timeout)
+            await asyncio.wait_for(asyncio.to_thread(publish), budget.remaining())
         except Exception as e:  # noqa: BLE001 - the heartbeat flag still tells the controller
             log.warning("preempt marker not written: %s", type(e).__name__)
-        finally:
-            path.unlink(missing_ok=True)
 
     async def drain(self, reason: str, deadline: float | None = None) -> None:
         """Finish the turns in flight, sync, exit 0. With `deadline` (s), turns still running
@@ -1027,6 +1035,7 @@ class Worker:
         self.draining = True
         self.record.write(exit_reason=reason)
         if self.sync:
+            self.sync.stop_periodic.set()
             self.sync.stop_rebase = True
         self._wake_heartbeat.set()
         loop = asyncio.get_running_loop()

@@ -30,6 +30,7 @@ from legion.controller.reconcile import Settings, run_reconciler
 from legion.controller.selection import SelectionError, drained_agents
 from legion.controller.state import DEFAULT_INTERVAL, StateSync, state_sync_from_env
 from legion.controller.store import Store
+from legion.hub_retry import BucketBudget, sync_interval
 from legion.models import SwarmSpec
 from legion.registry import COMPUTE, load
 
@@ -43,6 +44,7 @@ END_CHECK_S = 30.0  # s between checks for self-driven swarms that are over (LEG
 SELECTION_ATTEMPTS = 4  # first call and up to three automatic retries per release
 SELECTION_BACKOFF_MAX = 300.0
 FINAL_PUSH_TIMEOUT = 30.0  # s; LEGION_FINAL_PUSH_TIMEOUT overrides
+SPOT_PUSH_TIMEOUT = 10.0  # s; leave time for the Slurm watcher and requeue
 
 
 @dataclass
@@ -149,6 +151,7 @@ class Built:
     halt: object = None  # () -> None: cancel the reconcile and sync loops (shutdown)
     final_push_timeout: float = FINAL_PUSH_TIMEOUT
     health: Health | None = None
+    spot_push_timeout: float = SPOT_PUSH_TIMEOUT
 
 
 WORLD_FOLLOW_INTERVAL = 15.0  # s between reads of LEGION_WORLD_HOST_FILE
@@ -308,10 +311,13 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
                     store.update_swarm_spec(new)
 
     async def sync_state() -> None:
+        initial = True
         while True:
-            await asyncio.sleep(sync_every)
+            await asyncio.sleep(sync_interval(sync_every, initial=initial))
+            initial = False
+            budget = state.periodic_budget()
             try:
-                await asyncio.to_thread(state.push, store)
+                await asyncio.to_thread(state.push, store, budget=budget)
             except Exception:
                 log.exception("state push failed")
 
@@ -345,6 +351,8 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
                 t.cancel()
 
     def halt() -> None:
+        if state is not None:
+            state.stop_periodic()
         for t in loops:
             t.cancel()
 
@@ -356,7 +364,8 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
     app = create_app(store, token, background=background, stats=stats, namespace=dep.namespace,
                      namespace_resolver=getattr(jobs, "namespace", None),
                      compute=compute, health=health, buckets=buckets,
-                     checkpoint=None if state is None else lambda: state.push(store, force=True))
+                     checkpoint=None if state is None else lambda: state.push(store, force=True),
+                     checkpoint_budget=None if state is None else state.periodic_budget)
     if env.get("LEGION_HOLD_ON_START") == "1":  # `legion launch --hold` (docs/live.md "Lifecycle")
         for sw in store.list_swarms():  # as `legion stop --release`: no worker until `legion launch`
             app.state.loops.pause(sw["spec"].swarm, reason="launch --hold", by="launch --hold",
@@ -364,7 +373,9 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
         if state is not None:  # held in the checkpoint before anything else happens
             state.push(store, force=True)
     timeout = float(env.get("LEGION_FINAL_PUSH_TIMEOUT", FINAL_PUSH_TIMEOUT))
-    return Built(app, store, dep, jobs, state, settings, halt, timeout, health=health)
+    spot_timeout = float(env.get("LEGION_SPOT_PUSH_TIMEOUT", SPOT_PUSH_TIMEOUT))
+    return Built(app, store, dep, jobs, state, settings, halt, timeout, health=health,
+                 spot_push_timeout=spot_timeout)
 
 
 def build_app():
@@ -372,18 +383,22 @@ def build_app():
     return b.app, b.deployment.port
 
 
-async def final_push(b: Built) -> bool:
+async def final_push(b: Built, *, spot: bool = False, budget: BucketBudget | None = None) -> bool:
     """Last state push before exit, bounded by `b.final_push_timeout`. Always logs one line:
     `final push: ok (N files)`, `final push: failed (...)` or `final push: off`."""
     if b.state is None:
         log.info("final push: off (no LEGION_STATE_URL)")
         return True
+    timeout = b.spot_push_timeout if spot else b.final_push_timeout
+    budget = budget or BucketBudget(timeout, hard=True)
+    b.state.stop_periodic()
     try:
+        remaining = budget.remaining()
         n = await asyncio.wait_for(
-            asyncio.to_thread(b.state.push, b.store, force=True, final=True), b.final_push_timeout
+            asyncio.to_thread(b.state.push, b.store, force=True, final=True, budget=budget), remaining
         )
-    except TimeoutError:
-        log.error("final push: failed (timeout after %g s)", b.final_push_timeout)
+    except TimeoutError as exc:
+        log.error("final push: failed (timeout after %g s)%s", timeout, f": {exc}" if str(exc) else "")
         return False
     except Exception as exc:  # noqa: BLE001 - any failure is logged, the exit goes on
         log.error("final push: failed (%s: %s)", type(exc).__name__, str(exc)[:200])
@@ -419,8 +434,12 @@ async def serve(b: Built, host: str = "0.0.0.0") -> None:
     stopping = asyncio.Event()
     loop = asyncio.get_running_loop()
 
+    spot = False
+
     def on_signal(sig: signal.Signals) -> None:
+        nonlocal spot
         if not stopping.is_set():
+            spot = sig == signal.SIGUSR1
             log.info("%s: shutting down", sig.name)
         stopping.set()
 
@@ -440,16 +459,20 @@ async def serve(b: Built, host: str = "0.0.0.0") -> None:
     tasks = [asyncio.create_task(run(s)) for s in servers]
     try:
         await stopping.wait()
+        budget = BucketBudget(b.spot_push_timeout if spot else b.final_push_timeout, hard=True)
         for s in servers:
             s.should_exit = True
         if b.halt is not None:
             b.halt()
         if b.health is not None:  # last snapshot, the open hour's rollups, run.json ended
             try:
-                await asyncio.to_thread(b.health.close, time.time())
+                remaining = min(2.0, budget.remaining() / 5)
+                await asyncio.wait_for(asyncio.to_thread(b.health.close, time.time()), remaining)
+            except TimeoutError:
+                log.error("health close exceeded the shutdown budget")
             except Exception:
                 log.exception("health close failed")
-        await final_push(b)
+        await final_push(b, spot=spot, budget=budget)
         _, pending = await asyncio.wait(tasks, timeout=GRACEFUL_SHUTDOWN + 5)
         for t in pending:
             t.cancel()

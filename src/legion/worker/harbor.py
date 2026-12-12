@@ -34,7 +34,6 @@ import re
 import shutil
 import socket
 import tempfile
-import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -428,7 +427,7 @@ class HarborHost:
     def _push_exports(self, store: Any, prefix: str) -> None:
         """Each file a resource's export recorded (Resources.finish: the board's board.jsonl and
         channels.json), if it is a regular file under `<root>/resources` (safe_file), scrubbed of
-        secrets(); one retry when the upload fails."""
+        secrets(). The bucket store handles upload retries."""
         files = sorted({path for record in self.resources.records.values()
                         for path in (record.get("artifacts") or {}).values()})
         base, found = self.root / "resources", []
@@ -455,8 +454,4 @@ class HarborHost:
                                if base_key else rel.as_posix()))
             if not staged:  # every export was too large to scrub
                 return
-            try:
-                store.upload(staged)
-            except Exception:  # noqa: BLE001 - one retry, then the caller logs it
-                time.sleep(2)
-                store.upload(staged)
+            store.upload(staged)

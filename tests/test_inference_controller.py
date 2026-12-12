@@ -717,7 +717,7 @@ async def test_preflight_fails_when_the_follow_up_turn_fails(preflight_client):
         assert x["tool_call_seen"] and not x["follow_up_ok"] and not x["ok"]
         assert x["error"].startswith("follow-up turn")
     hf = {x["model"]: x for x in rep["results"]}["inference:Qwen/Qwen3.8-27B"]
-    assert "bad tool message" in hf["error"] and "hf_router.provider" in hf["error"]
+    assert "HTTP 400" in hf["error"] and "hf_router.provider" in hf["error"]
 
 
 async def test_preflight_warns_on_zero_usage(preflight_client):
@@ -1066,3 +1066,60 @@ async def test_max_working_counts_admissions_between_heartbeats(store, clock, ti
         idle = [AgentHeartbeat(name="worker-0000", state="idle")]
         await c.post("/workers/p-worker-w0000/heartbeat", json=hb(clock, "p-worker-w0000", idle))
         assert await _delivered(c, "p-worker-w0001") == ["worker-0001"]
+
+
+async def test_controller_preflight_retries_transient_metadata_and_tool_calls(preflight_client, monkeypatch):
+    fake, seen = fake_provider()
+    attempts = []
+
+    @fake.middleware("http")
+    async def temporarily_unavailable(request, call_next):
+        stage = (request.method, request.url.path)
+        if stage not in attempts:
+            attempts.append(stage)
+            return JSONResponse({"error": "temporarily overloaded"}, status_code=503)
+        return await call_next(request)
+
+    monkeypatch.setattr("legion.controller.preflight.jittered_delay", lambda *_, **kw: 0)
+    spec = pspec(FAKE_GPU, pixel={**HB, "model": "Qwen/Small"})
+    async with await preflight_client(fake, SECRETS) as c:
+        response = await c.post("/swarms/p/preflight", json=spec.model_dump(mode="json"))
+    assert response.json()["ok"]
+    assert attempts == [("GET", "/v1/models"), ("POST", "/v1/chat/completions")]
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize(("status", "code", "failure", "windows"), [
+    (503, "overloaded", "server_error", [2.0, 4.0]),
+    (529, "overloaded", "overloaded", [2.0, 4.0]),
+    (524, "timeout", "server_error", [2.0, 4.0]),
+    (429, "insufficient_quota", "configuration", []),
+    (400, "invalid", "configuration", []),
+])
+async def test_provider_retry_windows_and_classification(monkeypatch, status, code, failure, windows):
+    from legion.controller import preflight
+    from legion.hub_retry import jittered_delay
+
+    calls = []
+    sleeps = []
+    key = "fake-provider-key"
+
+    def provider(request):
+        calls.append(request.method)
+        return httpx.Response(status, json={"error": {"code": code, "message": f"bad key {key}"}})
+
+    def record(exc, attempt, *, base):
+        sleeps.append(jittered_delay(exc, attempt, base=base))
+        return 0
+
+    monkeypatch.setattr(preflight, "jittered_delay", record)
+    monkeypatch.setattr("legion.hub_retry.random.uniform", lambda low, high: high)
+    spec = pspec(FAKE_GPU, pixel={**HB, "model": "Qwen/Small"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+        report = await preflight.run_preflight(spec, {"VLLM_API_KEY": key}, http)
+    [result] = report.results
+    assert result.failures == [failure]
+    assert sleeps == windows and len(calls) == len(windows) + 1
+    assert key not in result.error
+    if status == 400:
+        assert "bad key [redacted]" in result.error

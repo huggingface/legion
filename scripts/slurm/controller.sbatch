@@ -13,9 +13,9 @@
 # - <run>/controller.hold (`legion launch --hold` writes it): this start restores every swarm held
 #   and released (LEGION_HOLD_ON_START=1); the file is removed once the controller answers, so a
 #   later requeue holds nothing.
-# - Spot reclaim: SIGUSR1 -> SIGTERM to legion-controller (bounded final push), wait, then
+# - Spot reclaim: SIGUSR1 -> SIGUSR1 to legion-controller (bounded final push), wait, then
 #   `scontrol requeue`. The watcher kills the job 30 s after SIGUSR1, so the final push is bounded
-#   well under that (LEGION_FINAL_PUSH_TIMEOUT below). The watcher sends SIGUSR1 to EVERY process
+#   well under that (LEGION_SPOT_PUSH_TIMEOUT below). The watcher sends SIGUSR1 to EVERY process
 #   of the job, not only to this shell: the controller is started while the shell ignores USR1
 #   (SIG_IGN survives fork and exec, a trap handler does not), so the direct signal is a no-op
 #   for it and only this script's handler acts.
@@ -45,24 +45,24 @@ LOG_TAG=controller
 CTL_PID= ; REQUEUE=0 ; STOPPING=0
 stop_controller() {
   STOPPING=1
-  [ -n "$CTL_PID" ] && kill -TERM "$CTL_PID" 2>/dev/null
+  [ -n "$CTL_PID" ] && kill "-${1:-TERM}" "$CTL_PID" 2>/dev/null
 }
 on_usr1() {  # Spot reclaim: the watcher cancels the job 30 s after this signal
-  # Worst case: SIGTERM -> final push <= LEGION_FINAL_PUSH_TIMEOUT (10 s) + 5 s graceful drain
+  # Worst case: SIGUSR1 -> final push <= LEGION_SPOT_PUSH_TIMEOUT (10 s) + 5 s graceful drain
   # = 15 s, capped by the 18 s loop below, + `scontrol requeue` (~1 s) = 19 s of the 30 s budget.
   # With an empty PID (signal during start-up) nothing is waited for: it requeues at once.
   if [ "${CTL_NO_REQUEUE:-0}" = 1 ]; then
-    log "SIGUSR1 (Spot reclaim): SIGTERM to legion-controller for its final push (no requeue: CTL_NO_REQUEUE=1)"
-    stop_controller
+    log "SIGUSR1 (Spot reclaim): SIGUSR1 to legion-controller for its final push (no requeue: CTL_NO_REQUEUE=1)"
+    stop_controller USR1
     for _ in $(seq 1 18); do
       { [ -n "$CTL_PID" ] && kill -0 "$CTL_PID" 2>/dev/null; } || break
       sleep 1
     done
     return
   fi
-  log "SIGUSR1 (Spot reclaim): SIGTERM to legion-controller for its final push, then requeue"
+  log "SIGUSR1 (Spot reclaim): SIGUSR1 to legion-controller for its final push, then requeue"
   REQUEUE=1
-  stop_controller
+  stop_controller USR1
   for _ in $(seq 1 18); do
     { [ -n "$CTL_PID" ] && kill -0 "$CTL_PID" 2>/dev/null; } || break
     sleep 1
@@ -117,7 +117,8 @@ export LEGION_STATE_RESTORE=1
 export LEGION_STATE_SYNC_INTERVAL=${LEGION_STATE_SYNC_INTERVAL:-60}
 # Spot budget: the node watcher kills the job 30 s after SIGUSR1. The controller's shutdown is
 # push (bounded here) + 5 s drain = 15 s, and on_usr1 still needs time to `scontrol requeue`.
-export LEGION_FINAL_PUSH_TIMEOUT=${LEGION_FINAL_PUSH_TIMEOUT:-10}
+export LEGION_SPOT_PUSH_TIMEOUT=${LEGION_SPOT_PUSH_TIMEOUT:-10}
+export LEGION_FINAL_PUSH_TIMEOUT=${LEGION_FINAL_PUSH_TIMEOUT:-30}
 export LEGION_RECONCILE_INTERVAL=${LEGION_RECONCILE_INTERVAL:-5}
 export LEGION_JOB_LABELS="run=$RUN"              # -> worker labels, so `list` finds this run's workers
 # The Slurm jobs client (docs/slurm.md "The launch contract"). Worker size, partition and time are
@@ -154,9 +155,8 @@ HOLD_FILE=$RUN_DIR/controller.hold
 start_controller() {
   publish_host controller "$CTL_PORT"   # every start: a requeue may land on another node
   log "controller.host=$CTL_HOST:$CTL_PORT; LEGION_URL=$LEGION_URL; state=$LEGION_STATE_URL; restarts=${SLURM_RESTART_COUNT:-0}"
-  # Started while USR1 is ignored: SIG_IGN is inherited across fork and exec (a trap handler is
-  # not), so the watcher's direct SIGUSR1 does not kill legion-controller before on_usr1 has sent
-  # it the SIGTERM for its final push. The real handler is restored right after.
+  # Ignore a direct watcher signal until Python installs its handler. Once installed the
+  # controller treats a direct signal and the shell's forwarded one as the same Spot notice.
   trap '' USR1
   "$VENV/bin/legion-controller" >> "$RUN_DIR/logs/controller-$RUN.log" 2>&1 &
   CTL_PID=$!

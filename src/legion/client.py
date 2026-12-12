@@ -32,9 +32,10 @@ class ClientError(Exception):
     """A controller call that failed: `status` (None without an HTTP answer, e.g. no HF token
     for the jobs proxy) and the reply `body`; str() is the line the CLI prints."""
 
-    def __init__(self, message: str, status: int | None = None, body: str = ""):
+    def __init__(self, message: str, status: int | None = None, body: str = "", *, retry_after: float | None = None):
         super().__init__(message)
         self.status, self.body = status, body
+        self.retry_after = retry_after
 
     @property
     def detail(self) -> str:
@@ -199,7 +200,7 @@ class Client:
             kw["extensions"] = {"timeout": httpx.Timeout(timeout).as_dict()}
         r = self._send(method, path, **kw)
         if r.status_code >= 400:
-            raise ClientError(f"error {r.status_code}: {r.text}", r.status_code, r.text)
+            raise ClientError(f"error {r.status_code}: {r.text}", r.status_code, r.text, retry_after=_retry_after(r))
         return r.json()
 
     def _found(self, path: str) -> dict | None:
@@ -207,11 +208,11 @@ class Client:
         r = self._send("GET", path)
         return r.json() if r.status_code == 200 else None
 
-    def _send(self, method: str, path: str, **kw) -> httpx.Response:
+    def _send(self, method: str, path: str, *, retry: bool = True, **kw) -> httpx.Response:
         """One request (retried); no answer at all raises `ClientError(unreachable(...))`."""
         with connect(self.env) as c:
             try:
-                return _request(c, method, path, **kw)
+                return _request(c, method, path, **kw) if retry else c.request(method, path, **kw)
             except httpx.TransportError:
                 raise ClientError(unreachable(str(c.base_url).rstrip("/"), self.env)) from None
 
@@ -231,10 +232,10 @@ class Client:
             return False
         return isinstance(body, dict) and "ok" in body and "process" in body
 
-    def checkpoint(self) -> dict:
+    def checkpoint(self, *, timeout: float = 300) -> dict:
         """Push the controller's state to its bucket now: {"files": n}. ClientError 409 when it
         has no state sync, 500 when the push failed."""
-        return self._call("POST", "/checkpoint", timeout=300)
+        return self._call("POST", "/checkpoint", timeout=timeout, retry=False)
 
     @property
     def as_agent(self) -> bool:

@@ -855,6 +855,7 @@ async def test_a_push_during_a_push_keeps_the_delta_it_uploaded(tmp_path, umask0
     import asyncio
 
     loop = asyncio.get_running_loop()
+    queued = []
 
     class Interleaved(MemoryStore):
         """On the first workdir listing, another push (a preempt) runs with a new file."""
@@ -864,7 +865,7 @@ async def test_a_push_during_a_push_keeps_the_delta_it_uploaded(tmp_path, umask0
             if self.hook and prefix.endswith("workdir/"):
                 self.hook = False
                 (rt.workdir / "x.txt").write_text("written after the periodic walk")
-                asyncio.run_coroutine_threadsafe(rt.sync.push(rt), loop).result()
+                queued.append(asyncio.run_coroutine_threadsafe(rt.sync.push(rt), loop))
             return super().list_info(prefix)
 
     store = Interleaved()
@@ -874,6 +875,7 @@ async def test_a_push_during_a_push_keeps_the_delta_it_uploaded(tmp_path, umask0
     (rt.workdir / "run.sh").write_text("#!/bin/sh\necho 2\n")
     store.hook = True
     await rt.sync.push(rt, rebase=True)
+    await asyncio.wrap_future(queued[0])
     assert PRE + "workdir/x.txt" in store.files
     rt2, res = await _restored(tmp_path / "b", store)
     assert _tree(rt2.workdir) == _kept(_tree(rt.workdir)) and res.failed == []
@@ -917,7 +919,7 @@ async def test_no_base_and_no_restore_without_free_disk(tmp_path, umask022, monk
     store = MemoryStore()
     rt = await _agent(tmp_path / "a", store)
     _fill(rt.workdir)
-    full = shutil.disk_usage(tmp_path)._replace(free=0)
+    full = shutil.disk_usage(tmp_path)._replace(free=512)
     monkeypatch.setattr(shutil, "disk_usage", lambda p: full)
     await rt.sync.push(rt, rebase=True)
     assert PRE + BASE_JSON not in store.files and PRE + "workdir/run.sh" in store.files
@@ -927,3 +929,293 @@ async def test_no_base_and_no_restore_without_free_disk(tmp_path, umask022, monk
     monkeypatch.setattr(shutil, "disk_usage", lambda p: full)
     rt2, res = await _restored(tmp_path / "b", store)
     assert res.failed == [PRE + BASE_TAR] and not rt2.sync.mirror_deletes(rt2)
+
+
+@pytest.mark.parametrize("status, error, sent_again", [
+    (200, "File not found in Xet storage (hash abc123)", {"second"}),
+    (422, "File not found in Xet storage", {"first", "second"}),
+    (200, "Forbidden by schema", set()),
+    (422, "Forbidden by schema", set()),
+    (422, "mixed", set()),
+])
+def test_sdk_bucket_batch_retries_only_structured_missing_xet_adds(
+    tmp_path, monkeypatch, caplog, status, error, sent_again,
+):
+    import hashlib
+    from dataclasses import dataclass
+
+    from huggingface_hub.errors import BucketBatchError
+    from huggingface_hub.utils import _http, _xet
+    from huggingface_hub.utils import httpx as hf_httpx
+
+    from legion.worker.sync import HubBucketStore
+
+    @dataclass
+    class XetInfo:
+        hash: str
+        file_size: int
+
+    @dataclass
+    class Upload:
+        xet_info: XetInfo
+
+        def result(self):
+            return self
+
+    transfers, posts = [], []
+
+    class XetCommit:
+        def __enter__(self):
+            transfers.append({})
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def start_upload_file(self, source, *, sha256):
+            from pathlib import Path
+
+            data = Path(source).read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            transfers[-1][Path(source).name] = data
+            return Upload(XetInfo(digest, len(data)))
+
+    class Xet:
+        def new_upload_commit(self, **kw):
+            return XetCommit()
+
+    def http(request):
+        payload = [json.loads(line) for line in request.content.splitlines()]
+        posts.append({item["path"]: item for item in payload})
+        if len(posts) > 1:
+            return hf_httpx.Response(200, json={"failed": []})
+        failed = [
+            {"path": r, "error": ("Invalid destination" if r.endswith("first") else "File not found in Xet storage")
+             if error == "mixed" else error}
+            for r in (posts[0] if status == 422 else ["attempt/second"])
+        ]
+        return hf_httpx.Response(status, json={"failed": failed}, headers={"X-Request-Id": "test-request"})
+
+    store = HubBucketStore("hf://buckets/ns/b/attempt", token="fake")
+    monkeypatch.setattr(_xet, "get_xet_session", Xet)
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.write_bytes(b"gen one")
+    second.write_bytes(b"gen two")
+    monkeypatch.setattr("legion.hub_retry.random.uniform", lambda low, high: 0)
+    with hf_httpx.Client(transport=hf_httpx.MockTransport(http)) as http_client:
+        monkeypatch.setattr(_http, "get_session", lambda: http_client)
+        files = [(first, "first"), (second, "second")]
+        if sent_again:
+            store.upload(files)
+            assert set(transfers[1]) == sent_again
+            assert all(transfers[0][name] == transfers[1][name] for name in sent_again)
+            assert posts[1] == {f"attempt/{name}": posts[0][f"attempt/{name}"] for name in sent_again}
+        else:
+            with pytest.raises(BucketBatchError):
+                store.upload(files)
+            assert len(transfers) == len(posts) == 1
+    assert "test-request" in caplog.text
+
+
+def test_bucket_http_429_disables_sdk_retry_and_respects_budget(monkeypatch):
+    from huggingface_hub.errors import HfHubHTTPError
+    from huggingface_hub.utils import _http
+    from huggingface_hub.utils import httpx as hf_httpx
+
+    from legion.hub_retry import BucketBudget, bucket_budget
+    from legion.worker.sync import HubBucketStore
+
+    requests = []
+    store = HubBucketStore("hf://buckets/ns/b", token="fake")
+
+    def http(request):
+        requests.append(request)
+        return hf_httpx.Response(429, headers={"Retry-After": "32"})
+
+    with hf_httpx.Client(transport=hf_httpx.MockTransport(http)) as http_client:
+        monkeypatch.setattr(_http, "get_session", lambda: http_client)
+        with bucket_budget(BucketBudget(1)), pytest.raises(HfHubHTTPError):
+            store.delete(["obsolete"])
+    assert len(requests) == 1
+    assert 0 < requests[0].extensions["timeout"]["read"] <= 1
+
+
+async def test_worker_marks_only_the_session_generation_it_uploaded(tmp_path):
+    store = MemoryStore()
+    sync = BucketSync(store, "sw")
+    rt, _ = runtime(tmp_path, sync=sync)
+    await rt.setup(restore=False)
+    rt.log.path.parent.mkdir(parents=True, exist_ok=True)
+    rt.log.path.write_bytes(b"old\n")
+    original = store.upload
+
+    def mutate(files):
+        if rt.log.path.read_bytes() == b"old\n":
+            with rt.log.path.open("ab") as out:
+                out.write(b"appended\n")
+        original(files)
+
+    store.upload = mutate
+    remote = f"{sync.prefix(rt)}sessions/{rt.log.path.name}"
+    await sync.push(rt)
+    assert store.files[remote] == b"old\n"
+    await sync.push(rt)
+    assert store.files[remote] == b"old\nappended\n"
+
+
+def test_hub_sync_up_is_quiet_and_deletes_only_after_successful_adds(tmp_path, monkeypatch, capsys):
+    from huggingface_hub import BucketFile
+
+    from legion.worker.sync import HubBucketStore
+
+    local = tmp_path / "workdir"
+    local.mkdir()
+    path = local / "new.txt"
+    path.write_text("payload")
+    store = HubBucketStore("hf://buckets/ns/b/attempt", token="fake")
+    old = BucketFile(type="file", path="attempt/workdir/obsolete.txt", size=3, xetHash="a" * 64,
+                     mtime="2026-01-01T00:00:00.000Z")
+    monkeypatch.setattr(store.api, "list_bucket_tree", lambda *_, **kw: iter([old]))
+    operations = []
+    fail = True
+
+    def batch(_bucket, *, add=None, delete=None):
+        from pathlib import Path
+
+        if add:
+            [(source, remote)] = add
+            source = Path(source)
+            assert source.is_relative_to(tmp_path) and source != path
+            assert source.read_text() == "payload"
+            operations.append(("add", remote))
+            if fail:
+                raise ValueError("invalid add")
+        else:
+            operations.append(("delete", delete))
+
+    monkeypatch.setattr(store.api, "batch_bucket_files", batch)
+    with pytest.raises(ValueError, match="invalid add"):
+        store.sync_up(local, "workdir")
+    assert operations == [("add", "attempt/workdir/new.txt")]
+    fail = False
+    store.sync_up(local, "workdir")
+    assert operations[-2:] == [("add", "attempt/workdir/new.txt"),
+                               ("delete", ["attempt/workdir/obsolete.txt"])]
+    assert capsys.readouterr().out == ""
+
+
+def test_partial_second_chunk_then_429_retries_only_the_remaining_add(tmp_path, monkeypatch):
+    from huggingface_hub.errors import BucketBatchError
+    from huggingface_hub.utils import httpx as hf_httpx
+
+    from legion.worker.sync import HubBucketStore
+
+    source = tmp_path / "source"
+    source.write_text("generation")
+    store = HubBucketStore("hf://buckets/ns/b/attempt", token="fake")
+    posts = []
+    committed = []
+    request = hf_httpx.Request("POST", "https://hub.example/api/buckets/ns/b/batch")
+
+    def batch(_bucket, *, add):
+        posts.append([remote for _, remote in add])
+        if len(posts) == 2:
+            response = hf_httpx.Response(200, request=request)
+            error = BucketBatchError("partial", response=response)
+            error.failures = [{"path": "attempt/201", "error": "File not found in Xet storage: hash abc"}]
+            raise error
+        if len(posts) == 3:
+            hf_httpx.Response(429, request=request, headers={"Retry-After": "0"}).raise_for_status()
+
+    monkeypatch.setattr(store.api, "batch_bucket_files", batch)
+    monkeypatch.setattr("legion.hub_retry.random.uniform", lambda *_: 0)
+    store.upload([(source, str(i)) for i in range(203)], committed=committed.extend)
+    assert [len(chunk) for chunk in posts] == [200, 3, 1, 1]
+    assert posts[2] == posts[3] == ["attempt/201"]
+    assert len(committed) == 203 and set(committed) == {str(i) for i in range(203)}
+
+
+async def test_cancelled_worker_waiter_keeps_its_generation_until_publication_finishes(tmp_path):
+    import asyncio
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    class BlockedStore(MemoryStore):
+        def upload(self, files):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(2)
+            super().upload(files)
+
+    bucket = BlockedStore()
+    sync = BucketSync(bucket, "sw")
+    rt, _ = runtime(tmp_path, sync=sync)
+    await rt.setup(restore=False)
+    rt.log.path.parent.mkdir(parents=True, exist_ok=True)
+    rt.log.path.write_text("first\n")
+    remote = f"{sync.prefix(rt)}sessions/{rt.log.path.name}"
+    first = asyncio.create_task(sync.push(rt))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        rt.log.path.write_text("second\n")
+        second = asyncio.create_task(sync.push(rt))
+        await asyncio.sleep(0)
+        assert not second.done() and remote not in bucket.files
+    finally:
+        release.set()
+    await second
+    assert bucket.files[remote] == b"second\n"
+    assert sum(remote in paths for paths in bucket.uploads) == 2
+
+
+@pytest.mark.parametrize("final_has_deadline", [False, True])
+async def test_final_worker_sync_while_periodic_publisher_owns_lock(tmp_path, monkeypatch, final_has_deadline):
+    import asyncio
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    class SlowPeriodicStore(MemoryStore):
+        def upload(self, files):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(3)
+            super().upload(files)
+
+    bucket = SlowPeriodicStore()
+    sync = BucketSync(bucket, "sw")
+    rt, _ = runtime(tmp_path, sync=sync)
+    await rt.setup(restore=False)
+    rt.log.path.parent.mkdir(parents=True, exist_ok=True)
+    rt.log.path.write_text("periodic generation\n")
+    remote = f"{sync.prefix(rt)}sessions/{rt.log.path.name}"
+    periodic = asyncio.create_task(rt.sync_now("periodic", timeout=3))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        rt.log.path.write_text("final generation\n")
+        if final_has_deadline:
+            # A newer final push can time out behind the old publisher.
+            await rt.sync_now("preempt", timeout=0.02)
+            failed_final = rt.unsynced
+            assert failed_final and failed_final.startswith("preempt sync failed:")
+        else:
+            monkeypatch.setattr("legion.worker.agents.DEFAULT_BUCKET_TIMEOUT", 0.15)
+            final = asyncio.create_task(rt.unassign())
+            await asyncio.sleep(0.25)
+            assert not final.done()
+            await asyncio.wait_for(rt.sync_now("periodic"), 0.5)  # unassign closed admission
+    finally:
+        release.set()
+        await periodic
+    if final_has_deadline:
+        assert rt.unsynced == failed_final  # the old success leaves the newer failure visible
+        assert b"periodic generation" in bucket.files[remote]
+    else:
+        await asyncio.wait_for(final, 2)
+        assert rt.unsynced is None
+        assert b"final generation" in bucket.files[remote]
+        assert sum(remote in paths for paths in bucket.uploads) == 2
