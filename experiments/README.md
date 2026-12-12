@@ -41,9 +41,16 @@ experiments/<exp>/
   downloaded it and on files the pinned revision doesn't cover. Copy the team text and prompts
   here; tools go in the built-in tools.
 - Self-hosted Hub models use `inference.revision: ${MODEL_REVISION:-main}`: set `MODEL_REVISION`
-  or pass `--inference.revision` for a checkpoint. `main` is a moving branch, not an immutable
-  commit. For an external server, start it at the same revision; the spec cannot enforce that.
-  HF Router providers serve their own copies and do not accept a revision.
+  or pass `--inference.revision` for a checkpoint. An empty `MODEL_REVISION` still selects `main`,
+  a moving branch rather than an immutable commit. For an external server, start it at the same
+  revision; the spec cannot enforce that. Pass `--inference.revision ""` when overriding these
+  specs for non-Hub served names (such as Ollama names, aliases or local paths), HF Router or
+  hosted APIs; those configurations cannot use a Hub revision.
+- Changing an existing run's model revision from null to `main` changes tracker metadata and the
+  spec digest. `legion update` with that change on live HF Jobs restarts vLLM servers and workers;
+  in-progress sweeps cannot resume against the changed YAML. Old selector caches also require a
+  matching null revision: for `--selector-spec`, use a copy of the spec with `inference.revision`
+  set to `null`, or rebuild the cache. `legion results` does not accept the launch revision override.
 - Task text and `team.md` don't name tool commands (`legion-tool ...`); legion's agent
   instructions describe the tools.
 - Each folder is a stand-alone, current example: describe what the experiment does now, not past
