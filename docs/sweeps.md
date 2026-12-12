@@ -38,8 +38,12 @@ attempts and `max_agents` optionally bounds their total agent reservation.
 `run_timeout` includes startup and defaults to one hour. `stuck_timeout`
 defaults to 15 minutes: once every type's loop has stopped and nothing is
 pending, an attempt whose remaining agents are still stuck in a turn past
-`stuck_timeout` is ended cleanly (interrupting lingering turns so Trials still
-close and verify, completing normally when verification passes).
+`stuck_timeout` is interrupted so its Trials can close and verify. To complete,
+the cell needs graded Trials and a clean drain. If the spec configures an in-run
+selector, the cell also needs a recorded selection after release, with every loop
+done and the full cohort drained and synced. An incomplete selection yields
+`selector_incomplete` unless worker evidence identifies a cause. The sweep-level
+selector runs later over completed cells.
 
 Use an output directory outside the experiment folder. Run the same command
 again to resume. Legion checks the inputs against the saved plan, adopts
@@ -71,13 +75,25 @@ for `run_timeout`.
 
 `infrastructure_retries` defaults to zero. A confirmed infrastructure failure
 can get a new attempt directory and run name with an incremented `-rN` suffix.
-Legion checks worker accounting and verifier artifacts after release: each worker
-must have a single Slurm job that ended `COMPLETED` (`0:0`), or `CANCELLED`
-after its incarnation record (`results/<swarm>/_workers/<worker>/*.json`)
-recorded `exit: drained` for that job. A graded
-zero counts as a completed result. Attempts with replaced workers are kept
-separate because their artifact copies can be incomplete. [Slurm result
-preservation](https://github.com/huggingface/legion/issues/121)
+Legion checks worker accounting and verifier artifacts after release. A
+participating slot needs one readable `exit: drained` record for the same worker
+and job ID, and a single Slurm allocation that finished `COMPLETED` (`0:0`) or
+was `CANCELLED` after draining. A graded zero counts as a completed result.
+An accepted early win can complete with unstarted or cancelled peers when the
+winner's exact Trial and placement verify. The driver pauses and keeps the
+attempt open if Slurm accounting is late. Launch files show submission attempts.
+Matching allocation and incarnation evidence can establish a clean drain even if
+a failed submission left another launch file. Open legacy attempts use the same
+checks, and completed receipts are kept for historical attempts.
+[Slurm result preservation](https://github.com/huggingface/legion/issues/121)
+
+The receipt distinguishes confirmed OOM (`worker_oom`), node failure
+(`node_fail`), memory self-preemption (`worker_memory_pressure`),
+preemption (`worker_preempted`), and termination with ambiguous provenance
+(`worker_terminated`). A `SIGTERM` or an exit code of 75 alone is ambiguous.
+When more than one job failed, earlier timestamped evidence takes precedence over
+later cleanup symptoms. The [results guide](results.md#outcomes) lists receipt
+causes and their result outcomes.
 
 `rows.jsonl` has one row per cell with its `run_id`, task pin, input fingerprint,
 attempt history (each attempt's `attempt_id` is its run directory's name) and the

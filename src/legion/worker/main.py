@@ -896,7 +896,7 @@ class Worker:
         self._rung = max(self._rung, rung) if rung else 0
         self.wants_rotation = rung >= 1
         if rung == 3:
-            self._spawn(self.preempt("memory"))
+            self._spawn(self.preempt("oom_kill" if oom else "memory"))
         elif rung == 2 and not self.draining:
             self._spawn(self.drain("memory", deadline=th.drain_deadline_s))
 
@@ -961,6 +961,7 @@ class Worker:
         # no early heartbeat: `preempted` tells the controller to relaunch, which must wait
         # until the bucket has this worker's last state
         self.preempted = self._terminating = self.draining = True
+        self.record.write(preempt_reason=reason)
         if self.sync:
             self.sync.stop_rebase = True  # a workdir base build must not eat the budget
         agents = list(self.agents.values())
@@ -1024,6 +1025,7 @@ class Worker:
             return
         log.info("draining (%s)", reason)
         self.draining = True
+        self.record.write(exit_reason=reason)
         if self.sync:
             self.sync.stop_rebase = True
         self._wake_heartbeat.set()

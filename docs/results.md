@@ -277,24 +277,27 @@ infrastructure outcome, so there is nothing to score.
 | outcome | meaning |
 |---|---|
 | `completed` | The verifier gave finite rewards and Harbor recorded no exception. A reward of 0 is completed. |
-| `preempted` | The agent's worker exited preempted (Slurm exit 75), whether or not it was relaunched. |
+| `preempted` | There is evidence of worker preemption. Sweep accounting recognizes Slurm `PREEMPTED`/`REQUEUED` or a worker's `SIGUSR1` notice. Standalone readers also recognize legacy records with `exit: preempted` and no reason. |
 | `worker_replaced` | The agent's worker was relaunched after a crash, a kill or a planned restart. A relaunched worker reuses its Trial names, so its Trial files can be overwritten ([#121](https://github.com/huggingface/legion/issues/121)). |
-| `worker_lost` | The agent's worker started and never recorded an exit. |
+| `worker_lost` | The worker's exit is missing or there is evidence of infrastructure failure such as OOM, node failure, memory self-preemption, or termination by `SIGTERM`. A standalone memory or OOM self-preemption also reads as `worker_lost`. |
 | `timeout` | Harbor's `AgentTimeoutError`, `AgentSetupTimeoutError`, `VerifierTimeoutError` or `EnvironmentStartTimeoutError`, at the top level or in any step of a multi-step Trial. |
 | `harness_error` | Any other exception in the Trial or one of its steps, from Pi or Harbor, including a cancelled Trial. |
 | `unknown` | No evidence: no `result.json`, no verifier result, a missing planned agent, a spec that doesn't load, or a run that didn't end. |
 
 - A **Trial**'s outcome comes from its own `result.json`.
 - An **agent** takes an infrastructure outcome (`preempted`, `worker_replaced` or
-  `worker_lost`) from the worker launches it was placed on, if they have one. An agent placed on
-  two launches, the same worker relaunched or another worker, is `worker_replaced`: it starts
-  its Trial names again there. Otherwise it takes its latest Trial's outcome, and an agent with
-  no Trials is `unknown`. `agent.reward` is its latest Trial's reward when that Trial completed,
+  `worker_lost`) from the worker launches it was placed on, if they have one. Two launches
+  can reuse the agent's Trial names and give `worker_replaced` when there is no more specific
+  exit diagnosis. A completed sweep's accepted early win may record verified peer cancellations.
+  Those peers take their Trial outcome. An agent without worker failure evidence takes its
+  latest Trial's outcome. An agent with no Trials is `unknown`. `agent.reward` is its latest Trial's reward when that Trial completed,
   even for an agent with an infrastructure outcome. So the Trial's own result stays visible
   next to the infrastructure outcome.
 - The **run** is `completed` when every agent is and nothing else is wrong. Otherwise it takes
-  the first outcome found, in table order. `reasons` lists every problem, for example
-  `agent-002: worker_replaced, worker tiny-writer-w0001`.
+  the first outcome found in table order. A diagnosed sweep worker cause takes precedence.
+  When the driver recorded the start of cleanup, a known receipt failure also takes precedence
+  over secondary worker and Trial outcomes.
+  `reasons` lists every problem, including any receipt failure detail.
 
 A sweep attempt's receipt (`attempt.json` in its run directory) is evidence too. When it records
 a failure, `reasons` keeps the receipt's own words, for example
@@ -304,16 +307,20 @@ such as no Trials or an unverified one, takes the receipt's outcome instead of `
 | receipt `failure` | outcome |
 |---|---|
 | `worker_replacement`, or `worker_crash` where a worker shows another incarnation (a second launch or record) | `worker_replaced` |
-| `worker_crash` with one launch per worker, `worker_launch_refused`, `worker_unavailable`, `released_before_completion`, `unsynced_workers`, `worker_accounting_failed`, `controller_lost`, `abandoned`, `egress_probe_failed` | `worker_lost` |
+| `worker_preempted` | `preempted` |
+| `worker_oom`, `node_fail`, `worker_memory_pressure`, `worker_terminated` | `worker_lost` |
+| `worker_record_missing`, `worker_record_invalid`, `worker_exit_missing`, `worker_identity_conflict`, `worker_placement_unknown`, `worker_accounting_failed` | `worker_lost` |
+| `worker_crash` with one launch per worker, `worker_launch_refused`, `worker_unavailable`, `released_before_completion`, `unsynced_workers`, `controller_lost`, `abandoned`, `egress_probe_failed` | `worker_lost` |
 | `run_timeout` | `timeout` |
-| `agent_execution_error` | `harness_error` |
+| `agent_execution_error`, `selector_incomplete`, `selector_failed` | `harness_error` |
 | none, phase `setup_failed` | `harness_error` |
-| any other, or an attempt that has not settled | `unknown` |
+| any other cause or an unsettled attempt without a failure code | `unknown` |
 
-A sweep or your analysis decides what to retry. Every outcome except `completed` is an
-infrastructure outcome. A sweep attempt ended cleanly by `stuck_timeout` after its loops stopped
-(where each Trial still closed and verified without a Trial exception) records `phase: completed`
-with a note in `attempt.json` and loads as `completed` (scoreable).
+A sweep or your analysis decides what to retry. A cell ended by `stuck_timeout` can complete if
+the workers drained cleanly and the Trials verified. If the run configures an in-run selector,
+completion also requires its recorded selection. An unfinished selection yields
+`selector_incomplete`, and an evaluation error yields `selector_failed`.
+
 
 ## Fields
 
@@ -347,8 +354,12 @@ with a note in `attempt.json` and loads as `completed` (scoreable).
   `verifier_dir` and `tokens`. A multi-step Trial's verifier files are under `steps/<name>/verifier/`, next to
   `result_path`.
 - `WorkerResult`: `id`, `agents`, `crashes` (local runs) and `incarnations`. Each incarnation
-  has `job_id`, `host`, `started_at`, `ended_at`, `exit` (`drained`, `preempted`, or `None`
-  when no exit was recorded) and `agents`.
+  has `id`, `worker` (the worker slot in the record), `job_id`, `host`, `started_at`, `ended_at`,
+  `exit` (`drained`, `preempted`, or `None`) and `agents`. `recorded` indicates whether the
+  incarnation record was readable. `exit_reason` and `exit_requested_at` preserve the first
+  drain or preemption request. `preempt_reason` and `preempt_requested_at` preserve the
+  preemption trigger and time even if a drain had already started. Missing fields in older
+  records read as `None`.
 - `ResourceExport`: `worker`, `resource` and `path`, one per exported file, such as the
   message board's `board.jsonl` and `channels.json`. A Slurm worker exports into its own folder
   as it drains. A local run's workers share one folder, so `worker` is `None` there. A preempted
