@@ -19,7 +19,7 @@ uv run legion export .legion/parallel-4-YYYYMMDD-HHMMSS --output_dir exports/par
 uv run legion results exports/parallel
 ```
 
-For all 600 tasks, configure a [Slurm profile](../../docs/slurm.md), export `VENV` and `BUCKET_ID`, and use the same profile, endpoint and output root when resuming. Run parallel and team concurrently; export team results before starting the serial sweep with per-task token budgets matched to team usage. Without `--match-tokens`, serial uses its configured budget.
+For all 600 tasks, configure a [Slurm profile](../../docs/slurm.md), export `VENV` and `BUCKET_ID`, and use the same profile, endpoint and output root when resuming. Run parallel and team concurrently; export team results before starting the serial sweep with per-task token budgets matched to team usage. `serial.yaml` defaults to 53,304 total output tokens, including the 2,048-token final turn, matching the Base Qwen/Qwen3.5-9B Team@4 realised mean across all 600 tasks. For other models (such as SFT checkpoints), override `--loop.while.agent_output_tokens <N>` on `legion sweep` or `legion launch`; for per-problem matching, use `--match-tokens <team-export>` on `legion sweep`.
 
 ```sh
 sweep_mode() {

@@ -212,11 +212,14 @@ def test_agent_output_tokens_override_and_no_custom_scorers(name):
 def test_aops_smallmath_parity_and_full_task_list():
     aops, small = ROOT / "aops-math", ROOT / "smallmath"
     assert (aops / "team.md").read_text() == (small / "team.md").read_text()
-    for mode, budget in (("team", 49152), ("parallel", 49152), ("serial", 202752)):
+    for mode, aops_budget, small_budget in (("team", 49152, 49152), ("parallel", 49152, 49152),
+                                            ("serial", 76762, 51256)):
         a = Spec.load(aops / f"{mode}.yaml")
         b = Spec.load(small / f"{mode}.yaml")
         assert a.loop.prompt == b.loop.prompt
-        assert a.loop.while_.agent_output_tokens == b.loop.while_.agent_output_tokens == budget
+        assert a.loop.while_.agent_output_tokens == aops_budget
+        assert b.loop.while_.agent_output_tokens == small_budget
+        assert a.loop.final.agent_output_tokens == b.loop.final.agent_output_tokens == 2048
         for spec in (a, b):
             assert spec.compute.kind == "local"
             assert (spec.inference.temperature, spec.inference.top_p, spec.inference.top_k,

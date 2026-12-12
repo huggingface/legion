@@ -31,7 +31,9 @@ loop:
   while:
     until: 90m
     until_from: first_turn
-    agent_output_tokens: 202752  # 4 x (49152 + 2048) less the final 2048 below
+    # 78,810 - 2,048 final: Base Qwen/Qwen3.5-9B Team@4 mean 78,809.7 across 400 tasks
+    # HuggingFaceSwarms/swarm-evals leaf 0284a433
+    agent_output_tokens: 76762
   final:
     agent_output_tokens: 2048
     prompt: Leave just your final answer in /app/answer.txt.
