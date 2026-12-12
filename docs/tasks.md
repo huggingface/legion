@@ -243,7 +243,7 @@ JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
 
 Upstream judge adapters mostly use shared mode and a public network ([omnimath][h-omnimath]):
 the verifier then runs in the agent's container with open egress. We recommend separate and
-allowlist instead, so nothing the agent left behind can reach the judge key. Harbor 0.25.0,
+allowlist instead, so nothing the agent left behind can reach the judge key. Harbor 0.27.0,
 Legion's pin, enforces `allowlist` on the `podman`, `docker` and `e2b` backends; `hf-sandbox`
 rejects it.
 
@@ -285,7 +285,7 @@ A dataset is ready for Legion when it doesn't need Legion:
 
 ```sh
 # a clean environment with only Harbor, at the version in Legion's pyproject.toml
-uv venv /tmp/harbor-only && uv pip install -p /tmp/harbor-only 'harbor==0.25.0'
+uv venv /tmp/harbor-only && uv pip install -p /tmp/harbor-only 'harbor==0.27.0'
 /tmp/harbor-only/bin/harbor run -p tasks/my-task -a oracle  # the reference solution scores full reward
 /tmp/harbor-only/bin/harbor run -p tasks/my-task -a nop     # doing nothing scores 0
 ! grep -rniI legion tasks/                                  # succeeds when nothing matches
@@ -440,7 +440,10 @@ task:
 - `environment.backend: e2b` runs each Trial in an [E2B](https://e2b.dev/) sandbox.
   Export `E2B_API_KEY` where the workers run. As on hf-sandbox, there are no mounts
   or local networks: use a Space or existing HTTP board.
-- HF Jobs workers use HF Sandboxes or E2B. Slurm workers use Podman or HF Sandboxes.
+- `environment.backend: boxd` runs each Trial on its own [boxd](https://boxd.sh/?ref=legion) machine, a
+  microVM with its own kernel. Export `BOXD_API_KEY` where the workers run. As on hf-sandbox,
+  there are no mounts or local networks: use a Space or existing HTTP board.
+- HF Jobs workers use HF Sandboxes, E2B or boxd. Slurm workers use Podman or HF Sandboxes.
   `compute` chooses where workers run; `environment.backend` chooses where their
   task environments run.
 - Roles can use different backends: set `environment` in every role instead of at
