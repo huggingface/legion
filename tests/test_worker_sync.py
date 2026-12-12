@@ -1170,3 +1170,52 @@ async def test_cancelled_worker_waiter_keeps_its_generation_until_publication_fi
     await second
     assert bucket.files[remote] == b"second\n"
     assert sum(remote in paths for paths in bucket.uploads) == 2
+
+
+@pytest.mark.parametrize("final_has_deadline", [False, True])
+async def test_final_worker_sync_while_periodic_publisher_owns_lock(tmp_path, monkeypatch, final_has_deadline):
+    import asyncio
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    class SlowPeriodicStore(MemoryStore):
+        def upload(self, files):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(3)
+            super().upload(files)
+
+    bucket = SlowPeriodicStore()
+    sync = BucketSync(bucket, "sw")
+    rt, _ = runtime(tmp_path, sync=sync)
+    await rt.setup(restore=False)
+    rt.log.path.parent.mkdir(parents=True, exist_ok=True)
+    rt.log.path.write_text("periodic generation\n")
+    remote = f"{sync.prefix(rt)}sessions/{rt.log.path.name}"
+    periodic = asyncio.create_task(rt.sync_now("periodic", timeout=3))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        rt.log.path.write_text("final generation\n")
+        if final_has_deadline:
+            # A newer final push can time out behind the old publisher.
+            await rt.sync_now("preempt", timeout=0.02)
+            failed_final = rt.unsynced
+            assert failed_final and failed_final.startswith("preempt sync failed:")
+        else:
+            monkeypatch.setattr("legion.worker.agents.DEFAULT_BUCKET_TIMEOUT", 0.15)
+            final = asyncio.create_task(rt.unassign())
+            await asyncio.sleep(0.25)
+            assert not final.done()
+            await asyncio.wait_for(rt.sync_now("periodic"), 0.5)  # unassign closed admission
+    finally:
+        release.set()
+        await periodic
+    if final_has_deadline:
+        assert rt.unsynced == failed_final  # the old success leaves the newer failure visible
+        assert b"periodic generation" in bucket.files[remote]
+    else:
+        await asyncio.wait_for(final, 2)
+        assert rt.unsynced is None
+        assert b"final generation" in bucket.files[remote]
+        assert sum(remote in paths for paths in bucket.uploads) == 2

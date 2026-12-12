@@ -1087,17 +1087,23 @@ class BucketSync:
             except OSError:
                 pass
 
-    async def push(self, rt: AgentRuntime, *, rebase: bool = False, budget: BucketBudget | None = None) -> int:
+    async def push(self, rt: AgentRuntime, *, rebase: bool = False, budget: BucketBudget | None = None,
+                   wait_for_publisher: bool = False) -> int:
         """Publish in destination order. An interrupted waiter leaves the active publisher
-        owning its files and lock until it finishes or its budget aborts the transfer."""
+        owning its files and lock until it finishes or its budget aborts the transfer.
+        An orderly unassign can wait out an active publisher before spending its own budget."""
         budget = budget or BucketBudget(stop=self.stop_periodic if rebase else None)
         pre = self.prefix(rt)
         lock = self._publishers.setdefault(pre, asyncio.Lock())
 
         async def publish():
             with bucket_budget(budget):
-                async with asyncio.timeout(budget.remaining()):
-                    await lock.acquire()
+                if wait_for_publisher:
+                    with budget.transfer():
+                        await lock.acquire()
+                else:
+                    async with asyncio.timeout(budget.remaining()):
+                        await lock.acquire()
                 try:
                     budget.remaining()
                     return await self._push(rt, rebase)

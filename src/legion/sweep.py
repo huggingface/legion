@@ -1070,7 +1070,6 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, expected: int, keep_serv
         raise
 
 
-
 def _accounting_rows(attempt: Attempt, names: list[str]) -> dict[str, list[WorkerAllocation]]:
     """Keep allocation identity separate from optional evidence from its exact batch step."""
     if not names:

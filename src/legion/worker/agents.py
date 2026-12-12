@@ -140,6 +140,8 @@ class AgentRuntime:
         self.idle_since: datetime = utcnow()
         self.last_sync: datetime | None = None
         self.unsynced: str | None = None  # the last push's error (heartbeat `unsynced`)
+        self._sync_generation = 0
+        self._periodic_sync_closed = False
         self.dirty = False
         self.allow_starts = True
         self._stop_req: str | None = None
@@ -836,6 +838,7 @@ class AgentRuntime:
         return cut
 
     async def unassign(self) -> None:
+        self._periodic_sync_closed = True
         self.allow_starts = False
         await self.stop("unassign")
         await self.close(self.verify_wait())
@@ -866,7 +869,7 @@ class AgentRuntime:
         """Push the agent to the bucket; every push path (periodic, drain, preempt, unassign)
         goes through here. Before setup() finished its restore nothing is pushed: the bucket
         copy is the truth and the half-restored workdir must not overwrite it."""
-        if self.sync is None:
+        if self.sync is None or (reason == "periodic" and self._periodic_sync_closed):
             return
         if not self.setup_done:
             log.warning("%s: %s sync skipped, the agent's restore has not finished; "
@@ -875,6 +878,8 @@ class AgentRuntime:
         budget = BucketBudget(DEFAULT_BUCKET_TIMEOUT if timeout is None else timeout,
                               stop=self.sync.stop_periodic if reason == "periodic" else None,
                               hard=timeout is not None)
+        self._sync_generation += 1
+        generation = self._sync_generation
         self.emit("sync", {"reason": reason})
         self.save_state()
         # Drain/unassign may build a fresh plan once more after a transient failure.
@@ -882,10 +887,14 @@ class AgentRuntime:
         attempts = 2 if reason in ("drain", "unassign") else 1
         for attempt in range(attempts):
             try:
-                await self.sync.push(self, rebase=reason == "periodic", budget=budget)
-                self.last_sync, self.dirty, self.unsynced = utcnow(), False, None
+                await self.sync.push(self, rebase=reason == "periodic", budget=budget,
+                                     wait_for_publisher=reason == "unassign" and timeout is None)
+                if generation == self._sync_generation:
+                    self.last_sync, self.dirty, self.unsynced = utcnow(), False, None
                 return
-            except Exception as e:  # noqa: BLE001 - reported in the heartbeat, never dropped
+            except Exception as e:  # noqa: BLE001 - reported in the heartbeat
+                if generation != self._sync_generation:
+                    return
                 self.unsynced = f"{reason} sync failed: {type(e).__name__}: {e}"[:300]
                 log.warning("%s: %s (attempt %d)", self.name, self.unsynced, attempt + 1)
                 if attempt + 1 == attempts or not transient(e):
@@ -897,6 +906,8 @@ class AgentRuntime:
                 except TimeoutError:
                     return
                 await asyncio.sleep(delay)
+                if generation != self._sync_generation:
+                    return
 
     def heartbeat(self) -> AgentHeartbeat:
         working = self.turn_id is not None or self.awaiting or (self.phase == "starting" and bool(self.buffer))
