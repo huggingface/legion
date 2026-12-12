@@ -40,7 +40,13 @@ from typing import BinaryIO
 
 from legion.controller.store import DB_NAME, Store
 from legion.hub_retry import BucketBudget, bucket_budget
-from legion.worker.sync import BucketStore, copy_generation, generation_signature, staged_generation
+from legion.worker.sync import (
+    BucketStore,
+    copy_generation,
+    generation_signature,
+    staged_generation,
+    upload_committed,
+)
 
 log = logging.getLogger("legion.state")
 
@@ -106,6 +112,7 @@ class StateSync:
         # None until the first push (or a restore) establishes it.
         self._uploaded: dict[str, tuple[int, int, str]] | None = None
         self._remote_tails: dict[str, list[str]] = {}  # tail parts in the bucket, per file
+        self._obsolete_tails: set[str] = set()
         self._mirrored: dict[str, tuple[int, int, int, int, int]] = {}  # captured health generation
         self._restored = False
 
@@ -191,7 +198,7 @@ class StateSync:
              budget: BucketBudget | None = None) -> int:
         """Publish an owned generation. The lock stays with the blocking publisher, including
         when its async waiter is cancelled. A later publisher must acquire it within its budget."""
-        with bucket_budget(budget or BucketBudget(stop=None if final else self._stopping)) as limit:
+        with bucket_budget(budget, stop=None if final else self._stopping) as limit:
             if not final and self._stopping.is_set():
                 raise TimeoutError("state publisher stopped")
             if not self._lock.acquire(timeout=limit.remaining()):
@@ -209,33 +216,47 @@ class StateSync:
             return 0  # a fresh, empty controller never overwrites a checkpoint it did not restore
         changes = store.changes()
         commit_db = force or changes != self._pushed_at_change
-        changed = [(self.data_dir / rel, rel) for rel, rec in self._scan_mirrored()
-                   if self._mirrored.get(rel) != rec]
-        with staged_generation(changed, skip_missing=True) as (mirrors, captured), tempfile.TemporaryDirectory(
-            prefix="legion-state-", dir=self.data_dir
-        ) as tmp:
+        if not commit_db:
+            return self._push_mirrors()
+        with tempfile.TemporaryDirectory(prefix="legion-state-", dir=self.data_dir) as tmp:
             snap = Path(tmp) / STATE_DB
             event_root = Path(tmp) / EVENTS
-            if commit_db:
-                store.backup_to(snap)
             events_dir = self.data_dir / EVENTS
-            events = (self._stage_events(events_dir, event_root, final)
-                      if commit_db and self.events and events_dir.is_dir() else None)
+            with budget.transfer():
+                store.backup_to(snap)
+                events = (self._stage_events(events_dir, event_root, final)
+                          if self.events and events_dir.is_dir() else None)
             budget.remaining()
+            self.bucket.upload([(snap, STATE_DB)])
+            files = 1
+            if events is not None:
+                files += self._publish_events(event_root, *events)
+        self._pushed_at_change = changes
+        self.pushes += 1
+
+        # The DB and event generation have been acknowledged. An unsuccessful
+        # mirror is retried on a later push, even if the DB stays unchanged.
+        try:
+            remaining = budget.remaining() - 0.1  # leave time to return the acknowledgement
+            if remaining > 0:
+                with bucket_budget(BucketBudget(min(5.0, remaining), stop=budget.stop, hard=True)):
+                    files += self._push_mirrors()
+        except Exception:
+            log.warning("state: health mirror publication failed after checkpoint", exc_info=True)
+        return files
+
+    def _push_mirrors(self) -> int:
+        changed = [(self.data_dir / rel, rel) for rel, rec in self._scan_mirrored()
+                   if self._mirrored.get(rel) != rec]
+        if not changed:
+            return 0
+        with staged_generation(changed, directory=self.data_dir, skip_missing=True, trim_jsonl=True) as (
+            mirrors, captured
+        ):
             if mirrors:
                 self.bucket.upload(mirrors)
                 self._mirrored.update({rel: captured[path] for path, rel in changed if path in captured})
-            if not commit_db:
-                return len(mirrors)
-            budget.remaining()
-            self.bucket.upload([(snap, STATE_DB)])
-            budget.remaining()
-            files = len(mirrors) + 1
-            if events is not None:
-                files += self._publish_events(event_root, *events)
-            self._pushed_at_change = changes
-            self.pushes += 1
-            return files
+            return len(mirrors)
 
     def _stage_events(self, events_dir: Path, target: Path, final: bool):
         whole, parts, records, tails = [], [], {}, {}
@@ -266,21 +287,27 @@ class StateSync:
             self._uploaded = records
             self._remote_tails = {}
             return len(records)
-        if parts:
-            self.bucket.upload(parts)
-            for rel, name in tails.items():
+        rel_by_tail = {tail: rel for rel, tail in tails.items()}
+
+        def record_parts(paths):
+            for name in paths:
+                rel = rel_by_tail[name]
                 sent = self._remote_tails.setdefault(rel, [])
                 if name not in sent:
                     sent.append(name)
+                self._obsolete_tails.discard(name)
                 self._uploaded[rel] = records[rel]
-        if whole:
-            self.bucket.upload(whole)
-            stale = [tail for _, rel in whole for tail in self._remote_tails.get(rel, [])]
-            if stale:
-                self.bucket.delete(stale)
-            for _, rel in whole:
-                self._remote_tails.pop(rel, None)
+
+        def record_whole(paths):
+            for rel in paths:
+                self._obsolete_tails.update(self._remote_tails.pop(rel, ()))
                 self._uploaded[rel] = records[rel]
+
+        upload_committed(self.bucket, parts, record_parts)
+        upload_committed(self.bucket, whole, record_whole)
+        if self._obsolete_tails:
+            self.bucket.delete(sorted(self._obsolete_tails))
+            self._obsolete_tails.clear()
         return len(whole) + len(parts)
 
 

@@ -612,7 +612,7 @@ def copy_generation(source: BinaryIO, st: os.stat_result, target: Path, *, offse
     target.parent.mkdir(parents=True, exist_ok=True)
     source.seek(offset)
     left = st.st_size - offset
-    with bucket_budget() as budget, target.open("wb") as out:
+    with bucket_budget() as budget, budget.transfer(), target.open("wb") as out:
         while left:
             budget.remaining()
             block = source.read(min(left, 1024 * 1024))
@@ -627,10 +627,29 @@ def generation_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino, st.st_ctime_ns
 
 
+def _trim_jsonl(path: Path, st: os.stat_result) -> None:
+    """Keep the complete records present at capture time in an append-only mirror."""
+    with path.open("rb+") as stream:
+        end = st.st_size
+        while end:
+            start = max(0, end - 65536)
+            stream.seek(start)
+            last = stream.read(end - start).rfind(b"\n")
+            if last >= 0:
+                stream.truncate(start + last + 1)
+                break
+            end = start
+        else:
+            stream.truncate(0)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
 @contextmanager
-def staged_generation(files: list[tuple[Path, str]], *, skip_missing: bool = False):
+def staged_generation(files: list[tuple[Path, str]], *, directory: Path, skip_missing: bool = False,
+                      trim_jsonl: bool = False):
     """Own a generation through transfer and retries, with its captured size and mtime."""
-    with tempfile.TemporaryDirectory(prefix="legion-bucket-") as tmp:
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".legion-bucket-", dir=directory) as tmp:
         staged, signatures = [], {}
         for index, (path, remote) in enumerate(files):
             target = Path(tmp) / str(index) / path.name
@@ -646,7 +665,11 @@ def staged_generation(files: list[tuple[Path, str]], *, skip_missing: bool = Fal
                     if skip_missing:
                         continue
                     raise OSError(f"{path} must be a regular file to be uploaded")
+                if not _fits([(Path(tmp), st.st_size)]):
+                    raise OSError(f"insufficient free space to stage {path.name} ({st.st_size} bytes)")
                 copy_generation(source, st, target)
+                if trim_jsonl and remote.startswith("metrics/") and path.suffix == ".jsonl":
+                    _trim_jsonl(target, st)
             staged.append((target, remote))
             signatures[path] = generation_signature(st)
         yield staged, signatures
@@ -669,7 +692,7 @@ def _missing_xet_adds(exc: BucketBatchError, destinations: set[str]) -> set[str]
                 or any(item[field] not in ("add", "addFile") for field in ("type", "operation", "op")
                        if field in item)
                 or not isinstance(error, str)
-                or error.strip().rstrip(".").casefold() != "file not found in xet storage"):
+                or re.match(r"^file not found in xet storage\b", error.strip(), re.IGNORECASE) is None):
             return set()
         failed.add(path)
     if exc.response.status_code == 422 and failed != destinations:
@@ -688,8 +711,8 @@ class HubBucketStore:
         scope_bucket_sdk()
         self.stats = stats or BucketStats()
 
-    def upload(self, files: list[tuple[Path, str]]) -> None:
-        """Upload immutable paths owned by the caller until this blocking call returns."""
+    def upload(self, files: list[tuple[Path, str]], *, committed=None) -> None:
+        """Upload immutable paths and report acknowledged destinations as chunks finish."""
         with bucket_budget() as budget:
             for i in range(0, len(files), UPLOAD_CHUNK):
                 chunk = [(str(p), self.base + r) for p, r in files[i : i + UPLOAD_CHUNK]]
@@ -701,7 +724,14 @@ class HubBucketStore:
                     try:
                         self.api.batch_bucket_files(self.bucket_id, add=chunk)
                     except BucketBatchError as exc:
-                        failed = _missing_xet_adds(exc, {remote for _, remote in chunk})
+                        destinations = {remote for _, remote in chunk}
+                        failed = (_missing_xet_adds(exc, destinations)
+                                  if len(destinations) == len(chunk) else set())
+                        if committed and exc.response.status_code == 200 and len(destinations) == len(chunk):
+                            names = {item["path"] for item in exc.failures
+                                     if isinstance(item, dict) and isinstance(item.get("path"), str)}
+                            if names and names <= destinations and len(names) == len(exc.failures):
+                                committed([remote[len(self.base):] for _, remote in chunk if remote not in names])
                         generation = []
                         if failed:
                             for source, remote in chunk:
@@ -730,6 +760,8 @@ class HubBucketStore:
                     if retried:
                         log.warning("bucket %s/%s fresh Xet upload failed", self.bucket_id, self.base)
                     raise
+                if committed:
+                    committed([remote[len(self.base):] for _, remote in chunk])
                 if retried:
                     log.info("bucket %s/%s fresh Xet upload committed %d failed adds",
                              self.bucket_id, self.base, len(chunk))
@@ -797,18 +829,22 @@ class HubBucketStore:
 
     def sync_up(self, local: Path, prefix: str, *, delete: bool = True,
                 exclude: list[str] | None = None) -> None:
+        # The SDK's public dry run writes JSONL even in quiet mode. Its pinned plan
+        # builder applies the same size, mtime, path validation and exclude rules.
+        from huggingface_hub._buckets import FilterMatcher, _compute_sync_plan
+
         self.stats.add("ops", "sync_bucket_up")
         with bucket_budget() as budget:
-            # Reuse the SDK's mtime/size and exclude rules. Apply adds and deletes separately
-            # so a throttled or partially applied add can never replay the plan's deletions.
-            plan = bucket_retry(lambda: self.api.sync_bucket(
-                str(local), self._url(prefix), delete=delete, exclude=exclude or None,
-                quiet=True, dry_run=True,
+            plan = bucket_retry(lambda: _compute_sync_plan(
+                str(local), self._url(prefix), self.api, delete=delete,
+                filter_matcher=FilterMatcher(exclude_patterns=exclude),
             ), budget)
             remote = prefix.rstrip("/") + "/" if prefix else ""
+            directory = local.parent if local.stat().st_dev == local.parent.stat().st_dev else local
             adds = [(local / op.path, remote + op.path) for op in plan.operations if op.action == "upload"]
             for i in range(0, len(adds), UPLOAD_CHUNK):
-                with staged_generation(adds[i:i + UPLOAD_CHUNK], skip_missing=True) as (staged, _):
+                with staged_generation(adds[i:i + UPLOAD_CHUNK], directory=directory,
+                                       skip_missing=True) as (staged, _):
                     self.upload(staged)
             if delete:
                 self.delete([remote + op.path for op in plan.operations if op.action == "delete"
@@ -819,6 +855,17 @@ class HubBucketStore:
         local.mkdir(parents=True, exist_ok=True)
         with bucket_budget() as budget:
             bucket_retry(lambda: self.api.sync_bucket(self._url(prefix), str(local), quiet=True), budget)
+
+
+def upload_committed(store: BucketStore, files: list[tuple[Path, str]], committed) -> None:
+    """Record confirmed chunks without requiring a progress callback on other bucket stores."""
+    if isinstance(store, HubBucketStore):
+        store.upload(files, committed=committed)
+    else:
+        for i in range(0, len(files), UPLOAD_CHUNK):
+            chunk = files[i:i + UPLOAD_CHUNK]
+            store.upload(chunk)
+            committed([remote for _, remote in chunk])
 
 
 @dataclass
@@ -855,7 +902,7 @@ def download_resilient(store: BucketStore, files: list[tuple[str, Path]], *,
     `progress(n)` is called with the number of files each attempt brought in (serialized: the
     first pass runs `restore_threads()` batches in parallel threads)."""
 
-    with bucket_budget(BucketBudget(300)) as budget:
+    with bucket_budget() as budget:
         return _download_resilient(store, files, budget, backoff, sleep, progress, threads)
 
 
@@ -1068,10 +1115,15 @@ class BucketSync:
         task.add_done_callback(finish)
         return await asyncio.shield(task)
 
-    def _upload_changed(self, files):
-        with staged_generation(files, skip_missing=True) as (staged, captured):
-            if staged:
-                self.store.upload(staged)
+    def _upload_changed(self, files, directory: Path, *, mark: bool = False):
+        with staged_generation(files, directory=directory, skip_missing=True) as (staged, captured):
+            by_remote = {remote: source for source, remote in files}
+
+            def committed(paths):
+                if mark:
+                    self._seen.update({by_remote[remote]: captured[by_remote[remote]] for remote in paths})
+
+            upload_committed(self.store, staged, committed)
             return captured
 
     async def _push(self, rt: AgentRuntime, rebase: bool = False) -> int:
@@ -1083,7 +1135,8 @@ class BucketSync:
         if rt.spec.persist_workdir and rt.workdir.is_dir():
             exclude = workdir_excludes() + ephemeral_excludes(rt.spec)
             ws = WorkdirStats()
-            await asyncio.to_thread(write_modes, rt.workdir, ws, exclude)
+            with bucket_budget() as budget, budget.transfer():
+                await asyncio.to_thread(write_modes, rt.workdir, ws, exclude)
             rt.workdir_files, rt.workdir_stats = ws.files, ws
             self._quota(rt, ws)
             stats = {"files": ws.files, "bytes": ws.bytes}
@@ -1106,8 +1159,7 @@ class BucketSync:
                     self._base.pop(pre)
         files = self._changed(self.collect(rt)) + meta
         if files:
-            sent = await asyncio.to_thread(self._upload_changed, files)
-            self._seen.update(sent)
+            sent = await asyncio.to_thread(self._upload_changed, files, rt.sessions_dir, mark=True)
             if meta and meta[0][0] in sent:
                 self._meta[pre] = stats
         return len(files)
@@ -1133,7 +1185,7 @@ class BucketSync:
             up = [(rt.workdir / r, dpre + r) for r, mt in files.items()
                   if remote.get(r) is None or abs(remote[r] - mt) > 2e-3]
             if up:
-                await asyncio.to_thread(self._upload_changed, up)
+                await asyncio.to_thread(self._upload_changed, up, rt.sessions_dir)
             return remote
 
         if base is not None:
@@ -1190,12 +1242,13 @@ class BucketSync:
         self._building.add(pre)
         try:
             t0 = time.time()
-            index = await asyncio.to_thread(write_base_tar, rt.workdir, exclude, tar,
-                                            lambda: self.stop_rebase)
-            if index is None or self.stop_rebase:
-                log.info("%s: workdir base build stopped (drain or preempt)", rt.name)
-                return None
-            await asyncio.to_thread(_write_synced, new_idx, json.dumps(index))
+            with bucket_budget() as budget, budget.transfer():
+                index = await asyncio.to_thread(write_base_tar, rt.workdir, exclude, tar,
+                                                lambda: self.stop_rebase)
+                if index is None or self.stop_rebase:
+                    log.info("%s: workdir base build stopped (drain or preempt)", rt.name)
+                    return None
+                await asyncio.to_thread(_write_synced, new_idx, json.dumps(index))
             await asyncio.to_thread(self.store.upload, [(tar, pre + BASE_TAR)])
             base = {"created_at": t0, "files": len(index),
                     "bytes": sum(s for _, s in index.values()), "deleted": [], "links": {}}
@@ -1239,7 +1292,8 @@ class BucketSync:
                                                 [(pre + BASE_TAR, tar)])
             if failed:
                 return None, failed, 0
-            index, bad = await asyncio.to_thread(extract_base_tar, tar, rt.workdir, skip, base)
+            with bucket_budget() as budget, budget.transfer():
+                index, bad = await asyncio.to_thread(extract_base_tar, tar, rt.workdir, skip, base)
         except (OSError, ValueError, KeyError, AttributeError, tarfile.TarError) as e:
             log.warning("%s: workdir base not restored: %s", rt.name, _short(e))
             return None, [pre + BASE_TAR], 0

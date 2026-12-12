@@ -20,7 +20,7 @@ import re
 import time
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import httpx
 
@@ -30,6 +30,9 @@ from legion.controller.inference import (
     api_root,
     auth_headers,
     context_window,
+    endpoint_label,
+    provider_error,
+    provider_http_detail,
 )
 from legion.hub_retry import jittered_delay
 from legion.models import (
@@ -326,7 +329,7 @@ async def probe(
         result.warning = (f"unverified: secret {p.key_env} is not set on the controller, "
                           "so the model was not probed")
         return result
-    if not p.endpoints and p.hf_jobs:
+    if not p.endpoints and p.hf_jobs and p.urls is None:
         result.unverified = True
         result.warning = "unverified: managed inference will be probed after server startup"
         return result
@@ -344,7 +347,7 @@ async def probe(
     if failed:
         result.tool_call_seen = all(outcome.tool_call_seen for _, outcome in failed)
         result.failures = list(dict.fromkeys(kind for _, outcome in failed for kind in outcome.failures))
-        errors = [outcome.error if len(p.endpoints) == 1 else f"{_endpoint_label(base)}: {outcome.error}"
+        errors = [outcome.error if len(p.endpoints) == 1 else f"{endpoint_label(base)}: {outcome.error}"
                   for base, outcome in failed]
         result.error = " | ".join(errors)[:800]
         return result
@@ -358,24 +361,24 @@ async def probe(
     return result
 
 
-def _endpoint_label(url: str) -> str:
-    parts = urlsplit(url)
-    return f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}{parts.path}"
-
-
-def _failure(exc: Exception) -> tuple[PreflightFailure, str]:
+def _failure(exc: Exception, key: str | None) -> tuple[PreflightFailure, str]:
     kind = PreflightFailure
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
+        if status == 429:
+            error = provider_error(exc.response)
+            if any(error.get(field) in ("insufficient_quota", "billing_hard_limit_reached")
+                   for field in ("code", "type")):
+                return kind.configuration, "HTTP 429: provider quota exhausted"
         if status in (429, 529):
             return kind.overloaded, f"HTTP {status}"
         if status == 408:
             return kind.timeout, f"HTTP {status}"
-        if status in (500, 502, 503, 504):
+        if 500 <= status < 600 and status not in (501, 505, 511):
             return kind.server_error, f"HTTP {status}"
         if status in (401, 403):
-            return kind.authentication, f"HTTP {status}"
-        return kind.configuration, f"HTTP {status}"
+            return kind.authentication, provider_http_detail(exc.response, key)
+        return kind.configuration, provider_http_detail(exc.response, key)
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return kind.timeout, "request timed out"
     if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError)):
@@ -406,8 +409,8 @@ async def _probe_endpoint(client, r, key, base, result):
                 tokens = await call(client, base, r, key, outcome, DEFAULT_TIMEOUT_S)
         except (InferenceError, ProbeError, httpx.HTTPError, TimeoutError, ValueError, KeyError,
                 TypeError, AttributeError) as exc:
-            kind, detail = _failure(exc)
-            detail = detail.replace(base, _endpoint_label(base))
+            kind, detail = _failure(exc, key)
+            detail = detail.replace(base, endpoint_label(base))
             detail = scrub(detail.encode(), [key] if key else []).decode()[:400]
             if metadata:
                 error = detail if isinstance(exc, InferenceError) else f"model metadata: {detail}"
@@ -419,7 +422,7 @@ async def _probe_endpoint(client, r, key, base, result):
             outcome.error, outcome.failures = error, [kind]
             if not kind.transient or attempt + 1 == PROBE_ATTEMPTS:
                 return outcome
-            delay = jittered_delay(exc, attempt)
+            delay = jittered_delay(exc, attempt, base=2.0)
             if time.monotonic() + delay >= deadline:
                 return outcome
             await asyncio.sleep(delay)

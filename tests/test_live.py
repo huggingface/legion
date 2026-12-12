@@ -319,7 +319,7 @@ def test_cli_update_probes_changed_thinking_settings(
     f.write_text(yaml.safe_dump(d))
     r = runner.invoke(cli.app, ["update", str(exp)])
     assert r.exit_code == 1 and "first turn: HTTP 400" in r.output, r.output
-    assert "probe rejected by fake server" not in r.output
+    assert "probe rejected by fake server" in r.output
     [request] = requests
     if expected is not None:
         assert request["chat_template_kwargs"] == expected

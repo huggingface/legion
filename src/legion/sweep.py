@@ -9,6 +9,7 @@ import itertools
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -28,7 +29,7 @@ import httpx
 import httpx2
 import yaml
 from huggingface_hub.errors import HfHubHTTPError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from legion import ops, results, rundir
 from legion.buckets import bucket_url
@@ -36,7 +37,15 @@ from legion.client import Client, ClientError
 from legion.controller.slurm import PREEMPT_EXIT, RUNNING, SCHEDULING
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
-from legion.hub_retry import HubCooldown, HubStopped, _chain, retry_at, retry_delay, transient
+from legion.hub_retry import (
+    HubCooldown,
+    HubStopped,
+    _chain,
+    retry_at,
+    retry_delay,
+    server_delay,
+    transient,
+)
 from legion.models import (
     DRAIN_HEADROOM_S,
     INFRA_STOP_REASONS,
@@ -489,7 +498,8 @@ class Attempt(BaseModel):
     failure_detail: str | None = None
     failure_job_id: str | None = None
     failure_at: float | None = None
-    selector_recorded: bool = False
+    selector_recorded: bool = Field(default=False, validation_alias=AliasChoices(
+        "selector_recorded", "selection_recorded"))
     cancelled_peers: list[str] = Field(default_factory=list)
     note: str | None = None
     input_hash: str | None = None
@@ -510,6 +520,13 @@ class Attempt(BaseModel):
     selector_server_held: bool = False  # the controller must remain live until selection
     selector_server_jobs: list[str] = Field(default_factory=list)
     selector_servers_cancelled: list[str] = Field(default_factory=list)
+
+
+    @property
+    def checkpoint_pending(self) -> bool:
+        return self.checkpoint_files is None and (
+            self.checkpoint_deadline is not None or self.checkpoint_attempts > 0 or self.checkpoint_blocked
+        )
 
 
 class _TransientProviderSetup(ValueError):
@@ -664,7 +681,7 @@ def _already_drained(run: Path, attempt: Attempt) -> bool:
     """True when `ops.down()` already shut down this attempt's controller cleanly."""
     if attempt.failure == "controller_lost":
         return False
-    if attempt.checkpoint_attempts and attempt.checkpoint_files is None:
+    if attempt.checkpoint_pending:
         return False
     return attempt.drained or (
         not _jobs_active(_control_jobs(run))
@@ -906,6 +923,20 @@ def drain_wait(spec: SwarmSpec | None) -> float:
     return max(_DRAIN_TIMEOUT, spec.stop_grace + DRAIN_HEADROOM_S)
 
 
+def _checkpoint_delay(exc: ops.CheckpointError, failures: int) -> float:
+    base = min(40.0, 20.0 * 2 ** (failures - 1))
+    return max(base, server_delay(exc)) + random.uniform(0, base / 2)
+
+
+def _checkpoint_controller_gone(api: Client, run: Path) -> bool:
+    if api.answers():
+        return False
+    try:
+        return not _jobs_active([_control_jobs(run)[0]])
+    except (ops.SpecError, OSError):
+        return False  # An unavailable Slurm view cannot disprove ownership.
+
+
 def _checkpoint_attempt(api: Client, run: Path, attempt: Attempt, stop: Event,
                         credentials: tuple[str, ...]) -> bool:
     if attempt.checkpoint_files is not None:
@@ -927,22 +958,19 @@ def _checkpoint_attempt(api: Client, run: Path, attempt: Attempt, stop: Event,
         try:
             attempt.checkpoint_files = ops.checkpoint(api, run.name, timeout=min(70, remaining))
         except ops.CheckpointError as exc:
-            if not api.answers():
-                try:
-                    active = _jobs_active([_control_jobs(run)[0]])
-                except (ops.SpecError, OSError):
-                    active = True  # An unavailable Slurm view cannot disprove ownership.
-                if not active:
-                    raise _ControllerLost("controller ended during checkpoint") from None
-            attempt.checkpoint_retry_at = time.time() + retry_delay(exc, attempt.checkpoint_attempts)
+            if _checkpoint_controller_gone(api, run):
+                raise _ControllerLost("controller ended during checkpoint") from exc
+            attempt.checkpoint_retry_at = time.time() + _checkpoint_delay(exc, attempt.checkpoint_attempts)
             attempt.note = _sweep_error(exc, credentials)
             _save(run, attempt)
         else:
             attempt.checkpoint_retry_at = attempt.note = None
             _save(run, attempt)
             return True
+    if _checkpoint_controller_gone(api, run):
+        raise _ControllerLost("controller ended during checkpoint recovery")
     attempt.checkpoint_blocked = True
-    attempt.note = "checkpoint retry budget exhausted; attempt held for explicit reconciliation" + (
+    attempt.note = "checkpoint retry budget exhausted; resume the sweep to retry the same attempt" + (
         f" ({attempt.note})" if attempt.note else "")
     _save(run, attempt)
     return False
@@ -1016,9 +1044,8 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, expected: int, keep_serv
     api = _client(run)
     try:
         # A saved checkpoint attempt was written after worker release and selection.
-        if not attempt.checkpoint_attempts and not _release_for_checkpoint(
-            api, run, attempt, stop, expected=expected, select=select
-        ):
+        if (attempt.checkpoint_files is None and not attempt.checkpoint_pending
+                and not _release_for_checkpoint(api, run, attempt, stop, expected=expected, select=select)):
             return True
         if not _checkpoint_attempt(api, run, attempt, stop, credentials):
             return False
@@ -1245,6 +1272,7 @@ def _before_cleanup(run: Path, attempt: Attempt) -> None:
 
 def _cleanup_lost_controller(run: Path, attempt: Attempt, stop: Event) -> None:
     attempt.failure = attempt.failure or "controller_lost"
+    attempt.checkpoint_blocked = False
     _save(run, attempt)
     _before_cleanup(run, attempt)
     _teardown_attempt_jobs(run, attempt, stop)
@@ -1390,10 +1418,13 @@ def _recorded_selection(run: Path, agents: list[str]) -> bool:
 
 def _zero_job_preparation(run: Path, attempt: Attempt) -> bool:
     """Preparing is saved before launch. Check for conflicting ownership evidence on disk and Slurm."""
-    return (attempt.phase == "preparing" and not attempt.workers and not attempt.selector_server_held
-            and not _attempt_worker_names(run, attempt)
-            and not (run / "hosts" / "controller.host").exists()
-            and not _jobs_active(_control_jobs(run)))
+    try:
+        return (attempt.phase == "preparing" and not attempt.workers and not attempt.selector_server_held
+                and not _attempt_worker_names(run, attempt)
+                and not (run / "hosts" / "controller.host").exists()
+                and not _jobs_active(_control_jobs(run)))
+    except (ops.SpecError, OSError):
+        return False
 
 
 
@@ -1551,7 +1582,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 attempt.failure = "selector_incomplete"
                 attempt.failure_detail = "no recorded in-run selection before controller shutdown"
         if attempt.failure and attempt.selector_server_held:
-            _release_selector_server(run, attempt)
+            _release_selector_server(run, attempt, checkpoint_files=attempt.checkpoint_files)
         if attempt.failure == "worker_launch_refused":
             attempt.phase = "setup_failed"
         else:
@@ -1599,7 +1630,8 @@ def _rows(root: Path, plan: Plan) -> list[dict]:
             attempt = _load(run)
             attempts.append({"run": str(run.relative_to(root)), "attempt_id": run.name,
                              "status": attempt.phase, "failure": attempt.failure,
-                             "note": attempt.note})
+                             "note": attempt.note,
+                             **({"checkpoint_blocked": True} if attempt.checkpoint_blocked else {})})
         selected = attempts[-1] if attempts else {}
         artifacts = None
         if selected.get("status") == "completed":
@@ -1651,8 +1683,17 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event,
         if attempt.phase == "running":
             _running_status(_client(run), run, stop)
         if attempt.phase == "draining":
-            if attempt.checkpoint_attempts and attempt.checkpoint_files is None:
-                return None  # Checkpoint ownership is reconciled by the drain path.
+            if attempt.checkpoint_pending:
+                if _checkpoint_controller_gone(api, run):
+                    raise _ControllerLost("controller ended while checkpoint was pending")
+                now = time.time()
+                if attempt.checkpoint_blocked or (attempt.checkpoint_deadline or 0) <= now:
+                    attempt.checkpoint_blocked = False
+                    attempt.checkpoint_attempts = 0
+                    attempt.checkpoint_deadline = now + _CHECKPOINT_BUDGET
+                    attempt.note = None
+                    _save(run, attempt)
+                return None
             if attempt.failure == "controller_lost":
                 raise _ControllerLost("the draining controller was lost")
             if (
@@ -1714,8 +1755,19 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
                 if attempt.phase not in _OPEN:
                     raise ValueError(f"{aid}: attempt is already settled ({attempt.phase})")
                 try:
-                    if attempt.selector_server_held and not attempt.checkpoint_blocked:
-                        _release_selector_server(run, attempt)
+                    if attempt.checkpoint_pending:
+                        api = _client(run)
+                        if api.answers():
+                            try:
+                                attempt.checkpoint_files = ops.checkpoint(api, run.name, timeout=70)
+                            except ops.CheckpointError:
+                                pass
+                            else:
+                                _save(run, attempt)
+                        if attempt.checkpoint_pending:
+                            say(f"{aid}: checkpoint unconfirmed. Abandoning discards uncheckpointed controller state.")
+                    if attempt.selector_server_held and not attempt.checkpoint_pending:
+                        _release_selector_server(run, attempt, checkpoint_files=attempt.checkpoint_files)
                     _teardown_attempt_jobs(run, attempt)
                 except (_Paused, ops.SpecError, ClientError, OSError, ValueError) as exc:
                     attempt.note = _sweep_error(exc, plan.credentials)
@@ -1723,6 +1775,7 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
                     raise ValueError(f"{aid}: {attempt.note}") from None
                 attempt.phase = "infrastructure_failure"
                 attempt.failure = "abandoned"
+                attempt.checkpoint_blocked = False
                 _clear_preparation(attempt)
                 attempt.note = reason
                 _save(run, attempt)
@@ -1826,13 +1879,12 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
                     used = sum(item[0].agents for item in active.values()) + sum(cell.agents for cell in blocked)
                     room = plan.config.max_agents
                     occupied = len(active) + len(blocked)
-                    pos = next((i for i, (cell, run, _) in enumerate(pending)
-                                if (run is not None and _load(run).phase != "preparing")
-                                or (occupied < plan.config.max_runs and (room is None or used + cell.agents <= room))),
-                               None)
-                    if pos is None:
+                    cell, run, index = pending[0]
+                    owns_slot = run is not None and _load(run).phase != "preparing"
+                    if not owns_slot and (occupied >= plan.config.max_runs
+                                          or (room is not None and used + cell.agents > room)):
                         break
-                    cell, run, index = pending.pop(pos)
+                    pending.pop(0)
                     if run is None:
                         run_id = f"sweep-{sweep_id}-{cell.key}"
                         run = root / cell.key / f"{run_id}-r{index}"
@@ -2132,7 +2184,7 @@ def _release_selector_servers(plan: Plan, root: Path, *, credentials: tuple[str,
             ):
                 continue  # In-flight attempts retain their servers for resume or explicit abandon.
             try:
-                _release_selector_server(run, attempt)
+                _release_selector_server(run, attempt, checkpoint_files=attempt.checkpoint_files)
             except (ClientError, ops.SpecError, OSError, ValueError) as exc:
                 failures.append(f'{run.name}: {_sweep_error(exc, (*plan.credentials, *credentials))}')
     if failures:

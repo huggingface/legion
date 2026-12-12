@@ -1013,7 +1013,7 @@ class Worker:
         body = json.dumps({"worker": self.cfg.worker_id, "reason": reason,
                            "at": utcnow().isoformat(), "agents": sorted(self.agents)})
         dest = f"{self.cfg.swarm}/_workers/{self.cfg.worker_id}/preempted.json"
-        budget = BucketBudget(timeout)
+        budget = BucketBudget(timeout, hard=True)
 
         def publish():
             with bucket_budget(budget), tempfile.TemporaryDirectory(prefix="legion-preempt-") as tmp:

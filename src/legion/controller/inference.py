@@ -44,6 +44,7 @@ from legion.models import (
     SwarmSpec,
     max_tokens_error,
 )
+from legion.redact import MIN_SECRET, REDACTED, scrub
 
 log = logging.getLogger(__name__)
 
@@ -241,14 +242,44 @@ def _models_endpoint(inference: Inference, url: str, model: str) -> str:
     return f"{base}/{quote(model, safe='')}" if inference.api_format in PER_MODEL_LOOKUP else base
 
 
+def endpoint_label(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}{parts.path}"
+
+
+def provider_error(response: httpx.Response) -> dict:
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if isinstance(error, dict) else {}
+
+
+def provider_http_detail(response: httpx.Response, key: str | None) -> str:
+    """Render a permanent HTTP error without exposing provider credentials or raw bodies."""
+    status = f"HTTP {response.status_code}"
+    if not 400 <= response.status_code < 500:
+        return status
+    msg = provider_error(response).get("message")
+    if not isinstance(msg, str):
+        return status
+    if key and len(key) < MIN_SECRET:
+        msg = msg.replace(key, REDACTED)
+    msg = scrub(msg.encode(), [key] if key else []).decode()
+    return f"{status}: {' '.join(msg.split())[:200]}"
+
+
 def _get(client: httpx.Client, inference: Inference, url: str,
          key: str | None, model: str) -> Any:
     models = _models_endpoint(inference, url, model)
     try:
         r = client.get(models, headers=auth_headers(inference, key), timeout=TIMEOUT_S)
     except httpx.HTTPError as e:
-        raise InferenceError(f"GET {models}: {type(e).__name__}: {e}") from None
-    return _model_reply(inference, models, model, r)
+        raise InferenceError(f"GET {endpoint_label(models)}: {type(e).__name__}") from None
+    if r.status_code >= 400:
+        raise InferenceError(f"GET {endpoint_label(models)}: {provider_http_detail(r, key)}")
+    return _model_reply(inference, endpoint_label(models), model, r)
 
 
 async def aget(client: httpx.AsyncClient, inference: Inference, url: str,
@@ -257,7 +288,7 @@ async def aget(client: httpx.AsyncClient, inference: Inference, url: str,
     models = _models_endpoint(inference, url, model)
     r = await client.get(models, headers=auth_headers(inference, key), timeout=TIMEOUT_S)
     r.raise_for_status()
-    return _model_reply(inference, models, model, r)
+    return _model_reply(inference, endpoint_label(models), model, r)
 
 
 def _model_reply(inference: Inference, endpoint: str, requested: str,
@@ -277,8 +308,6 @@ def _model_reply(inference: Inference, endpoint: str, requested: str,
 
 
 def _reply(models: str, r: httpx.Response) -> Any:
-    if r.status_code >= 400:
-        raise InferenceError(f"GET {models}: HTTP {r.status_code}: {r.text[:200]}")
     try:
         return r.json()
     except ValueError:

@@ -364,7 +364,8 @@ def build(env: Mapping[str, str] = os.environ) -> Built:
     app = create_app(store, token, background=background, stats=stats, namespace=dep.namespace,
                      namespace_resolver=getattr(jobs, "namespace", None),
                      compute=compute, health=health, buckets=buckets,
-                     checkpoint=None if state is None else lambda: state.push(store, force=True))
+                     checkpoint=None if state is None else lambda: state.push(store, force=True),
+                     checkpoint_budget=None if state is None else state.periodic_budget)
     if env.get("LEGION_HOLD_ON_START") == "1":  # `legion launch --hold` (docs/live.md "Lifecycle")
         for sw in store.list_swarms():  # as `legion stop --release`: no worker until `legion launch`
             app.state.loops.pause(sw["spec"].swarm, reason="launch --hold", by="launch --hold",
@@ -389,14 +390,15 @@ async def final_push(b: Built, *, spot: bool = False, budget: BucketBudget | Non
         log.info("final push: off (no LEGION_STATE_URL)")
         return True
     timeout = b.spot_push_timeout if spot else b.final_push_timeout
-    budget = budget or BucketBudget(timeout)
+    budget = budget or BucketBudget(timeout, hard=True)
     b.state.stop_periodic()
     try:
+        remaining = budget.remaining()
         n = await asyncio.wait_for(
-            asyncio.to_thread(b.state.push, b.store, force=True, final=True, budget=budget), budget.remaining()
+            asyncio.to_thread(b.state.push, b.store, force=True, final=True, budget=budget), remaining
         )
-    except TimeoutError:
-        log.error("final push: failed (timeout after %g s)", timeout)
+    except TimeoutError as exc:
+        log.error("final push: failed (timeout after %g s)%s", timeout, f": {exc}" if str(exc) else "")
         return False
     except Exception as exc:  # noqa: BLE001 - any failure is logged, the exit goes on
         log.error("final push: failed (%s: %s)", type(exc).__name__, str(exc)[:200])
@@ -457,14 +459,15 @@ async def serve(b: Built, host: str = "0.0.0.0") -> None:
     tasks = [asyncio.create_task(run(s)) for s in servers]
     try:
         await stopping.wait()
-        budget = BucketBudget(b.spot_push_timeout if spot else b.final_push_timeout)
+        budget = BucketBudget(b.spot_push_timeout if spot else b.final_push_timeout, hard=True)
         for s in servers:
             s.should_exit = True
         if b.halt is not None:
             b.halt()
         if b.health is not None:  # last snapshot, the open hour's rollups, run.json ended
             try:
-                await asyncio.wait_for(asyncio.to_thread(b.health.close, time.time()), budget.remaining())
+                remaining = min(2.0, budget.remaining() / 5)
+                await asyncio.wait_for(asyncio.to_thread(b.health.close, time.time()), remaining)
             except TimeoutError:
                 log.error("health close exceeded the shutdown budget")
             except Exception:

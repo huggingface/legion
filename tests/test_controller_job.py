@@ -852,3 +852,101 @@ async def test_health_close_waits_for_a_cancelled_sampler_thread(tmp_path, monke
     health.tick(102.0)
     assert '"status": "ended"' in (tmp_path / "run.json").read_text()
     store.close()
+
+
+def test_checkpoint_acknowledges_db_and_events_before_a_failed_mirror(tmp_path, caplog):
+    from legion.controller.state import snapshot_summary
+
+    class FailingMirror(FakeBucket):
+        broken = True
+
+        def upload(self, files):
+            if self.broken and any(remote.startswith("metrics/") for _, remote in files):
+                assert (self.root / "state.db").is_file()
+                assert (self.root / "events/demo/researcher-0000.jsonl").is_file()
+                raise OSError("mirror unavailable")
+            super().upload(files)
+
+    data = tmp_path / "data"
+    store = Store(data)
+    bucket = FailingMirror(tmp_path / "bucket")
+    sync = StateSync(bucket, data)
+    store.put_swarm(make_spec(), 1)
+    event = _event("researcher-0000", 1)
+    store.append_events("demo", event.agent, [event])
+    mirror = data / "metrics/demo/segment.jsonl"
+    mirror.parent.mkdir(parents=True)
+    mirror.write_bytes(b'{"sample":1}\n{"torn":')
+    assert sync.push(store, force=True) == 2
+    assert snapshot_summary(bucket.root / "state.db")["swarms"] == ["demo"]
+    assert not (bucket.root / "metrics").exists()
+    assert "health mirror publication failed after checkpoint" in caplog.text
+    bucket.broken = False
+    assert sync.push(store) == 1
+    assert (bucket.root / "metrics/demo/segment.jsonl").read_bytes() == b'{"sample":1}\n'
+    store.close()
+
+
+def test_state_events_retry_starts_after_the_committed_chunk(tmp_path, monkeypatch):
+    monkeypatch.setattr("legion.worker.sync.UPLOAD_CHUNK", 1)
+
+    class InterruptedEvents(FakeBucket):
+        def __init__(self, root):
+            super().__init__(root)
+            self.failed = False
+            self.event_attempts = []
+
+        def upload(self, files):
+            for _, remote in files:
+                if remote.startswith("events/"):
+                    self.event_attempts.append(remote)
+                    if len(self.event_attempts) == 2 and not self.failed:
+                        self.failed = True
+                        raise TimeoutError("second chunk timed out")
+            super().upload(files)
+
+    store = Store(tmp_path / "data")
+    bucket = InterruptedEvents(tmp_path / "bucket")
+    sync = StateSync(bucket, store.data_dir)
+    store.put_swarm(make_spec(), 1)
+    for name in ("researcher-0000", "researcher-0001"):
+        store.append_events("demo", name, [_event(name, 0)])
+    assert sync.push(store) == 3
+    for name in ("researcher-0000", "researcher-0001"):
+        store.append_events("demo", name, [_event(name, 1)])
+    with pytest.raises(TimeoutError, match="second chunk"):
+        sync.push(store)
+    first, second = bucket.event_attempts
+    assert sync.push(store) == 2
+    assert bucket.event_attempts == [first, second, second]
+    store.close()
+
+
+async def test_final_push_interrupts_checkpoint_backoff(tmp_path, monkeypatch):
+    from legion.controller import main
+    from legion.hub_retry import bucket_budget
+
+    entered = threading.Event()
+
+    class BackoffBucket(FakeBucket):
+        def upload(self, files):
+            if not entered.is_set():
+                entered.set()
+                with bucket_budget() as budget:
+                    budget.sleep(20)
+            super().upload(files)
+
+    bucket = BackoffBucket(tmp_path / "bucket")
+    monkeypatch.setattr(main, "state_sync_from_env", lambda env, d: StateSync(bucket, d, events=False))
+    built = _built(tmp_path, LEGION_SPOT_PUSH_TIMEOUT="1")
+    built.store.put_swarm(make_spec(), 1)
+    transport = httpx.ASGITransport(app=built.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test",
+                                 headers={"X-Legion-Token": TOKEN}) as client:
+        checkpoint = asyncio.create_task(client.post("/checkpoint"))
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert await main.final_push(built, spot=True)
+        response = await checkpoint
+    assert response.status_code == 500 and "bucket operation stopped" in response.text
+    assert (bucket.root / "state.db").is_file()
+    built.store.close()

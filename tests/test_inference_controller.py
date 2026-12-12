@@ -1080,10 +1080,46 @@ async def test_controller_preflight_retries_transient_metadata_and_tool_calls(pr
             return JSONResponse({"error": "temporarily overloaded"}, status_code=503)
         return await call_next(request)
 
-    monkeypatch.setattr("legion.controller.preflight.jittered_delay", lambda *_: 0)
+    monkeypatch.setattr("legion.controller.preflight.jittered_delay", lambda *_, **kw: 0)
     spec = pspec(FAKE_GPU, pixel={**HB, "model": "Qwen/Small"})
     async with await preflight_client(fake, SECRETS) as c:
         response = await c.post("/swarms/p/preflight", json=spec.model_dump(mode="json"))
     assert response.json()["ok"]
     assert attempts == [("GET", "/v1/models"), ("POST", "/v1/chat/completions")]
     assert len(seen) == 2
+
+
+@pytest.mark.parametrize(("status", "code", "failure", "windows"), [
+    (503, "overloaded", "server_error", [2.0, 4.0]),
+    (529, "overloaded", "overloaded", [2.0, 4.0]),
+    (524, "timeout", "server_error", [2.0, 4.0]),
+    (429, "insufficient_quota", "configuration", []),
+    (400, "invalid", "configuration", []),
+])
+async def test_provider_retry_windows_and_classification(monkeypatch, status, code, failure, windows):
+    from legion.controller import preflight
+    from legion.hub_retry import jittered_delay
+
+    calls = []
+    sleeps = []
+    key = "fake-provider-key"
+
+    def provider(request):
+        calls.append(request.method)
+        return httpx.Response(status, json={"error": {"code": code, "message": f"bad key {key}"}})
+
+    def record(exc, attempt, *, base):
+        sleeps.append(jittered_delay(exc, attempt, base=base))
+        return 0
+
+    monkeypatch.setattr(preflight, "jittered_delay", record)
+    monkeypatch.setattr("legion.hub_retry.random.uniform", lambda low, high: high)
+    spec = pspec(FAKE_GPU, pixel={**HB, "model": "Qwen/Small"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+        report = await preflight.run_preflight(spec, {"VLLM_API_KEY": key}, http)
+    [result] = report.results
+    assert result.failures == [failure]
+    assert sleeps == windows and len(calls) == len(windows) + 1
+    assert key not in result.error
+    if status == 400:
+        assert "bad key [redacted]" in result.error

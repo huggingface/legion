@@ -943,7 +943,7 @@ def test_provider_cache_shares_probes_by_endpoint_model_and_auth(respx_mock, mon
     for host in ("provider", "another"):
         respx_mock.get(f"https://{host}.example/v1/models").mock(side_effect=models)
         respx_mock.post(f"https://{host}.example/v1/chat/completions").mock(side_effect=turn)
-    monkeypatch.setattr("legion.controller.preflight.jittered_delay", lambda *_: 0)
+    monkeypatch.setattr("legion.controller.preflight.jittered_delay", lambda *_, **kw: 0)
     cache, barrier = rundir.InitCache(), Barrier(4)
 
     def verify(i):
@@ -989,9 +989,45 @@ def test_provider_mixed_endpoint_failures_preserve_permanent_cause(respx_mock, m
         side_effect=httpx.ReadTimeout("provider secret detail")
     )
     bad = respx_mock.get("https://bad.example/v1/models").respond(403, text="provider secret detail")
-    monkeypatch.setattr("legion.controller.preflight.jittered_delay", lambda *_: 0)
+    monkeypatch.setattr("legion.controller.preflight.jittered_delay", lambda *_, **kw: 0)
     check = rundir.check_providers(spec, {}, cache=rundir.InitCache())
     assert not check.ok
     assert set(check.failures) == {PreflightFailure.timeout, PreflightFailure.authentication}
     assert busy.call_count == 3 and bad.call_count == 1
     assert "provider secret detail" not in " ".join(check.lines)
+
+
+def test_provider_success_expiry_lru_and_permanent_failure_cache_policy(monkeypatch):
+    from types import ModuleType
+
+    from legion.models import PreflightFailure
+
+    clock = ModuleType("clock")
+    now = [0.0]
+    clock.monotonic = lambda: now[0]
+    monkeypatch.setattr(rundir, "time", clock)
+    cache = rundir.InitCache()
+    calls = []
+
+    def verify(key, *, fail=False):
+        def resolve():
+            calls.append(key)
+            result = _result(not fail)
+            if fail:
+                result.failures = [PreflightFailure.authentication]
+            return result
+
+        return cache.provider(key, resolve)
+
+    assert verify("expired").ok and verify("expired").ok
+    assert calls == ["expired"]
+    now[0] = 61
+    assert verify("expired").ok
+    assert calls == ["expired", "expired"]
+    for key in range(256):
+        assert verify(key).ok
+    assert verify(0).ok  # touch the oldest entry, so key 1 will be evicted first
+    assert verify("new").ok and verify(1).ok
+    assert calls[-2:] == ["new", 1]
+    assert not verify("denied", fail=True).ok and not verify("denied", fail=True).ok
+    assert calls[-2:] == ["denied", "denied"]

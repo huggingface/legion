@@ -1015,7 +1015,7 @@ class CheckpointError(SpecError):
     """The controller did not acknowledge a checkpoint before teardown."""
 
 
-def checkpoint(api: Client, swarm: str, *, timeout: float = 70) -> int:
+def checkpoint(api: Client, swarm: str, *, timeout: float = 300) -> int:
     try:
         files = api.checkpoint(timeout=timeout)["files"]
         if type(files) is not int or files < 0:
@@ -1025,7 +1025,7 @@ def checkpoint(api: Client, swarm: str, *, timeout: float = 70) -> int:
         detail = str(e) if isinstance(e, ClientError) else "invalid checkpoint acknowledgement"
         raise CheckpointError([f"final checkpoint failed: {detail}",
                                "nothing was ended: the controller keeps the only copy of its state",
-                               f"fix it, then `legion stop {swarm} --release` again"]) from None
+                               f"fix it, then `legion stop {swarm} --release` again"]) from e
 
 
 def down(api: Client, swarm: str, spec: dict | None = None, *,

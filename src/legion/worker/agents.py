@@ -862,7 +862,7 @@ class AgentRuntime:
             log.warning("%s: close failed: %s", self.name, e)
             self.emit("error", {"error": f"close failed: {type(e).__name__}: {e}"})
 
-    async def sync_now(self, reason: str, *, timeout: float = DEFAULT_BUCKET_TIMEOUT) -> None:
+    async def sync_now(self, reason: str, *, timeout: float | None = None) -> None:
         """Push the agent to the bucket; every push path (periodic, drain, preempt, unassign)
         goes through here. Before setup() finished its restore nothing is pushed: the bucket
         copy is the truth and the half-restored workdir must not overwrite it."""
@@ -872,7 +872,9 @@ class AgentRuntime:
             log.warning("%s: %s sync skipped, the agent's restore has not finished; "
                         "the bucket copy stays as it is", self.name, reason)
             return
-        budget = BucketBudget(timeout, stop=self.sync.stop_periodic if reason == "periodic" else None)
+        budget = BucketBudget(DEFAULT_BUCKET_TIMEOUT if timeout is None else timeout,
+                              stop=self.sync.stop_periodic if reason == "periodic" else None,
+                              hard=timeout is not None)
         self.emit("sync", {"reason": reason})
         self.save_state()
         # Drain/unassign may build a fresh plan once more after a transient failure.

@@ -2686,43 +2686,90 @@ def test_attempt_retry_at_never_undershoots_shared_cooldown(monkeypatch):
     assert sweep._attempt_retry_at(fresh, 3) == 102.0
 
 
-@pytest.mark.parametrize("recover", [True, False])
-def test_checkpoint_retry_is_local_to_its_live_attempt(matrix, tmp_path, monkeypatch, recover):
-    matrix.write_text(matrix.read_text().replace("max_runs: 1", "max_runs: 2")
+@pytest.mark.parametrize("resume", ["blocked", "expired"])
+@pytest.mark.parametrize("slots", [1, 2])
+def test_checkpoint_recovery_retains_capacity_and_resumes_same_attempt(matrix, tmp_path, monkeypatch, slots, resume):
+    matrix.write_text(matrix.read_text().replace("max_runs: 2", f"max_runs: {slots}")
                       + "\ninfrastructure_retries: 1\n")
     plan = make_plan(matrix)
     cell_a, cell_b = plan.cells
     root = tmp_path / "runs"
-    live_checks = []
+    calls = []
+    blocked = True
+
     def checkpoint(run):
         if run.parent.name == cell_a.key:
-            live_checks.append(run.name)
+            calls.append(run.name)
             receipt = Attempt.model_validate_json((run / "attempt.json").read_text())
             assert receipt.phase == "draining" and not receipt.drained
-            if len(live_checks) == 1 or not recover:
+            if blocked:
                 return httpx.Response(500, json={"detail": "checkpoint unavailable"})
         return httpx.Response(200, json={"files": 1})
 
     _fake_cluster(monkeypatch, root, crash=False, checkpoint=checkpoint)
-    monkeypatch.setattr(sweep, "retry_delay", lambda *_: 0)
+    monkeypatch.setattr(sweep, "_checkpoint_delay", lambda *_: 0)
     monkeypatch.setattr(sweep, "_CHECKPOINT_ATTEMPTS", 2)
     rows = {row["cell"]: row for row in sweep.execute(plan, root)}
-    assert rows[cell_b.key]["status"] == "completed"
-    assert rows[cell_a.key]["status"] == ("completed" if recover else "draining")
-    assert len(live_checks) == 2 and len(set(live_checks)) == 1
+    assert rows[cell_b.key]["status"] == ("completed" if slots == 2 else "pending")
+    assert rows[cell_a.key]["status"] == "draining"
+    assert rows[cell_a.key]["attempts"][0]["checkpoint_blocked"]
+    assert len(calls) == 2 and len(set(calls)) == 1
     [receipt] = (root / cell_a.key).glob("*/attempt.json")
     attempt = Attempt.model_validate_json(receipt.read_text())
-    assert attempt.drained == recover
-    assert attempt.checkpoint_blocked != recover
-    if not recover:
-        assert (receipt.parent / "hosts/controller.host").exists()
-        assert ops._state(f"legion-ctl-{receipt.parent.name}")
-        # Reconcile sees the persisted hold before it can consider a successor to this attempt.
-        resumed = {row["cell"]: row for row in sweep.execute(plan, root)}
-        assert resumed[cell_b.key]["status"] == "completed"
-        assert resumed[cell_a.key]["status"] == "draining"
-        assert len(live_checks) == 2
-        assert list((root / cell_a.key).glob("*/attempt.json")) == [receipt]
+    assert not attempt.drained and attempt.checkpoint_blocked
+    assert (receipt.parent / "hosts/controller.host").exists()
+    assert ops._state(f"legion-ctl-{receipt.parent.name}")
+    if resume == "expired":
+        attempt.checkpoint_blocked = False
+        attempt.checkpoint_deadline = time.time() - 1
+        write_json(receipt, attempt.model_dump())
+
+    blocked = False
+    resumed = {row["cell"]: row for row in sweep.execute(plan, root)}
+    assert resumed[cell_b.key]["status"] == resumed[cell_a.key]["status"] == "completed"
+    assert calls == [receipt.parent.name] * 3
+    assert list((root / cell_a.key).glob("*/attempt.json")) == [receipt]
+    assert not ops._state(f"legion-ctl-{receipt.parent.name}")
+
+
+def test_checkpoint_retries_spread_out_and_honor_server_delay(matrix, tmp_path, monkeypatch):
+    from types import ModuleType
+
+    plan = make_plan(matrix)
+    root = tmp_path / "runs"
+    target = plan.cells[0].key
+    called = []
+    now = [time.time()]
+    clock = ModuleType("clock")
+    clock.time = lambda: now[0]
+    clock.monotonic = time.monotonic
+    clock.strftime = time.strftime
+    clock.localtime = time.localtime
+    monkeypatch.setattr(sweep, "time", clock)
+    original = sweep._check_stop
+
+    def wait(stop, seconds=None):
+        original(stop)
+        if seconds:
+            now[0] += seconds
+
+    def checkpoint(run):
+        if run.parent.name != target:
+            return httpx.Response(200, json={"files": 1})
+        called.append(now[0])
+        if len(called) == 1:
+            return httpx.Response(500, headers={"Retry-After": "32"}, json={"detail": "rate limited"})
+        if len(called) == 2:
+            return httpx.Response(200, json={"files": True})  # ambiguous acknowledgement
+        return httpx.Response(200, json={"files": 1})
+
+    _fake_cluster(monkeypatch, root, crash=False, checkpoint=checkpoint)
+    monkeypatch.setattr(sweep, "_check_stop", wait)
+    rows = sweep.execute(plan, root)
+    assert all(row["status"] == "completed" for row in rows)
+    assert len(called) == 3
+    assert 32 <= called[1] - called[0] <= 42
+    assert 40 <= called[2] - called[1] <= 60
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -2767,13 +2814,14 @@ def test_driver_preflight_failure_only_retries_proven_transient_zero_job_attempt
         assert len(submitted) == 1 and submitted[0].endswith("-r1")
 
 
-def test_initial_reconcile_keeps_blocked_attempt_and_admits_independent_cell(matrix, tmp_path, monkeypatch):
+def test_initial_reconcile_settles_a_dead_blocked_controller(matrix, tmp_path, monkeypatch):
     root = tmp_path / "runs"
     plan, blocked = _record(root, matrix, "draining")
     write_json(blocked / "attempt.json", Attempt(phase="draining", checkpoint_attempts=3,
                                                 checkpoint_blocked=True, note="checkpoint held").model_dump())
     _fake_cluster(monkeypatch, root, crash=False)
     rows = {row["cell"]: row for row in sweep.execute(plan, root)}
-    assert rows[plan.cells[0].key]["status"] == "draining"
-    assert rows[plan.cells[0].key]["attempts"][0]["note"] == "checkpoint held"
+    lost = rows[plan.cells[0].key]["attempts"][0]
+    assert lost["status"] == "infrastructure_failure" and lost["failure"] == "controller_lost"
+    assert "checkpoint_blocked" not in lost
     assert rows[plan.cells[1].key]["status"] == "completed"

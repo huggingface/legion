@@ -44,7 +44,7 @@ def _chain(exc: BaseException):
 
 def transient(exc: BaseException) -> bool:
     causes = list(_chain(exc))
-    if any(isinstance(cause, HubStopped) for cause in causes):
+    if any(isinstance(cause, (HubStopped, BucketDeadline)) for cause in causes):
         return False
     for cause in causes:
         if isinstance(cause, HubCooldown):
@@ -90,12 +90,12 @@ def retry_at(exc: BaseException, attempt: int) -> float:
 
 def _base_delay(exc: BaseException, attempt: int) -> float:
     delay = min(30.0, 0.25 * 2 ** min(attempt, 7))
-    return max(delay, _server_delay(exc))
+    return max(delay, server_delay(exc))
 
 
-def jittered_delay(exc: BaseException, attempt: int) -> float:
+def jittered_delay(exc: BaseException, attempt: int, *, base: float = 1.0) -> float:
     """Full jitter over the exponential window, starting at the server's earliest retry."""
-    return _server_delay(exc) + random.uniform(0, min(30.0, 0.25 * 2 ** min(attempt, 7)))
+    return server_delay(exc) + random.uniform(0, min(30.0, base * 2 ** min(attempt, 7)))
 
 
 def sync_interval(interval: float, *, initial: bool = False) -> float:
@@ -103,12 +103,16 @@ def sync_interval(interval: float, *, initial: bool = False) -> float:
     return interval * factor
 
 
-def _server_delay(exc: BaseException) -> float:
-    response = next((r for cause in _chain(exc) if (r := getattr(cause, "response", None)) is not None), None)
+def server_delay(exc: BaseException) -> float:
+    causes = list(_chain(exc))
+    forwarded = max((delay for cause in causes
+                     if isinstance(delay := getattr(cause, "retry_after", None), (int, float))
+                     and math.isfinite(delay)), default=0.0)
+    response = next((r for cause in causes if (r := getattr(cause, "response", None)) is not None), None)
     headers = getattr(response, "headers", None) or {}
     header = headers.get("Retry-After")
     limit = parse_ratelimit_headers(headers) if getattr(response, "status_code", None) == 429 else None
-    delay = float(limit.reset_in_seconds) if limit and limit.remaining == 0 else 0.0
+    delay = max(forwarded, float(limit.reset_in_seconds + 1) if limit and limit.remaining == 0 else 0.0)
     if header:
         try:
             value = float(header)
@@ -148,28 +152,65 @@ def retry(call, *, stop=None):
 DEFAULT_BUCKET_TIMEOUT = 60.0
 
 
-class BucketBudget:
-    """One monotonic deadline for a bucket operation and all of its nested work."""
+class BucketDeadline(TimeoutError):
+    """The operation exhausted its control-plane or shutdown deadline."""
 
-    def __init__(self, timeout: float = DEFAULT_BUCKET_TIMEOUT, stop=None):
+
+XET_STALL_TIMEOUT = 120.0
+
+
+class BucketBudget:
+    """A monotonic control-plane deadline, or a hard deadline for shutdown.
+
+    Staging and native transfers pause an ordinary deadline. Overlapping
+    transfers share one pause. The stop event and the native stall timer
+    stay active throughout a transfer.
+    """
+
+    def __init__(self, timeout: float = DEFAULT_BUCKET_TIMEOUT, stop=None, *, hard: bool = False):
         self.ends = time.monotonic() + timeout
         self.stop = stop
+        self.hard = hard
+        self._lock = Lock()
+        self._paused_at = 0.0
+        self._paused = 0
 
     def remaining(self) -> float:
         if self.stop is not None and self.stop.is_set():
-            raise TimeoutError("bucket operation stopped")
-        left = self.ends - time.monotonic()
+            raise BucketDeadline("bucket operation stopped")
+        with self._lock:
+            now = self._paused_at if self._paused else time.monotonic()
+            left = self.ends - now
         if left <= 0:
-            raise TimeoutError("bucket deadline expired")
+            raise BucketDeadline("bucket deadline expired")
         return left
+
+    @contextmanager
+    def transfer(self):
+        """Exclude local copies and data-plane work from a soft budget."""
+        self.remaining()
+        if self.hard:
+            yield
+            return
+        with self._lock:
+            if not self._paused:
+                self._paused_at = time.monotonic()
+            self._paused += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._paused -= 1
+                if not self._paused:
+                    self.ends += time.monotonic() - self._paused_at
 
     def sleep(self, seconds: float) -> None:
         if seconds >= self.remaining():
-            raise TimeoutError("bucket retry would exceed its deadline")
+            raise BucketDeadline("bucket retry would exceed its deadline")
         if self.stop is None:
             time.sleep(seconds)
         elif self.stop.wait(seconds):
-            raise TimeoutError("bucket operation stopped")
+            raise BucketDeadline("bucket operation stopped")
         self.remaining()
 
 
@@ -177,12 +218,12 @@ _bucket_budget: ContextVar[BucketBudget | None] = ContextVar("bucket_budget", de
 
 
 @contextmanager
-def bucket_budget(budget=None):
+def bucket_budget(budget=None, *, stop=None):
     active = _bucket_budget.get()
-    if active is not None:
+    if budget is None and active is not None:
         yield active
     else:
-        active = budget or BucketBudget()
+        active = budget or BucketBudget(stop=stop)
         token = _bucket_budget.set(active)
         try:
             yield active
@@ -203,7 +244,6 @@ def bucket_retry(call, budget: BucketBudget, *, retryable=transient):
                 raise  # preserve HTTP status / Retry-After for the caller
             budget.sleep(delay)
         else:
-            budget.remaining()
             return value
 
 
@@ -222,29 +262,49 @@ def _bucket_http(original):
 
 @contextmanager
 def _xet_group(group, budget: BucketBudget):
-    """Abort only this upload commit or download group when its owner runs out of time."""
+    """Abort only this group on shutdown, a hard deadline or a native stall."""
     done = Event()
+    failure = []
 
     def watch():
+        progress = None
+        stall_at = time.monotonic() + XET_STALL_TIMEOUT
         while not done.is_set():
             try:
                 remaining = budget.remaining()
-            except TimeoutError:
+                if not budget.hard:
+                    report = group.progress()
+                    shard = report.shard
+                    current = (report.total_bytes_completed, report.total_transfer_bytes_completed,
+                               shard.total_shard_bytes_upload_completed if shard else 0,
+                               shard.total_shard_validation_entries_completed if shard else 0,
+                               shard.total_shards_completed if shard else 0)
+                    if current != progress:
+                        progress = current
+                        stall_at = time.monotonic() + XET_STALL_TIMEOUT
+                    remaining = stall_at - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Xet transfer stalled")
+            except TimeoutError as exc:
+                failure.append(exc)
                 try:
                     group.abort()
                 except Exception:
-                    log.exception("could not abort expired Xet transfer")
+                    log.exception("could not abort Xet transfer")
                 return
-            done.wait(min(0.1, remaining) if budget.stop is not None else remaining)
+            done.wait(min(0.1 if budget.stop is not None else 1.0, remaining))
 
-    thread = Thread(target=watch, daemon=True)
-    thread.start()
-    try:
-        with group as transfer:
-            yield transfer
-    finally:
-        done.set()
-        thread.join()
+    with budget.transfer():
+        thread = Thread(target=watch, daemon=True)
+        thread.start()
+        try:
+            with group as transfer:
+                yield transfer
+        finally:
+            done.set()
+            thread.join()
+            if failure:
+                raise failure[0]
 
 
 class _BucketXetSession:

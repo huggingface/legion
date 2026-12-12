@@ -32,8 +32,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
-from concurrent.futures import Future
-from concurrent.futures import TimeoutError as FutureTimeout
+from concurrent.futures import Future, wait
 from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -50,7 +49,15 @@ from huggingface_hub.utils import HfHubHTTPError
 from pydantic import ValidationError
 
 from legion.buckets import bucket_url, resolve_bucket_id
-from legion.hub_retry import HubCooldown, HubStopped, retry, retry_delay, transient
+from legion.hub_retry import (
+    BucketBudget,
+    HubCooldown,
+    HubStopped,
+    bucket_budget,
+    retry,
+    retry_delay,
+    transient,
+)
 from legion.hub_retry import _chain as _causes
 from legion.models import (
     CommsSpec,
@@ -185,11 +192,9 @@ class InitCache:
             while True:
                 if self.stop is not None and self.stop.is_set():
                     raise HubStopped("sweep stopped")
-                try:
-                    return flight.result(timeout=0.1).model_copy(deep=True)
-                except FutureTimeout:
-                    if flight.done():
-                        raise
+                done, _ = wait([flight], timeout=0.1)
+                if done:
+                    return flight.result().model_copy(deep=True)
         try:
             result = resolve()
             with self.lock:
@@ -588,6 +593,24 @@ def bucket_store(url: str, token: str):
     return HubBucketStore(url, token=token)
 
 
+def _bucket_call(store, call, cache: InitCache | None):
+    """The Hub store owns its retries. Other stores may provide single-shot operations."""
+    from legion.worker.sync import HubBucketStore
+
+    stop = cache.stop if cache else None
+    if isinstance(store, HubBucketStore):
+        if stop is not None and stop.is_set():
+            raise HubStopped("sweep stopped")
+        with bucket_budget(BucketBudget(stop=stop)):
+            try:
+                return call()
+            except TimeoutError as exc:
+                if stop is not None and stop.is_set():
+                    raise HubStopped("sweep stopped") from exc
+                raise
+    return retry(call, stop=stop)
+
+
 def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
                  cache: InitCache | None = None) -> Check:
     if not spec.bucket_id:
@@ -612,7 +635,7 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
             phase = "upload"
             try:
                 with tempfile.NamedTemporaryFile() as f:
-                    retry(lambda: store.upload([(Path(f.name), probe)]), stop=cache.stop if cache else None)
+                    _bucket_call(store, lambda: store.upload([(Path(f.name), probe)]), cache)
             except HfHubHTTPError as exc:
                 if getattr(exc.response, "status_code", None) == 404 and "/" in bucket_id:
                     return bucket_id, False
@@ -630,7 +653,7 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
                     retried |= transient(exc)
                     raise
 
-            retry(delete_probe, stop=cache.stop if cache else None)
+            _bucket_call(store, delete_probe, cache)
             return bucket_id, True
 
         if cache is None:
@@ -644,10 +667,10 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
         phase = "list"
         if cache and cache.sweep_prefix and spec.swarm.startswith(cache.sweep_prefix):
             paths = cache.get("prefix", (bucket_id, token, cache.sweep_prefix),
-                              lambda: retry(lambda: b.top_folders(cache.sweep_prefix), stop=cache.stop))
+                              lambda: _bucket_call(b, lambda: b.top_folders(cache.sweep_prefix), cache))
             found = spec.swarm if spec.swarm in paths else None
         else:
-            found = retry(lambda: b.first(f"{spec.swarm}/"), stop=cache.stop if cache else None)
+            found = _bucket_call(b, lambda: b.first(f"{spec.swarm}/"), cache)
     except HfHubHTTPError as e:
         if isinstance(e, HubStopped) or cache is not None and transient(e):
             raise
@@ -1132,9 +1155,8 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
         store = bucket_store(d.registry, token)
         with tempfile.TemporaryDirectory() as t:
             def load_rows():
-                got = [(r, Path(t) / r) for r in retry(lambda: store.list("runs/"),
-                                                      stop=cache.stop if cache else None) if r.endswith(".json")]
-                retry(lambda: store.download(got), stop=cache.stop if cache else None)
+                got = [(r, Path(t) / r) for r in _bucket_call(store, lambda: store.list("runs/"), cache) if r.endswith(".json")]
+                _bucket_call(store, lambda: store.download(got), cache)
                 return {r: json.loads(p.read_text(encoding="utf-8")) for r, p in got}
 
             # Other sweep processes can register a board while this sweep is running.
@@ -1148,7 +1170,7 @@ def register_dashboard(spec: SwarmSpec, env: Mapping[str, str], *, raise_transie
                                  or datetime.now(UTC).isoformat(timespec="seconds"))
             f = Path(t) / "row.json"
             f.write_text(json.dumps(row, indent=1) + "\n", encoding="utf-8")
-            retry(lambda: store.upload([(f, rel)]), stop=cache.stop if cache else None)
+            _bucket_call(store, lambda: store.upload([(f, rel)]), cache)
     except Exception as e:
         if isinstance(e, HubStopped) or raise_transient and transient(e):
             raise

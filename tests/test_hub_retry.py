@@ -219,8 +219,8 @@ def test_bucket_retry_uses_one_budget_and_full_jitter(monkeypatch):
     now += 1  # queued before the first request
     with pytest.raises(hf_httpx.HTTPStatusError):
         hub_retry.bucket_retry(send, budget)
-    assert waits == [2.125]  # next Retry-After plus jitter would use the remaining budget
-    assert now == 4.625
+    assert waits == [2.5]  # next Retry-After plus jitter would use the remaining budget
+    assert now == 5.0
 
 
 def test_xet_deadline_aborts_its_group_and_waits_for_ownership_to_end():
@@ -236,9 +236,49 @@ def test_xet_deadline_aborts_its_group_and_waits_for_ownership_to_end():
         def abort(self):
             done.set()
 
-    budget = hub_retry.BucketBudget(0.02)
-    with hub_retry._xet_group(NativeTransfer(), budget):
+    budget = hub_retry.BucketBudget(0.02, hard=True)
+    with pytest.raises(hub_retry.BucketDeadline), hub_retry._xet_group(NativeTransfer(), budget):
         pass
     assert done.is_set()
     with pytest.raises(TimeoutError):
+        budget.remaining()
+
+
+def test_staging_and_progressing_xet_do_not_consume_the_control_budget(monkeypatch):
+    from dataclasses import dataclass
+
+    clock = [0.0]
+    monkeypatch.setattr(hub_retry.time, "monotonic", lambda: clock[0])
+    budget = hub_retry.BucketBudget(60)
+    clock[0] += 3
+
+    with budget.transfer():  # staging a large workdir
+        clock[0] += 100
+        assert budget.remaining() == 57
+
+    @dataclass
+    class Progress:
+        total_bytes_completed: int
+        total_transfer_bytes_completed: int
+        shard: None = None
+
+    class Transfer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def progress(self):
+            return Progress(int(clock[0]), int(clock[0]))
+
+        def abort(self):
+            pytest.fail("a progressing transfer must not be aborted at the HTTP deadline")
+
+    with hub_retry._xet_group(Transfer(), budget):
+        clock[0] += 90
+        assert budget.remaining() == 57
+    assert budget.remaining() == 57
+    clock[0] += 58
+    with pytest.raises(hub_retry.BucketDeadline):
         budget.remaining()
