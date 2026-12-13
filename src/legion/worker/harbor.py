@@ -13,7 +13,8 @@ resources' exports, at exit, to `<dir>/<swarm>/<worker id>/resources/`. Whatever
 machine (a closed Trial in the agent's synced harness home, the exports pushed to
 `<swarm>/_workers/<worker id>/resources/` in the bucket after a drain) is read without following
 links and written with every secret the worker holds replaced (secret_values, scrub). Each worker launch also keeps an `IncarnationRecord`
-there (and in a local run's `agents/_harbor/`), which legion.results reads.
+there (and in a local run's `agents/_harbor/`), which legion.results reads. Local board SQLite
+checkpoints are an exception: they contain unscrubbed posts and credential hashes.
 
 Each agent is added to the resources as its Trial starts and removed when it leaves (another
 worker of the type, a spawned agent and a re-assigned one alike), and the resources' events for
@@ -390,6 +391,8 @@ class HarborHost:
             if ((board := resources.providers.get("message_board")) is not None
                     and not board.options.space_id and not board.options.url):
                 board.checkpoint_store = self.board_checkpoint
+                if self.board_checkpoint is None and self.repo_checkpoint is not None:
+                    log.warning("Local board checkpointing needs LEGION_RUN_ID; use legion launch")
             try:
                 await resources.start()
             except BaseException:

@@ -107,7 +107,7 @@ ANY_MASK = (rb"(?:(?<![A-Za-z0-9_+/.\-])|(?<=\\[nrtbf]))[A-Za-z0-9_+/.\-]{4}\*{4
 # a bucket's top-level folders that are not runs
 NOT_RUNS = {"controller", "events", "snapshots"}
 # a run's bucket files the export never needs (an agent's workdir mirror can be large)
-SKIP = re.compile(r"(^|/)(workdir/|workdir\.base\.)")
+SKIP = re.compile(r"(^|/)(workdir/|workdir\.base\.|_workers/[^/]+/checkpoints/)")
 # a sweep attempt still running or being set up (rows.jsonl `status`): not a result yet
 UNSETTLED = {"pending", "preparing", "launching", "running", "draining"}  # legion.sweep phases
 MARKDOWN = re.compile(r"([\\`*_\[\]<>#|~$])")  # escaped in board posts, shown as written

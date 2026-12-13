@@ -222,8 +222,10 @@ def test_bucket_fetch_skips_trial_workspace_copies_but_the_selectors_files(tmp_p
                "steps/check/artifacts/workspace/target/debug/build.log"]
     for name in kept + skipped:
         store.files[f"{trial}/{name}"] = b"{}"
+    store.files[f"{RUN}/_workers/w0/checkpoints/run/board.sqlite3"] = b"secret"
     (source,) = export.fetch(f"hf://buckets/ns/runs/{RUN}", tmp_path / "cache")
     assert source.spec["selector"]["artifact"] == ["/workspace/answer.txt"]
+    assert not (source.bucket / "_workers/w0/checkpoints").exists()
     local = source.bucket / f"agent/agent-002/harness/results/{RUN}-agent-002-t1"
     assert {p.relative_to(local).as_posix() for p in local.rglob("*") if p.is_file()} == set(kept)
 

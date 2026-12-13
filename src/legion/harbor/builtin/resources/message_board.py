@@ -44,6 +44,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import socketserver
 import sqlite3
@@ -73,7 +74,7 @@ log = logging.getLogger(__name__)
 BOARD_CHECKPOINT_INTERVAL = 30
 # The gap reserves room for posts made between the last backup and worker loss.
 # Publish the reservation before serving, so a second crash cannot reuse the gap.
-BOARD_RECOVERY_GAP = 1 << 32
+BOARD_RECOVERY_GAP = 1 << 20
 HEALTH_CHECK_SECONDS = 5
 # While agents run, a Space board can be unreachable for minutes and come back: a
 # restart, or a crash, after which msgboard waits for the old container's lease to
@@ -203,9 +204,11 @@ class Resource:
         self.operator_token = None
         self.checkpoint_store = None  # set by the worker for a local board
         self._checkpoint_task = None
+        self._checkpoint_stop = asyncio.Event()
         self._checkpoint_lock = asyncio.Lock()
         self._checkpoint_reader = None
         self._checkpoint_fingerprint = None
+        self._checkpoint_generation = 0
         self.space = self.hf_token = self.deploy_process = None
         # legion: the agents added here -> the threads each posted in (watch); rule proxies
         self.threads = {}
@@ -366,13 +369,16 @@ class Resource:
                 await proc.wait()
 
     async def _checkpoint_periodically(self):
-        while True:
-            await asyncio.sleep(BOARD_CHECKPOINT_INTERVAL)
-            await self.checkpoint()
+        while not self._checkpoint_stop.is_set():
+            try:
+                await asyncio.wait_for(self._checkpoint_stop.wait(), BOARD_CHECKPOINT_INTERVAL)
+                return
+            except TimeoutError:
+                await self.checkpoint()
 
     async def checkpoint(self, *, timeout=30):
         store = self.checkpoint_store
-        if store is None or not store.writable or not self.process or self.process.returncode is not None:
+        if store is None or not store.writable or not (self.data_dir / DB_NAME).exists():
             return
         deadline = asyncio.get_running_loop().time() + timeout
         try:
@@ -390,6 +396,7 @@ class Resource:
                         (SELECT count(*) FROM channel_members),
                         (SELECT count(*) FROM message_reactions),
                         (SELECT count(*) FROM storage_files),
+                        (SELECT coalesce(max(updated_at), 0) FROM storage_files),
                         count(*), total(edit_rev), total(doc_version)
                     FROM channels
                 """).fetchone()
@@ -399,14 +406,38 @@ class Resource:
                     backup = Path(folder) / DB_NAME
                     await self._msgboard("backup", "--out", str(backup))
                     backup.chmod(0o600)
+                    await asyncio.to_thread(self._set_generation, backup, self._checkpoint_generation)
+                    current = Path(folder) / "current.db"
+                    if await store.transfer("load", current, deadline=deadline):
+                        generation = await asyncio.to_thread(self._read_generation, current)
+                        if generation > self._checkpoint_generation:
+                            store.writable = False
+                            log.warning("Local board checkpoint belongs to a newer worker")
+                            return
                     await store.transfer("save", backup, deadline=deadline)
                 self._checkpoint_fingerprint = fingerprint
         except Exception as exc:
             log.warning("Local board checkpoint failed (%s)", type(exc).__name__)
 
+    @staticmethod
+    def _read_generation(database):
+        with contextlib.closing(sqlite3.connect(database)) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                "AND name='_legion_board_generation'").fetchone():
+                return 0
+            return conn.execute("SELECT generation FROM _legion_board_generation").fetchone()[0]
+
+    @staticmethod
+    def _set_generation(database, generation):
+        with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS _legion_board_generation (generation INTEGER NOT NULL)")
+            conn.execute("DELETE FROM _legion_board_generation")
+            conn.execute("INSERT INTO _legion_board_generation VALUES (?)", (generation,))
+
     def _reserve_recovered_ids(self, backup):
         """Validate a staged backup before reserving fresh message IDs and cursors."""
         try:
+            generation = self._read_generation(backup) + 1
             with contextlib.closing(sqlite3.connect(backup)) as conn, conn:
                 if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                     raise sqlite3.DatabaseError("quick_check failed")
@@ -419,24 +450,38 @@ class Resource:
                 if not changed.rowcount:
                     conn.execute("INSERT INTO sqlite_sequence VALUES ('messages', ?)",
                                  (BOARD_RECOVERY_GAP,))
-                conn.execute("UPDATE channels SET next_seq = next_seq + ?", (BOARD_RECOVERY_GAP,))
+                conn.execute("UPDATE channels SET next_seq = next_seq + ?, edit_rev = edit_rev + ?",
+                             (BOARD_RECOVERY_GAP, BOARD_RECOVERY_GAP))
+                # Blobs are not part of the SQLite backup; remove dangling references.
+                conn.execute("UPDATE messages SET attachments = NULL WHERE attachments IS NOT NULL")
+                conn.execute("DELETE FROM attachments")
+                conn.execute("DELETE FROM storage_files")
+            self._set_generation(backup, generation)
+            return generation
         except sqlite3.Error as exc:
             raise RuntimeError(f"Invalid board checkpoint at {self.checkpoint_store.location}") from exc
 
     async def _start_local(self):
         self.log = (self.state_dir / "board.log").open("ab")
         database = self.data_dir / DB_NAME
-        if self.checkpoint_store is not None and not database.exists():
-            self.data_dir.mkdir(exist_ok=True, mode=0o700)
-            self.data_dir.chmod(0o700)
+        if self.checkpoint_store is not None:
+            self.data_dir.mkdir(mode=0o700, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=self.state_dir) as folder:
                 backup = Path(folder) / DB_NAME
-                deadline = asyncio.get_running_loop().time() + self.startup_timeout_seconds
-                if await self.checkpoint_store.transfer("load", backup, deadline=deadline):
-                    backup.chmod(0o600)
-                    await asyncio.to_thread(self._reserve_recovered_ids, backup)
-                    await self.checkpoint_store.transfer("save", backup, deadline=deadline)
-                    (self.data_dir / OPERATOR_TOKEN_FILE).unlink(missing_ok=True)
+                deadline = asyncio.get_running_loop().time() + self.startup_timeout_seconds / 2
+                try:
+                    loaded = await self.checkpoint_store.transfer("load", backup, deadline=deadline)
+                    if loaded:
+                        backup.chmod(0o600)
+                        self._checkpoint_generation = await asyncio.to_thread(self._reserve_recovered_ids, backup)
+                        await self.checkpoint_store.transfer("save", backup, deadline=deadline)
+                except TimeoutError as exc:
+                    raise RuntimeError("Local board checkpoint restore timed out") from exc
+                # Node-local state can belong to an earlier incarnation or a different run.
+                if self.data_dir.exists():
+                    shutil.rmtree(self.data_dir)
+                self.data_dir.mkdir(mode=0o700)
+                if loaded:
                     backup.replace(database)
         await self._msgboard("init")
         token_path = self.data_dir / OPERATOR_TOKEN_FILE
@@ -445,6 +490,8 @@ class Resource:
             await self._msgboard("rotate-operator-token")
         self.operator_token = token_path.read_text().strip()
         self.secrets.append(self.operator_token)
+        if self.checkpoint_store is not None and not loaded:
+            await self.checkpoint(timeout=self.startup_timeout_seconds / 4)
         self.socket_directory = tempfile.TemporaryDirectory(prefix="legion-board-")
         self.socket_path = Path(self.socket_directory.name) / "board.sock"
         with socket.socket() as reservation:
@@ -790,10 +837,17 @@ class Resource:
 
     async def stop(self):
         if self._checkpoint_task is not None:
-            self._checkpoint_task.cancel()
-            await asyncio.gather(self._checkpoint_task, return_exceptions=True)
+            deadline = asyncio.get_running_loop().time() + self.stop_timeout_seconds - 5
+            self._checkpoint_stop.set()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self._checkpoint_task
+            except TimeoutError:
+                log.warning("Local board checkpoint did not finish before shutdown")
             self._checkpoint_task = None
-            await self.checkpoint(timeout=10)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining > 0:
+                await self.checkpoint(timeout=remaining)
         if self._checkpoint_reader is not None:
             self._checkpoint_reader.close()
             self._checkpoint_reader = None

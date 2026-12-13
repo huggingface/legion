@@ -464,6 +464,7 @@ slurm: RUN_DIR/
   results/<swarm>/<worker>/resources/<name>/  the resources' exports
   results/<swarm>/_workers/<worker>/<incarnation>.json
   results/<swarm>/_checkpoints/local_repo.tar  durable Git recovery snapshot
+  results/<swarm>/_checkpoints/<worker>-<sha256(run id)>/board.sqlite3  private board checkpoint
   launch/<worker>-<incarnation>.env           one per worker launch
 ```
 
@@ -508,6 +509,7 @@ the bucket alone, without the Slurm run directory:
                                    (docs/export.md, "Derived latency")
 <bucket>/<swarm>/_workers/<worker>/resources/<name>/  the resources' exports (board.jsonl, channels.json)
 <bucket>/<swarm>/_resources/local_repo/checkpoint.tar  Git recovery without shared results storage
+<bucket>/<swarm>/_workers/<worker>/checkpoints/<sha256(run id)>/board.sqlite3  private board checkpoint
 ```
 
 Harbor's copy of the task's `/workspace` is not kept: a Trial's `artifacts/workspace/` and a

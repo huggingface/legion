@@ -494,3 +494,88 @@ async def test_checkpoint_skips_periodic_presence_writes_and_saves_new_messages(
                 "durable change",)
     finally:
         await resource.stop()
+
+
+async def test_checkpoint_after_server_exit_and_recovery_over_stale_node_data(tmp_path):
+    path = tmp_path / "shared" / "board.sqlite3"
+    first = BoardResource({}, state_dir=tmp_path / "node-a", agents=["agent-001"], secrets=[])
+    first.checkpoint_store = RepoCheckpoint(path=path)
+    await first.start()
+    assert path.exists()  # Initial checkpoint precedes provisioning.
+    with Client(first.url, first.credentials["agent-001"]["token"]) as agent:
+        channel = agent.channel_id("general")
+        agent.post(channel, "node a")
+    await first.checkpoint()
+    first.checkpoint_store.writable = False
+    await first.stop()
+
+    second = BoardResource({}, state_dir=tmp_path / "node-b", agents=["agent-001"], secrets=[])
+    second.checkpoint_store = RepoCheckpoint(path=path)
+    await second.start()
+    with Client(second.url, second.credentials["agent-001"]["token"]) as agent:
+        agent.post(channel, "node b")
+    second.process.kill()
+    await second.process.wait()
+    await second.checkpoint()
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT count(*) FROM messages WHERE body = 'node b'").fetchone() == (1,)
+    await second.stop()
+
+    replacement = BoardResource({}, state_dir=tmp_path / "node-a", agents=["agent-001"], secrets=[])
+    replacement.checkpoint_store = RepoCheckpoint(path=path)
+    try:
+        await replacement.start()
+        with closing(sqlite3.connect(replacement.data_dir / DB_NAME)) as conn:
+            assert conn.execute("SELECT count(*) FROM messages WHERE body = 'node b'").fetchone() == (1,)
+    finally:
+        await replacement.stop()
+
+
+async def test_recovery_removes_unavailable_files(tmp_path):
+    path = tmp_path / "shared" / "board.sqlite3"
+    board = BoardResource({}, state_dir=tmp_path / "first", agents=["agent-001"], secrets=[])
+    board.checkpoint_store = RepoCheckpoint(path=path)
+    await board.start()
+    try:
+        with Client(board.url, board.credentials["agent-001"]["token"]) as agent:
+            channel = agent.channel_id("general")
+            attachment = agent.upload(channel, b"attachment", filename="a.txt")
+            agent.post(channel, "has attachment", attachments=[attachment["id"]])
+            agent.storage_put("note.txt", b"content")
+        await board.checkpoint()
+    finally:
+        await board.stop()
+    recovered = BoardResource({}, state_dir=tmp_path / "replacement", agents=["agent-001"], secrets=[])
+    recovered.checkpoint_store = RepoCheckpoint(path=path)
+    try:
+        await recovered.start()
+        with closing(sqlite3.connect(recovered.data_dir / DB_NAME)) as conn:
+            assert conn.execute("SELECT count(*) FROM attachments").fetchone() == (0,)
+            assert conn.execute("SELECT count(*) FROM storage_files").fetchone() == (0,)
+            assert conn.execute("SELECT attachments FROM messages WHERE body = 'has attachment'").fetchone() == (None,)
+    finally:
+        await recovered.stop()
+
+
+async def test_replaced_worker_does_not_overwrite_newer_generation(tmp_path):
+    path = tmp_path / "shared" / "board.sqlite3"
+    first = BoardResource({}, state_dir=tmp_path / "first", agents=["agent-001"], secrets=[])
+    first.checkpoint_store = RepoCheckpoint(path=path)
+    await first.start()
+    second = BoardResource({}, state_dir=tmp_path / "second", agents=["agent-001"], secrets=[])
+    second.checkpoint_store = RepoCheckpoint(path=path)
+    try:
+        await second.start()
+        with Client(second.url, second.credentials["agent-001"]["token"]) as agent:
+            agent.post(agent.channel_id("general"), "new worker")
+        await second.checkpoint()
+        with Client(first.url, first.credentials["agent-001"]["token"]) as agent:
+            agent.post(agent.channel_id("general"), "old worker")
+        await first.checkpoint()
+        assert not first.checkpoint_store.writable
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("SELECT body FROM messages WHERE body IN ('new worker', 'old worker')").fetchall() == [
+                ("new worker",)]
+    finally:
+        await first.stop()
+        await second.stop()
