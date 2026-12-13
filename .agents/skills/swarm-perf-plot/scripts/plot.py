@@ -265,8 +265,9 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
         bx.scatter([p['latency'] / 60], [y], color=c, marker=m, edgecolor='white', s=115 if hero else 70,
                    zorder=10.5 if p is origin else z+1)
     # Leave room above the data for the directional cue in the shared y-axis.
-    ax.margins(y=.18)
     ax.autoscale_view(scalex=False, scaley=True)
+    lo, hi = ax.get_ylim()
+    ax.set_ylim(lo, hi + (hi - lo) * .15)
     handles = [Line2D([], [], marker=MARKERS[p['kind']], color=COLORS[p['kind']], label=label(p),
                       linestyle='-' if p is not origin else '', markeredgecolor='white')
                for p in [origin, focal, *optional]]

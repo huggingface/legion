@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -202,7 +203,8 @@ def test_render_legend_and_hero(document, pass_score, vote_score):
     assert not ax.texts
     assert [t.get_text() for t in bx.texts] == ['← Faster, higher accuracy ↑']
     cue = bx.texts[0].get_window_extent(fig.canvas.get_renderer())
-    point_tops = [bx.transData.transform(c.get_offsets()[0])[1] + 6 for c in bx.collections]
+    point_tops = [bx.transData.transform(c.get_offsets()[0])[1] + math.sqrt(c.get_sizes()[0]) / 2 * fig.dpi / 72
+                  for c in bx.collections]
     assert cue.y0 > max(point_tops)
     reference = next(line for line in ax.lines if line.get_linestyle() == '--')
     assert list(reference.get_xdata()) == [410, 410]
@@ -226,6 +228,23 @@ def test_render_legend_and_hero(document, pass_score, vote_score):
     assert legend['Pass@k'].get_markerfacecolor() == 'white'
     plt.close(fig)
 
+
+
+def test_top_headroom_clears_highest_latency_marker(document):
+    for arm in document['arms'].values():
+        arm['accuracy']['mean'] = 0
+        arm['accuracy']['ci95'] = None
+    document['arms']['Team@4']['accuracy']['mean'] = 1
+    fig = plot.make_figure(document, title='Comparison', subtitle='Benchmark')
+    ax, bx = fig.axes
+    fig.canvas.draw()
+    cue_bottom = bx.texts[0].get_window_extent(fig.canvas.get_renderer()).y0
+    for marker in bx.collections:
+        center = bx.transData.transform(marker.get_offsets()[0])[1]
+        top = center + math.sqrt(marker.get_sizes()[0]) / 2 * fig.dpi / 72
+        assert cue_bottom > top
+    assert ax.get_ylim()[0] == pytest.approx(-5)
+    plt.close(fig)
 
 
 @pytest.mark.parametrize('single_kind', ['Vote', 'Pass'])
