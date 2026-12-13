@@ -182,6 +182,7 @@ class SpecLimits(Limits):
 
 class Spec(Config):
     mode: EvalMode | None = None
+    snapshot_interval_s: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     selector: RunSelector | None = None
     stop_on_success: bool = False
     agents: Agents = Field(default_factory=Agents)
@@ -284,6 +285,10 @@ class Spec(Config):
             raise ValueError("success_check requires a docker or podman sidecar: role "
                              f"{next(iter(sandboxed))} runs on {next(iter(sandboxed.values()))}")
         roles = self.roles()
+        if self.snapshot_interval_s is not None and (
+                self.mode in ("team", "parallel") or self.spawn or "local_repo" in self.resources
+                or sum(r.count for r in roles.values()) != 1 or any(r.ramp for r in roles.values())):
+            raise ValueError("snapshot_interval_s requires one fixed solo agent without local_repo")
         if self.mode == "parallel" and (
                 len(roles) != 1 or self.resources or self.spawn or
                 any(r.count < 2 or r.ramp for r in roles.values()) or not self.type_loops()):
@@ -475,6 +480,9 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
         "task", "environment", "tools_dir", "tools", "resources_dir", "namespace", "success_check"})
     if spec.success_check is None:
         config.pop("success_check", None)
+    if spec.snapshot_interval_s is not None:
+        config["snapshot_interval_s"] = spec.snapshot_interval_s
+        config["agents"] = {"count": 1}  # the worker's reduced spec still validates as solo
     if spec.stop_on_success:
         config["stop_on_success"] = True
     config["limits"] = spec.limits.model_dump(

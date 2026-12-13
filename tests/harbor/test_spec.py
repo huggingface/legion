@@ -1075,3 +1075,32 @@ def test_command_timeout_must_be_positive(tmp_path):
                     "limits:\n  command_timeout_seconds: 0\n")
     with pytest.raises(ValidationError, match="command_timeout_seconds"):
         Spec.load(path, env={})
+
+
+@pytest.mark.parametrize("interval", [0, -1, True, "600", float("nan"), float("inf")])
+def test_snapshot_interval_requires_a_positive_finite_number(interval):
+    with pytest.raises(ValidationError, match="snapshot_interval_s"):
+        Spec(task={"repo": "org/tasks", "selector": "x"}, model="m", snapshot_interval_s=interval)
+
+
+def test_workspace_snapshot_interval_compiles_only_for_solo(tmp_path):
+    spec = tmp_path / "spec.yaml"
+    spec.write_text("""\
+model: Qwen/Qwen3.8-27B
+mode: serial
+agents:
+  count: 1
+task:
+  repo: org/tasks
+  selector: test
+""")
+    solo = Spec.load(spec, env={})
+    assert solo.snapshot_interval_s is None
+    assert "snapshot_interval_s" not in compile_spec(solo, TASK).types["agent"].harbor.config
+    spec.write_text(spec.read_text() + "snapshot_interval_s: 600\n")
+    solo = Spec.load(spec, env={})
+    worker_config = compile_spec(solo, TASK).types["agent"].harbor.config
+    assert Spec.model_validate(worker_config).snapshot_interval_s == 600
+    spec.write_text(spec.read_text().replace("serial", "team"))
+    with pytest.raises(ValidationError, match="one fixed solo agent"):
+        Spec.load(spec, env={})

@@ -448,6 +448,7 @@ class HarborAdapter:
         is ready. ResumeError: the sessions could not be put back."""
         from harbor.models.task.id import GitTaskId
 
+        from legion.git_bundle import BUNDLE
         from legion.harbor import launch
         from legion.harbor.agent import Channel
         from legion.harbor.config import (
@@ -460,6 +461,7 @@ class HarborAdapter:
         from legion.harbor.envs import ENGINES, ENVIRONMENTS, EgressProbeFailed, recheck_egress
         from legion.harbor.sources import ResolvedTask
         from legion.harbor.spec import Spec
+        from legion.harbor.workspace_snapshots import WorkspaceSnapshots
 
         h = self.spec.harbor
         if h is None:
@@ -599,6 +601,12 @@ class HarborAdapter:
                               max_turns=config.limits.agent_max_turns, restore=restore,
                               metered=gateway is not None,
                               remaining_output_tokens=self._output_budget, take=self._take)
+            if config.snapshot_interval_s is not None:
+                resource_root = self.host.root if self.host is not None else self.root
+                channel.snapshots = WorkspaceSnapshots(
+                    config.snapshot_interval_s, resource_root / "resources" / BUNDLE,
+                    self.host.secrets if self.host is not None else self.secrets,
+                    checkpoint=self.host.snapshot_checkpoint if self.host is not None else None)
             self._endpoint(channel, tc.agent.base_url)
             trial.agent.channel = channel
             self.trial = trial

@@ -75,6 +75,12 @@ Pi-to-ATIF converter.
 <out>/<job>/latency.json                     the run's derived latency (below)
 <out>/<job>/latency.jsonl                    every agent's latency summary (below), one after
                                               another, including spawned agents and the optional selector
+<out>/<job>/board.jsonl                       message history used by replay
+<out>/<job>/local_repo/repository.bundle      team main or solo snapshots
+<out>/<job>/local_repo/commit.json            team seed and workspace
+<out>/<job>/local_repo/repository.json        team push history
+<out>/<job>/snapshot-task.json                pinned grading task and run start
+<out>/<job>/trajectory.json                   optional external grading result
 <out>/index.jsonl                             one row per Trial: job, run, status (the sweep's),
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
@@ -378,3 +384,40 @@ sum. `output` includes `reasoning`; never add reasoning to output. These are
 provider-reported usage totals, not unique context tokens. Latency's incremental
 prefill instead estimates changes in full prompt length across calls and is not
 interchangeable with uncached input.
+
+## Snapshot trajectories
+
+Set `snapshot_interval_s: 600` at the top level of a fixed single-agent spec to
+record workspace changes every ten minutes. It defaults to off. The sandbox needs
+Bash, GNU findutils and coreutils, and Git 2.25 or later. Teams with `local_repo`
+already record published commits and cannot also set an interval.
+
+The worker commits uncommitted work on a private `snapshots` branch without
+changing the agent's Git index. It skips nested repositories, files over 32 MiB,
+Git and Legion state, and common credential files. Git ignores, worker cache
+exclusions and `target/` apply to untracked files. A normal exit allows up to
+25 seconds for a final commit, even for an unchanged tree.
+
+A changed snapshot replaces the local bundle after the worker checks it.
+With a run ID and shared Slurm storage or a bucket, the worker checkpoints
+that bundle. On replacement it prefers the checkpoint unless the local copy
+contains the full checkpoint history or the checkpoint is corrupt. An abrupt
+loss can discard work since the last successful checkpoint.
+
+The job export keeps the Git bundle byte for byte. It omits a bundle containing
+redactable values anywhere in its history or exceeding `LEGION_REDACT_MAX_BYTES`
+(default 1 GiB) when packed or unpacked. When available, `snapshot-task.json`
+records the pinned Harbor task manifest and run start time.
+
+For solo runs, use first-parent commit times on `snapshots`. For teams, use
+accepted `refs/heads/main` updates and their server timestamps in `repository.json`.
+Intermediate commits in a merge may never have been published as main.
+
+`legion.latency.summarize_at(timestamps, summaries, board, **rates)` takes sorted
+Unix seconds, streams from `read_summaries`, a `Board` and the rates from
+`recorded_rates`. Each inclusive cutoff yields `derived_lat_s` and
+`prefix_output_tokens`. Calls and tools count at completion. Cross-agent edges
+require both endpoints and any supporting board message. Check `latency.json`
+for incomplete streams and supply the recorded board whenever required.
+External graders can save [trajectory results](results.md#snapshot-trajectories-in-json)
+beside the replay inputs.

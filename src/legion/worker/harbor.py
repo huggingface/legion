@@ -33,6 +33,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -44,16 +45,16 @@ from typing import Any
 from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub import get_token
 
+from legion.git_bundle import BUNDLE, TASK_MANIFEST, copy_checked_bundle
 from legion.harbor.repo_checkpoint import RepoCheckpoint
 from legion.harbor.results import write_json
 from legion.models import TypeSpec
 from legion.redact import (
     MIN_SECRET,
     REDACTED,
-    TooLarge,
+    Scrubber,
     copy_scrubbed,
     safe_file,
-    secret_forms,
     write_scrubbed,
 )
 from legion.secrets_file import exposed, file_secrets, secret_env
@@ -287,7 +288,8 @@ class HarborHost:
                  folders: Callable[[str], Awaitable[Path]] | None = None,
                  controller: Callable[[str, str, dict], Awaitable[Any]] | None = None,
                  capped: Callable[[str], bool] | None = None,
-                 repo_checkpoint: RepoCheckpoint | None = None) -> None:
+                 repo_checkpoint: RepoCheckpoint | None = None,
+                 snapshot_checkpoint: RepoCheckpoint | None = None) -> None:
         self.root = Path(root)  # bundle, sources, resource state and exports
         self.emit = emit  # (agent, {"resource", "kind", "data"}): a resource's event
         # version -> the run's tools and resources folders unpacked here (ToolsManager.folder)
@@ -296,6 +298,8 @@ class HarborHost:
         self.controller = controller
         self.capped = capped  # the worker's: an agent's cost reached loop.while.agent_usd
         self.repo_checkpoint = repo_checkpoint
+        self.snapshot_checkpoint = snapshot_checkpoint
+        self.snapshot_files: set[str] = set()
         self.resources: Any = None  # legion.harbor Resources, started; None until prepared
         self.bundle: Any = None  # the vendored ToolBundle; None: the run has no tools
         self.task_path: Path | None = None  # the pinned task, downloaded for every agent here
@@ -391,6 +395,14 @@ class HarborHost:
             for w in resources.watchers:  # a resource that dies is logged; its binds stay
                 w.add_done_callback(lambda t: t.cancelled() or log.error("%s", t.exception()))
             self.resources = resources
+        if (config.snapshot_interval_s is not None or "local_repo" in h.resources) and not per_agent:
+            self.snapshot_files = {f"resources/{BUNDLE}", f"resources/{TASK_MANIFEST}"}
+            try:
+                manifest = self.root / "resources" / TASK_MANIFEST
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                write_json(manifest, h.task)
+            except OSError as exc:
+                log.warning("Snapshot task metadata not recorded (%s)", type(exc).__name__)
         await asyncio.shield(self._probe_pull)  # the image is there for the first Trial's probe
 
     async def close(self, store: Any = None, prefix: str = "") -> None:
@@ -428,26 +440,30 @@ class HarborHost:
         """Each file a resource's export recorded (Resources.finish: the board's board.jsonl and
         channels.json), if it is a regular file under `<root>/resources` (safe_file), scrubbed of
         secrets(). The bucket store handles upload retries."""
-        files = sorted({path for record in self.resources.records.values()
-                        for path in (record.get("artifacts") or {}).values()})
+        files = {path for record in self.resources.records.values()
+                 for path in (record.get("artifacts") or {}).values()}
+        files.update(self.snapshot_files)
         base, found = self.root / "resources", []
         if base.is_symlink():
             return
-        for name in files:
+        for name in sorted(files):
             rel = Path(name)
             if rel.parts[:1] == ("resources",) and len(rel.parts) > 1 and (
                     file := safe_file(base, Path(*rel.parts[1:]))):
                 found.append((rel, file))
         if not found:
             return
-        forms = secret_forms(self.secrets())
+        scrubber = Scrubber.of(self.secrets())
         with tempfile.TemporaryDirectory() as tmp:
             staged = []
             for rel, file in found:
                 try:
-                    write_scrubbed(Path(tmp) / rel, file, forms)
-                except TooLarge as e:  # dropped, never pushed unscrubbed
-                    log.warning("export not pushed: %s", e)
+                    if rel.as_posix() == f"resources/{BUNDLE}":
+                        copy_checked_bundle(file, Path(tmp) / rel, scrubber)
+                    else:
+                        write_scrubbed(Path(tmp) / rel, file, scrubber)
+                except (OSError, ValueError, subprocess.SubprocessError) as e:
+                    log.warning("Resource export %s omitted (%s)", rel, type(e).__name__)
                     continue
                 base_key = prefix.strip("/")
                 staged.append((Path(tmp) / rel, f"{base_key}/{rel.as_posix()}"
