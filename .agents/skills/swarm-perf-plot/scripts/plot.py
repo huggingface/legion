@@ -170,7 +170,7 @@ def _dodge(points, width, axis_width_points, *, focal=None):
 
 
 def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = None, team: str | None = None,
-                select: str | None = None, serial: str | None = None, serial_label: str = 'Serial solo'):
+                select: str | None = None, serial: str | None = None, serial_label: str = 'Serial Solo'):
     """Build the two-panel figure; callers own the returned matplotlib figure."""
     if not title.strip() or not subtitle.strip() or '\n' in title or '\n' in subtitle:
         raise ValueError('title and subtitle must each be a non-empty single line')
@@ -268,13 +268,19 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
     ax.autoscale_view(scalex=False, scaley=True)
     lo, hi = ax.get_ylim()
     ax.set_ylim(lo, hi + (hi - lo) * .15)
-    handles = [Line2D([], [], marker=MARKERS[p['kind']], color=COLORS[p['kind']], label=label(p),
-                      linestyle='-' if p is not origin else '', markeredgecolor='white')
-               for p in [origin, focal, *optional]]
-    handles += [Line2D([], [], color=COLORS[k], marker=MARKERS[k], linestyle='',
-                       markerfacecolor='white' if k == 'pass' else COLORS[k],
-                       label=f"{k.title()}@{curves[k][0]['k'] if len(curves[k]) == 1 else 'k'}")
-                for k in ('vote', 'pass') if curves[k]]
+    handles_by_kind = {
+        p['kind']: Line2D([], [], marker=MARKERS[p['kind']], color=COLORS[p['kind']], label=label(p),
+                          linestyle='-' if p is not origin else '', markeredgecolor='white')
+        for p in [origin, focal, *optional]
+    }
+    handles_by_kind.update({
+        k: Line2D([], [], color=COLORS[k], marker=MARKERS[k], linestyle='',
+                  markerfacecolor='white' if k == 'pass' else COLORS[k],
+                  label=f"{k.title()}@{curves[k][0]['k'] if len(curves[k]) == 1 else 'k'}")
+        for k in ('vote', 'pass') if curves[k]
+    })
+    handles = [handles_by_kind[k] for k in ('solo', 'serial', 'vote', 'select', 'pass', 'team')
+               if k in handles_by_kind]
     fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(.5, .045), ncol=len(handles), fontsize=9, frameon=False)
     return fig
 
@@ -289,7 +295,7 @@ def main(argv=None):
     parser.add_argument('--team', help='Team arm (default: unique team)')
     parser.add_argument('--select', help='Parallel selector arm (default: unique match to team size)')
     parser.add_argument('--serial', help='Serial arm (default: closest budget within the solo condition)')
-    parser.add_argument('--serial-label', default='Serial solo', help='Display label, e.g. Serial solo S4')
+    parser.add_argument('--serial-label', default='Serial Solo', help='Display label, e.g. Serial Solo S4')
     args = parser.parse_args(argv)
     try:
         data = json.load(sys.stdin) if args.input == '-' else json.loads(Path(args.input).read_text())

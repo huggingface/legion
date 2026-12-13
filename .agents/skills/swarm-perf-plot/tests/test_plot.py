@@ -188,7 +188,7 @@ def test_render_legend_and_hero(document, pass_score, vote_score):
     for name, value in [('A Pass@8', pass_score), ('A Vote@8', vote_score)]:
         document['arms'][name]['accuracy']['ci95'] = [value - .05, min(1, value + .05)]
     fig = plot.make_figure(document, title='A measured comparison', subtitle='Same checkpoint',
-                           serial_label='Serial solo S4')
+                           serial_label='Serial Solo S4')
     ax, bx = fig.axes
     fig.canvas.draw()
     measurements = [c for c in ax.containers if isinstance(c, ErrorbarContainer)]
@@ -220,9 +220,9 @@ def test_render_legend_and_hero(document, pass_score, vote_score):
                                                          if line.get_color() != plot.COLORS['team'])
     assert len(bx.collections) == 4
     assert all(t.get_position()[1] > .8 for t in fig.texts)
-    assert 'Serial solo S4' in [text.get_text() for text in fig.legends[0].texts]
+    assert 'Serial Solo S4' in [text.get_text() for text in fig.legends[0].texts]
     legend = dict(zip((t.get_text() for t in fig.legends[0].texts), fig.legends[0].legend_handles, strict=True))
-    assert {'Solo', 'Team@4', 'Select@4', 'Serial solo S4', 'Vote@k', 'Pass@k'} == set(legend)
+    assert list(legend) == ['Solo', 'Serial Solo S4', 'Vote@k', 'Select@4', 'Pass@k', 'Team@4']
     assert legend['Vote@k'].get_marker() == '^'
     assert legend['Pass@k'].get_marker() == 's'
     assert legend['Pass@k'].get_markerfacecolor() == 'white'
@@ -252,11 +252,23 @@ def test_single_and_multiple_series_sizes_in_legend(document, single_kind):
     for size in (2, 8):
         del document['arms'][f'A {single_kind}@{size}']
     fig = plot.make_figure(document, title='Comparison', subtitle='Benchmark')
-    labels = {t.get_text() for t in fig.legends[0].texts}
-    other = 'Pass' if single_kind == 'Vote' else 'Vote'
-    assert f'{single_kind}@4' in labels
-    assert f'{other}@k' in labels
-    assert f'{single_kind}@k' not in labels
+    labels = [t.get_text() for t in fig.legends[0].texts]
+    vote = 'Vote@4' if single_kind == 'Vote' else 'Vote@k'
+    passed = 'Pass@4' if single_kind == 'Pass' else 'Pass@k'
+    assert labels == ['Solo', 'Serial Solo', vote, 'Select@4', passed, 'Team@4']
+    plt.close(fig)
+
+
+@pytest.mark.parametrize('omitted', [(), ('serial', 'select'), ('vote', 'pass'),
+                                      ('serial', 'vote', 'select', 'pass')])
+def test_legend_order_omits_missing_arms(document, omitted):
+    for name, arm in list(document['arms'].items()):
+        if arm['kind'] in omitted:
+            del document['arms'][name]
+    fig = plot.make_figure(document, title='Comparison', subtitle='Benchmark')
+    ordered = [('solo', 'Solo'), ('serial', 'Serial Solo'), ('vote', 'Vote@k'),
+               ('select', 'Select@4'), ('pass', 'Pass@k'), ('team', 'Team@4')]
+    assert [t.get_text() for t in fig.legends[0].texts] == [label for kind, label in ordered if kind not in omitted]
     plt.close(fig)
 
 
@@ -292,8 +304,8 @@ def test_dense_ladders_render_without_point_annotations(tmp_path, max_k, half_wi
     fig.canvas.draw()
     assert not ax.texts
     assert [t.get_text() for t in fig.axes[1].texts] == ['← Faster, higher accuracy ↑']
-    assert {'Solo', 'Team@4', 'Select@4', 'Serial solo', 'Vote@k', 'Pass@k'} == {
-        t.get_text() for t in fig.legends[0].texts}
+    assert [t.get_text() for t in fig.legends[0].texts] == [
+        'Solo', 'Serial Solo', 'Vote@k', 'Select@4', 'Pass@k', 'Team@4']
     assert len([c for c in ax.containers if isinstance(c, ErrorbarContainer)]) == 2 * (max_k - 1) + 4
     assert ax.get_ylim()[1] > (0.5 + half_width) * 100
     plt.close(fig)
@@ -311,7 +323,7 @@ def test_reward_cli_file_and_stdin_without_legion(tmp_path):
         launcher = "import runpy,sys; sys.modules['legion']=None; sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')"
         args = [sys.executable, '-c', launcher, str(SCRIPT), input_name, '--out', str(out),
                 '--title', 'Reward comparison', '--subtitle', 'Same weights',
-                '--select', 'Select@4', '--serial', 'serial', '--serial-label', 'Serial solo S4']
+                '--select', 'Select@4', '--serial', 'serial', '--serial-label', 'Serial Solo S4']
         result = subprocess.run(args, check=False, input=payload if input_name == '-' else None,
                                 text=True, capture_output=True, env=env)
         assert result.returncode == 0, result.stderr
