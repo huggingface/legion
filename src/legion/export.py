@@ -10,6 +10,11 @@ One Harbor job per run (a sweep attempt), one Harbor trial folder per agent Tria
     <out>/<job>/<trial>/artifacts/legion/         run.json, prompts.md, events.jsonl, board.*
     <out>/<job>/latency.json                     the run's derived latency (legion.latency)
     <out>/<job>/latency.jsonl                    every agent's summary for it, one after another
+    <out>/<job>/board.jsonl                       board history for replay
+    <out>/<job>/local_repo/repository.bundle      team or solo Git history
+    <out>/<job>/local_repo/{commit,repository}.json   team seed and push history
+    <out>/<job>/snapshot-task.json                pinned grading task and run start
+    <out>/<job>/trajectory.json                   optional graded trajectory sidecar
     <out>/index.jsonl                             one row per agent Trial (or per empty run)
 
 A run is read from its bucket folder (`hf://buckets/<ns>/<name>/<swarm>`, a glob allowed in
@@ -42,6 +47,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -64,6 +70,7 @@ from huggingface_hub import BucketFolder, HfApi
 
 from legion import latency, results, token_accounting
 from legion.buckets import bucket_url, resolve_bucket_id
+from legion.git_bundle import BUNDLE, copy_checked_bundle
 from legion.harbor.config import HARNESSES
 from legion.models import load_spec_yaml, selector_enabled
 from legion.redact import (
@@ -341,6 +348,8 @@ class Bucket:
         for remote in self.store.list(f"{name}/"):
             rel = Path(remote)
             if rel.is_absolute() or ".." in rel.parts or not remote.startswith(f"{name}/"):
+                continue
+            if len(rel.parts) >= 4 and rel.parts[1] == "_workers" and rel.parts[3] == "checkpoints":
                 continue
             if SKIP.search(remote) or (
                     (inside := trial_path(rel)) is not None and workspace_dump(inside, keep)):
@@ -676,21 +685,45 @@ def prompts(source: Source) -> str | None:
     return "\n".join(parts) or None
 
 
-def board_files(source: Source, run: results.RunResult | None) -> dict[str, Path]:
-    """The board export's files (board.jsonl, channels.json), from the run dir or the bucket."""
-    found: dict[str, Path] = {}
+def resource_files(source: Source, run: results.RunResult | None, resource: str,
+                   names: tuple[str, ...]) -> dict[str, Path]:
+    """Prefer the run directory, filling missing resource exports from the bucket."""
+    found = {}
     if run is not None:
-        for export in run.exports:
-            if export.resource == "message_board" and (
-                    path := safe_file(run.root, export.path)) is not None:
+        for artifact in run.exports:
+            if (artifact.resource == resource and artifact.path.name in names
+                    and (path := safe_file(run.root, artifact.path))):
                 found.setdefault(path.name, path)
     if source.bucket is not None:
         for worker in subdirs(safe_dir(source.bucket, "_workers")):
-            for name in ("board.jsonl", "channels.json"):
-                rel = f"_workers/{worker.name}/resources/message_board/{name}"
-                if (path := safe_file(source.bucket, rel)) is not None:
+            for name in names:
+                if path := safe_file(worker, f"resources/{resource}/{name}"):
                     found.setdefault(name, path)
     return found
+
+
+def board_files(source: Source, run: results.RunResult | None) -> dict[str, Path]:
+    return resource_files(source, run, "message_board", ("board.jsonl", "channels.json"))
+
+
+def export_snapshot_inputs(source: Source, run: results.RunResult | None, job: Path,
+                           secrets: Secrets) -> None:
+    files = resource_files(source, run, "local_repo", ("repository.bundle", "task.json"))
+    if bundle := files.get("repository.bundle"):
+        try:
+            copy_checked_bundle(bundle, job / BUNDLE, secrets.scrubber)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            log.warning("%s: repository bundle omitted (%s)", job.name, type(exc).__name__)
+        # Keep the seed and push history from the very same export as the bundle.
+        for name in ("commit.json", "repository.json"):
+            if sidecar := safe_file(bundle.parent, name):
+                put_or_drop(job / "local_repo" / name, sidecar, secrets)
+    manifests = [(t.get("harbor") or {}).get("task") for t in (source.spec or {}).get("types", {}).values()]
+    manifest = manifests[0] if manifests else load_json(files.get("task.json"))
+    if (isinstance(manifest, dict) and manifest.get("task") and not manifest.get("tasks")
+            and all(t == manifest for t in manifests)):
+        started = run.started_at.timestamp() if run and run.started_at else None
+        put(job / "snapshot-task.json", json.dumps({"manifest": manifest, "started_at": started}), secrets)
 
 
 def board_markdown(board: bytes, channels: Any) -> str:
@@ -909,6 +942,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
                 log.warning("%s: too large to scrub, no board.md", board["board.jsonl"])
             else:
                 board_bytes = secrets.clean(f.read())
+                put_or_drop(job / "board.jsonl", board["board.jsonl"], secrets)
     board_md = board_markdown(board_bytes, load_json(board.get("channels.json"))) \
         if board_bytes is not None else None
     text = prompts(source)
@@ -964,7 +998,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
                 continue
             legion = dest / "artifacts" / "legion"
             if trial == latest:
-                if (sessions := agent.sessions()) is not None:
+                if sessions is not None:
                     copy_tree(sessions, dest / "agent" / "pi" / "sessions", secrets)
                     if harness == "pi" and not steps_of(dest):
                         trajectory_from_sessions(
@@ -1048,6 +1082,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         derived = {"latency_s": None, "error": f"{type(exc).__name__}: {exc}"}
     if derived is not None:
         put(job / "latency.json", json.dumps(derived, indent=2), secrets)
+    export_snapshot_inputs(source, run, job, secrets)
     record = job / "latency.jsonl"
     summaries = latency.read_summaries(record) if record.is_file() else []
     trial_agents = {r['agent'] for r in rows if r.get('agent') and r.get('trial')}

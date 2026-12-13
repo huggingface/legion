@@ -18,6 +18,7 @@ from harbor.viewer.server import create_app
 from typer.testing import CliRunner
 
 from legion import cli, export, latency, redact
+from legion.git_bundle import copy_checked_bundle, git
 from legion.harbor.spec import Spec
 from legion.redact import write_scrubbed
 
@@ -1549,3 +1550,40 @@ def test_unlabelled_codex_replays_from_pi_session_path(tmp_path):
     assert json.loads((job / "latency.json").read_text())["latency_s"] == 2
     assert latency.read_summaries(job / latency.RECORD)[0][0]["sources"] == result[0]["sources"]
     assert (job / trial / "agent/pi/sessions" / rollout).is_file()
+
+
+def test_export_keeps_bundle_pinned_task_and_board_at_job_root(run, tmp_path):
+    worker = run / "_workers" / "w"
+    repo = tmp_path / "repo"
+    git("init", "-qb", "main", str(repo))
+    git("-C", str(repo), "-c", "user.name=Legion", "-c", "user.email=author@legion.invalid",
+        "commit", "--allow-empty", "-qm", "Seed")
+    resource = worker / "resources" / "local_repo"
+    resource.mkdir(parents=True, exist_ok=True)
+    bundle = resource / "repository.bundle"
+    git("-C", str(repo), "bundle", "create", str(bundle), "main")
+    manifest = {"dataset": "math", "task": {"git_commit_id": "a" * 40}, "registry_commit": "b" * 40}
+    write(resource / "task.json", json.dumps(manifest))
+    write(resource / "repository.json", '{"pushes":[]}')
+    write(resource / "commit.json", '{"branch":"main"}')
+    source = export.Source(name=run.name, bucket=run)
+    out = tmp_path / "out"
+    export.export([source], out, export.Secrets(shell=False))
+    job = out / run.name
+    assert (job / "local_repo" / bundle.name).read_bytes() == bundle.read_bytes()
+    assert json.loads((job / "snapshot-task.json").read_text())["manifest"] == manifest
+    assert json.loads((job / "local_repo/repository.json").read_text()) == {"pushes": []}
+    assert json.loads((job / "local_repo/commit.json").read_text()) == {"branch": "main"}
+    messages = [r["message"] for r in map(json.loads, (job / "board.jsonl").read_text().splitlines())]
+    assert messages
+
+    # A clean tip can still contain a redactable value in a compressed historic object.
+    for message in (KNOWN, "clean tip"):
+        git("-C", str(repo), "-c", "user.name=Legion", "-c", "user.email=author@legion.invalid",
+            "commit", "--allow-empty", "-qm", message)
+    git("-C", str(repo), "bundle", "create", str(bundle), "main")
+    target = job / "local_repo" / bundle.name
+    previous = target.read_bytes()
+    with pytest.raises(ValueError, match="redactable"):
+        copy_checked_bundle(bundle, target, redact.Scrubber.of([KNOWN]))
+    assert target.read_bytes() == previous
