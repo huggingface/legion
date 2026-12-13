@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Grade one Legion export's Git history with the original Harbor task verifier."""
 
 import argparse
@@ -22,10 +21,12 @@ from harbor.models.task.id import GitTaskId
 from harbor.models.task.task import Task
 from harbor.models.trial.config import TrialConfig
 from harbor.trial.trial import Trial
+from harbor.utils.env import is_sensitive_env_key
 
 from legion import latency
 from legion.export import load_json
 from legion.git_bundle import BUNDLE, git
+from legion.harbor.builtin.resources.local_repo import ATTRIBUTES
 from legion.harbor.envs import ENVIRONMENTS
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.sources import ResolvedTask, download_task
@@ -39,7 +40,7 @@ from legion.harbor.workspace_snapshots import (
 )
 from legion.redact import copy_scrubbed, safe_file
 from legion.results import TRAJECTORY_FORMAT
-from legion.secrets_file import secret_env
+from legion.secrets_file import file_secrets, secret_env
 
 TEAM_REF = "refs/heads/main"
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -93,14 +94,13 @@ def history(repo: Path, seed: str | None, pushes: list | None = None) -> tuple[l
         return list(log(SNAPSHOT_REF, "--first-parent", "--reverse")), SNAPSHOT_REF
 
     head = next(log(TEAM_REF, "-1"))
-    if seed is not None and not SHA.fullmatch(seed):
-        raise ValueError("invalid team seed")
+    if not seed or not SHA.fullmatch(seed):
+        raise ValueError("missing or invalid team seed_commit")
     if head.sha == seed:
         return [head], TEAM_REF
     if pushes is None:
         print("No push log. Sampling only the known seed and HEAD.", file=sys.stderr)
-        initial = [next(log(seed, "-1"))] if seed else []
-        return [*initial, head], TEAM_REF
+        return [next(log(seed, "-1")), head], TEAM_REF
 
     updates = {}
     for push in pushes:
@@ -115,10 +115,9 @@ def history(repo: Path, seed: str | None, pushes: list | None = None) -> tuple[l
         previous, timestamp = updates.pop(sha)
         chain.append(Commit(sha, timestamp))
         sha = previous
-    if not chain or (seed and sha != seed) or any(c.sha == sha for c in chain):
+    if not chain or sha != seed or any(c.sha == sha for c in chain):
         raise ValueError("main push history does not connect HEAD to its seed")
-    if sha:
-        chain.append(next(log(sha, "-1")))
+    chain.append(next(log(seed, "-1")))
     return chain[::-1], TEAM_REF
 
 
@@ -145,15 +144,24 @@ def replay(job: Path, commits: list[Commit], summaries: list, started: float) ->
     if board.skipped or (meta.get("skipped") or {}).get("board.jsonl") or any(
             not math.isfinite(at) for _, at in board.messages.values()):
         raise ValueError("malformed board.jsonl evidence")
+    # The copy available here can be shorter than the board used during export.
+    derived = latency.derive(summaries, board, **rates)
+    incomplete = sorted(set(meta.get("incomplete_agents") or ()) | set(derived["incomplete_agents"]))
+    complete = (derived["latency_s"] is not None and not incomplete and not meta.get("missing_sessions")
+                and not meta.get("skipped") and not meta.get("error"))
     ordered = sorted(commits, key=lambda c: c.timestamp)
     clocks = latency.summarize_at((c.timestamp for c in ordered), summaries, board, **rates)
+    if not complete:
+        for clock in clocks:
+            clock["derived_lat_s"] = None
     points = dict(zip(ordered, clocks, strict=True))
     return {
         "format": TRAJECTORY_FORMAT, "head": commits[-1].sha, **rates,
         "started_at": datetime.fromtimestamp(started, UTC).isoformat(),
+        "latency_complete": complete,
         "latency_evidence": {
             "board": path is not None, "missing_sessions": meta.get("missing_sessions", []),
-            "incomplete_agents": meta.get("incomplete_agents", []), "skipped": meta.get("skipped", {}),
+            "incomplete_agents": incomplete, "skipped": meta.get("skipped", {}),
         },
         "snapshots": [{"commit": c.sha, "timestamp": c.timestamp,
                        "wall_s": max(0, c.timestamp - started), **points[c]} for c in commits],
@@ -174,6 +182,9 @@ def prepare(repo: Path, commit: str, seed: str | None, stage: Path):
     """Keep the checkout independent of other concurrent Trials and omit its Git plumbing."""
     tree = stage / "tree"
     git("clone", "--quiet", "--shared", "--no-checkout", str(repo), str(tree), capture_output=True)
+    if seed:
+        # Match local_repo's program.tar, including blobs with eol or ident attributes.
+        (tree / ".git/info/attributes").write_text(ATTRIBUTES)
     git("-C", str(tree), "checkout", "--quiet", "--detach", commit, capture_output=True)
     shutil.rmtree(tree / ".git")
     if seed:
@@ -205,27 +216,34 @@ class SnapshotAgent(NopAgent):
 
     def __init__(self, *, repository, commit, workspace, ref, seed, **kwargs):
         super().__init__(**kwargs)
-        self.workspace = PurePosixPath(workspace)
-        if not self.workspace.is_absolute() or ".." in self.workspace.parts or len(self.workspace.parts) < 2:
-            raise ValueError("workspace must be an absolute container path beneath /")
+        self.workspace = None
+        if workspace is not None:
+            path = PurePosixPath(workspace)
+            if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
+                raise ValueError("workspace must be an absolute container path beneath /")
+            self.workspace = path
         self.repo, self.commit, self.seed, self.ref = Path(repository), commit, seed, ref
 
     async def run(self, instruction, environment, context):
-        stage = f"/tmp/legion-grade-{uuid.uuid4().hex}"
-        await environment.ensure_dirs([self.workspace, PurePosixPath(stage)])
+        # Harbor creates the parent as the agent user. Upload into a child so its
+        # parent stays an ownership reference even if compose cp changes the child's UID.
+        scratch = PurePosixPath(f"/tmp/legion-grade-{uuid.uuid4().hex}")
+        stage = scratch / "payload"
+        await environment.ensure_dirs([stage], chmod=False)
         with tempfile.TemporaryDirectory() as folder:
             await asyncio.to_thread(prepare, self.repo, self.commit, self.seed, Path(folder))
-            await environment.upload_dir(Path(folder), stage)
+            await environment.upload_dir(Path(folder), str(stage))
         # Only remove leaves. Never traverse image links or descend into a nested checkout.
         command = rf"""
             set -eo pipefail
             stage={stage}
-            trap 'rm -rf -- "$stage"' EXIT
-            cd -- {shlex.quote(str(self.workspace))}
+            trap 'rm -rf -- "{scratch}"' EXIT
+            {f"cd -- {shlex.quote(str(self.workspace))}" if self.workspace else ""}
             test "$(pwd -P)" != /
             {solo_paths() if self.ref == SNAPSHOT_REF else ""}
             if [[ -f "$stage/paths" ]]; then
                 while IFS= read -r -d '' path; do
+                    case "$path" in ""|/*|..|../*|*/../*|*/..) continue ;; esac
                     parent=$path
                     while [[ "$parent" == */* ]]; do
                         parent=${{parent%/*}}
@@ -241,10 +259,17 @@ class SnapshotAgent(NopAgent):
                 done < "$stage/paths"
             fi
             cp -RP --remove-destination "$stage/tree/." .
+            find "$stage/tree" -mindepth 1 -printf '%P\0' |
+                xargs -0 -r chown -h --reference="{scratch}" --
         """
-        result = await environment.exec("bash -c " + shlex.quote(command), timeout_sec=60)
+        result = await environment.exec("bash -c " + shlex.quote(command), timeout_sec=60, user="root")
         if result.return_code:
             raise RuntimeError(f"snapshot restore failed (exit {result.return_code})")
+
+
+def secrets(args):
+    env = secret_env()
+    return set(file_secrets().values()) | {env[name] for name in args.verifier_secret if name in env}
 
 
 def finite(value):
@@ -274,9 +299,10 @@ async def grade(sha, task, cache, args, restore):
         except Exception:
             source = config.trials_dir / config.trial_name
             try:
+                sensitive = {v for k, v in secret_env().items() if is_sensitive_env_key(k)}
                 await asyncio.to_thread(copy_scrubbed, source, cache / sha / source.name,
                                         ("trial.log", "result.json", "exception.txt", "verifier",
-                                         "steps/*/verifier"), secret_env().values())
+                                         "steps/*/verifier"), secrets(args) | sensitive)
             except OSError as exc:
                 print(f"{sha}: diagnostics not retained ({type(exc).__name__})", file=sys.stderr)
             raise
@@ -307,7 +333,7 @@ async def score(data, cache, args, manifest, restore):
         environment = Task(task).config.environment
         if environment.os != "linux":
             raise ValueError("snapshot grading requires a Linux Harbor task")
-        restore["workspace"] = restore["workspace"] or environment.workdir or "/workspace"
+        restore["workspace"] = restore["workspace"] or environment.workdir
         workers = asyncio.Semaphore(args.workers)
 
         async def one(point):
@@ -317,7 +343,7 @@ async def score(data, cache, args, manifest, restore):
                     point["reward"] = await grade(sha, task, cache, args, restore)
                     receipt = {"reward": point["reward"]}
                 except Exception as exc:  # noqa: BLE001 - continue with the other snapshots
-                    errors[sha] = safe_error(exc, secret_env().values())
+                    errors[sha] = safe_error(exc, secrets(args))
                     print(f"{sha}: {errors[sha]}", file=sys.stderr)
                     receipt = {"status": "error", "error": errors[sha]}
                 write_json(cache / f"{sha}.json", receipt)
@@ -367,10 +393,15 @@ async def run(args) -> int:
         git("clone", "--quiet", "--mirror", str(bundle), str(repo), capture_output=True)
         commits, ref = history(repo, seed, pushes)
         source = "first_parent"
+        workspace = commit.get("workspace") or repository.get("workspace")
         if ref == TEAM_REF:
+            if not workspace:
+                raise ValueError("missing team workspace")
             source = "seed_head" if pushes is None else "push_log"
-            if pushes is not None and not seed and len(commits) > 1:
-                seed = commits[0].sha
+            if pushes is None:
+                head = commits[-1]
+                last = max((row["ts"] for stream in summaries for row in stream[1:]), default=head.timestamp)
+                commits[-1] = Commit(head.sha, max(head.timestamp, last))
         started = meta.get("started_at")
         if started is None:
             started = min((row["ts"] for stream in summaries if stream[0]["agent"] != latency.SELECTOR
@@ -379,8 +410,8 @@ async def run(args) -> int:
         data = replay(job, selected, summaries, started) | {"ref": ref, "history": source}
         if not identity and not args.dry_run:
             raise ValueError("no pinned task in the export; provide --task")
-        workspace = args.workspace or commit.get("workspace")
-        key = json.dumps([3, identity, workspace, ref, seed, args.reward_key,
+        workspace = args.workspace or workspace
+        key = json.dumps([4, identity, workspace, ref, seed, args.reward_key,
                           sorted(args.verifier_secret)], sort_keys=True)
         cache = job / ".snapshot-grades" / hashlib.sha256(key.encode()).hexdigest()
         restore = {"repository": str(repo), "ref": ref, "seed": seed if ref == TEAM_REF else None,
@@ -394,7 +425,9 @@ async def run(args) -> int:
 
 
 if __name__ == "__main__":
+    args = options()
     try:
-        sys.exit(asyncio.run(run(options())))
+        sys.exit(asyncio.run(run(args)))
     except Exception as exc:  # noqa: BLE001 - scrub all CLI failures
-        sys.exit(f"grade_snapshots: {safe_error(exc, secret_env().values())}")
+        print(f"grade_snapshots: {safe_error(exc, secrets(args))}", file=sys.stderr)
+        sys.exit(2)

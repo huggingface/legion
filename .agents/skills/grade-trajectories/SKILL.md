@@ -12,7 +12,8 @@ gets a fresh Harbor Trial with no model calls.
 
 ## Run locally
 
-From the Legion checkout, run `uv sync --all-extras`. Choose one [exported
+The grader runs in the Legion project environment to reuse Harbor and Legion replay.
+From the checkout, run `uv sync --all-extras`. Choose one [exported
 job](../../../docs/export.md#snapshot-trajectories) containing
 `local_repo/repository.bundle` and `latency.jsonl`. Preview the plan without
 starting containers or writing grades, then grade and inspect the result.
@@ -26,9 +27,11 @@ uv run legion results "$job" --json
 ```
 
 Podman is the default. Use `--engine docker` for a local Docker daemon.
-The task image needs Bash and GNU coreutils, plus Git and GNU find for solo
+The task image needs Bash, GNU coreutils and findutils, plus Git for solo
 history. Use the pinned task in `snapshot-task.json` or pass `--task DIR`
-containing `task.toml`. Use `--workspace /workspace` to override the image path,
+containing `task.toml`. Solo restore uses the task workdir or the image's
+`WORKDIR`. Team exports must record the workspace and seed commit.
+Use `--workspace /workspace` to override the restore path,
 `--reward-key score` for a different metric and repeated `--verifier-secret NAME`
 for required host variable names. Keep secret values out of command lines.
 
@@ -50,19 +53,24 @@ The grader samples up to 12 tips by elapsed time, always ending with HEAD.
 Use `--spacing log-time` for denser early samples. Teams use accepted main
 updates with fractional server timestamps (`push_log`), falling back to the
 known seed and HEAD without a push log (`seed_head`). Solo runs follow
-`snapshots` first parents (`first_parent`).
+`snapshots` first parents (`first_parent`). Solo and `seed_head` cutoffs are
+approximate because Git records whole seconds. Without a push log, the HEAD
+cutoff uses the later of the commit time and the last replay event.
 
 The job's `trajectory.json` has format `legion-trajectory/1`. Each entry in
 `snapshots` contains `commit`, Unix `timestamp`, `wall_s`, `derived_lat_s`,
 `prefix_output_tokens` and `reward`. [Legion results](../../../docs/results.md#snapshot-trajectories-in-json)
 includes the document in `trajectories[].trajectory` for the selected job or export.
 Replay uses rates recorded in `latency.json` and includes events at the cutoff.
-Check `latency_evidence` for incomplete sessions. Missing required or malformed
-board evidence stops grading before any Trial starts.
+Missing required or malformed board files stop grading before any Trial starts.
+Incomplete replay, including unresolved prompt messages, sets `latency_complete`
+to false and `derived_lat_s` to null. See `latency_evidence` for affected agents.
+Rewards and prefix token counts remain available.
 
 A zero reward is a score. A failed Trial leaves `reward` null, sets `complete`
-to false, records a scrubbed error in `grading_errors` and returns a nonzero
-exit code. Rerun with `--retry-errors` to retry failures. The job's
+to false and records a scrubbed error in `grading_errors`. Exit code 1 means
+some grades failed. Exit code 2 indicates a fatal input or setup error.
+Rerun with `--retry-errors` to retry failures. The job's
 `.snapshot-grades/` holds receipts and scrubbed diagnostics. Successful grades
 are reused by commit, task fingerprint, workspace, branch, seed, reward key
 and verifier secret names.
