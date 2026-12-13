@@ -15,7 +15,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
-from matplotlib.transforms import Bbox, ScaledTranslation
+from matplotlib.transforms import ScaledTranslation
 
 COLORS = {'solo': '#1C1817', 'team': '#963022', 'select': '#3366AD',
           'serial': '#CB9232', 'vote': '#2A7B6F', 'pass': '#5B6B70'}
@@ -184,7 +184,7 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
         if p['kind'] == 'serial':
             return serial_label
         if p['kind'] == 'solo':
-            return 'S1'
+            return 'Solo'
         return p['name'].rsplit(' ', 1)[-1]
     points = [origin, *optional, focal]  # Draw the focal arm last, above its peers.
     scale = 100 if metric == 'accuracy' else 1
@@ -206,7 +206,7 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
     max_tokens = max(p['tokens'] for p in points + curves['vote'] + curves['pass'])
     ax.set_xlim(0, max_tokens * 1.35)
     top = ax.secondary_xaxis('top', functions=(lambda x: x / origin['tokens'], lambda x: x * origin['tokens']))
-    top.set_xlabel('Compute budget (× S1)', fontsize=9)
+    top.set_xlabel('Compute budget (× Solo)', fontsize=9)
     budget_max = max_tokens * 1.35 / origin['tokens']
     raw_step = max(1, math.ceil(budget_max / 8))
     magnitude = 10 ** math.floor(math.log10(raw_step))
@@ -255,7 +255,6 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
              if min(lats) * .7 <= x <= max(lats) * 1.6]
     if ticks:
         bx.xaxis.set_major_locator(FixedLocator(ticks))
-    label_order = sorted(points, key=lambda p: p['latency'])
     for p in points:
         c, m, y = COLORS[p['kind']], MARKERS[p['kind']], p['score'] * scale
         hero = p is focal
@@ -265,91 +264,15 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
                     color=c, lw=2.8 if hero else 2, zorder=z)
         bx.scatter([p['latency'] / 60], [y], color=c, marker=m, edgecolor='white', s=115 if hero else 70,
                    zorder=10.5 if p is origin else z+1)
-    # Reserve room for essential labels when dense confidence bars fill the panel.
+    # Leave room above the data for the directional cue in the shared y-axis.
+    ax.margins(y=.18)
     ax.autoscale_view(scalex=False, scaley=True)
-    if len(measured) > 14:
-        ymin, ymax = ax.get_ylim()
-        ax.set_ylim(ymin, ymax + (ymax - ymin) * .65)
-    # Choose the label band with more clearance from the plotted points.
-    fig.canvas.draw()
-    bounds_b = bx.get_window_extent()
-    point_heights = [(bx.transData.transform((p['latency'] / 60, p['score'] * scale))[1] - bounds_b.y0)
-                     / bounds_b.height for p in points]
-    use_top = 1 - max(point_heights) >= min(point_heights)
-    for p in points:
-        lane = label_order.index(p)
-        y_text = (.74 + (lane % 2) * .10) if use_top else (.10 + (lane % 2) * .09)
-        bx.annotate(label(p), xy=(p['latency'] / 60, p['score'] * scale), xytext=(.05 + lane * .235, y_text),
-                    textcoords='axes fraction', fontsize=8, color=COLORS[p['kind']], weight='bold',
-                    arrowprops={'arrowstyle': '-', 'color': COLORS[p['kind']], 'alpha': .5, 'lw': .7})
-    # Place measurement labels clear of the markers, confidence bars and other labels.
-    fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()
-    bounds = ax.get_window_extent()
-    obstacles = []
-    for p in measured:
-        transform = transforms[p['name']]
-        x, y = transform.transform((p['tokens'], p['score'] * scale))
-        lo, hi = p['ci'] if p['ci'] is not None else (p['score'], p['score'])
-        ylo = transform.transform((p['tokens'], lo * scale))[1]
-        yhi = transform.transform((p['tokens'], hi * scale))[1]
-        obstacles.append(Bbox.from_extents(x - 6, min(y, ylo) - 6, x + 6, max(y, yhi) + 6))
-    labels = []
-    # Dense ladders retain the baseline, focal arms and each series endpoint.
-    essential = [origin, focal, *optional, *(max(entries, key=lambda p: p['k'])
-                 for entries in curves.values() if entries)]
-    def label_rail():
-        # An aligned rail keeps essential labels above crowded bars.
-        essential.sort(key=lambda p: (p['tokens'], p['name']))
-        for i, p in enumerate(essential):
-            ax.annotate(label(p), (p['tokens'], p['score'] * scale), xycoords=transforms[p['name']],
-                        xytext=((i + .5) / len(essential), .94), textcoords='axes fraction',
-                        ha='center', va='center', color=COLORS[p['kind']], fontsize=9, weight='bold',
-                        arrowprops={'arrowstyle': '-', 'color': COLORS[p['kind']], 'alpha': .5, 'lw': .7})
-
-    if len(measured) > 14:
-        label_rail()
-    else:
-        to_label = [*essential, *(p for p in measured if p not in essential)]
-        candidates = sorted(((dx, dy) for dx in (12, -12, 20, -20, 32, -32, 48, -48, 72, -72, 100, -100)
-                             for dy in (0, 12, -12, 20, -20, 32, -32, 48, -48, 64, -64)),
-                            key=lambda offset: math.hypot(*offset))
-        for p in to_label:
-            text = ax.annotate(label(p), (p['tokens'], p['score'] * scale), xycoords=transforms[p['name']],
-                               xytext=(12, 0), textcoords='offset points', va='center', color=COLORS[p['kind']],
-                               fontsize=9, weight='bold', annotation_clip=True)
-            for dx, dy in candidates:
-                text.set_position((dx, dy))
-                text.set_horizontalalignment('left' if dx > 0 else 'right')
-                box = text.get_window_extent(renderer=renderer).expanded(1.05, 1.12)
-                if (bounds.contains(box.x0, box.y0) and bounds.contains(box.x1, box.y1)
-                        and not any(box.overlaps(other) for other in obstacles + labels)):
-                    if math.hypot(dx, dy) > 24:
-                        text.remove()
-                        ax.annotate(label(p), (p['tokens'], p['score'] * scale),
-                                    xycoords=transforms[p['name']], xytext=(dx, dy), textcoords='offset points',
-                                    ha='left' if dx > 0 else 'right', va='center', color=COLORS[p['kind']],
-                                    fontsize=9, weight='bold', annotation_clip=True,
-                                    arrowprops={'arrowstyle': '-', 'color': COLORS[p['kind']], 'alpha': .5, 'lw': .7})
-                    labels.append(box)
-                    break
-            else:
-                text.remove()
-                if p in essential:
-                    # A crowded small plot gets the same safe fallback as a dense ladder.
-                    for annotation in list(ax.texts):
-                        annotation.remove()
-                    ymin, ymax = ax.get_ylim()
-                    ax.set_ylim(ymin, ymax + (ymax - ymin) * .65)
-                    label_rail()
-                    break
-                print(f"warning: omitted label for {p['name']} (no clear space)", file=sys.stderr)
     handles = [Line2D([], [], marker=MARKERS[p['kind']], color=COLORS[p['kind']], label=label(p),
                       linestyle='-' if p is not origin else '', markeredgecolor='white')
                for p in [origin, focal, *optional]]
     handles += [Line2D([], [], color=COLORS[k], marker=MARKERS[k], linestyle='',
                        markerfacecolor='white' if k == 'pass' else COLORS[k],
-                       label='Best of n (Pass@k)' if k == 'pass' else 'Majority vote (Vote@k)')
+                       label=f"{k.title()}@{curves[k][0]['k'] if len(curves[k]) == 1 else 'k'}")
                 for k in ('vote', 'pass') if curves[k]]
     fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(.5, .045), ncol=len(handles), fontsize=9, frameon=False)
     return fig
