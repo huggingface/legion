@@ -960,3 +960,22 @@ def test_comparison_text_handles_speedup_overflow(tmp_path):
     (tmp_path / 'summary.json').write_text(json.dumps(evidence.summarize(rows)))
     result = CliRunner().invoke(app, ['results', str(tmp_path), '--baseline', 'large'])
     assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("subdir", ["", "runs"])
+def test_results_comparison_json_includes_export_job_trajectories(tmp_path, subdir):
+    rows = [{'job': 'job', 'task': 'task', 'trial': 't1', 'agent': 'a', 'reward': 0.5,
+             'tokens': {'output': 10, 'total_input': 5}, 'latency_complete': True,
+             'latency_s': 2, 'axes': {}}]
+    skipped = dict(rows[0], job="skipped", selected=False)
+    write(tmp_path / "index.jsonl", "".join(json.dumps(r) + "\n" for r in [*rows, skipped]))
+    write(tmp_path / "summary.json", evidence.summarize(rows))
+    trajectory = {"format": "legion-trajectory/1", "snapshots": [{"reward": 0.5}]}
+    job = tmp_path / subdir / "job"
+    write(job / "trajectory.json", trajectory)
+    write(job.parent / "skipped" / "trajectory.json", trajectory)
+    for path in (tmp_path, job):
+        result = CliRunner().invoke(app, ["results", str(path), "--json"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["trajectories"] == [
+            {"job": "job", "export": str(tmp_path), "trajectory": trajectory}]

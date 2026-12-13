@@ -549,3 +549,13 @@ are reported as `preempted` or `worker_replaced` rather than scored.
 
 Compare exported arms with `legion results <export1> <export2> --baseline <arm>`. Add
 `--json` for task-aligned accuracy, derived latency, token and paired comparison data.
+
+## Snapshot trajectories in JSON
+
+An external grader can write a `legion-trajectory/1` document to the
+[export job](export.md#snapshot-trajectories)'s `trajectory.json`. This is
+separate from each Trial's ATIF file. For an export root or a selected job,
+`legion results EXPORT --json` includes one `{job, export, trajectory}` entry
+per selected job with a recognized sidecar in the optional `trajectories` array.
+Each snapshot can carry a commit, timestamp, wall time, derived latency,
+prefix output tokens and reward. Rate overrides apply to the aggregate only.

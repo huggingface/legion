@@ -464,10 +464,12 @@ def results_(
             if not sep or not name or not path or name in named:
                 raise ValueError('--arm requires a unique NAME=PATH')
             named[name] = Path(path)
-        exported = bool(named) or any(p.name in ('index.jsonl', 'summary.json') or (p / 'index.jsonl').is_file() or (p / 'summary.json').is_file() for p in paths)
+        exported = bool(named) or any(
+            p.name in ('index.jsonl', 'summary.json') or (p / 'summary.json').is_file()
+            or results.export_index(p.resolve())[0].is_file() for p in paths)
         if exported or metric == _ResultMetric.REWARD:
             # Comparisons load the evidence stack on demand.
-            from legion import comparison
+            from legion import comparison, evidence
 
             if metric == _ResultMetric.REWARD and vote:
                 raise ValueError('--metric reward is incompatible with --vote')
@@ -481,6 +483,8 @@ def results_(
                                       selector_draws=selector_draws, selector_artifacts=selector_artifact,
                                       seed=selector_seed)
             if json_output:
+                if trajectories := evidence.export_trajectories([*paths, *named.values()]):
+                    data["trajectories"] = trajectories
                 typer.echo(json.dumps(data, indent=2))
             else:
                 def interval(value, suffix=''):

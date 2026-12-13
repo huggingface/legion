@@ -248,6 +248,31 @@ def load(path: str | Path) -> RunResult:
     raise ValueError(f"{root}: not a local run bundle or a Slurm run directory ({found})")
 
 
+def export_index(path: Path) -> tuple[Path, str | None]:
+    """Return the export index and optional job filter for a comparison input."""
+    if path.name in ("index.jsonl", "summary.json"):
+        return path.parent / "index.jsonl", None
+    index = path / "index.jsonl"
+    if path.is_dir() and not index.is_file():
+        if (path.parent / "index.jsonl").is_file():
+            return path.parent / "index.jsonl", path.name
+        if path.parent.name == "runs" and (path.parent.parent / "index.jsonl").is_file():
+            return path.parent.parent / "index.jsonl", path.name
+    return index, None
+
+
+TRAJECTORY_FORMAT = "legion-trajectory/1"
+
+
+def load_trajectory(root: Path) -> dict | None:
+    """Read the standalone grader's versioned sidecar if it is present."""
+    from legion.redact import safe_file  # Keep the CLI's result models cheap to import.
+
+    path = safe_file(root, "trajectory.json")
+    data = _read(path) if path else None
+    return data if isinstance(data, dict) and data.get("format") == TRAJECTORY_FORMAT else None
+
+
 def _with_latency(run: RunResult) -> RunResult:
     """Attach complete latency at the standard rates."""
     # Defer the redaction stack until a run is loaded; CLI startup stays lightweight.

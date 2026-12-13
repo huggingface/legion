@@ -8,6 +8,7 @@ import re
 import statistics
 import tempfile
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 
 from legion import export, results, stats, token_accounting, voting
@@ -67,11 +68,9 @@ def load_paths(paths: list[Path], *, threshold: float = 1.0, selector_artifacts:
     seen = set()
     for path in paths:
         path = path.resolve()
-        index = path.parent / 'index.jsonl' if path.name == 'summary.json' else path if path.name == 'index.jsonl' else path / 'index.jsonl'
+        index, job = results.export_index(path)
         if index.is_file():
-            batch = _read_index(index, selector_artifacts=selector_artifacts)
-        elif path.is_dir() and (path.parent / 'index.jsonl').is_file():
-            batch = _read_index(path.parent / 'index.jsonl', path.name, selector_artifacts=selector_artifacts)
+            batch = _read_index(index, job, selector_artifacts=selector_artifacts)
         elif not (path / 'rows.jsonl').is_file() and (results._bundle(path) or
                 len([p for p in path.glob('.legion/*/run.json') if results._bundle(p.parent)]) == 1):
             batch = _local_rows(path, threshold=threshold, selector_artifacts=selector_artifacts)
@@ -320,9 +319,29 @@ def job_dir(root: Path, name: str) -> Path | None:
     return export.safe_dir(runs if leaf else root, name)
 
 
-def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list[str] | None = None) -> list[dict]:
-    rows = [r for r in _rows(index) if (job is None or r.get('job') == job)
+def _selected_rows(index: Path, job: str | None) -> list[dict]:
+    return [r for r in _rows(index) if (job is None or r.get('job') == job)
             and r.get('selected') is not False]
+
+
+def export_trajectories(paths: Iterable[Path]) -> list[dict]:
+    """Read once per selected job, even when the comparison used a cached summary."""
+    found = {}
+    for path in paths:
+        index, job = results.export_index(path.resolve())
+        if not export.safe_file(index.parent, index.name):
+            continue
+        for row in _selected_rows(index, job):
+            name = row.get('job')
+            if isinstance(name, str) and (index.parent, name) not in found:
+                folder = job_dir(index.parent, name)
+                found[index.parent, name] = results.load_trajectory(folder) if folder else None
+    return [{"job": job, "export": str(root), "trajectory": data}
+            for (root, job), data in found.items() if data is not None]
+
+
+def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list[str] | None = None) -> list[dict]:
+    rows = _selected_rows(index, job)
     if job is not None and not rows:
         raise ValueError(f'{index}: no selected rows for job {job}')
     jobs = defaultdict(list)
@@ -837,14 +856,12 @@ def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list
             raise ValueError(f'{name}: latency replay evidence is incomplete')
         board_path = None
         if meta.get('board'):
+            board_path = export.safe_file(base, 'board.jsonl')
             for row in group:
-                if row.get('trial'):
-                    trial = export.safe_dir(base, row['trial'])
-                    if trial is not None:
-                        candidate = export.safe_file(trial, 'artifacts/legion/board.jsonl')
-                        if candidate is not None:
-                            board_path = candidate
-                            break
+                if board_path is not None:
+                    break
+                if trial := row.get('trial'):
+                    board_path = export.safe_file(base, Path(trial) / 'artifacts/legion/board.jsonl')
             if board_path is None:
                 raise ValueError(f'{name}: board evidence is missing')
         board = latency_module.Board(board_path)
