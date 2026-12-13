@@ -447,6 +447,33 @@ def tracked_leaves(store) -> list[str]:
                    if (m := re.match(r"(?:[^/]+/){5}[^/]+_[0-9a-f]{8}(?=/summary\.json$)", k))})
 
 
+def test_track_bulk_upload_has_its_own_budget(tmp_path, hub, monkeypatch):
+    from legion.hub_retry import BucketDeadline, bucket_budget
+    from tests.worker_fakes import MemoryStore
+
+    original = MemoryStore.upload
+    seen = []
+
+    def upload(store, files):
+        with bucket_budget() as budget:
+            bulk = not files[0][1].endswith("/summary.json")
+            budget.ends -= 61  # simulate control-plane time across upload chunks
+            if bulk:
+                assert budget.remaining() > 0
+            else:
+                with pytest.raises(BucketDeadline):
+                    budget.remaining()
+            seen.append(bulk)
+        original(store, files)
+
+    monkeypatch.setattr(MemoryStore, "upload", upload)
+    root = tracked_sweep(tmp_path / "sweep", [("solo", "p1", "", 1.0)])
+    res = CliRunner().invoke(cli.app, ["export", str(root), "--output_dir", str(tmp_path / "out"),
+                                      "--push_to_hub"])
+    assert res.exit_code == 0, res.output
+    assert seen == [True, False]
+
+
 def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub, monkeypatch):
     """One leaf per arm: an arm's problems share it, each seed arm gets its own, a run without a
     spec is skipped; summary.json goes last; tracking again is a no-op; a leaf without
