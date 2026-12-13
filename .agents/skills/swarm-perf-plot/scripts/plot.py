@@ -180,7 +180,7 @@ def make_figure(data: dict, *, title: str, subtitle: str, solo: str | None = Non
     def label(p):
         if p['kind'] == 'team':
             match = TEAM.search(p['name'])
-            return f'Team of {match[1]}' if match else p['name']
+            return f'Team@{match[1]}' if match else p['name']
         if p['kind'] == 'serial':
             return serial_label
         if p['kind'] == 'solo':

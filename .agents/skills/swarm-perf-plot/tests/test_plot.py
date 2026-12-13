@@ -280,7 +280,7 @@ def test_dense_ladders_render_with_essential_labels(tmp_path, max_k, half_width)
     ax = fig.axes[0]
     fig.canvas.draw()
     names = {t.get_text() for t in ax.texts}
-    assert {'S1', 'Team of 4', 'Select@4', 'Serial solo', f'Vote@{max_k}', f'Pass@{max_k}'} <= names
+    assert {'S1', 'Team@4', 'Select@4', 'Serial solo', f'Vote@{max_k}', f'Pass@{max_k}'} <= names
     boxes = [Text.get_window_extent(t, fig.canvas.get_renderer()) for t in ax.texts]
     assert not any(a.overlaps(b) for i, a in enumerate(boxes) for b in boxes[i + 1:])
     assert all(t.arrow_patch is not None for t in ax.texts)
