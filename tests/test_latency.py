@@ -161,3 +161,43 @@ def test_summary_validation_rejects_malformed_and_unrelated_agents():
     with pytest.raises(ValueError):
         latency.straggler([1], True)
     assert latency.straggler([1.0] * 2000, 1000) == pytest.approx(1)
+
+
+def test_snapshot_prefixes_replay_board_edges_and_match_full_latency(tmp_path):
+    path = tmp_path / "board.jsonl"
+    path.write_text('{"message":{"id":7,"sender":{"external_id":"a"},"created_at":4}}\n')
+    a = stream("a", call(2, 50), call(8, 50))
+    b = stream("b", {"type": "seen", "ts": 3, "ids": [7]}, call(3.5, 100), call(5, 50))
+    board = latency.Board(path)
+    cutoffs = [1, 2, 3.5, 4, 5, 5, 8]
+    prefixes = latency.summarize_at(cutoffs, iter([a, b]), board)
+    # The receiver already did work when the sender's message becomes visible.
+    assert [p["derived_lat_s"] for p in prefixes] == [0, 1, 2, 3, 4, 4, 4]
+    assert [p["prefix_output_tokens"] for p in prefixes] == [0, 50, 150, 150, 200, 200, 250]
+    full = latency.derive([a, b], board)
+    assert prefixes[-1] == {"derived_lat_s": full["latency_s"],
+                            "prefix_output_tokens": sum(full["call_output_tokens"].values())}
+    assert latency.summarize_at([5], [a, b], decode_rate=25)[0]["derived_lat_s"] == 6
+
+
+def test_snapshot_prefixes_respect_explicit_post_and_selector_order():
+    a = stream("a", call(2, 50), {"type": "posted", "ts": 5, "ids": [7]})
+    b = stream("b", {"type": "seen", "ts": 3, "ids": [7]}, call(4, 50))
+    selection = stream(latency.SELECTOR, call(8, 50))
+    selection[0]["after"] = ["a", "b"]
+    args = ([b, selection, a],)
+    assert latency.summarize_at([4, 5, 8], *args) == [
+        {"derived_lat_s": 1, "prefix_output_tokens": 100},
+        {"derived_lat_s": 2, "prefix_output_tokens": 100},
+        {"derived_lat_s": latency.derive(*args)["latency_s"], "prefix_output_tokens": 150},
+    ]
+    with pytest.raises(ValueError, match="finite and sorted"):
+        latency.summarize_at([5, 4], *args)
+
+
+def test_notice_does_not_replace_an_explicit_future_sender(tmp_path):
+    board = tmp_path / "board.jsonl"
+    board.write_text(
+        '{"message":{"id":11,"thread_id":10,"sender":{"external_id":"c"},"created_at":1}}\n'
+        '{"message":{"id":12,"thread_id":10,"sender":{"external_id":"b"},"created_at":3}}\n')
+    assert list(latency.Board(board).notice("@b in thread 10", 2, "a")) == []

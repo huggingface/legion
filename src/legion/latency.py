@@ -26,6 +26,7 @@ from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 
 from legion.controller.loop import NOTICE_HEAD
@@ -56,6 +57,15 @@ _UNSET = object()
 # harnesses whose sessions pass 1 replays; Antigravity's are SQLite files, not JSON lines, so its
 # agents count as missing sessions (the run's latency is then a lower bound)
 REPLAYED = ("pi", "codex", "claude-code")
+CODEX_ROLLOUT = "**/rollout-*.jsonl"
+
+
+def session_harness(harness: str, sessions: Path) -> str:
+    """Codex rollouts keep their names even in the legacy Pi session directory."""
+    if harness == "pi" and any(safe_file(sessions, p.relative_to(sessions))
+                               for p in sessions.glob(CODEX_ROLLOUT)):
+        return "codex"
+    return harness
 
 
 def _ts(value) -> float:
@@ -320,7 +330,11 @@ def summarize(agent: str, harness: str, sessions: Path, glob: str) -> list[dict]
     names, never through a link out of it): the worker's record while it still matches them
     (`recorded`), else read from them, with a last line that lacks its newline counted in
     `skipped`. Its `parent` is left to the caller (`parent_of`)."""
-    if (summary := recorded(sessions.parent, glob)) is not None:
+    detected = session_harness(harness, sessions)
+    if detected != harness:
+        harness, glob = detected, CODEX_ROLLOUT
+    if ((summary := recorded(sessions.parent, glob)) is not None
+            and summary[0].get("harness") == harness):
         return summary
     summary = Recorder(agent, harness, sessions, glob).update()
     summary[0]["skipped"] += sum(
@@ -508,14 +522,14 @@ class _Step:
     ts: float
     seconds: float = 0.0
     event: dict | None = None
+    output: int = 0
 
 
 _Node = tuple[str, int]
 
 
-def _topological(lanes: dict[str, list[_Step]], edges: dict[_Node, set[_Node]],
-                 incomplete: set[str], missing: set[_Node]) -> tuple[dict[str, float], set[str]]:
-    """Replay lane order and cross-agent dependencies with deterministic Kahn ordering."""
+def _ordered(lanes: dict[str, list[_Step]], edges: dict[_Node, set[_Node]], missing: set[_Node]):
+    """Yield nodes and available cross-agent predecessors in deterministic Kahn order."""
     outgoing = defaultdict(list)
     indegree = {}
     for target, sources in edges.items():
@@ -523,8 +537,6 @@ def _topological(lanes: dict[str, list[_Step]], edges: dict[_Node, set[_Node]],
         for source in sources:
             outgoing[source].append(target)
     next_step = dict.fromkeys(lanes, 0)
-    clocks: dict[str, list[float]] = {name: [] for name in lanes}
-    tainted: dict[str, list[bool]] = {name: [] for name in lanes}
 
     def key(node: _Node) -> tuple[float, str, int]:
         name, i = node
@@ -542,14 +554,7 @@ def _topological(lanes: dict[str, list[_Step]], edges: dict[_Node, set[_Node]],
             _, name, i = min(key((n, k)) for n, k in next_step.items() if k < len(lanes[n]))
             missing.add((name, i))
         node = name, i
-        value = clocks[name][-1] if i else 0.0
-        bad = (tainted[name][-1] if i else name in incomplete) or node in missing
-        for sender, k in edges.get(node, ()):
-            if k < len(clocks[sender]):
-                value = max(value, clocks[sender][k])
-                bad = bad or tainted[sender][k]
-        clocks[name].append(value + lanes[name][i].seconds)
-        tainted[name].append(bad)
+        yield node, [source for source in edges.get(node, ()) if source[1] < next_step[source[0]]]
         next_step[name] = i + 1
         remaining -= 1
         successors = outgoing.get(node, [])
@@ -562,15 +567,25 @@ def _topological(lanes: dict[str, list[_Step]], edges: dict[_Node, set[_Node]],
             indegree[target] = indegree.get(target, 1) - 1
             if not indegree[target]:
                 heapq.heappush(ready, key(target))
+
+
+def _topological(lanes: dict[str, list[_Step]], edges: dict[_Node, set[_Node]],
+                 incomplete: set[str], missing: set[_Node]) -> tuple[dict[str, float], set[str]]:
+    clocks: dict[str, list[float]] = {name: [] for name in lanes}
+    tainted: dict[str, list[bool]] = {name: [] for name in lanes}
+    for (name, i), sources in _ordered(lanes, edges, missing):
+        value = clocks[name][-1] if i else 0.0
+        bad = (tainted[name][-1] if i else name in incomplete) or (name, i) in missing
+        for sender, k in sources:
+            value = max(value, clocks[sender][k])
+            bad = bad or tainted[sender][k]
+        clocks[name].append(value + lanes[name][i].seconds)
+        tainted[name].append(bad)
     return ({name: values[-1] if values else 0.0 for name, values in clocks.items()},
             {name for name, values in tainted.items() if values and values[-1]} | incomplete)
 
 
-def derive(summaries: Iterable[list[dict]], board: Board | None = None,
-           prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE) -> dict:
-    """Replay the five rules over each agent's steps and their causal dependencies."""
-    validate_rates(prefill_rate, decode_rate)
-    board = board or Board(None)
+def _graph(summaries: Iterable[list[dict]], board: Board, prefill_rate: float, decode_rate: float):
     heads, lanes, outputs = {}, {}, {}
     selection = None
     for summary in summaries:
@@ -591,7 +606,7 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
         for row in summary[1:]:
             ts, kind = row["ts"], row["type"]
             if kind == "call":
-                steps.append(_Step(ts, row["new"] / prefill_rate + row["out"] / decode_rate))
+                steps.append(_Step(ts, row["new"] / prefill_rate + row["out"] / decode_rate, output=row["out"]))
                 outputs[name] += row["out"]
             elif kind == "tool":
                 steps.append(_Step(ts, ts - row["start"]))
@@ -623,19 +638,28 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
 
     edges: dict[_Node, set[_Node]] = defaultdict(set)
     missing: set[_Node] = set()
+    available_at: dict[tuple[_Node, _Node], float] = {}
     incomplete = {name for name, head in heads.items() if head.get("skipped")
                   or head.get("missing_sessions") or ("sources" in head and not head["sources"])
                   or (head.get("output_tokens") or 0) > 0 and outputs[name] == 0}
 
-    def catch_up(target: _Node, sender: str, at: float, anchor: _Node | None = None) -> None:
+    def catch_up(target: _Node, sender: str, at: float, anchor: _Node | None = None,
+                 *, board_time: float | None = None) -> None:
         if sender == target[0]:
             return
         if sender not in lanes:
             missing.add(target)
         elif anchor is not None:
             edges[target].add(anchor)
+            available_at[anchor, target] = -math.inf
         elif n := bisect_right(times[sender], at):
-            edges[target].add((sender, n - 1))
+            source = (sender, n - 1)
+            edges[target].add(source)
+            if board_time is not None:
+                key = (source, target)
+                available_at[key] = min(board_time, available_at.get(key, math.inf))
+            else:
+                available_at[source, target] = -math.inf
         elif sender in incomplete:
             missing.add(target)
 
@@ -678,7 +702,7 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
                 if anchor is not None and expected_sender in (None, anchor[0]):
                     catch_up(node, anchor[0], step.ts, anchor)
                 elif message is not None and expected_sender in (None, message[0]):
-                    catch_up(node, *message)
+                    catch_up(node, *message, board_time=message[1])
                 elif kind == "prompt" and row.get("message_ids") and mid not in board.untracked:
                     missing.add(node)
 
@@ -688,6 +712,15 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
         if n < len(prompts.get(target, ())):
             catch_up(prompts[target][n], sender, times[sender][i], (sender, i))
 
+    return lanes, edges, available_at, incomplete, missing, outputs, selection
+
+
+def derive(summaries: Iterable[list[dict]], board: Board | None = None,
+           prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE) -> dict:
+    """Replay the five rules over each agent's steps and their causal dependencies."""
+    validate_rates(prefill_rate, decode_rate)
+    lanes, edges, _, incomplete, missing, outputs, selection = _graph(
+        summaries, board or Board(None), prefill_rate, decode_rate)
     clock, incomplete = _topological(lanes, edges, incomplete, missing)
     if selection is not None:
         after = _selector_after(selection[0])
@@ -703,6 +736,57 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
             "agents": {n: round(c, 3) for n, c in sorted(clock.items())},
             "call_output_tokens": dict(sorted(outputs.items())), "incomplete_agents": sorted(incomplete),
             "prefill_rate": prefill_rate, "decode_rate": decode_rate}
+
+
+def summarize_at(timestamps: Iterable[float], summaries: Iterable[list[dict]], board: Board | None = None,
+                 prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE) -> list[dict]:
+    """Replay one graph at sorted inclusive Unix-second cutoffs.
+
+    Calls and tools enter the clock when recorded as finished. An edge enters when both
+    endpoints and any supporting board message are visible. A late edge can extend a path
+    through steps already replayed (for example, when workers' clocks disagree).
+    """
+    validate_rates(prefill_rate, decode_rate)
+    cutoffs = list(timestamps)
+    if not all(math.isfinite(t) for t in cutoffs) or any(a > b for a, b in pairwise(cutoffs)):
+        raise ValueError("snapshot timestamps must be finite and sorted")
+    if not cutoffs:
+        return []
+    lanes, edges, available_at, _, missing, _, selection = _graph(
+        summaries, board or Board(None), prefill_rate, decode_rate)
+    if selection is not None:
+        after = _selector_after(selection[0])
+        if set(after) - lanes.keys():
+            raise ValueError("selector replay is missing worker dependencies")
+        calls = sorted(_selector_calls(selection), key=lambda row: row["ts"])
+        dependencies = {(name, len(lanes[name]) - 1) for name in after if lanes[name]}
+        start = calls[0]["ts"] if calls else selection[0].get("ts", math.inf)
+        lanes[SELECTOR] = [_Step(start)] + [
+            _Step(row["ts"], row["new"] / prefill_rate + row["out"] / decode_rate, output=row["out"])
+            for row in calls]
+        edges[SELECTOR, 0] = dependencies
+
+    # Reuse the order, including cycle breaks. Recompute clocks so a newly visible
+    # edge can extend the receiver's entire suffix even when its clock ran ahead.
+    ordered = list(_ordered(lanes, edges, missing))
+    prefixes = []
+    for cutoff in cutoffs:
+        clocks, output = {}, 0
+        for node, sources in ordered:
+            name, i = node
+            step = lanes[name][i]
+            if step.ts > cutoff:
+                continue
+            value = clocks.get((name, i - 1), 0.0)
+            for source in sources:
+                if available_at.get((source, node), -math.inf) <= cutoff:
+                    value = max(value, clocks.get(source, 0.0))
+            clocks[node] = value + step.seconds
+            output += step.output
+        longest = max(clocks.values(), default=0.0 if lanes else None)
+        prefixes.append({"derived_lat_s": round(longest, 3) if longest is not None else None,
+                         "prefix_output_tokens": output})
+    return prefixes
 
 
 def straggler(latencies: list[float], n: int) -> float:

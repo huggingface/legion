@@ -44,7 +44,7 @@ from harbor.agents.installed.pi import Pi
 from harbor.models.agent.context import AgentContext
 from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
 
-from legion.latency import MISSING_SESSIONS
+from legion.latency import CODEX_ROLLOUT, MISSING_SESSIONS
 from legion.models import DEFAULT_PI_MAX_TOKENS, OUTPUT_MARGIN_TOKENS, TokenUsage
 from legion.worker.adapters.base import AdapterEvent, pi_tokens, transient_error
 from legion.world.protocol import TOKEN_HEADER
@@ -744,7 +744,7 @@ class LegionPi(TurnServer, Pi):
 
 class LegionCodex(TurnServer, Codex):
     SESSIONS = Path("sessions")  # Harbor copies $CODEX_HOME/sessions here after each call
-    SESSION_GLOB = "**/rollout-*.jsonl"
+    SESSION_GLOB = CODEX_ROLLOUT
     OUTPUT = Codex._OUTPUT_FILENAME
     PROCESS = "codex exec"
 

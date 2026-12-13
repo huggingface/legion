@@ -53,7 +53,9 @@ so a run reads from its bucket alone. For a Trial kept before that, the export b
 `TrialResult` from the kept summary and converts the agent's Pi sessions to the ATIF
 `agent/trajectory.json` with Harbor's own Pi converter (the agent's latest Trial). Its verifier
 files and the board export are then only in the Slurm run directory: export the run directory, which
-reads its bucket side too.
+reads its bucket side too. The export identifies Codex by its `rollout-*.jsonl` filenames
+when its legacy session path is named for Pi. It labels the agent `codex` and bypasses the
+Pi-to-ATIF converter.
 
 ## What it writes
 

@@ -949,6 +949,8 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
     removed = results.local_removed_tokens(run.root, local_doc, set(found)) if local_doc else []
     for agent in found.values():
         harness, model = kind.get(agent.type or "", next(iter(kind.values()), ("pi", "")))
+        if (sessions := agent.sessions()) is not None:
+            harness = latency.session_harness(harness, sessions)
         harnesses[agent.name] = harness
         names = [t for t in agent.trials if NAME.fullmatch(t)]
         latest = max(names, key=trial_order) if names else None

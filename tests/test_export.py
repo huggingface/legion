@@ -1522,3 +1522,30 @@ def test_export_rejects_symlinked_events_directory(sweep, tmp_path):
     (run / 'events').symlink_to(outside, target_is_directory=True)
     res = CliRunner().invoke(cli.app, ['export', str(run), '--output_dir', str(tmp_path / 'out')])
     assert res.exit_code != 0 and 'symlink' in res.output
+
+
+def test_unlabelled_codex_replays_from_pi_session_path(tmp_path):
+    bucket = tmp_path / "codex-bucket"
+    home = bucket / "agent" / "scout" / "harness"
+    trial = "codex-bucket-scout-t1"
+    trial_result(home / "results" / trial, trial)
+    sessions = home / "sessions"
+    rollout = "2026/12/01/rollout-1.jsonl"
+    jsonl(sessions / rollout, [
+        {"type": "event_msg", "timestamp": at(1), "payload": {
+            "type": "token_count", "info": {"last_token_usage": {
+                "input_tokens": 15000, "output_tokens": 50}}}},
+    ])
+    # A cached Pi replay with no source files cannot hide the Codex evidence.
+    cached = latency.Recorder("scout", "pi", sessions, "*.jsonl").update()
+    write(home / latency.RECORD, latency.dumps(cached))
+    result = latency.summarize("scout", "pi", sessions, "*.jsonl")
+    assert result[0]["harness"] == "codex"
+    assert set(result[0]["sources"]) == {rollout}
+    source = export.Source(name="codex-bucket", bucket=bucket)
+    out = tmp_path / "out"
+    export.export([source], out, export.Secrets(shell=False))
+    job = out / "codex-bucket"
+    assert json.loads((job / "latency.json").read_text())["latency_s"] == 2
+    assert latency.read_summaries(job / latency.RECORD)[0][0]["sources"] == result[0]["sources"]
+    assert (job / trial / "agent/pi/sessions" / rollout).is_file()
