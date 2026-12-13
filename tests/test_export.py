@@ -457,6 +457,7 @@ def test_track_bulk_upload_has_its_own_budget(tmp_path, hub, monkeypatch):
     def upload(store, files):
         with bucket_budget() as budget:
             bulk = not files[0][1].endswith("/summary.json")
+            assert budget.request_timeout == (120 if bulk else None)
             budget.ends -= 61  # simulate control-plane time across upload chunks
             if bulk:
                 assert budget.remaining() > 0

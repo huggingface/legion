@@ -164,13 +164,16 @@ class BucketBudget:
 
     Staging and native transfers pause an ordinary deadline. Overlapping
     transfers share one pause. The stop event and the native stall timer
-    stay active throughout a transfer.
+    stay active throughout a transfer. An optional request timeout caps each
+    control-plane HTTP request independently of the total budget.
     """
 
-    def __init__(self, timeout: float = DEFAULT_BUCKET_TIMEOUT, stop=None, *, hard: bool = False):
+    def __init__(self, timeout: float = DEFAULT_BUCKET_TIMEOUT, stop=None, *, hard: bool = False,
+                 request_timeout: float | None = None):
         self.ends = time.monotonic() + timeout
         self.stop = stop
         self.hard = hard
+        self.request_timeout = request_timeout
         self._lock = Lock()
         self._paused_at = 0.0
         self._paused = 0
@@ -253,6 +256,8 @@ def _bucket_http(original):
         if (budget := _bucket_budget.get()) is None:
             return original(*args, **kwargs)
         remaining = budget.remaining()
+        if budget.request_timeout is not None:
+            remaining = min(remaining, budget.request_timeout)
         timeout = kwargs.get("timeout")
         kwargs["timeout"] = min(timeout, remaining) if isinstance(timeout, (int, float)) else remaining
         kwargs["max_retries"] = 0

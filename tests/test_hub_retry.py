@@ -223,6 +223,37 @@ def test_bucket_retry_uses_one_budget_and_full_jitter(monkeypatch):
     assert now == 5.0
 
 
+def test_bucket_http_caps_requests_and_retries_within_total_budget(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(hub_retry.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(hub_retry.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    monkeypatch.setattr(hub_retry.random, "uniform", lambda low, high: 0.5)
+    budget = hub_retry.BucketBudget(3600, request_timeout=120)
+    timeouts = []
+
+    @hub_retry._bucket_http
+    def request(**kwargs):
+        timeouts.append(kwargs["timeout"])
+        assert kwargs["max_retries"] == 0
+        if len(timeouts) == 1:
+            now[0] += kwargs["timeout"]
+            raise hf_httpx.ReadTimeout("stalled")
+        return "ok"
+
+    with hub_retry.bucket_budget(budget):
+        assert hub_retry.bucket_retry(request, budget) == "ok"
+        assert timeouts == [120, 120]
+        assert now[0] == 120.5
+        assert request(timeout=30) == "ok"
+        assert timeouts[-1] == 30
+        now[0] = 3590
+        assert request() == "ok"
+        assert timeouts[-1] == 10
+        now[0] = 3600
+        with pytest.raises(hub_retry.BucketDeadline):
+            request()
+
+
 def test_xet_deadline_aborts_its_group_and_waits_for_ownership_to_end():
     done = Event()
 
