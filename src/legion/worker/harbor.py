@@ -289,6 +289,7 @@ class HarborHost:
                  controller: Callable[[str, str, dict], Awaitable[Any]] | None = None,
                  capped: Callable[[str], bool] | None = None,
                  repo_checkpoint: RepoCheckpoint | None = None,
+                 board_checkpoint: RepoCheckpoint | None = None,
                  snapshot_checkpoint: RepoCheckpoint | None = None) -> None:
         self.root = Path(root)  # bundle, sources, resource state and exports
         self.emit = emit  # (agent, {"resource", "kind", "data"}): a resource's event
@@ -298,6 +299,7 @@ class HarborHost:
         self.controller = controller
         self.capped = capped  # the worker's: an agent's cost reached loop.while.agent_usd
         self.repo_checkpoint = repo_checkpoint
+        self.board_checkpoint = board_checkpoint
         self.snapshot_checkpoint = snapshot_checkpoint
         self.snapshot_files: set[str] = set()
         self.resources: Any = None  # legion.harbor Resources, started; None until prepared
@@ -385,6 +387,9 @@ class HarborHost:
                         provider.capped = self.capped
             if (repository := resources.providers.get("local_repo")) is not None:
                 repository.checkpoint_store = self.repo_checkpoint
+            if ((board := resources.providers.get("message_board")) is not None
+                    and not board.options.space_id and not board.options.url):
+                board.checkpoint_store = self.board_checkpoint
             try:
                 await resources.start()
             except BaseException:
@@ -404,6 +409,10 @@ class HarborHost:
             except OSError as exc:
                 log.warning("Snapshot task metadata not recorded (%s)", type(exc).__name__)
         await asyncio.shield(self._probe_pull)  # the image is there for the first Trial's probe
+
+    async def checkpoint_board(self, timeout: float) -> None:
+        if self.resources is not None and (board := self.resources.providers.get("message_board")):
+            await board.checkpoint(timeout=timeout)
 
     async def close(self, store: Any = None, prefix: str = "") -> None:
         """Export and stop the resources (the worker exits); the exports go to the results

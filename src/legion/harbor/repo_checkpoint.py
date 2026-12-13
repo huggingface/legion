@@ -80,7 +80,7 @@ class RepoCheckpoint:
     async def transfer(self, operation: str, filename: Path, *, deadline: float):
         """Own staging in the parent so killing the storage child cannot strand its partial file."""
         if self.path is not None:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._sweep_staging()
             if operation == "save":
                 with tempfile.TemporaryDirectory(dir=self.path.parent,
@@ -186,7 +186,7 @@ class RepoCheckpoint:
         if self.path is None:
             self.bucket.upload([(snapshot, self.key)])
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if pending is None:
             with tempfile.TemporaryDirectory(dir=self.path.parent, suffix=".tmp") as tmp:
                 self._save_path(snapshot, Path(tmp) / "snapshot.tar")
@@ -199,7 +199,8 @@ class RepoCheckpoint:
             os.close(directory)
 
     def _save_path(self, snapshot, pending):
-        with pending.open("wb") as out, snapshot.open("rb") as source:
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out, snapshot.open("rb") as source:
             shutil.copyfileobj(source, out)
             out.flush()
             os.fsync(out.fileno())

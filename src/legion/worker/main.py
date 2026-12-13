@@ -449,7 +449,7 @@ class Worker:
         self.cfg = cfg
         self.client = client
         self.tools = tools or ToolsManager(tools_root(cfg.work_root), fetch=self._fetch_tools)
-        checkpoint = snapshot_checkpoint = None
+        checkpoint = board_checkpoint = snapshot_checkpoint = None
         repo_identity = cfg.run_id
         run_key = hashlib.sha256(repo_identity.encode()).hexdigest() if repo_identity else None
         if (results := results_dir()) is not None:
@@ -457,6 +457,7 @@ class Worker:
                                         identity=repo_identity)
             if run_key:
                 folder = results / "_checkpoints" / f"{cfg.worker_id}-{run_key}"
+                board_checkpoint = RepoCheckpoint(path=folder / "board.sqlite3")
                 snapshot_checkpoint = RepoCheckpoint(path=folder / "snapshots.bundle")
         elif cfg.bucket:
             storage = HubBucketStore(cfg.bucket, token=secret_env().get("HF_TOKEN") or None)
@@ -464,12 +465,13 @@ class Worker:
                                         key=f"{cfg.swarm}/_resources/local_repo/checkpoint.tar")
             if run_key:
                 prefix = f"{cfg.swarm}/_workers/{cfg.worker_id}/checkpoints/{run_key}"
+                board_checkpoint = RepoCheckpoint(bucket=storage, key=f"{prefix}/board.sqlite3")
                 snapshot_checkpoint = RepoCheckpoint(bucket=storage, key=f"{prefix}/snapshots.bundle")
         # harness harbor: what its agents' Trials share on this worker (legion.worker.harbor)
         self.harbor = HarborHost(cfg.work_root / "_harbor" / "_worker", emit=self._resource_event,
                                  folders=self.tools.folder, controller=self.controller_call,
                                  capped=self._capped, repo_checkpoint=checkpoint,
-                                 snapshot_checkpoint=snapshot_checkpoint)
+                                 board_checkpoint=board_checkpoint, snapshot_checkpoint=snapshot_checkpoint)
         self.adapter_factory = adapter_factory or default_adapter_factory(cfg, self.harbor)
         # this launch's record for legion.results: Slurm keeps it with the results, a local
         # run in its bundle (WORK_ROOT is the bundle's agents/)
@@ -1002,8 +1004,9 @@ class Worker:
 
         snap = self.sync.stats.snapshot() if self.sync else {}
         try:
-            await asyncio.wait_for(asyncio.gather(*(one(rt) for rt in agents),
-                                                  return_exceptions=True), budget)
+            await asyncio.wait_for(asyncio.gather(
+                self.harbor.checkpoint_board(budget), *(one(rt) for rt in agents),
+                return_exceptions=True), budget)
         except TimeoutError:
             log.warning("preempt: sync did not finish in %.0f s; exiting anyway", budget)
         await self._mark_preempted(reason, max(0.5, self._deadline - loop.time() - 2))
@@ -1070,7 +1073,8 @@ class Worker:
             return
         log.warning("controller no longer knows this worker (%s); exiting", why)
         self.stale = self.draining = True
-        for checkpoint in (self.harbor.repo_checkpoint, self.harbor.snapshot_checkpoint):
+        for checkpoint in (self.harbor.repo_checkpoint, self.harbor.board_checkpoint,
+                           self.harbor.snapshot_checkpoint):
             if checkpoint is not None:
                 checkpoint.writable = False
         for rt in self.agents.values():

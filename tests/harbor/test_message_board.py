@@ -2,16 +2,22 @@ import asyncio
 import json
 import os
 import shlex
+import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 from msgboard.client import BoardError, Client
+from msgboard.config import DB_NAME
+from msgboard.store import PRESENCE_FIELDS, save_presence
 
 from legion.harbor.config import BUILTIN
 from legion.harbor.instructions import build_agent_instructions
+from legion.harbor.repo_checkpoint import RepoCheckpoint
 from legion.harbor.tools.bundle import build_tool_bundle
 from legion.harbor.tools.runner import load_module
 
@@ -393,3 +399,98 @@ async def test_agents_get_no_hub_token_so_a_private_url_space_is_refused(
     finally:
         await resource.stop()
         forward.close()
+
+
+async def test_checkpoint_recovers_original_board_sequence_and_timestamps(tmp_path):
+    store = RepoCheckpoint(path=tmp_path / "shared" / "board.sqlite3")
+    first = BoardResource({"kickoff": "begin"}, state_dir=tmp_path / "first",
+                          agents=["agent-001"], secrets=[])
+    first.checkpoint_store = store
+    await first.start()
+    try:
+        with Client(first.url, first.credentials["agent-001"]["token"]) as agent:
+            general = agent.channel_id("general")
+            agent.post(general, "one")
+            side = agent.create_channel("side")["id"]
+            agent.post(side, "old private workspace")
+        await first.checkpoint()
+        saved = store.path.stat()
+        assert stat.S_IMODE(saved.st_mode) == 0o600
+        assert stat.S_IMODE(store.path.parent.stat().st_mode) == 0o700
+        await first.checkpoint()
+        assert store.path.stat().st_ino == saved.st_ino
+        exported = tmp_path / "exported"
+        exported.mkdir()
+        await first.export(exported)
+        previous = [json.loads(line)["message"] for line in
+                    (exported / "board.jsonl").read_text().splitlines()]
+        with Client(first.url, first.credentials["agent-001"]["token"]) as agent:
+            lost = agent.post(general, "lost tail")
+        store.writable = False  # Simulate loss after the last successful periodic checkpoint.
+    finally:
+        await first.stop()
+
+    recovered = BoardResource({"kickoff": "begin"}, state_dir=tmp_path / "replacement",
+                              agents=["agent-001"], secrets=[])
+    recovered.checkpoint_store = RepoCheckpoint(path=store.path)
+    try:
+        await recovered.start()
+        with Client(recovered.url, recovered.credentials["agent-001"]["token"]) as agent:
+            agent.post(general, "new")
+        await recovered.export(exported)
+        messages = [json.loads(line)["message"] for line in
+                    (exported / "board.jsonl").read_text().splitlines()]
+        by_id = {m["id"]: m for m in messages}
+        assert len(messages) == len(by_id) == len(previous) + 1
+        for before in previous:
+            after = by_id[before["id"]]
+            assert (after["seq"], after["created_at"], after["body"]) == (
+                before["seq"], before["created_at"], before["body"])
+        latest = by_id[max(by_id)]
+        assert latest["body"] == "new"
+        assert latest["id"] > lost["id"] and latest["seq"] > lost["seq"]
+    finally:
+        await recovered.stop()
+
+
+async def test_invalid_board_checkpoint_stays_out_of_live_data(tmp_path):
+    path = tmp_path / "invalid.sqlite3"
+    path.write_bytes(b"invalid")
+    board = BoardRuntime(tmp_path / "worker")
+    board.checkpoint_store = RepoCheckpoint(path=path)
+    try:
+        with pytest.raises(RuntimeError, match="Invalid board checkpoint.*invalid.sqlite3"):
+            await board.start()
+        assert not list(board.data_dir.iterdir())
+    finally:
+        await board.stop()
+
+
+async def test_checkpoint_skips_periodic_presence_writes_and_saves_new_messages(tmp_path):
+    resource = BoardResource({}, state_dir=tmp_path / "board", agents=["agent-001"], secrets=[])
+    store = RepoCheckpoint(path=tmp_path / "shared" / "board.sqlite3")
+    resource.checkpoint_store = store
+    await resource.start()
+    try:
+        await resource.checkpoint()
+        before = store.path.stat().st_ino
+        with closing(sqlite3.connect(resource.data_dir / DB_NAME, timeout=2)) as conn:
+            agent_id = conn.execute(
+                "SELECT id FROM principals WHERE external_id = 'agent-001'").fetchone()[0]
+            # Write both tables through the same store operation as the presence loop.
+            for minute in range(1, 4):
+                at = minute * 60
+                entry = dict.fromkeys(PRESENCE_FIELDS) | {"last_seen_at": at, "last_poll_at": at}
+                with conn:
+                    save_presence(conn, {agent_id: entry}, {minute: (at, 1)})
+                await resource.checkpoint()
+                assert store.path.stat().st_ino == before
+        with Client(resource.url, resource.credentials["agent-001"]["token"]) as agent:
+            message = agent.post(agent.channel_id("general"), "durable change")
+        await resource.checkpoint()
+        assert store.path.stat().st_ino != before
+        with closing(sqlite3.connect(store.path)) as conn:
+            assert conn.execute("SELECT body FROM messages WHERE id = ?", (message["id"],)).fetchone() == (
+                "durable change",)
+    finally:
+        await resource.stop()

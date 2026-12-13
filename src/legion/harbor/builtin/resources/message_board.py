@@ -29,8 +29,10 @@ legion's additions (lines marked `legion:`; unused options keep the upstream beh
   (transport unix) go through the rule proxy, which adds it on the worker (and checks rules
   only if set), and so does the gateway (transport gateway); agents that reach the board
   directly (transport http) are refused at start.
-- A worker restarted on the same state dir (local compute shares it) renames the earlier
-  `operator.token` to `operator.token.<ns>` instead of failing to create it.
+- A restarted worker deploying a Space keeps the earlier operator token under a
+  timestamped filename before creating its replacement.
+- A local board can restore its SQLite history from the worker's shared checkpoint before
+  provisioning agents. Space and external boards own their own persistence.
 """
 
 import asyncio
@@ -39,10 +41,12 @@ import hashlib
 import http.server
 import importlib.metadata
 import json
+import logging
 import os
 import re
 import socket
 import socketserver
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -57,6 +61,7 @@ from huggingface_hub import get_token
 from huggingface_hub.utils import validate_repo_id
 from msgboard import auth
 from msgboard.client import BoardError, Client
+from msgboard.config import DB_NAME, OPERATOR_TOKEN_FILE
 from msgboard.space import Deployment
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -64,6 +69,11 @@ from legion.comms.tools import GROUP_NAMES, Refused, check_content, check_rate
 from legion.harbor.results import write_json
 from legion.models import CommsRules
 
+log = logging.getLogger(__name__)
+BOARD_CHECKPOINT_INTERVAL = 30
+# The gap reserves room for posts made between the last backup and worker loss.
+# Publish the reservation before serving, so a second crash cannot reuse the gap.
+BOARD_RECOVERY_GAP = 1 << 32
 HEALTH_CHECK_SECONDS = 5
 # While agents run, a Space board can be unreachable for minutes and come back: a
 # restart, or a crash, after which msgboard waits for the old container's lease to
@@ -191,6 +201,11 @@ class Resource:
         self.invite_ids = set()
         self.metadata = {}
         self.operator_token = None
+        self.checkpoint_store = None  # set by the worker for a local board
+        self._checkpoint_task = None
+        self._checkpoint_lock = asyncio.Lock()
+        self._checkpoint_reader = None
+        self._checkpoint_fingerprint = None
         self.space = self.hf_token = self.deploy_process = None
         # legion: the agents added here -> the threads each posted in (watch); rule proxies
         self.threads = {}
@@ -331,30 +346,104 @@ class Resource:
                     flush=True,
                 )
             print(f"Board token file: {self.state_dir / 'operator.token'}", flush=True)
-        elif not self.options.url:  # legion: or url
-            print(f"Board token file: {self.data_dir / 'operator.token'}", flush=True)
+        elif not self.options.url:
+            print(f"Board token file: {self.data_dir / OPERATOR_TOKEN_FILE}", flush=True)
+            if self.checkpoint_store is not None:
+                self._checkpoint_task = asyncio.create_task(self._checkpoint_periodically())
+
+    async def _msgboard(self, command, *args):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "msgboard", command, "--data-dir", str(self.data_dir),
+            *args, stdout=self.log, stderr=self.log,
+        )
+        try:
+            if await proc.wait():
+                raise RuntimeError(f"msgboard {command} failed; see resource board.log")
+        finally:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+
+    async def _checkpoint_periodically(self):
+        while True:
+            await asyncio.sleep(BOARD_CHECKPOINT_INTERVAL)
+            await self.checkpoint()
+
+    async def checkpoint(self, *, timeout=30):
+        store = self.checkpoint_store
+        if store is None or not store.writable or not self.process or self.process.returncode is not None:
+            return
+        deadline = asyncio.get_running_loop().time() + timeout
+        try:
+            async with asyncio.timeout_at(deadline), self._checkpoint_lock:
+                if self._checkpoint_reader is None:
+                    uri = f"{(self.data_dir / DB_NAME).resolve().as_uri()}?mode=ro"
+                    self._checkpoint_reader = sqlite3.connect(uri, uri=True, timeout=0.1)
+                # Presence and read cursors churn during polling. This fingerprint follows
+                # durable content, including edits, reactions and audited deletions.
+                fingerprint = self._checkpoint_reader.execute("""
+                    SELECT
+                        (SELECT seq FROM sqlite_sequence WHERE name = 'messages'),
+                        (SELECT max(id) FROM audit_log),
+                        (SELECT count(*) FROM principals),
+                        (SELECT count(*) FROM channel_members),
+                        (SELECT count(*) FROM message_reactions),
+                        (SELECT count(*) FROM storage_files),
+                        count(*), total(edit_rev), total(doc_version)
+                    FROM channels
+                """).fetchone()
+                if fingerprint == self._checkpoint_fingerprint:
+                    return
+                with tempfile.TemporaryDirectory(dir=self.state_dir) as folder:
+                    backup = Path(folder) / DB_NAME
+                    await self._msgboard("backup", "--out", str(backup))
+                    backup.chmod(0o600)
+                    await store.transfer("save", backup, deadline=deadline)
+                self._checkpoint_fingerprint = fingerprint
+        except Exception as exc:
+            log.warning("Local board checkpoint failed (%s)", type(exc).__name__)
+
+    def _reserve_recovered_ids(self, backup):
+        """Validate a staged backup before reserving fresh message IDs and cursors."""
+        try:
+            with contextlib.closing(sqlite3.connect(backup)) as conn, conn:
+                if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise sqlite3.DatabaseError("quick_check failed")
+                # Ensure the reserved counters are in the database file transferred to storage.
+                conn.execute("PRAGMA journal_mode=DELETE")
+                changed = conn.execute(
+                    "UPDATE sqlite_sequence SET seq = seq + ? WHERE name = 'messages'",
+                    (BOARD_RECOVERY_GAP,),
+                )
+                if not changed.rowcount:
+                    conn.execute("INSERT INTO sqlite_sequence VALUES ('messages', ?)",
+                                 (BOARD_RECOVERY_GAP,))
+                conn.execute("UPDATE channels SET next_seq = next_seq + ?", (BOARD_RECOVERY_GAP,))
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"Invalid board checkpoint at {self.checkpoint_store.location}") from exc
 
     async def _start_local(self):
         self.log = (self.state_dir / "board.log").open("ab")
-        init = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "msgboard",
-            "init",
-            "--data-dir",
-            str(self.data_dir),
-            stdout=self.log,
-            stderr=self.log,
-        )
-        try:
-            if await init.wait():
-                raise RuntimeError("msgboard init failed; see resource board.log")
-        finally:
-            if init.returncode is None:
-                with suppress(ProcessLookupError):
-                    init.terminate()
-                await init.wait()
-        self.operator_token = (self.data_dir / "operator.token").read_text().strip()
+        database = self.data_dir / DB_NAME
+        if self.checkpoint_store is not None and not database.exists():
+            self.data_dir.mkdir(exist_ok=True, mode=0o700)
+            self.data_dir.chmod(0o700)
+            with tempfile.TemporaryDirectory(dir=self.state_dir) as folder:
+                backup = Path(folder) / DB_NAME
+                deadline = asyncio.get_running_loop().time() + self.startup_timeout_seconds
+                if await self.checkpoint_store.transfer("load", backup, deadline=deadline):
+                    backup.chmod(0o600)
+                    await asyncio.to_thread(self._reserve_recovered_ids, backup)
+                    await self.checkpoint_store.transfer("save", backup, deadline=deadline)
+                    (self.data_dir / OPERATOR_TOKEN_FILE).unlink(missing_ok=True)
+                    backup.replace(database)
+        await self._msgboard("init")
+        token_path = self.data_dir / OPERATOR_TOKEN_FILE
+        if not token_path.exists():
+            # The checkpoint contains SQLite state only. Issue an operator token on this host.
+            await self._msgboard("rotate-operator-token")
+        self.operator_token = token_path.read_text().strip()
         self.secrets.append(self.operator_token)
         self.socket_directory = tempfile.TemporaryDirectory(prefix="legion-board-")
         self.socket_path = Path(self.socket_directory.name) / "board.sock"
@@ -620,7 +709,8 @@ class Resource:
         for channel in client.list_channels():
             info = client.channel_info(channel["id"])
             if (
-                channel["id"] in self.channel_ids
+                self.process is not None  # the local board belongs entirely to this run
+                or channel["id"] in self.channel_ids
                 or (info.get("created_by") or {}).get("id") in ids
             ):
                 channel["members"] = info["members"]
@@ -699,6 +789,15 @@ class Resource:
             )
 
     async def stop(self):
+        if self._checkpoint_task is not None:
+            self._checkpoint_task.cancel()
+            await asyncio.gather(self._checkpoint_task, return_exceptions=True)
+            self._checkpoint_task = None
+            await self.checkpoint(timeout=10)
+        if self._checkpoint_reader is not None:
+            self._checkpoint_reader.close()
+            self._checkpoint_reader = None
+            self._checkpoint_fingerprint = None
         await self.remove(list(self.proxies))  # legion: the rule proxies
         self.proxy_client.close()
         if self.proxy_directory:

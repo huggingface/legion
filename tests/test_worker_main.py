@@ -553,18 +553,21 @@ def test_workdir_ephemeral_rejects_escapes(bad):
     assert WorkdirSpec(ephemeral=["scratch"]).ephemeral == ["scratch/"]
 
 
-def test_slurm_snapshot_checkpoint_is_scoped_to_run(tmp_path, monkeypatch):
+def test_slurm_board_and_snapshot_checkpoints_are_scoped_to_run(tmp_path, monkeypatch):
     monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
     cfg = WorkerConfig(url="http://controller", token="tok", worker_id=WID, swarm="sw",
                        type="researcher", deadline=utcnow() + timedelta(hours=1),
                        bucket=None, work_root=tmp_path / "agents")
     client = ControllerClient(cfg.url, cfg.token)
     unset = Worker(cfg, client).harbor
-    assert unset.snapshot_checkpoint is None
+    assert unset.board_checkpoint is None and unset.snapshot_checkpoint is None
     cfg.run_id = "first"
     first = Worker(cfg, client).harbor
     cfg.run_id = "second"
     second = Worker(cfg, client).harbor
+    assert first.board_checkpoint.path != second.board_checkpoint.path
     assert first.snapshot_checkpoint.path != second.snapshot_checkpoint.path
     cfg.run_id = "first"
-    assert Worker(cfg, client).harbor.snapshot_checkpoint.path == first.snapshot_checkpoint.path
+    restored = Worker(cfg, client).harbor
+    assert restored.board_checkpoint.path == first.board_checkpoint.path
+    assert restored.snapshot_checkpoint.path == first.snapshot_checkpoint.path

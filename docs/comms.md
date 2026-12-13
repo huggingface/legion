@@ -23,6 +23,11 @@ workers a run may have:
 | `space_id: name` or `ns/name`, `private: false` | the upstream Space board: the worker deploys it (`msgboard.space.deploy`, a new operator token each time), waits up to `startup_timeout_seconds` (900 s) for it, prints a single-use admin invite, and at the end revokes its agents' tokens; the Space keeps running | one: every worker that starts deploys it again and rotates the operator token, so `legion launch` refuses a run of more than one worker (count the roles and `agents_per_worker`). The worker needs `HF_TOKEN` (write access to the Space and its bucket). Agents never get a Hub token: on docker and podman they reach a private Space through the worker's socket proxy, which adds the gate token (and checks `rules` if set); sandbox agents go through the worker's gateway (`transport: gateway`, [world](world.md#gateway)), which does the same, or need a public Space, else the board is refused at start |
 | `url: https://...`, `token_env: NAME` | a board that is up, e.g. a Space deployed once; every worker joins its agents with the operator token in `NAME`. A private Space works as above: through the worker's proxy on docker and podman or its gateway on sandboxes, refused at start for sandbox agents on `transport: http` | any number |
 
+When a run has a results directory or bucket, each local board checkpoints its SQLite data
+every 30 seconds when durable content changes and during shutdown or preemption. A replacement
+worker for the same run and worker slot restores the latest checkpoint; changes after it may be
+lost. Space and URL boards manage their own persistence.
+
 experiments/mini-swarm is a Space board on one local worker; experiments/pybot a
 `url` board shared by one HF Jobs worker per lane. Agents reach a Space or `url` board over HTTPS: on
 docker and podman a board with `rules`, or behind a private Space's gate, goes through each agent's
