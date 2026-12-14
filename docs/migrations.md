@@ -5,24 +5,15 @@ Spec changes that need you to edit a spec or a stored swarm, newest first.
 ## 2026-12-14 · HF Sandbox images and users
 
 `huggingface_hub>=2.7.0` brings [sbx-server 0.9.0](https://github.com/huggingface/sandbox-server/releases/tag/v0.9.0).
-Even public HF Sandboxes run setup, commands and file transfers under an unprivileged
-UID (`>= 20000`, `HOME=/sbx/home`). The following HF Sandbox recipes need new image pins.
+HF Sandbox runs setup, commands and file transfers under an unprivileged UID
+(`>= 20000`, `HOME=/sbx/home`) even with public networking. The HF Sandbox experiments
+in this repository pin updated task revisions with compatible images.
 
-- [mini-swarm](../experiments/mini-swarm/) (`team.yaml` and `mixed.yaml`),
-  [s3-aggregation](../experiments/s3-aggregation/) and [antbench](../experiments/antbench/)
-  use `python:3.12-slim`. The AntBench team tasks do not request a user switch.
-  Mini-swarm's mixed roles also need the Codex and Claude Code installer prerequisites.
-- [pybot](../experiments/pybot/) pins `python:3.12.15-bookworm` by digest. Like the slim
-  image, it lacks writable Harbor directories.
-
-Pin a task revision with Node 22.19.0 or newer and `@earendil-works/pi-coding-agent@1.5.0`
-on `PATH`. Create the workdir, `/logs`, `/installed-agent` and `/tests` with mode `1777`
-so the runtime UID can write to them. Avoid assigning ownership to a fixed UID.
-Omit task user overrides. `"root"` and `0` select the same unprivileged sandbox user.
-Legion rejects other accounts before startup.
-
-For restricted access, bake the harness into the image and set the policy on
-`[environment]`. See [Network policies](tasks.md#network-policies).
+For custom tasks, preinstall system dependencies and harnesses in a public image.
+For Pi, put Node 22.19.0 or newer and `@earendil-works/pi-coding-agent@1.5.0` on
+`PATH`. Create the workdir, `/logs`, `/installed-agent` and `/tests` with mode `1777`.
+Omit user overrides. `"root"` and `0` select the same unprivileged sandbox user.
+Pin the image by digest and update `task.revision`. See [Network policies](tasks.md#network-policies).
 
 ## 2026-12-07 · `legion export` options
 

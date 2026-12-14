@@ -1,12 +1,5 @@
 # pybot
 
-> [!WARNING]
-> `team.yaml` cannot run on HF Sandbox with the pinned
-> `python:3.12.15-bookworm` image. The unprivileged sandbox user (UID `>= 20000`,
-> `HOME=/sbx/home`) cannot create `/logs` or install system packages. Pin a task
-> revision with Node and Pi 1.5.0 preinstalled and [writable working and Harbor
-> directories](../../docs/tasks.md#network-policies) (mode `1777`).
-
 A swarm builds a chatbot in plain Python (no machine learning) through pull requests. The code
 lives in a Hugging Face dataset (`$PYBOT_REPO`) that agents clone but never push to: a shared
 world opens, reviews and merges their PRs and runs the bot. Agents work in ten lanes, each with
@@ -87,7 +80,7 @@ uv run legion init $PWD/runs/pybot-1 --from runs/pybot-source --name pybot-1   #
 . runs/pybot-1/run.env
 export HF_TOKEN HF_INFERENCE_TOKEN PYBOT_ENV_SECRET MSGBOARD_OPERATOR_TOKEN
 export PYBOT_SANDBOX_TOKEN=$(openssl rand -hex 24)
-REV=429f866a6f310358120ca838a7f2066003cdb27e   # the spec's task.revision
+REV=f178abfbcae54abe7b7aec6aad628193774bfa3c   # the spec's task.revision
 # 2. the bot sidecar and the world, in the run's network group as `sandbox` and `pybot` (the
 #    spec's upstream); nothing public. The world keeps huggingface_hub at its own lock, legion's
 #    launcher gets a venv of its own.

@@ -17,7 +17,7 @@ inference:
 task:
   repo: HuggingFaceSwarms/aops-math-bench
   selector: math-${TASK_ID:-1e0f5b785c687e40}
-  revision: f23430e30973caa81e9ade628136ee39c376da49   # agents' network blocked except the model server
+  revision: 0cd05e07eaa989a2ea4646ca3683d42977790309   # agents' network blocked except the model server
 agents:
   count: ${N:-4}
 selector:  # rank the kept solutions using the workers' inference settings

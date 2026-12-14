@@ -14,7 +14,7 @@ task:
     - ${TEAM:-agg-p01-n04}-s02
     - ${TEAM:-agg-p01-n04}-s03
     - ${TEAM:-agg-p01-n04}-s04
-  revision: d8bd6e1a3033888a9a770f291372b668823f9022
+  revision: 53469ebfe6742300887f6217c16ad14a53c31a7b
 agents:
   count: 4                              # TEAM's size: one selector per agent
 resources:

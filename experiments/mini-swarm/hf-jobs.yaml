@@ -19,7 +19,7 @@ inference:
 task:
   repo: HuggingFaceSwarms/mini-swarm
   selector: mini-swarm
-  revision: d0e1fee0f1036a80d5400d67f7fad9143668ba94
+  revision: 36d03fc704db69fe3312c594be798b8af5e66b51
 agents:
   count: 3
 resources:

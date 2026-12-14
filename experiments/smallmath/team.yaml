@@ -18,7 +18,7 @@ inference:
 task:
   repo: HuggingFaceSwarms/SmallMath
   selector: smallmath-${TASK_ID:-0015}
-  revision: 57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc
+  revision: 8b3dbdfcee4ab4ac5ae27e3c82086e68307c44a2
 agents:
   count: ${N:-4}
 team_file: team.md

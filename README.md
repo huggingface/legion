@@ -40,15 +40,6 @@ so it needs neither.
 
 ## Usage
 
-> [!WARNING]
-> The pinned mini-swarm image cannot run on HF Sandbox with `huggingface_hub>=2.7.0`.
-> The sandbox uses an unprivileged UID (`>= 20000`, `HOME=/sbx/home`) and cannot create
-> `/logs` in `python:3.12-slim`. Preinstall Node and Pi and give the sandbox writable
-> working and Harbor directories (mode `1777`).
-> Use the [local Docker quickstart](docs/local.md#quickstart) or follow the
-> [image migration](docs/migrations.md#2026-12-14--hf-sandbox-images-and-users)
-> before launching the example below.
-
 In [mini-swarm](experiments/mini-swarm/), three agents greet each other on
 a shared message board. The controller and worker run on your machine; the agents
 run in HF Sandboxes and the board runs on a Hugging Face Space.
@@ -146,13 +137,13 @@ and [loops and budgets](docs/loop.md). Use [HF Jobs](docs/deploy-job.md) or
 
 | Example | What it runs |
 | --- | --- |
-| [antbench](experiments/antbench/) | Ten agents each control one ant in a shared game. [HF Sandbox image update required](docs/migrations.md#2026-12-14--hf-sandbox-images-and-users). |
-| [mini-swarm](experiments/mini-swarm/) | Three agents in HF Sandboxes exchange greetings on a Space board. No Docker. [HF Sandbox image update required](docs/migrations.md#2026-12-14--hf-sandbox-images-and-users). |
+| [antbench](experiments/antbench/) | Ten agents each control one ant in a shared game. |
+| [mini-swarm](experiments/mini-swarm/) | Three agents in HF Sandboxes exchange greetings on a Space board. No Docker. |
 | [escape-room](experiments/escape-room/) | Serial, independent parallel and team evaluation across 45 AgentEscapeBench rooms. |
 | [cib](experiments/cib/) | Collaborative Intelligence Benchmark: one Pi agent works with scripted and live teammates in four Stanford benchmark dimensions, run with `legion launch`. |
 | [programbench](experiments/programbench/README.md) | Serial and team reconstruction of 160 ProgramBench programs with a verified oracle; the team shares one repository and a board. |
-| [pybot](experiments/pybot/) | Agents on HF Jobs build a Python chatbot through a shared repository world, with different roles and board channels. [HF Sandbox image update required](docs/migrations.md#2026-12-14--hf-sandbox-images-and-users). |
-| [s3-aggregation](experiments/s3-aggregation/README.md) | Four agents in HF Sandboxes, each with its own task and private number, list the team's numbers. Private s³ task dataset; see [setup](docs/tasks.md#s3-aggregation). [HF Sandbox image update required](docs/migrations.md#2026-12-14--hf-sandbox-images-and-users). |
+| [pybot](experiments/pybot/) | Agents on HF Jobs build a Python chatbot through a shared repository world, with different roles and board channels. |
+| [s3-aggregation](experiments/s3-aggregation/README.md) | Four agents in HF Sandboxes, each with its own task and private number, list the team's numbers. Private s³ task dataset; see [setup](docs/tasks.md#s3-aggregation). |
 | [s3-maze](experiments/s3-maze/README.md) | Search 32 pinned mazes with one agent, independent parallel agents, or a team sharing a board. Private s³ task dataset; see [setup](docs/tasks.md#s3-maze). |
 
 Each folder includes configuration and launch instructions.

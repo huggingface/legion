@@ -199,7 +199,7 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
     """An env world behind the gateway: the world job's launcher reads its block and roster."""
     env = {"BUCKET_ID": "ns/runs", "BOARD_URL": "https://board.example", "PYBOT_REPO": "ns/bot"}
     swarm = experiment_spec(monkeypatch, pins, "pybot/team.yaml",
-                            "429f866a6f310358120ca838a7f2066003cdb27e", env)
+                            "f178abfbcae54abe7b7aec6aad628193774bfa3c", env)
     assert all("PYBOT_ENV_SECRET" in ts.secrets for ts in swarm.types.values())
     assert all("world.*" in ts.harbor.config["tools"] for ts in swarm.types.values())
     config, names = env_world.load(EXPERIMENTS / "pybot" / "team.yaml", {})
@@ -313,7 +313,7 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     with pytest.raises(SpecError, match="BOARD_SPACE"):
         read_spec(str(EXPERIMENTS / "mini-swarm" / "team.yaml"))
     swarm = experiment_spec(monkeypatch, pins, "mini-swarm/team.yaml",
-                            "d0e1fee0f1036a80d5400d67f7fad9143668ba94",
+                            "36d03fc704db69fe3312c594be798b8af5e66b51",
                             {"BOARD_SPACE": "mini-swarm-test"})
     assert (swarm.swarm, swarm.compute.kind, list(swarm.types)) == ("mini-swarm-1", "local", ["agent"])
     assert swarm.namespace == ""
@@ -329,7 +329,7 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     # hf-jobs.yaml: the same run (task pin, roster, loop, limits) with the same model on a vLLM
     # job legion starts
     hf = experiment_spec(monkeypatch, pins, "mini-swarm/hf-jobs.yaml",
-                         "d0e1fee0f1036a80d5400d67f7fad9143668ba94")
+                         "36d03fc704db69fe3312c594be798b8af5e66b51")
     other = hf.types["agent"]
     assert (hf.swarm, other.model, other.harbor, other.loop, other.secrets) == (
         "mini-swarm-hf-jobs-1", ts.model, ts.harbor, ts.loop, ts.secrets)
@@ -341,7 +341,7 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     assert hj.timeout == "3360s"
     # mixed.yaml: one agent per harness, the same names, task and loop; Codex on e2b here
     mixed = experiment_spec(monkeypatch, pins, "mini-swarm/mixed.yaml",
-                            "d0e1fee0f1036a80d5400d67f7fad9143668ba94",
+                            "36d03fc704db69fe3312c594be798b8af5e66b51",
                             {"BOARD_URL": "https://board.example"},
                             overrides={"agents": {"roles": {"codex": {"environment": {"backend": "e2b"}}}}})
     assert {n: (t.harbor.config.get("harness"), t.harbor.config["environment"]["backend"],
@@ -367,7 +367,7 @@ def test_launch_reads_the_tasks_verifier_timeout(monkeypatch, pins):
         return [TaskConfig.model_validate_toml(toml) for _ in task_ids]
 
     monkeypatch.setattr(sources, "task_configs", judge)
-    rev = "d0e1fee0f1036a80d5400d67f7fad9143668ba94"
+    rev = "36d03fc704db69fe3312c594be798b8af5e66b51"
     swarm = experiment_spec(monkeypatch, pins, "mini-swarm/team.yaml", rev, {"BOARD_SPACE": "x"})
     ts = swarm.types["agent"]
     # 900 s, the separate container's start (600 s), 60 s margin; in the agent's sandbox: 60 s
@@ -403,7 +403,7 @@ def test_serve_takes_the_run_dirs_environment(tmp_path, monkeypatch, pins):
 
     from ..fake_hub_jobs import FakeHubJobs
 
-    pins["d0e1fee0f1036a80d5400d67f7fad9143668ba94"] = "a" * 40
+    pins["36d03fc704db69fe3312c594be798b8af5e66b51"] = "a" * 40
     monkeypatch.setenv("BOARD_SPACE", "from-process-env")
     run = tmp_path / "run"
     run.mkdir()

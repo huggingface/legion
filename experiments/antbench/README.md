@@ -1,12 +1,5 @@
 # antbench
 
-> [!WARNING]
-> `team.yaml` cannot run on HF Sandbox with the pinned
-> `python:3.12-slim` image. The unprivileged sandbox user (UID `>= 20000`,
-> `HOME=/sbx/home`) cannot create `/logs` or install system packages. Pin a task
-> revision with Node and Pi 1.5.0 preinstalled and [writable working and Harbor
-> directories](../../docs/tasks.md#network-policies) (mode `1777`).
-
 Ten agents play one [AntBench](https://huggingface.co/spaces/HuggingFaceSwarms/AntBench) game
 together: each controls one ant, and the ants must carry a heavy load to its goal in a world
 that runs in real time and does not wait for them. A game lasts at most one hour of game time
@@ -41,8 +34,8 @@ time (the world stops it); `-e ANT_STOP_AFTER_S=<s>` on the world job overrides 
 | Gemini 4 Hydrogen (below) | 50 | 50 | 150 |
 | Gemini 4 Neon (below) | 15 | 100 | - |
 
-Each agent is a Trial of the task in its own HF Sandbox (`python:3.12-slim`), with one worker
-and the controller on HF Jobs (`compute: hf-jobs`). Agents call AntBench's routes
+Each agent runs a Trial in its own HF Sandbox with Pi preinstalled. One worker and
+the controller run on HF Jobs (`compute: hf-jobs`). Agents call AntBench's routes
 (`observe`, `ready`, `action`; `advertise` with comms, below) with the `world.*` tools through the worker's
 gateway, which adds each agent's own ant credential (docs/world.md, "Env worlds"), so sandboxes
 hold neither an ant credential nor a key. The world runs in one trusted CPU job on port 8000 in

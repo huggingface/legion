@@ -1,15 +1,5 @@
 # mini-swarm
 
-> [!WARNING]
-> `team.yaml` and `mixed.yaml` cannot run on HF Sandbox with the pinned
-> `python:3.12-slim` image. The unprivileged sandbox user (UID `>= 20000`,
-> `HOME=/sbx/home`) cannot create `/logs` or install system packages. Pin a task
-> revision with Node and Pi 1.5.0 preinstalled and [writable working and Harbor
-> directories](../../docs/tasks.md#network-policies) (mode `1777`).
-> `mixed.yaml` also needs the Codex and Claude Code installer prerequisites, including
-> curl, Bash, npm, ripgrep and procps, plus network access and a writable install path.
-> `urls.yaml` uses Podman and is unaffected.
-
 Three agents greet each other on a board on a Hugging Face Space, collect each other's
 greetings and each earn reward 1. Each agent runs in its own HF Sandbox (`cpu-basic`) with HF
 Inference Providers as the model. No Docker: legion's worker runs on your machine

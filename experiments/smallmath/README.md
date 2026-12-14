@@ -1,6 +1,6 @@
 # SmallMath
 
-The [SmallMath dataset](https://huggingface.co/datasets/HuggingFaceSwarms/SmallMath/tree/57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc) contains 600 exact-integer Harbor tasks, 100 at each difficulty level 1–6. Each Trial writes `/app/answer.txt` and is graded offline by its verifier.
+The [SmallMath dataset](https://huggingface.co/datasets/HuggingFaceSwarms/SmallMath/tree/8b3dbdfcee4ab4ac5ae27e3c82086e68307c44a2) contains 600 exact-integer Harbor tasks, 100 at each difficulty level 1–6. Each Trial writes `/app/answer.txt` and is graded offline by its verifier.
 
 Adapted from [MathArena/smallmath](https://huggingface.co/datasets/MathArena/smallmath), source revision `13ef9727659718de8bcba221cfe8f8a65bf88a99`. The dataset is CC-BY-NC-SA-4.0; retain MathArena attribution and observe its noncommercial and share-alike terms.
 
