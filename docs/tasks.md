@@ -217,7 +217,7 @@ environment_mode = "separate"
 network_mode = "no-network"
 ```
 
-- `public` is the default. `no-network` blocks outbound connections, including loopback.
+- On HF Sandbox, `public` is the default. `no-network` blocks all outbound connections.
   A remote model needs egress, so use `allowlist` for its sandbox. Legion adds its hosts
   to the agent sandbox's allowlist at startup. A shared verifier has that same access.
   A separate verifier inherits the task's baseline without Legion's agent hosts unless
@@ -225,24 +225,28 @@ network_mode = "no-network"
 - Allow exact hostnames, IPv4 or IPv6 addresses and CIDR ranges. Wildcards, URLs and
   ports are unsupported. [HF Sandbox](https://huggingface.co/docs/huggingface_hub/en/concepts/sandbox#network-policies)
   resolves names once at startup and allows TCP to those addresses on any port.
-  The limit is 1,024 rules after resolution. Loopback also needs an allowlist entry.
-  For a local TCP server on IPv4, include `127.0.0.1` in `allowed_hosts`. Otherwise
-  even a connection to a listening server on that address gets `EACCES`.
+  The limit is 1,024 rules after resolution.
+- On HF Sandbox, `no-network` also blocks loopback. With `allowlist`, include
+  `127.0.0.1` in `allowed_hosts` to reach a local IPv4 TCP server. Otherwise the
+  connection fails with `EACCES`. Docker and Podman retain the loopback interface
+  with networking disabled.
 - Bake the harness and system dependencies into the image for restricted setup.
   Only on `hf-sandbox`, Legion skips Harbor's online Pi install and sets `PI_OFFLINE=1`
   when `node` is on `PATH`, `pi --version` prints exactly `1.5.0`, and the task has no
   MCP servers. Bake in `@earendil-works/pi-coding-agent@1.5.0` and Node 22.19.0 or newer.
   Offline mode disables automatic network activity. Model requests still need access.
-- Pi tasks with MCP servers always use Harbor's online installer. Harbor 0.25.0's MCP
-  adapter rejects Pi 1.5.0 before installation. Even a compatible version needs public
-  setup for curl, nvm and npm, which HF Sandbox cannot combine with a restricted agent.
-  Use a backend that can change policy after setup for that combination.
-- Even with public access, HF Sandbox runs setup, file transfers and commands as one
-  unprivileged user (UID 20000). Omit `user` in `[agent]`, `[verifier]` and step
-  overrides. Legion rejects these settings before starting a sandbox. Provide Bash,
-  GNU tar, gzip and writable directories for the task workdir, `/logs`, `/installed-agent`
-  and `/tests` when Harbor uploads tests.
-  Legion installs its tools under `/sbx/home`. Install Python 3 in the image for them.
+- Legion currently cannot run Pi tasks with MCP servers on any backend. Harbor
+  0.25.0's MCP adapter rejects Legion's pinned Pi 1.5.0. Even with a compatible Pi,
+  MCP uses Harbor's online installer, which needs public setup for curl, nvm and npm.
+  HF Sandbox cannot combine public setup with a restricted agent.
+- Even with public access, HF Sandbox runs setup, file transfers and commands under
+  one unprivileged UID (`>= 20000`, `HOME=/sbx/home`). Omit `user` in `[agent]`,
+  `[verifier]` and step overrides. `"root"` and `0` select the sandbox user without
+  granting root privileges. Legion rejects other accounts before startup.
+- Provide Bash, GNU tar, gzip and Python 3 for Legion's tools, installed under
+  `/sbx/home`. Create the workdir, `/logs`, `/installed-agent` and, for uploaded
+  tests, `/tests`. Make these directories world-writable with the sticky bit
+  (mode `1777`) so the image works with any assigned UID.
 
 ## Grade in the verifier
 
@@ -427,8 +431,9 @@ workers:
 Harbor treats as sensitive are refused: those containing `KEY`, `TOKEN` (but not `TOKENS`),
 `SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`. An `[environment.env]` secret goes in the worker
 host's environment instead: on Slurm add `NAME=value` to `run.env`, which every worker job
-sources ([Slurm](slurm.md)). The [pybot spec](../experiments/pybot/team.yaml) is a working
-example. `[verifier.env]` works differently: see below.
+sources ([Slurm](slurm.md)). The [pybot spec](../experiments/pybot/team.yaml) illustrates
+`workers.env`, but its [pinned image needs an update](../experiments/pybot/README.md)
+before it can run on HF Sandbox.
 
 `[verifier.env]` is resolved once, when the verifier runs, and only through the names the spec
 lists in `task.secrets`:

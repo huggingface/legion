@@ -39,7 +39,7 @@ from .config import (
     api_format,
     reasoning_effort,
 )
-from .envs import ENVIRONMENTS
+from .envs import ENVIRONMENTS, HFSandbox
 from .harnesses.pi import attach_pi_setup, terminal_pi_error
 from .instructions import build_agent_instructions
 from .networking import TrialNetworks
@@ -63,7 +63,7 @@ class Trial(HarborTrial):
         sections = [task.config, *(task.config.steps or [])]
         for section in sections:
             for phase in ("agent", "verifier"):
-                if getattr(section, phase).user is not None:
+                if not HFSandbox.supports_user(getattr(section, phase).user):
                     prefix = "" if section is task.config else "steps."
                     raise ValueError(
                         f"HF Sandbox cannot switch users. Remove task.toml [{prefix}{phase}] user "

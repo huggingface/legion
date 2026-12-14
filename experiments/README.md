@@ -3,16 +3,16 @@
 Each folder is one swarm: one or more specs (plus their prompts) and, for most, a README with what it
 needs, what it costs and how to launch it.
 
-- [antbench](antbench/README.md): ten agents each steer one ant of a real-time AntBench game, in HF Sandboxes, on HF Jobs.
+- [antbench](antbench/README.md): ten agents each steer one ant of a real-time AntBench game, in HF Sandboxes, on HF Jobs. [HF Sandbox image update required](../docs/migrations.md#2026-12-14--hf-sandbox-images-and-users).
 - [aops-math](aops-math/README.md): parallel agents with a selector, a serial agent, and a team solve AoPS competition problems; a verifier grades each answer exactly, with an LLM judge for structured answers the exact grader rejects.
 - [cib](cib/README.md): one agent evaluated as a teammate on the Collaborative Intelligence Benchmark.
 - [escape-room](escape-room/README.md): serial, independent parallel and team evaluation across 45 AgentEscapeBench rooms.
 - [imo-answerbench](imo-answerbench/README.md): teams solve and cross-check short-answer IMO problems, graded offline by each task's Harbor verifier; a selector picks one agent's answer after the final round.
 - [imo-proofbench](imo-proofbench/README.md): teams synthesize and review proofs, graded by each task's Harbor-native LLM verifier; a selector picks one agent's proof after the final round.
-- [mini-swarm](mini-swarm/README.md): three agents greet each other on a Space board, each in an HF Sandbox.
+- [mini-swarm](mini-swarm/README.md): three agents greet each other on a Space board, each in an HF Sandbox. [HF Sandbox image update required](../docs/migrations.md#2026-12-14--hf-sandbox-images-and-users).
 - [programbench](programbench/README.md): a serial agent and a team sharing one repository reconstruct the 160 ProgramBench programs whose oracle scores at least 0.95, scored by each task's hidden-test pass rate.
-- [pybot](pybot/README.md): a swarm in ten lanes builds a Python chatbot through pull requests, on HF Jobs.
-- [s3-aggregation](s3-aggregation/README.md): agents each hold a private number and list the team's numbers in order ([docs](../docs/tasks.md#s3-aggregation)).
+- [pybot](pybot/README.md): a swarm in ten lanes builds a Python chatbot through pull requests, on HF Jobs. [HF Sandbox image update required](../docs/migrations.md#2026-12-14--hf-sandbox-images-and-users).
+- [s3-aggregation](s3-aggregation/README.md): agents each hold a private number and list the team's numbers in order ([docs](../docs/tasks.md#s3-aggregation)). [HF Sandbox image update required](../docs/migrations.md#2026-12-14--hf-sandbox-images-and-users).
 - [s3-maze](s3-maze/README.md): serial, independent parallel and team search over 32 trees of rooms ([docs](../docs/tasks.md#s3-maze)).
 - [smallmath](smallmath/README.md): parallel, serial and team evaluations of exact-integer math tasks across difficulty levels 1–6, graded offline by each task's Harbor verifier.
 
@@ -70,8 +70,10 @@ workers run ([docs/local.md](../docs/local.md)). A spec has one `environment` bl
 environment:
   backend: podman
 
-# One HF Sandbox (an HF Job) per agent. Needs HF_TOKEN on the workers and a task with a
-# public docker_image; billed to `namespace`, else HF_TOKEN's account.
+# One HF Sandbox (an HF Job) per agent. Needs HF_TOKEN on the workers and a public
+# docker_image with working and Harbor directories writable by an unprivileged UID
+# (mode 1777). Preinstall system dependencies and the harness for restricted access.
+# Billed to `namespace`, else HF_TOKEN's account.
 # environment:
 #   backend: hf-sandbox
 #   flavor: cpu-basic   # HF Jobs hardware; cpu-basic is the default

@@ -1,5 +1,12 @@
 # pybot
 
+> [!WARNING]
+> `team.yaml` cannot run on HF Sandbox with the pinned
+> `python:3.12.15-bookworm` image. The unprivileged sandbox user (UID `>= 20000`,
+> `HOME=/sbx/home`) cannot create `/logs` or install system packages. Pin a task
+> revision with Node and Pi 1.5.0 preinstalled and [writable working and Harbor
+> directories](../../docs/tasks.md#network-policies) (mode `1777`).
+
 A swarm builds a chatbot in plain Python (no machine learning) through pull requests. The code
 lives in a Hugging Face dataset (`$PYBOT_REPO`) that agents clone but never push to: a shared
 world opens, reviews and merges their PRs and runs the bot. Agents work in ten lanes, each with

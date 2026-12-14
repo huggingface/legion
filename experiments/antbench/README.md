@@ -1,11 +1,11 @@
 # antbench
 
 > [!WARNING]
-> The pinned tasks require a separate user. HF Sandbox runs every command as UID 20000
-> with `huggingface_hub>=2.7.0`, so Legion rejects these tasks before starting a sandbox.
-> Use a backend that supports user switching, or pin tasks that work under one UID with
-> [writable directories and prebaked Node and Pi](../../docs/tasks.md#network-policies).
-> The HF Jobs recipe below cannot run as pinned.
+> `team.yaml` cannot run on HF Sandbox with the pinned
+> `python:3.12-slim` image. The unprivileged sandbox user (UID `>= 20000`,
+> `HOME=/sbx/home`) cannot create `/logs` or install system packages. Pin a task
+> revision with Node and Pi 1.5.0 preinstalled and [writable working and Harbor
+> directories](../../docs/tasks.md#network-policies) (mode `1777`).
 
 Ten agents play one [AntBench](https://huggingface.co/spaces/HuggingFaceSwarms/AntBench) game
 together: each controls one ant, and the ants must carry a heavy load to its goal in a world

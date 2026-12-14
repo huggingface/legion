@@ -449,12 +449,17 @@ class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
             self._sandbox = None
             raise
 
+    @staticmethod
+    def supports_user(user: str | int | None) -> bool:
+        """Harbor's root aliases select the sandbox user without elevating privileges."""
+        return user is None or str(user) in ("root", "0")
+
     async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
         # Dedicated sandboxes run every command as one unprivileged uid, including
         # Harbor's "root" setup calls. runuser cannot switch uid, and switching would
         # also prevent the allowlist supervisor from checking connect().
         user = self._resolve_user(user)
-        if user is not None and str(user) not in ("root", "0"):
+        if not self.supports_user(user):
             raise ValueError(f"HF Sandbox cannot switch users to {user!r}. "
                              "Remove user from task.toml [agent], [verifier] and step overrides.")
         return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec,

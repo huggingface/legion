@@ -160,7 +160,13 @@ async def test_sandbox_log_dir_failure_kills_job(monkeypatch, tmp_path):
     assert sandbox.killed
 
 
-@pytest.mark.skipif(not shutil.which("tar") or not shutil.which("bash"), reason="needs tar and bash")
+def has_gnu_tar():
+    return shutil.which("tar") is not None and "GNU tar" in subprocess.run(
+        ["tar", "--version"], capture_output=True, text=True, check=False,
+    ).stdout
+
+
+@pytest.mark.skipif(not has_gnu_tar() or not shutil.which("bash"), reason="needs GNU tar and bash")
 @pytest.mark.parametrize("empty", [True, False])
 async def test_sandbox_upload_preserves_sticky_target(monkeypatch, tmp_path, empty):
     sandbox = Sandbox()
@@ -249,7 +255,7 @@ async def test_pi_mcp_uses_harbor_installer(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("section, user", [
-    ("agent", '"root"'), ("verifier", "0"), ("steps.agent", "1000"), ("steps.verifier", '"ant"'),
+    ("agent", '"ant"'), ("verifier", "1000"), ("steps.agent", "1000"), ("steps.verifier", '"ant"'),
 ])
 async def test_sandbox_rejects_task_user_before_start(tmp_path, section, user):
     task = tmp_path / "task"
@@ -268,22 +274,28 @@ async def test_sandbox_rejects_task_user_before_start(tmp_path, section, user):
         await launch.Trial.create(config)
 
 
-@pytest.mark.parametrize("baseline, verifier, expected", [
-    ("public", "", None), ("no-network", "", None),
-    ("allowlist", 'network_mode = "allowlist"', {"allow": []}),
-    ("allowlist", '[verifier.environment]\nnetwork_mode = "no-network"', "none"),
+@pytest.mark.parametrize("baseline, verifier, expected, step", [
+    ("public", "", None, False), ("no-network", "", None, False),
+    ("allowlist", 'network_mode = "allowlist"', {"allow": []}, False),
+    ("allowlist", '[verifier.environment]\nnetwork_mode = "no-network"', "none", False),
+    ("allowlist", "", {"allow": ["data.example.org"]}, True),
 ])
-async def test_sandbox_trial_policy(monkeypatch, tmp_path, baseline, verifier, expected):
-    """Run-specific hosts belong to the agent sandbox only. A separate verifier
-    inheriting the task image keeps the task's original empty allowlist."""
+async def test_sandbox_trial_policy(monkeypatch, tmp_path, baseline, verifier, expected, step):
+    """Separate verifiers inherit the task's allowlist without the agent's extra hosts."""
     task = tmp_path / "task"
-    (task / "tests").mkdir(parents=True)
-    (task / "tests/test.sh").write_text("exit 0")
-    (task / "instruction.md").write_text("Test")
+    directory = task / "steps/first" if step else task
+    (directory / "tests").mkdir(parents=True)
+    (directory / "tests/test.sh").write_text("exit 0")
+    (directory / "instruction.md").write_text("Test")
+    hosts = ["data.example.org"] if step else []
+    phases = (
+        'allowed_hosts = ["data.example.org"]\n[[steps]]\nname = "first"\n'
+        '[steps.agent]\nuser = "root"\n[steps.verifier]\nuser = 0\n'
+        if step else '[agent]\nnetwork_mode = "allowlist"\n[verifier]\n'
+    )
     (task / "task.toml").write_text(
         f'[environment]\ndocker_image = "python:3.12"\nnetwork_mode = "{baseline}"\n'
-        '[agent]\nnetwork_mode = "allowlist"\n'
-        f'[verifier]\nenvironment_mode = "separate"\n{verifier}\n')
+        f'{phases}environment_mode = "separate"\n{verifier}\n')
     spec = Config.load(EXAMPLES / "mini-swarm.yaml")
     source = ResolvedTask(GitTaskId(git_url="https://example.org/test", path=Path("tasks/test"),
                                      git_commit_id="c" * 40), "c" * 40, "test", task)
@@ -295,7 +307,7 @@ async def test_sandbox_trial_policy(monkeypatch, tmp_path, baseline, verifier, e
         return
     trial = await launch.Trial.create(config)
     assert trial.agent_environment.network_policy == NetworkPolicy(
-        network_mode="allowlist", allowed_hosts=["router.huggingface.co", "board.example.org"])
+        network_mode="allowlist", allowed_hosts=[*hosts, "router.huggingface.co", "board.example.org"])
     sandbox = Sandbox()
     monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
     logs = tmp_path / "remote"
@@ -305,7 +317,7 @@ async def test_sandbox_trial_policy(monkeypatch, tmp_path, baseline, verifier, e
     launch.attach_tool_setup(trial, launch.build_tool_bundle(tmp_path, [], tmp_path / "tools.tgz"))
     result = await trial.run()
     assert not result.exception_info
-    assert sandbox.networks == [{"allow": config.agent.extra_allowed_hosts}, expected]
+    assert sandbox.networks == [{"allow": [*hosts, *config.agent.extra_allowed_hosts]}, expected]
     assert sandbox.pi_env["PI_OFFLINE"] == "1"
     assert not any("npm" in cmd or "nvm" in cmd for cmd in sandbox.commands)
     assert any("tar " in cmd and "-C /tests" in cmd for cmd in sandbox.commands)
