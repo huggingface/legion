@@ -2,6 +2,17 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-14 · HF Sandbox images and users
+
+The Hub client now uses [sbx-server 0.9.0](https://github.com/huggingface/sandbox-server/releases/tag/v0.9.0).
+Even public HF Sandboxes run commands and file transfers as one unprivileged user.
+Rebuild images that expect root to install packages or create top-level directories.
+Make the task workdir, `/logs`, `/installed-agent` and the upload target `/tests` writable.
+Omit task user overrides. Tasks requiring different accounts need another backend.
+
+For restricted access, bake the harness into the image and set the policy on
+`[environment]`. See [Network policies](tasks.md#network-policies).
+
 ## 2026-12-07 · `legion export` options
 
 `legion export` now takes five options ([export](export.md)):

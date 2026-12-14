@@ -184,19 +184,56 @@ unless set explicitly via `[environment.env]`.
   unpacks test assets or runs the suite, so a broken verifier image still scores 0. Validate
   the image with the oracle or a minimal real submission, and check the verifier output shows
   the tests ran.
-- **Restrict the agent phase, not the environment.** `network_mode = "allowlist"` under
-  `[environment]` applies from container start, so it also blocks Harbor's agent setup, such
-  as installing the harness (`nvm` and Pi). Put `network_mode` and `allowed_hosts` under
-  `[agent]` and leave `[environment]` public: Harbor applies the agent's policy after setup,
-  before the first turn, and a backend that can't switch policies after start rejects the
-  task rather than run it unrestricted. Legion adds the inference host and its resources'
-  hosts, such as the board's, itself.
 
-  ```toml
-  [agent]
-  network_mode = "allowlist"
-  allowed_hosts = ["pypi.org", "files.pythonhosted.org"]  # what the task needs
-  ```
+### Network policies
+
+For backends that switch policy after setup, such as Podman and Docker, leave
+`[environment]` public if Harbor needs to download the harness. Restrict the agent in
+`task.toml` for its turns. Legion adds the inference and resource hosts, including the board.
+
+```toml
+[agent]
+network_mode = "allowlist"
+allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
+```
+
+**HF Sandbox uses one policy per sandbox from creation through shutdown.** Set it in
+`[environment]`. Omit phase overrides or make them match the baseline. Harbor rejects
+a public setup followed by a restricted agent, or a shared verifier that needs different
+access. To run Pi with only the model and resource hosts and grade offline, add these
+settings to the task's existing sections and list the files to grade in `artifacts`.
+
+```toml
+[environment]
+network_mode = "allowlist"
+allowed_hosts = []
+
+[verifier]
+environment_mode = "separate"
+
+[verifier.environment]
+network_mode = "no-network"
+```
+
+- `public` is the default. `no-network` blocks outbound connections, including loopback.
+  A remote model needs egress, so use `allowlist` for its sandbox. Legion adds its hosts
+  to the agent sandbox's allowlist at startup. A shared verifier has that same access.
+  A separate verifier inherits the task's baseline without Legion's agent hosts unless
+  it sets its own `[verifier.environment]`. An empty effective list blocks all egress.
+- Allow exact hostnames, IPv4 or IPv6 addresses and CIDR ranges. Wildcards, URLs and
+  ports are unsupported. [HF Sandbox](https://huggingface.co/docs/huggingface_hub/en/concepts/sandbox#network-policies)
+  resolves names once at startup and allows TCP to those addresses on any port.
+  The limit is 1,024 rules after resolution.
+- Bake the harness and system dependencies into the image for restricted setup.
+  Legion skips Harbor's online Pi install when `node` is on `PATH` and `pi --version`
+  prints exactly `1.5.0` (`@earendil-works/pi-coding-agent@1.5.0`, Node 22.19.0 or
+  newer). Otherwise Harbor tries to install with curl, nvm and npm. MCP tasks still
+  use Harbor's adapter installation and version checks.
+- Even with public access, HF Sandbox runs setup, file transfers and commands as one
+  unprivileged user. Omit `user`. Switching accounts is unsupported and prevents
+  allowlisted connections. Provide Bash, GNU tar, gzip and writable directories for
+  the task workdir, `/logs`, `/installed-agent` and `/tests` when Harbor uploads tests.
+  Legion installs its tools under `/sbx/home`. Install Python 3 in the image for them.
 
 ## Grade in the verifier
 
@@ -243,9 +280,9 @@ JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
 
 Upstream judge adapters mostly use shared mode and a public network ([omnimath][h-omnimath]):
 the verifier then runs in the agent's container with open egress. We recommend separate and
-allowlist instead, so nothing the agent left behind can reach the judge key. Harbor 0.25.0,
-Legion's pin, enforces `allowlist` on the `podman`, `docker` and `e2b` backends; `hf-sandbox`
-rejects it.
+allowlist instead, so nothing the agent left behind can reach the judge key. On
+`hf-sandbox`, put the judge's allowlist in `[verifier.environment]` so it applies from
+startup, and omit the phase override under `[verifier]` (see [Network policies](#network-policies)).
 
 References, pinned to Harbor 0.25.0 (`fdba28f`), the version Legion runs:
 

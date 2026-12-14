@@ -1,7 +1,6 @@
 # Controller as an HF Job (job mode)
 
-The Space deployment (`scripts/deploy-space.sh`) is unsupported: its build cannot install the
-private msgboard (Dockerfile.controller).
+Use an HF Job for the controller. The Space deployment (`scripts/deploy-space.sh`) is unsupported.
 
 ## Why
 
@@ -86,7 +85,8 @@ container and the proxy URL is `https://<JOB_ID>--<port>.hf.jobs`. The controlle
 both URLs itself, with no Hub call and no second launch step. It logs them at start and
 reports them in `/healthz` (`public_url`, `status_url`). `LEGION_PUBLIC_URL` overrides.
 
-Publishing requires Git access to the private `huggingface/msgboard` dependency.
+Publishing fetches the pinned [msgboard](https://github.com/huggingface/msgboard) dependency
+from its public Git repository.
 The publication includes `harbor-deps.tar`, so jobs install the pinned dependencies
 without needing your GitHub credentials. Workers bootstrap from a stock
 `node:22-bookworm` image and download the wheel from the bucket.

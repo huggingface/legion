@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Deploy the controller to a public Docker Space and configure it.
-# Unsupported for now: the build cannot install msgboard (private), see Dockerfile.controller;
-# run the controller as an HF Job instead (scripts/deploy-job.sh, docs/deploy-job.md).
+# Unsupported. Run the controller as an HF Job (scripts/deploy-job.sh, docs/deploy-job.md).
 #   scripts/deploy-space.sh <wheel-url> <space-id>     e.g. <your-username>/legion
 # JOB_LABELS sets the deployment-wide worker job labels (default experiment=legion-m1).
 # Needs HF_TOKEN and LEGION_TOKEN in the environment; values are never
