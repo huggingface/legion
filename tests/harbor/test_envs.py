@@ -9,6 +9,8 @@ import importlib.metadata
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +23,7 @@ from harbor.environments.base import ExecResult
 from harbor.environments.docker import docker, runtime
 from harbor.environments.factory import EnvironmentFactory
 from harbor.environments.tar_transfer import pack_dir_to_bytes
-from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPolicy
+from harbor.models.task.config import EnvironmentConfig, MCPServerConfig, NetworkMode, NetworkPolicy
 from harbor.models.task.id import GitTaskId
 from harbor.models.trial.config import EnvironmentConfig as TrialEnvironmentConfig
 from harbor.models.trial.paths import TrialPaths
@@ -67,7 +69,10 @@ async def test_namespace_and_token_reach_sandbox_create(
 class Sandbox:
     """Record the Hub requests without launching a Job."""
 
-    def __init__(self, version=PI_VERSION):
+    def __init__(self, version=PI_VERSION, *, node=True, writable=True):
+        self.node = node
+        self.writable = writable
+        self.killed = False
         self.version = version
         self.commands = []
         self.files = self
@@ -75,12 +80,12 @@ class Sandbox:
         self.networks = []
 
     def create(self, **kwargs):
-        self.networks.append(kwargs["network"])
+        self.networks.append(kwargs.get("network"))
         self.options = kwargs
         return self
 
     def kill(self):
-        pass
+        self.killed = True
 
     def read(self, path):
         return self.archive
@@ -90,22 +95,30 @@ class Sandbox:
 
     def write(self, path, data):
         self.uploads.append(path)
+        self.last_upload = data
 
     def run(self, argv, **kwargs):
         assert argv[:2] == ["/bin/bash", "-c"]
         command = argv[2]
         self.commands.append(command)
+        if not self.writable and command.startswith("mkdir -p /logs"):
+            return SandboxCommandResult(1, "", "Permission denied")
+        if "command -v node" in command and not self.node:
+            return SandboxCommandResult(1, "", "")
+        if "pi --print" in command:
+            self.pi_env = kwargs["env"]
         if "pi --version" in command and "npm" not in command:
             return SandboxCommandResult(0 if self.version else 127, f"{self.version}\n", "")
         return SandboxCommandResult(0, "", "")
 
 
-def sandbox_env(tmp_path, policy):
+def sandbox_env(tmp_path, policy, *, implementation=ENVIRONMENTS["hf-sandbox"], **kwargs):
     return EnvironmentFactory.create_environment_from_config(
-        TrialEnvironmentConfig(type="hf-sandbox", import_path=ENVIRONMENTS["hf-sandbox"]),
+        TrialEnvironmentConfig(type="hf-sandbox", import_path=implementation),
         environment_dir=tmp_path / "environment", environment_name="t", session_id="s",
         trial_paths=TrialPaths(tmp_path / "trial"),
-        task_env_config=EnvironmentConfig(docker_image="python:3.12"), network_policy=policy)
+        task_env_config=EnvironmentConfig(docker_image="python:3.12"), network_policy=policy,
+        **kwargs)
 
 
 HOSTS = ["example.org", "192.0.2.1", "2001:db8::1", "192.0.2.0/24", "2001:db8::/32"]
@@ -135,9 +148,51 @@ async def test_sandbox_network(monkeypatch, tmp_path, mode, hosts, network):
     assert sandbox.commands[-1] == "true"
     with pytest.raises(ValueError, match="cannot switch users"):
         await env.exec("true", user=1001)
-    (tmp_path / "tests").mkdir()
-    await env.upload_dir(tmp_path / "tests", "/tests")
-    assert "--no-overwrite-dir" in sandbox.commands[-1] and sandbox.uploads
+
+
+async def test_sandbox_log_dir_failure_kills_job(monkeypatch, tmp_path):
+    sandbox = Sandbox(writable=False)
+    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
+    env = sandbox_env(tmp_path, NetworkPolicy(), auto_mounts=[
+        {"type": "bind", "source": str(tmp_path), "target": "/logs/agent"}])
+    with pytest.raises(RuntimeError, match="writable Harbor log directories.*Permission denied"):
+        await env.start(force_build=False)
+    assert sandbox.killed
+
+
+@pytest.mark.skipif(not shutil.which("tar") or not shutil.which("bash"), reason="needs tar and bash")
+@pytest.mark.parametrize("empty", [True, False])
+async def test_sandbox_upload_preserves_sticky_target(monkeypatch, tmp_path, empty):
+    sandbox = Sandbox()
+    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
+    env = sandbox_env(tmp_path, NetworkPolicy())
+    await env.start(force_build=False)
+    source, target = tmp_path / "source", tmp_path / "uploaded tests"
+    source.mkdir()
+    target.mkdir()
+    target.chmod(0o1777)
+    if not empty:
+        (source / "test.sh").write_text("exit 0")
+        (source / "test.sh").chmod(0o755)
+        (source / "nested/empty").mkdir(parents=True)
+        (source / "nested/.hidden").write_text("data")
+        (source / "link").symlink_to("nested/.hidden")
+    await env.upload_dir(source, str(target))
+    # Run the real extraction command locally. Skip the archive root even when the
+    # test user owns the target and GNU tar could chmod it without an error.
+    archive = tmp_path / "upload.tar.gz"
+    archive.write_bytes(sandbox.last_upload)
+    command = sandbox.commands[-1].replace(sandbox.uploads[-1], shlex.quote(str(archive)))
+    assert "--strip-components=1" in command
+    await asyncio.to_thread(subprocess.run, ["bash", "-c", command], check=True)
+    assert target.stat().st_mode & 0o7777 == 0o1777
+    assert not archive.exists()
+    if empty:
+        assert not list(target.iterdir())
+    else:
+        assert os.access(target / "test.sh", os.X_OK)
+        assert (target / "nested/empty").is_dir()
+        assert (target / "link").is_symlink() and (target / "link").read_text() == "data"
 
 
 def test_sandbox_rejects_wildcards_before_start(tmp_path):
@@ -145,21 +200,72 @@ def test_sandbox_rejects_wildcards_before_start(tmp_path):
         sandbox_env(tmp_path, NetworkPolicy(network_mode="allowlist", allowed_hosts=["*.org"]))
 
 
-@pytest.mark.parametrize("version, installed", [
-    (PI_VERSION, True), (PI_VERSION + "0", False), (None, False),
+@pytest.mark.parametrize("version, node, installed", [
+    (PI_VERSION, True, True), (PI_VERSION + "0", True, False),
+    (None, True, False), (PI_VERSION, False, False),
 ])
-async def test_preinstalled_pi(monkeypatch, tmp_path, version, installed):
-    sandbox = Sandbox(version)
+async def test_preinstalled_pi(monkeypatch, tmp_path, version, node, installed):
+    sandbox = Sandbox(version, node=node)
     monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
     env = sandbox_env(tmp_path, NetworkPolicy(network_mode="no-network"))
     await env.start(force_build=False)
     pi = LegionPi(logs_dir=tmp_path / "logs", model_name="m", version=PI_VERSION)
     await pi.setup(env)
+    assert pi.extra_env.get("PI_OFFLINE") == ("1" if installed else None)
     if installed:
         assert not any(tool in cmd for cmd in sandbox.commands for tool in ("curl", "nvm", "npm"))
     else:
         assert any(f"npm install -g --ignore-scripts @earendil-works/pi-coding-agent@{PI_VERSION}"
                    in cmd for cmd in sandbox.commands)
+
+
+async def test_pi_skip_requires_legion_hf_sandbox(monkeypatch, tmp_path):
+    sandbox = Sandbox()
+    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
+    env = sandbox_env(tmp_path, NetworkPolicy(), implementation=None)
+    assert not isinstance(env, HFSandbox)
+    await env.start(force_build=False)
+    pi = LegionPi(logs_dir=tmp_path / "logs", model_name="m", version=PI_VERSION)
+    await pi.setup(env)
+    assert any("npm install -g" in cmd for cmd in sandbox.commands)
+    assert "PI_OFFLINE" not in pi.extra_env
+
+
+async def test_pi_mcp_uses_harbor_installer(monkeypatch, tmp_path):
+    sandbox = Sandbox()
+    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
+    env = sandbox_env(tmp_path, NetworkPolicy())
+    await env.start(force_build=False)
+    servers = [MCPServerConfig(name="test", transport="stdio", command="test")]
+    pi = LegionPi(logs_dir=tmp_path / "logs", model_name="m", version=PI_VERSION,
+                  mcp_servers=servers)
+    # Harbor 0.25 rejects Pi 1.5.0 before installation. A supported version installs both.
+    with pytest.raises(RuntimeError, match="Pi MCP adapter"):
+        await pi.setup(env)
+    compatible = LegionPi(logs_dir=tmp_path / "logs", model_name="m", version="0.85.0",
+                          mcp_servers=servers)
+    await compatible.setup(env)
+    assert any("npm install -g" in cmd and "pi-mcp-adapter@" in cmd for cmd in sandbox.commands)
+
+
+@pytest.mark.parametrize("section, user", [
+    ("agent", '"root"'), ("verifier", "0"), ("steps.agent", "1000"), ("steps.verifier", '"ant"'),
+])
+async def test_sandbox_rejects_task_user_before_start(tmp_path, section, user):
+    task = tmp_path / "task"
+    step = section.startswith("steps.")
+    directory = task / "steps/first" if step else task
+    (directory / "tests").mkdir(parents=True)
+    (directory / "tests/test.sh").write_text("exit 0")
+    (directory / "instruction.md").write_text("Test")
+    steps = '[[steps]]\nname = "first"\n' if step else ""
+    (task / "task.toml").write_text(
+        '[environment]\ndocker_image = "python:3.12"\n'
+        f'{steps}[{section}]\nuser = {user}\n')
+    config = launch.TrialConfig(task=launch.TaskConfig(path=task), trials_dir=tmp_path,
+                                environment=TrialEnvironmentConfig(type="hf-sandbox"))
+    with pytest.raises(ValueError, match=re.escape(f"task.toml [{section}] user")):
+        await launch.Trial.create(config)
 
 
 @pytest.mark.parametrize("baseline, verifier, expected", [
@@ -200,7 +306,7 @@ async def test_sandbox_trial_policy(monkeypatch, tmp_path, baseline, verifier, e
     result = await trial.run()
     assert not result.exception_info
     assert sandbox.networks == [{"allow": config.agent.extra_allowed_hosts}, expected]
-    assert any("pi --print" in cmd for cmd in sandbox.commands)
+    assert sandbox.pi_env["PI_OFFLINE"] == "1"
     assert not any("npm" in cmd or "nvm" in cmd for cmd in sandbox.commands)
     assert any("tar " in cmd and "-C /tests" in cmd for cmd in sandbox.commands)
     assert "/sbx/home/legion-tools.tar.gz" in sandbox.uploads

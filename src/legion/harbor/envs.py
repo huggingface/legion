@@ -456,7 +456,7 @@ class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
         user = self._resolve_user(user)
         if user is not None and str(user) not in ("root", "0"):
             raise ValueError(f"HF Sandbox cannot switch users to {user!r}. "
-                             "Omit user to run as the sandbox user.")
+                             "Remove user from task.toml [agent], [verifier] and step overrides.")
         return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec,
                                   user="root")  # resolved here: Harbor's default_user not again
 
@@ -467,10 +467,11 @@ class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
         buffer = await asyncio.to_thread(pack_dir_to_bytes, source_dir, compress=True)
         await asyncio.to_thread(sandbox.files.write, remote_tar, buffer.getvalue())
         tar, target = shlex.quote(remote_tar), shlex.quote(target_dir)
-        # The archive includes ".". Do not try to chmod or retime a writable
-        # image-owned directory (e.g. /tests) as the unprivileged sandbox user.
+        # Harbor packs "." and "./...". Strip that component to skip the root entry:
+        # GNU tar 1.35 still tries to chmod a sticky /tests with --no-overwrite-dir alone.
         result = await self.exec(
-            f"mkdir -p {target} && tar --no-same-owner --no-overwrite-dir -xzf {tar} -C {target}"
+            f"mkdir -p {target} && tar --no-same-owner --no-overwrite-dir "
+            f"--strip-components=1 -xzf {tar} -C {target}"
             f" && rm -f {tar}", timeout_sec=120, user="root")
         if result.return_code != 0:
             raise RuntimeError(f"Failed to extract upload archive into {target_dir!r}: "

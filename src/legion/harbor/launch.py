@@ -47,7 +47,7 @@ from .resources import Resources, for_backend
 from .results import now, safe_error, write_json
 from .sources import download_task, resolve_task
 from .tools.bundle import build_tool_bundle
-from .tools.setup import SANDBOX_TOOLS_MANIFEST, TOOLS_MANIFEST, attach_tool_setup
+from .tools.setup import attach_tool_setup, tools_root
 from .verifier import VERIFIER, scrub_trial, secret_values, shielded
 
 
@@ -57,14 +57,27 @@ class Trial(HarborTrial):
     @staticmethod
     async def _load_task(config: TrialConfig):
         task, download = await HarborTrial._load_task(config)
+        if config.environment.type != "hf-sandbox":
+            return task, download
+
+        sections = [task.config, *(task.config.steps or [])]
+        for section in sections:
+            for phase in ("agent", "verifier"):
+                if getattr(section, phase).user is not None:
+                    prefix = "" if section is task.config else "steps."
+                    raise ValueError(
+                        f"HF Sandbox cannot switch users. Remove task.toml [{prefix}{phase}] user "
+                        "or choose a backend that supports separate accounts."
+                    )
+
         baseline = task.config.environment
-        if config.environment.type == "hf-sandbox" and baseline.network_mode == NetworkMode.ALLOWLIST:
+        if baseline.network_mode == NetworkMode.ALLOWLIST:
             # Harbor 0.25 compares the agent phase (including Legion's inference and
             # resource hosts) with the startup policy. Only extend an explicit allowlist.
             # Keep the original baseline in separate verifiers that inherit the image.
             # A docker_image on verifier.environment would imply bundled tests.
             if task.config.verifier.environment is None:
-                for section in [task.config, *(task.config.steps or [])]:
+                for section in sections:
                     verifier = section.verifier
                     if (verifier.environment_mode == VerifierEnvironmentMode.SEPARATE
                             and verifier.environment is None):
@@ -159,7 +172,7 @@ def build_trial_config(
             env={
                 **harness.mask,
                 key_name: api_key,
-                "LEGION_TOOLS_MANIFEST": SANDBOX_TOOLS_MANIFEST if sandbox else TOOLS_MANIFEST,
+                "LEGION_TOOLS_MANIFEST": f"{tools_root(backend)}/manifest.json",
             },
             extra_allowed_hosts=sorted(
                 {urlsplit(agent_url(u, backend)).hostname for u in inference.endpoints}

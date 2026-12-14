@@ -4,13 +4,10 @@ import asyncio
 
 from harbor.trial.hooks import TrialEvent
 
-from ..envs import HFSandbox
 
-TOOLS_ROOT = "/opt/legion-tools"
-# sbx-server 0.9 runs even setup as an unprivileged user, with ~/.local/bin on PATH.
-SANDBOX_TOOLS_ROOT = "/sbx/home/legion-tools"
-TOOLS_MANIFEST = f"{TOOLS_ROOT}/manifest.json"
-SANDBOX_TOOLS_MANIFEST = f"{SANDBOX_TOOLS_ROOT}/manifest.json"
+def tools_root(backend):
+    # sbx-server 0.9 runs even setup as an unprivileged user, with ~/.local/bin on PATH.
+    return "/sbx/home/legion-tools" if backend == "hf-sandbox" else "/opt/legion-tools"
 
 
 def attach_tool_setup(trial, bundle):
@@ -24,9 +21,9 @@ def attach_tool_setup(trial, bundle):
             environment = trial.agent_environment
             agent = trial.agent
             await agent.ensure_system_dependencies(environment, ("python3",))
-            sandbox = isinstance(environment, HFSandbox)
-            root = SANDBOX_TOOLS_ROOT if sandbox else TOOLS_ROOT
-            bindir = "/sbx/home/.local/bin" if sandbox else "/usr/local/bin"
+            backend = trial.config.environment.type
+            root = tools_root(backend)
+            bindir = "/sbx/home/.local/bin" if backend == "hf-sandbox" else "/usr/local/bin"
             await environment.upload_file(bundle.archive, f"{root}.tar.gz")
             await agent.exec_as_root(
                 environment,

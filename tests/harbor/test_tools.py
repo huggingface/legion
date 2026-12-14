@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from harbor.models.trial.config import TaskConfig, TrialConfig
 from harbor.trial.hooks import TrialEvent
 
 from legion.harbor.instructions import build_agent_instructions
@@ -120,6 +121,7 @@ async def test_setup_hook_is_generic_and_runs_once(tools):
     )
     environment = SimpleNamespace(upload_file=AsyncMock())
     trial = SimpleNamespace(
+        config=TrialConfig(task=TaskConfig(path=tools)),
         agent=agent,
         agent_environment=environment,
         add_hook=lambda event, callback: callbacks.update({event: callback}),
@@ -143,6 +145,7 @@ async def test_setup_failure_propagates(tools):
         extra_env={},
     )
     trial = SimpleNamespace(
+        config=TrialConfig(task=TaskConfig(path=tools)),
         agent=agent,
         agent_environment=SimpleNamespace(upload_file=AsyncMock()),
         add_hook=lambda event, callback: callbacks.update({event: callback}),
