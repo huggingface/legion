@@ -27,9 +27,8 @@ ROLE_LABEL = "legion-role"
 GROUP_LABEL = "legion-group"
 DEFAULT_GROUP = "legion"
 
-# As the workers' (legion.controller.jobs): msgboard is private on GitHub (a job cannot clone it),
-# so its wheel and uv.lock's versions come in harbor-deps.tar next to legion's wheel
-# (scripts/publish-wheel.sh); uv installs legion with those pins and msgboard's wheel.
+# scripts/publish-wheel.sh bundles the public msgboard dependency and uv.lock pins in
+# harbor-deps.tar so the controller and workers install the same versions without Git.
 _BOOTSTRAP = r"""set -euo pipefail
 t0=$(date +%s)
 python3 -m pip install -q --no-cache-dir --root-user-action=ignore huggingface_hub uv

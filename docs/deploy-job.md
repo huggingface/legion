@@ -1,6 +1,9 @@
 # Controller as an HF Job (job mode)
 
 Use an HF Job for the controller. The Space deployment (`scripts/deploy-space.sh`) is unsupported.
+Its `python:3.12-slim` build runs pip directly and lacks Git to fetch the public
+[msgboard](https://github.com/huggingface/msgboard) dependency. The Job bootstrap
+uses the wheel built during publication.
 
 ## Why
 
@@ -85,10 +88,8 @@ container and the proxy URL is `https://<JOB_ID>--<port>.hf.jobs`. The controlle
 both URLs itself, with no Hub call and no second launch step. It logs them at start and
 reports them in `/healthz` (`public_url`, `status_url`). `LEGION_PUBLIC_URL` overrides.
 
-Publishing fetches the pinned [msgboard](https://github.com/huggingface/msgboard) dependency
-from its public Git repository.
-The publication includes `harbor-deps.tar`, so jobs install the pinned dependencies
-without needing your GitHub credentials. Workers bootstrap from a stock
+Publishing bundles the msgboard wheel and dependency constraints in `harbor-deps.tar`
+so every job installs the same versions. Workers bootstrap from a stock
 `node:22-bookworm` image and download the wheel from the bucket.
 
 Every secret named by a spec, including model `api_key_env` values, must be in the

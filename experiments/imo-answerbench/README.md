@@ -6,7 +6,16 @@ Copyright 2025 Google LLC and the IMO-Bench authors. Upstream software is Apache
 
 ## Network backend
 
-The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent and verifier. Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `team.yaml` and `solo.yaml` with `podman` (default) or local `--environment.backend docker`, passing a reachable model server with `--inference.urls`. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
+The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent and verifier.
+These phase overrides change the public startup policy. HF Sandbox uses a static
+policy, so Harbor reports `cannot change network policy`. See
+[Network policies](../../docs/tasks.md#network-policies) for how to configure the
+agent and a separate verifier at creation.
+
+Use `team.yaml` and `solo.yaml` with Podman (default) or local `--environment.backend docker`
+and a reachable model server via `--inference.urls`. Use the `hf-jobs-*.yaml` specs only
+with `legion serve` to start a model server. Launching those specs directly selects
+the incompatible HF Sandbox configuration.
 
 ## Prerequisites and cost
 

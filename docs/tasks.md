@@ -198,10 +198,12 @@ allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
 ```
 
 **HF Sandbox uses one policy per sandbox from creation through shutdown.** Set it in
-`[environment]`. Omit phase overrides or make them match the baseline. Harbor rejects
-a public setup followed by a restricted agent, or a shared verifier that needs different
-access. To run Pi with only the model and resource hosts and grade offline, add these
-settings to the task's existing sections and list the files to grade in `artifacts`.
+`[environment]` and omit the agent override. For a shared verifier, omit
+`network_mode` and `allowed_hosts` in `[verifier]` and any step overrides. The verifier
+shares the agent's effective policy, including hosts Legion adds at launch. Copying
+the task's allowlist into `[verifier]` leaves out those hosts and Harbor rejects the
+policy change. To run Pi with only the model and resource hosts and grade offline,
+list the files to grade in `artifacts` and use a separate verifier.
 
 ```toml
 [environment]
@@ -223,16 +225,23 @@ network_mode = "no-network"
 - Allow exact hostnames, IPv4 or IPv6 addresses and CIDR ranges. Wildcards, URLs and
   ports are unsupported. [HF Sandbox](https://huggingface.co/docs/huggingface_hub/en/concepts/sandbox#network-policies)
   resolves names once at startup and allows TCP to those addresses on any port.
-  The limit is 1,024 rules after resolution.
+  The limit is 1,024 rules after resolution. Loopback also needs an allowlist entry.
+  For a local TCP server on IPv4, include `127.0.0.1` in `allowed_hosts`. Otherwise
+  even a connection to a listening server on that address gets `EACCES`.
 - Bake the harness and system dependencies into the image for restricted setup.
-  Legion skips Harbor's online Pi install when `node` is on `PATH` and `pi --version`
-  prints exactly `1.5.0` (`@earendil-works/pi-coding-agent@1.5.0`, Node 22.19.0 or
-  newer). Otherwise Harbor tries to install with curl, nvm and npm. MCP tasks still
-  use Harbor's adapter installation and version checks.
+  Only on `hf-sandbox`, Legion skips Harbor's online Pi install and sets `PI_OFFLINE=1`
+  when `node` is on `PATH`, `pi --version` prints exactly `1.5.0`, and the task has no
+  MCP servers. Bake in `@earendil-works/pi-coding-agent@1.5.0` and Node 22.19.0 or newer.
+  Offline mode disables automatic network activity. Model requests still need access.
+- Pi tasks with MCP servers always use Harbor's online installer. Harbor 0.25.0's MCP
+  adapter rejects Pi 1.5.0 before installation. Even a compatible version needs public
+  setup for curl, nvm and npm, which HF Sandbox cannot combine with a restricted agent.
+  Use a backend that can change policy after setup for that combination.
 - Even with public access, HF Sandbox runs setup, file transfers and commands as one
-  unprivileged user. Omit `user`. Switching accounts is unsupported and prevents
-  allowlisted connections. Provide Bash, GNU tar, gzip and writable directories for
-  the task workdir, `/logs`, `/installed-agent` and `/tests` when Harbor uploads tests.
+  unprivileged user (UID 20000). Omit `user` in `[agent]`, `[verifier]` and step
+  overrides. Legion rejects these settings before starting a sandbox. Provide Bash,
+  GNU tar, gzip and writable directories for the task workdir, `/logs`, `/installed-agent`
+  and `/tests` when Harbor uploads tests.
   Legion installs its tools under `/sbx/home`. Install Python 3 in the image for them.
 
 ## Grade in the verifier
@@ -492,6 +501,10 @@ See [local usage](local.md) for launching and inspecting a run, and
 [escape-room](../experiments/escape-room/) for an existing task integration.
 
 ## s3-aggregation
+
+> [!WARNING]
+> The [pinned image](../experiments/s3-aggregation/README.md) needs a rebuild for
+> unprivileged HF Sandbox setup before you can run this recipe.
 
 The [s3-aggregation dataset](https://huggingface.co/datasets/HuggingFaceSwarms/s3-aggregation)
 adapts the information-aggregation task of [s³](https://arxiv.org/abs/2611.08615): each of N

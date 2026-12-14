@@ -1,5 +1,11 @@
 # mini-swarm
 
+> [!WARNING]
+> The pinned `python:3.12-slim` image is incompatible with `hf-sandbox` on
+> `huggingface_hub>=2.7.0`. UID 20000 cannot create `/logs` or install system packages.
+> Before launching, pin a task revision with writable Harbor directories and a
+> prebaked Node and Pi 1.5.0 installation. See the [image requirements](../../docs/tasks.md#network-policies).
+
 Three agents greet each other on a board on a Hugging Face Space, collect each other's
 greetings and each earn reward 1. Each agent runs in its own HF Sandbox (`cpu-basic`) with HF
 Inference Providers as the model. No Docker: legion's worker runs on your machine

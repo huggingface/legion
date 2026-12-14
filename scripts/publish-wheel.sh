@@ -5,11 +5,9 @@
 # Uploads to <bucket-dir>/<git short sha>[-dirty]/<wheel> and prints that hf:// URL, which is
 # what the controller's LEGION_WHEEL_URL should hold. One directory per revision, so a
 # relaunched worker never picks up a newer wheel than the controller was configured with.
-# Next to it harbor-deps.tar (the controller job and every worker need it, controller/jobdeploy.py
-# and controller/jobs.py; the Space build too, scripts/deploy-space.sh): the msgboard wheel (a
-# private GitHub dependency a job cannot clone; built here with your git credentials) and
-# constraints.txt, uv.lock's versions, so the controller and every worker of a run install the
-# same ones.
+# Publish harbor-deps.tar alongside the wheel. Build msgboard once from its pinned public Git
+# revision and bundle it with constraints.txt from uv.lock. The controller and workers install
+# the same versions without cloning the repository in each job.
 # --harbor is accepted and ignored.
 set -euo pipefail
 USAGE="usage: scripts/publish-wheel.sh hf://buckets/<namespace>/<bucket>/<dir>"

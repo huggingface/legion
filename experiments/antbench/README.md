@@ -1,5 +1,12 @@
 # antbench
 
+> [!WARNING]
+> The pinned tasks require a separate user. HF Sandbox runs every command as UID 20000
+> with `huggingface_hub>=2.7.0`, so Legion rejects these tasks before starting a sandbox.
+> Use a backend that supports user switching, or pin tasks that work under one UID with
+> [writable directories and prebaked Node and Pi](../../docs/tasks.md#network-policies).
+> The HF Jobs recipe below cannot run as pinned.
+
 Ten agents play one [AntBench](https://huggingface.co/spaces/HuggingFaceSwarms/AntBench) game
 together: each controls one ant, and the ants must carry a heavy load to its goal in a world
 that runs in real time and does not wait for them. A game lasts at most one hour of game time

@@ -42,8 +42,7 @@ HfApi().download_bucket_files(f"{ns}/{name}", [(path, sys.argv[2])], raise_on_mi
 }
 WHEEL=/opt/wheels/$(basename "$LEGION_WHEEL_URL")
 fetch "$LEGION_WHEEL_URL" "$WHEEL"
-# msgboard is private on GitHub (a job cannot clone it): its wheel, and uv.lock's versions for
-# every worker of the run, come next to legion's wheel
+# Every worker installs the same prebuilt msgboard wheel and uv.lock pins as the controller.
 fetch "${LEGION_WHEEL_URL%/*}/harbor-deps.tar" /opt/wheels/harbor-deps.tar || {
   echo "bootstrap: no harbor-deps.tar next to the wheel: scripts/publish-wheel.sh" >&2
   exit 1; }

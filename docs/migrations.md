@@ -4,11 +4,17 @@ Spec changes that need you to edit a spec or a stored swarm, newest first.
 
 ## 2026-12-14 · HF Sandbox images and users
 
-The Hub client now uses [sbx-server 0.9.0](https://github.com/huggingface/sandbox-server/releases/tag/v0.9.0).
-Even public HF Sandboxes run commands and file transfers as one unprivileged user.
-Rebuild images that expect root to install packages or create top-level directories.
-Make the task workdir, `/logs`, `/installed-agent` and the upload target `/tests` writable.
-Omit task user overrides. Tasks requiring different accounts need another backend.
+`huggingface_hub>=2.7.0` brings [sbx-server 0.9.0](https://github.com/huggingface/sandbox-server/releases/tag/v0.9.0).
+Even public HF Sandboxes run setup, commands and file transfers as unprivileged UID 20000.
+The pinned HF Sandbox recipes for these experiments cannot run as written.
+
+- [mini-swarm](../experiments/mini-swarm/) and [s3-aggregation](../experiments/s3-aggregation/)
+  use stock Python images. Pin a task revision with Node 22.19.0 or newer and
+  `@earendil-works/pi-coding-agent@1.5.0` on `PATH`. Make the task workdir, `/logs`,
+  `/installed-agent` and the upload target `/tests` writable by UID 20000.
+- [antbench](../experiments/antbench/) also needs a separate user. Choose a backend that
+  supports user switching or adapt the task for one UID and the same image requirements.
+  Legion rejects any `user` in agent or verifier sections, including step overrides.
 
 For restricted access, bake the harness into the image and set the policy on
 `[environment]`. See [Network policies](tasks.md#network-policies).

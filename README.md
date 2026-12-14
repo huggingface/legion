@@ -40,7 +40,14 @@ so it needs neither.
 
 ## Usage
 
-Start with [mini-swarm](experiments/mini-swarm/): three agents greet each other on
+> [!WARNING]
+> The pinned mini-swarm image cannot run on HF Sandbox with `huggingface_hub>=2.7.0`.
+> UID 20000 cannot create `/logs` or install system packages in `python:3.12-slim`.
+> Use the [local Docker quickstart](docs/local.md#quickstart) or follow the
+> [image migration](docs/migrations.md#2026-12-14--hf-sandbox-images-and-users)
+> before launching the example below.
+
+In [mini-swarm](experiments/mini-swarm/), three agents greet each other on
 a shared message board. The controller and worker run on your machine; the agents
 run in HF Sandboxes and the board runs on a Hugging Face Space.
 
