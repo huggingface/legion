@@ -40,7 +40,6 @@ from pathlib import Path
 from harbor.agents.installed.antigravity_cli import AntigravityCli
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
-from harbor.agents.installed.pi import Pi
 from harbor.models.agent.context import AgentContext
 from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
 
@@ -53,6 +52,7 @@ from .harnesses.pi import (
     COMPACTION_BUDGET_EVENT,
     OUTPUT_BUDGET_EXTENSION_PATH,
     PI_CONFIG_DIR,
+    ImagePi,
     build_output_budget_extension,
     pi_output_capped,
     terminal_pi_error,
@@ -652,9 +652,9 @@ def _default_pi_max_tokens(window: object) -> int | None:
     return None if room < 1 else min(DEFAULT_PI_MAX_TOKENS, room)
 
 
-class LegionPi(TurnServer, Pi):
-    SESSIONS = Pi._SESSIONS_DIRECTORY
-    OUTPUT = Pi._OUTPUT_FILENAME
+class LegionPi(TurnServer, ImagePi):
+    SESSIONS = ImagePi._SESSIONS_DIRECTORY
+    OUTPUT = ImagePi._OUTPUT_FILENAME
     PROCESS = "pi --print"
 
     async def _prepare_turn(self, environment, budget: int | None) -> None:

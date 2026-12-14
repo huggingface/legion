@@ -20,15 +20,20 @@ from harbor.environments import e2b, hf_sandbox, podman
 from harbor.environments.base import ExecResult
 from harbor.environments.docker import docker, runtime
 from harbor.environments.factory import EnvironmentFactory
+from harbor.environments.tar_transfer import pack_dir_to_bytes
 from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPolicy
+from harbor.models.task.id import GitTaskId
 from harbor.models.trial.config import EnvironmentConfig as TrialEnvironmentConfig
 from harbor.models.trial.paths import TrialPaths
+from huggingface_hub import SandboxCommandResult
 
 from legion import secrets_file
 from legion.harbor import envs, launch
 from legion.harbor import podman_compose as compose_wrapper
-from legion.harbor.config import Config
+from legion.harbor.agent import LegionPi
+from legion.harbor.config import PI_VERSION, Config
 from legion.harbor.envs import E2B, ENVIRONMENTS, HFSandbox, sandbox_name
+from legion.harbor.sources import ResolvedTask
 
 EXAMPLES = Path(__file__).parent / "examples"
 
@@ -42,15 +47,8 @@ async def test_namespace_and_token_reach_sandbox_create(
 ):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setattr(secrets_file, "_secrets", {"HF_TOKEN": file_token} if file_token else {})
-    calls = []
-
-    def create(**kw):
-        calls.append(kw)
-        return SimpleNamespace(files=SimpleNamespace(mkdir=lambda path: None))
-
-    monkeypatch.setattr(hf_sandbox.Sandbox, "create", staticmethod(create))
-    monkeypatch.setattr(HFSandbox, "ensure_dirs", lambda self, dirs: _done())
-    monkeypatch.setattr(HFSandbox, "_upload_environment_dir_after_start", lambda self: _done())
+    sandbox = Sandbox()
+    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
     (tmp_path / "environment").mkdir()
     env = EnvironmentFactory.create_environment_from_config(
         TrialEnvironmentConfig(type="hf-sandbox", import_path="legion.harbor.envs:HFSandbox",
@@ -60,51 +58,153 @@ async def test_namespace_and_token_reach_sandbox_create(
         task_env_config=EnvironmentConfig(docker_image="python:3.12"))
     assert isinstance(env, HFSandbox)
     await env.start(force_build=False)
-    (kw,) = calls
+    kw = sandbox.options
     assert (kw["namespace"], kw["token"], kw["image"]) == (namespace, token, "python:3.12")
     assert kw["flavor"] == kwargs.get("flavor", "cpu-basic")
     assert kw["labels"]["name"].startswith("s-")
 
 
-RUN = """runuser -u "$(id -nu {})" -- bash -c "ulimit -Sn $(ulimit -Sn); "'echo "$HOME"'"""
+class Sandbox:
+    """Record the Hub requests without launching a Job."""
+
+    def __init__(self, version=PI_VERSION):
+        self.version = version
+        self.commands = []
+        self.files = self
+        self.uploads = []
+        self.networks = []
+
+    def create(self, **kwargs):
+        self.networks.append(kwargs["network"])
+        self.options = kwargs
+        return self
+
+    def kill(self):
+        pass
+
+    def read(self, path):
+        return self.archive
+
+    def mkdir(self, path):
+        pass
+
+    def write(self, path, data):
+        self.uploads.append(path)
+
+    def run(self, argv, **kwargs):
+        assert argv[:2] == ["/bin/bash", "-c"]
+        command = argv[2]
+        self.commands.append(command)
+        if "pi --version" in command and "npm" not in command:
+            return SandboxCommandResult(0 if self.version else 127, f"{self.version}\n", "")
+        return SandboxCommandResult(0, "", "")
 
 
-@pytest.mark.parametrize("user, default, wrapped", [
-    ("ant", None, RUN.format("ant")),
-    (1001, None, RUN.format(1001)),
-    (None, "ant", RUN.format("ant")),
-    ("root", "ant", 'echo "$HOME"'), (0, None, 'echo "$HOME"'), (None, None, 'echo "$HOME"'),
-])
-async def test_exec_runs_as_the_requested_user(monkeypatch, tmp_path, user, default, wrapped):
-    """Harbor 0.25.0's hf-sandbox runs every command as root: legion's wraps a user's. The
-    upload extracts as root, Harbor's download packs as the default user."""
-    calls = []
-
-    async def exec(self, command, **kw):
-        calls.append((command, kw))
-        return ExecResult(stdout="", stderr="", return_code=0)
-
-    monkeypatch.setattr(hf_sandbox.HFSandboxEnvironment, "exec", exec)
-    (tmp_path / "environment").mkdir()
-    env = EnvironmentFactory.create_environment_from_config(
+def sandbox_env(tmp_path, policy):
+    return EnvironmentFactory.create_environment_from_config(
         TrialEnvironmentConfig(type="hf-sandbox", import_path=ENVIRONMENTS["hf-sandbox"]),
         environment_dir=tmp_path / "environment", environment_name="t", session_id="s",
         trial_paths=TrialPaths(tmp_path / "trial"),
-        task_env_config=EnvironmentConfig(docker_image="python:3.12"))
-    with env.with_default_user(default):
-        await env.exec('echo "$HOME"', cwd="/w", env={"A": "1"}, timeout_sec=5, user=user)
-    assert calls == [(wrapped, {"cwd": "/w", "env": {"A": "1"}, "timeout_sec": 5,
-                                "user": "root"})]
-    if (user, default) != ("ant", None):
-        return
-    calls.clear()  # once: the transfers' user
-    env._sandbox = SimpleNamespace(files=SimpleNamespace(write=lambda *a: None,
-                                                         read=lambda *a: b""))
-    monkeypatch.setattr(hf_sandbox, "extract_dir_from_bytes", lambda *a: None)
+        task_env_config=EnvironmentConfig(docker_image="python:3.12"), network_policy=policy)
+
+
+HOSTS = ["example.org", "192.0.2.1", "2001:db8::1", "192.0.2.0/24", "2001:db8::/32"]
+
+
+@pytest.mark.parametrize("mode, hosts, network", [
+    ("public", [], None), ("no-network", [], "none"),
+    ("allowlist", [], {"allow": []}), ("allowlist", HOSTS, {"allow": HOSTS}),
+])
+async def test_sandbox_network(monkeypatch, tmp_path, mode, hosts, network):
+    sandbox = Sandbox()
+    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
+    policy = NetworkPolicy(network_mode=mode, allowed_hosts=hosts)
+    env = sandbox_env(tmp_path, policy)
+    assert env.capabilities.disable_internet and env.capabilities.network_allowlist
+    assert not env.capabilities.dynamic_network_policy
+    await env.start(force_build=False)
+    assert sandbox.options["network"] == network
+    await env.set_network_policy(policy)
+    other = NetworkPolicy(network_mode="public" if mode != "public" else "no-network")
+    with pytest.raises(ValueError, match="cannot change network policy"):
+        await env.set_network_policy(other)
     with env.with_default_user("ant"):
-        await env.upload_dir(tmp_path / "environment", "/tests")
-        await env.download_dir("/logs/agent", tmp_path / "down")
-    assert [c.split()[0] for c, _ in calls] == ["mkdir", "runuser", "runuser"]
+        with pytest.raises(ValueError, match="cannot switch users"):
+            await env.exec("true")
+        await env.exec("true", user="root")
+    assert sandbox.commands[-1] == "true"
+    with pytest.raises(ValueError, match="cannot switch users"):
+        await env.exec("true", user=1001)
+    (tmp_path / "tests").mkdir()
+    await env.upload_dir(tmp_path / "tests", "/tests")
+    assert "--no-overwrite-dir" in sandbox.commands[-1] and sandbox.uploads
+
+
+def test_sandbox_rejects_wildcards_before_start(tmp_path):
+    with pytest.raises(ValueError, match="wildcard"):
+        sandbox_env(tmp_path, NetworkPolicy(network_mode="allowlist", allowed_hosts=["*.org"]))
+
+
+@pytest.mark.parametrize("version, installed", [
+    (PI_VERSION, True), (PI_VERSION + "0", False), (None, False),
+])
+async def test_preinstalled_pi(monkeypatch, tmp_path, version, installed):
+    sandbox = Sandbox(version)
+    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
+    env = sandbox_env(tmp_path, NetworkPolicy(network_mode="no-network"))
+    await env.start(force_build=False)
+    pi = LegionPi(logs_dir=tmp_path / "logs", model_name="m", version=PI_VERSION)
+    await pi.setup(env)
+    if installed:
+        assert not any(tool in cmd for cmd in sandbox.commands for tool in ("curl", "nvm", "npm"))
+    else:
+        assert any(f"npm install -g --ignore-scripts @earendil-works/pi-coding-agent@{PI_VERSION}"
+                   in cmd for cmd in sandbox.commands)
+
+
+@pytest.mark.parametrize("baseline, verifier, expected", [
+    ("public", "", None), ("no-network", "", None),
+    ("allowlist", 'network_mode = "allowlist"', {"allow": []}),
+    ("allowlist", '[verifier.environment]\nnetwork_mode = "no-network"', "none"),
+])
+async def test_sandbox_trial_policy(monkeypatch, tmp_path, baseline, verifier, expected):
+    """Run-specific hosts belong to the agent sandbox only. A separate verifier
+    inheriting the task image keeps the task's original empty allowlist."""
+    task = tmp_path / "task"
+    (task / "tests").mkdir(parents=True)
+    (task / "tests/test.sh").write_text("exit 0")
+    (task / "instruction.md").write_text("Test")
+    (task / "task.toml").write_text(
+        f'[environment]\ndocker_image = "python:3.12"\nnetwork_mode = "{baseline}"\n'
+        '[agent]\nnetwork_mode = "allowlist"\n'
+        f'[verifier]\nenvironment_mode = "separate"\n{verifier}\n')
+    spec = Config.load(EXAMPLES / "mini-swarm.yaml")
+    source = ResolvedTask(GitTaskId(git_url="https://example.org/test", path=Path("tasks/test"),
+                                     git_commit_id="c" * 40), "c" * 40, "test", task)
+    config = launch.build_trial_config(spec, source, tmp_path, "a", "test", "test-key")
+    config.agent.extra_allowed_hosts.append("board.example.org")
+    if expected is None:
+        with pytest.raises(ValueError, match="cannot change network policy"):
+            await launch.Trial.create(config)
+        return
+    trial = await launch.Trial.create(config)
+    assert trial.agent_environment.network_policy == NetworkPolicy(
+        network_mode="allowlist", allowed_hosts=["router.huggingface.co", "board.example.org"])
+    sandbox = Sandbox()
+    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
+    logs = tmp_path / "remote"
+    logs.mkdir()
+    (logs / "reward.txt").write_text("1")
+    sandbox.archive = pack_dir_to_bytes(logs, compress=True).getvalue()
+    launch.attach_tool_setup(trial, launch.build_tool_bundle(tmp_path, [], tmp_path / "tools.tgz"))
+    result = await trial.run()
+    assert not result.exception_info
+    assert sandbox.networks == [{"allow": config.agent.extra_allowed_hosts}, expected]
+    assert any("pi --print" in cmd for cmd in sandbox.commands)
+    assert not any("npm" in cmd or "nvm" in cmd for cmd in sandbox.commands)
+    assert any("tar " in cmd and "-C /tests" in cmd for cmd in sandbox.commands)
+    assert "/sbx/home/legion-tools.tar.gz" in sandbox.uploads
+    assert config.agent.env["LEGION_TOOLS_MANIFEST"] == "/sbx/home/legion-tools/manifest.json"
 
 
 def test_sandbox_name_is_short_for_a_digest_image():

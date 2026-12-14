@@ -21,9 +21,11 @@ from pathlib import Path
 
 from harbor.constants import MAIN_SERVICE_NAME
 from harbor.environments import e2b, hf_sandbox
+from harbor.environments.capabilities import EnvironmentCapabilities
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.podman import PodmanEnvironment
 from harbor.environments.tar_transfer import pack_dir_to_bytes
+from harbor.models.task.config import NetworkMode
 from harbor.utils.env import is_sensitive_env_key
 
 from legion.redact import Scrubber
@@ -381,31 +383,48 @@ def sandbox_name(session_id: str, image: str) -> str:
 
 
 class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
-    """Harbor 0.25.0's hf-sandbox, whose `Sandbox.create` also gets
-    - `namespace` (`environment.kwargs.namespace`): the user or org the sandboxes run and bill
-      under; unset, the token's owner, as in Harbor;
-    - the HF token through `secret_env()`: a Slurm worker has it in its secrets file, not in
-      os.environ; unset, huggingface_hub's own lookup, as in Harbor.
-    The sandbox keeps both for its later calls (kill cancels the job in its owner's namespace).
-    `exec` runs as the requested user, and `upload_dir` (as root, as on docker) does not keep
-    the files' owner (below)."""
+    """Harbor 0.25.0 with Legion's billing namespace, worker token and static egress policy."""
+
+    @property
+    def capabilities(self) -> EnvironmentCapabilities:
+        # sbx-server resolves exact names once at creation. Wildcards need live DNS.
+        return EnvironmentCapabilities(
+            disable_internet=True,
+            network_allowlist=True,
+            network_allowlist_hostnames=True,
+            network_allowlist_ipv4_addresses=True,
+            network_allowlist_ipv6_addresses=True,
+            network_allowlist_ipv4_cidrs=True,
+            network_allowlist_ipv6_cidrs=True,
+            dynamic_network_policy=False,
+        )
 
     def __init__(self, *args, namespace: str | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self._namespace = namespace
 
     async def start(self, force_build: bool) -> None:
-        # Harbor 0.25.0's HFSandboxEnvironment.start, with `namespace` and `token` added
         image = self.task_env_config.docker_image
         if image is None:
             raise ValueError(
                 "HF Sandbox requires a prebuilt Docker image. "
                 "Set [environment].docker_image in task.toml."
             )
+        match self.network_policy.network_mode:
+            case NetworkMode.PUBLIC:
+                network = None
+            case NetworkMode.NO_NETWORK:
+                network = "none"
+            case NetworkMode.ALLOWLIST:
+                # An empty list denies all connections. The Hub checks the exact policy echo.
+                network = {"allow": self.network_policy.allowed_hosts}
+            case mode:
+                raise ValueError(f"Unsupported HF Sandbox network mode: {mode}")
         self._sandbox = await asyncio.to_thread(
             hf_sandbox.Sandbox.create,
             image=image,
             flavor=self._flavor,
+            network=network,
             idle_timeout=self._idle_timeout,
             forward_hf_token=self._forward_hf_token,
             namespace=self._namespace,
@@ -415,7 +434,12 @@ class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
         try:
             if workdir := self.task_env_config.workdir:
                 await asyncio.to_thread(self._sandbox.files.mkdir, workdir)
-            await self.ensure_dirs(self._mount_targets(writable_only=True))
+            # The image must provide a writable /logs parent. All commands use the
+            # same uid, so no chmod is needed on directories provided by the image.
+            result = await self.ensure_dirs(self._mount_targets(writable_only=True), chmod=False)
+            if result and result.return_code:
+                raise RuntimeError("HF Sandbox needs writable Harbor log directories in the "
+                                   f"image: {result.stderr or result.stdout}")
             await self._upload_environment_dir_after_start()
         except Exception:
             try:  # not left running until its idle timeout
@@ -426,31 +450,28 @@ class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
             raise
 
     async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
-        """Harbor 0.25.0's hf-sandbox ignores `user` and runs every command as root (a task's
-        `[agent] user` too), so a non-root user's command runs under util-linux `runuser`
-        (no login: Harbor's env kept, HOME/USER/LOGNAME the user's; a name, or a uid with a
-        passwd entry). An image without `runuser` (or without the user) fails the command:
-        never root in its place. runuser lowers the soft open-files limit to 1024 (65536 as
-        root in a sandbox): the user's command gets root's back."""
+        # Dedicated sandboxes run every command as one unprivileged uid, including
+        # Harbor's "root" setup calls. runuser cannot switch uid, and switching would
+        # also prevent the allowlist supervisor from checking connect().
         user = self._resolve_user(user)
         if user is not None and str(user) not in ("root", "0"):
-            command = (f"runuser -u \"$(id -nu {shlex.quote(str(user))})\" -- "
-                       f"bash -c \"ulimit -Sn $(ulimit -Sn); \"{shlex.quote(command)}")
+            raise ValueError(f"HF Sandbox cannot switch users to {user!r}. "
+                             "Omit user to run as the sandbox user.")
         return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec,
                                   user="root")  # resolved here: Harbor's default_user not again
 
     async def upload_dir(self, source_dir, target_dir: str) -> None:
-        """Harbor 0.25.0's, extracting with `--no-same-owner`. The archive carries the files'
-        owner on this host, and root in the sandbox cannot take a uid over 65535 (a cluster
-        user's, e.g. 150017), so the verifier's tests (and restored sessions) failed to
-        upload."""
+        """Extract as the sandbox user, ignoring the worker's archive ownership."""
         sandbox = self._require_sandbox()
         remote_tar = f"/tmp/.hb-upload-{uuid.uuid4().hex[:8]}.tar.gz"
         buffer = await asyncio.to_thread(pack_dir_to_bytes, source_dir, compress=True)
         await asyncio.to_thread(sandbox.files.write, remote_tar, buffer.getvalue())
         tar, target = shlex.quote(remote_tar), shlex.quote(target_dir)
-        result = await self.exec(f"mkdir -p {target} && tar --no-same-owner -xzf {tar} -C {target}"
-                                 f" && rm -f {tar}", timeout_sec=120, user="root")
+        # The archive includes ".". Do not try to chmod or retime a writable
+        # image-owned directory (e.g. /tests) as the unprivileged sandbox user.
+        result = await self.exec(
+            f"mkdir -p {target} && tar --no-same-owner --no-overwrite-dir -xzf {tar} -C {target}"
+            f" && rm -f {tar}", timeout_sec=120, user="root")
         if result.return_code != 0:
             raise RuntimeError(f"Failed to extract upload archive into {target_dir!r}: "
                                f"{result.stderr or result.stdout}")

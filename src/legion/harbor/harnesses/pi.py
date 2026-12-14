@@ -5,8 +5,10 @@ import json
 import shlex
 from pathlib import Path
 
+from harbor.agents.installed.pi import Pi
 from harbor.trial.hooks import TrialEvent
 
+from ..config import PI_VERSION
 from ..results import read_agent_text
 
 # Harbor 0.25 writes models.json after AGENT_START and does not expose Pi's
@@ -213,6 +215,28 @@ def build_command_timeout_extension(seconds: float) -> str:
     so Pi kills the command's process tree and returns an error tool result while the turn goes
     on. The result's status line is replaced with advice the model can act on."""
     return COMMAND_TIMEOUT_EXTENSION.replace("LIMIT", f"{float(seconds):g}", 1)
+
+
+class ImagePi(Pi):
+    """Use an image's pinned Pi on PATH, including when setup has no internet."""
+
+    _preinstalled = False
+
+    async def install(self, environment):
+        # Keep Harbor's version checks and separate adapter install for MCP tasks.
+        if self.version() == PI_VERSION and not self.mcp_servers:
+            result = await environment.exec(
+                command="command -v node >/dev/null && pi --version", timeout_sec=30)
+            if result.return_code == 0 and (result.stdout or "").strip() == PI_VERSION:
+                self._preinstalled = True
+                return
+        await super().install(environment)
+
+    async def exec_as_agent(self, environment, command, *args, **kwargs):
+        if self._preinstalled:
+            # Harbor 0.25 sources nvm before every turn, even with a system Node.
+            command = command.removeprefix(". ~/.nvm/nvm.sh; ")
+        return await super().exec_as_agent(environment, command, *args, **kwargs)
 
 
 def attach_pi_setup(trial, inference, command_timeout: float | None = None):
