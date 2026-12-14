@@ -9,7 +9,6 @@ from harbor.agents.installed.pi import Pi
 from harbor.trial.hooks import TrialEvent
 
 from ..config import PI_VERSION
-from ..envs import HFSandbox
 from ..results import read_agent_text
 
 # Harbor 0.25 writes models.json after AGENT_START and does not expose Pi's
@@ -225,8 +224,7 @@ class ImagePi(Pi):
 
     async def install(self, environment):
         # Keep Harbor's version checks and separate adapter install for MCP tasks.
-        if (isinstance(environment, HFSandbox) and self.version() == PI_VERSION
-                and not self.mcp_servers):
+        if self.version() == PI_VERSION and not self.mcp_servers:
             result = await environment.exec(
                 command="command -v node >/dev/null && pi --version", timeout_sec=30)
             if result.return_code == 0 and (result.stdout or "").strip() == PI_VERSION:

@@ -187,6 +187,13 @@ unless set explicitly via `[environment.env]`.
 
 ### Network policies
 
+For restricted setup, bake the harness and system dependencies into the image. On
+**all backends**, both workers and standalone Trials skip Harbor's online Pi install
+and set `PI_OFFLINE=1` when `node` is on `PATH`, `pi --version` prints exactly `1.5.0`
+and the task has no MCP servers. Use Node 22.19.0 or newer with
+`@earendil-works/pi-coding-agent@1.5.0`. Offline mode disables automatic network
+activity. Model requests still need access.
+
 For backends that switch policy after setup, such as Podman and Docker, leave
 `[environment]` public if Harbor needs to download the harness. Restrict the agent in
 `task.toml` for its turns. Legion adds the inference and resource hosts, including the board.
@@ -230,11 +237,6 @@ network_mode = "no-network"
   `127.0.0.1` in `allowed_hosts` to reach a local IPv4 TCP server. Otherwise the
   connection fails with `EACCES`. Docker and Podman retain the loopback interface
   with networking disabled.
-- Bake the harness and system dependencies into the image for restricted setup.
-  Only on `hf-sandbox`, Legion skips Harbor's online Pi install and sets `PI_OFFLINE=1`
-  when `node` is on `PATH`, `pi --version` prints exactly `1.5.0`, and the task has no
-  MCP servers. Bake in `@earendil-works/pi-coding-agent@1.5.0` and Node 22.19.0 or newer.
-  Offline mode disables automatic network activity. Model requests still need access.
 - Legion currently cannot run Pi tasks with MCP servers on any backend. Harbor
   0.25.0's MCP adapter rejects Legion's pinned Pi 1.5.0. Even with a compatible Pi,
   MCP uses Harbor's online installer, which needs public setup for curl, nvm and npm.

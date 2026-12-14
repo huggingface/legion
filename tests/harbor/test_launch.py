@@ -196,8 +196,8 @@ class FakeTrial:
         from harbor.trial.hooks import TrialEvent
 
         assert TrialEvent.AGENT_START in self.hooks
-        assert self.config.agent.name == "pi"
-        assert not self.config.agent.import_path
+        assert self.config.agent.name is None
+        assert self.config.agent.import_path == "legion.harbor.harnesses.pi:ImagePi"
         assert "board_bundle" not in self.config.agent.kwargs
         env = self.config.agent.env
         assert env["HF_TOKEN"] == "test-inference-secret"

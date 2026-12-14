@@ -141,7 +141,6 @@ def build_trial_config(
     # the agent gets only its role's key, under its harness's own name (Pi: the configured one)
     key_name = harness.key or inference.key_env or NO_KEY_ENV
     pi = config.harness == "pi"
-    sandbox = backend == "hf-sandbox"
     url = agent_url(inference.endpoint_for(run, name), backend)
     agent_kwargs = {"version": PI_VERSION} if pi else {}
     if "max_turns" in load(harness.agent).options_model.model_fields:  # not Codex, Antigravity
@@ -160,8 +159,8 @@ def build_trial_config(
         trial_name=f"{run_dir.name}-{name}",
         trials_dir=run_dir / "trials",
         agent=AgentConfig(
-            name=None if pi and sandbox else config.harness,
-            import_path="legion.harbor.harnesses.pi:ImagePi" if pi and sandbox else None,
+            name=None if pi else config.harness,
+            import_path="legion.harbor.harnesses.pi:ImagePi" if pi else None,
             override_timeout_sec=config.limits.agent_timeout_seconds,
             # the id as the servers take it (`<model>:<provider>` on the router), unparsed
             model_name=inference.request_model(config.model),

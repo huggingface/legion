@@ -35,6 +35,7 @@ from legion.harbor import podman_compose as compose_wrapper
 from legion.harbor.agent import LegionPi
 from legion.harbor.config import PI_VERSION, Config
 from legion.harbor.envs import E2B, ENVIRONMENTS, HFSandbox, sandbox_name
+from legion.harbor.harnesses.pi import ImagePi
 from legion.harbor.sources import ResolvedTask
 
 EXAMPLES = Path(__file__).parent / "examples"
@@ -80,7 +81,7 @@ class Sandbox:
         self.networks = []
 
     def create(self, **kwargs):
-        self.networks.append(kwargs.get("network"))
+        self.networks.append(kwargs["network"])
         self.options = kwargs
         return self
 
@@ -112,9 +113,9 @@ class Sandbox:
         return SandboxCommandResult(0, "", "")
 
 
-def sandbox_env(tmp_path, policy, *, implementation=ENVIRONMENTS["hf-sandbox"], **kwargs):
+def sandbox_env(tmp_path, policy, **kwargs):
     return EnvironmentFactory.create_environment_from_config(
-        TrialEnvironmentConfig(type="hf-sandbox", import_path=implementation),
+        TrialEnvironmentConfig(type="hf-sandbox", import_path=ENVIRONMENTS["hf-sandbox"]),
         environment_dir=tmp_path / "environment", environment_name="t", session_id="s",
         trial_paths=TrialPaths(tmp_path / "trial"),
         task_env_config=EnvironmentConfig(docker_image="python:3.12"), network_policy=policy,
@@ -225,16 +226,16 @@ async def test_preinstalled_pi(monkeypatch, tmp_path, version, node, installed):
                    in cmd for cmd in sandbox.commands)
 
 
-async def test_pi_skip_requires_legion_hf_sandbox(monkeypatch, tmp_path):
-    sandbox = Sandbox()
-    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
-    env = sandbox_env(tmp_path, NetworkPolicy(), implementation=None)
-    assert not isinstance(env, HFSandbox)
-    await env.start(force_build=False)
-    pi = LegionPi(logs_dir=tmp_path / "logs", model_name="m", version=PI_VERSION)
+@pytest.mark.parametrize("backend", ["docker", "podman"])
+@pytest.mark.parametrize("agent", [ImagePi, LegionPi], ids=["standalone", "worker"])
+async def test_preinstalled_pi_on_compose(monkeypatch, tmp_path, backend, agent):
+    runs, env = compose(monkeypatch, tmp_path, backend, [], pi_version=PI_VERSION)
+    pi = agent(logs_dir=tmp_path / "logs", model_name="m", version=PI_VERSION)
     await pi.setup(env)
-    assert any("npm install -g" in cmd for cmd in sandbox.commands)
-    assert "PI_OFFLINE" not in pi.extra_env
+    assert pi.extra_env["PI_OFFLINE"] == "1"
+    commands = [argv[-1] for argv, _ in runs]
+    assert any("pi --version" in cmd for cmd in commands)
+    assert not any(tool in cmd for cmd in commands for tool in ("curl", "nvm", "npm"))
 
 
 async def test_pi_mcp_uses_harbor_installer(monkeypatch, tmp_path):
@@ -380,7 +381,7 @@ def test_the_copied_start_matches_the_pinned_harbor():
 
 
 def compose(monkeypatch, tmp_path, backend, secret_names, config=None, host_alias=False,
-            **env_kwargs):
+            pi_version=None, **env_kwargs):
     """legion's docker or podman environment, as a worker's Trial builds it (or from `config`;
     `host_alias`: docker's behind a gateway), on a fake subprocess; the list gets each compose
     call's (argv, env)."""
@@ -392,6 +393,8 @@ def compose(monkeypatch, tmp_path, backend, secret_names, config=None, host_alia
         return SimpleNamespace(argv=argv)
 
     async def collect(self, process, **kw):
+        if pi_version and "pi --version" in process.argv[-1]:
+            return ExecResult(stdout=f"{pi_version}\n", stderr="", return_code=0)
         return ExecResult(stdout="", stderr="", return_code=0)
 
     monkeypatch.setattr(docker.asyncio, "create_subprocess_exec", spawn)
