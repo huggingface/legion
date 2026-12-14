@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 from harbor.models.task.config import NetworkMode, VerifierEnvironmentMode
+from harbor.models.task.verifier_mode import resolve_step_verifier_mode, resolve_task_verifier_mode
 from harbor.models.trial.config import (
     AgentConfig,
     EnvironmentConfig,
@@ -23,6 +24,7 @@ from harbor.models.trial.config import (
     TrialConfig,
     VerifierConfig,
 )
+from harbor.trial.network_policy import resolve_verifier_phase_policy
 from harbor.trial.trial import Trial as HarborTrial
 
 from legion.models import NO_KEY_ENV, loopback_url, wire_api_format
@@ -71,17 +73,26 @@ class Trial(HarborTrial):
                     )
 
         baseline = task.config.environment
+        # A separate verifier gets a fresh sandbox. Resolve its phase policy at
+        # creation, before adding agent hosts. Preserve explicit verifier environments.
+        if task.config.verifier.environment is None:
+            for step in [None, *(task.config.steps or [])]:
+                verifier = step.verifier if step else task.config.verifier
+                mode = (resolve_step_verifier_mode(task.config, step) if step
+                        else resolve_task_verifier_mode(task.config))
+                if mode != VerifierEnvironmentMode.SEPARATE or verifier.environment is not None:
+                    continue
+                policy = resolve_verifier_phase_policy(
+                    task.config, step, baseline=baseline.resolve_baseline())
+                # Harbor inherits the task image but skips uploading tests if an
+                # explicit verifier image implies that the tests are bundled.
+                verifier.environment = baseline.model_copy(update={
+                    "docker_image": None, "network_mode": policy.network_mode,
+                    "allowed_hosts": policy.allowed_hosts,
+                })
+
         if baseline.network_mode == NetworkMode.ALLOWLIST:
-            # Harbor 0.25 compares the agent phase (including Legion's inference and
-            # resource hosts) with the startup policy. Only extend an explicit allowlist.
-            # Keep the original baseline in separate verifiers that inherit the image.
-            # A docker_image on verifier.environment would imply bundled tests.
-            if task.config.verifier.environment is None:
-                for section in sections:
-                    verifier = section.verifier
-                    if (verifier.environment_mode == VerifierEnvironmentMode.SEPARATE
-                            and verifier.environment is None):
-                        verifier.environment = baseline.model_copy(update={"docker_image": None})
+            # Only extend an explicit allowlist with Legion's inference and resource hosts.
             config.environment.extra_allowed_hosts = list(dict.fromkeys([
                 *config.environment.extra_allowed_hosts, *config.agent.extra_allowed_hosts]))
         return task, download

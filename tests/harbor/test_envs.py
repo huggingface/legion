@@ -278,11 +278,16 @@ async def test_sandbox_rejects_task_user_before_start(tmp_path, section, user):
 @pytest.mark.parametrize("baseline, verifier, expected, step", [
     ("public", "", None, False), ("no-network", "", None, False),
     ("allowlist", 'network_mode = "allowlist"', {"allow": []}, False),
+    ("allowlist", 'network_mode = "allowlist"\n'
+     'allowed_hosts = ["api.openai.com", "router.huggingface.co"]',
+     {"allow": ["api.openai.com", "router.huggingface.co"]}, False),
+    ("allowlist", 'network_mode = "allowlist"', {"allow": []}, True),
+    ("allowlist", 'network_mode = "no-network"', "none", True),
     ("allowlist", '[verifier.environment]\nnetwork_mode = "no-network"', "none", False),
     ("allowlist", "", {"allow": ["data.example.org"]}, True),
 ])
 async def test_sandbox_trial_policy(monkeypatch, tmp_path, baseline, verifier, expected, step):
-    """Separate verifiers inherit the task's allowlist without the agent's extra hosts."""
+    """Separate verifiers get their own policy or inherit the task's original baseline."""
     task = tmp_path / "task"
     directory = task / "steps/first" if step else task
     (directory / "tests").mkdir(parents=True)
@@ -324,6 +329,36 @@ async def test_sandbox_trial_policy(monkeypatch, tmp_path, baseline, verifier, e
     assert any("tar " in cmd and "-C /tests" in cmd for cmd in sandbox.commands)
     assert "/sbx/home/legion-tools.tar.gz" in sandbox.uploads
     assert config.agent.env["LEGION_TOOLS_MANIFEST"] == "/sbx/home/legion-tools/manifest.json"
+
+
+@pytest.mark.parametrize("baseline, agent_network", [("public", None), ("no-network", "none")])
+async def test_separate_verifier_can_allow_hosts_on_other_baselines(
+    tmp_path, monkeypatch, baseline, agent_network,
+):
+    task = tmp_path / "task"
+    (task / "tests").mkdir(parents=True)
+    (task / "tests/test.sh").write_text("exit 0")
+    (task / "instruction.md").write_text("Test")
+    (task / "task.toml").write_text(
+        f'[environment]\ndocker_image = "python:3.12"\nnetwork_mode = "{baseline}"\n'
+        '[verifier]\nenvironment_mode = "separate"\nnetwork_mode = "allowlist"\n'
+        'allowed_hosts = ["judge.example.org"]\n')
+    # nop needs no model host, so the agent can run with no network.
+    config = launch.TrialConfig(
+        task=launch.TaskConfig(path=task), trials_dir=tmp_path,
+        agent=launch.AgentConfig(name="nop"),
+        environment=TrialEnvironmentConfig(type="hf-sandbox", import_path=ENVIRONMENTS["hf-sandbox"]),
+    )
+    sandbox = Sandbox()
+    monkeypatch.setattr(hf_sandbox.Sandbox, "create", sandbox.create)
+    logs = tmp_path / "remote"
+    logs.mkdir()
+    (logs / "reward.txt").write_text("1")
+    sandbox.archive = pack_dir_to_bytes(logs, compress=True).getvalue()
+    trial = await launch.Trial.create(config)
+    result = await trial.run()
+    assert not result.exception_info
+    assert sandbox.networks == [agent_network, {"allow": ["judge.example.org"]}]
 
 
 def test_sandbox_name_is_short_for_a_digest_image():

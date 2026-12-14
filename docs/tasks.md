@@ -219,16 +219,17 @@ allowed_hosts = []
 
 [verifier]
 environment_mode = "separate"
-
-[verifier.environment]
 network_mode = "no-network"
 ```
 
 - On HF Sandbox, `public` is the default. `no-network` blocks all outbound connections.
   A remote model needs egress, so use `allowlist` for its sandbox. Legion adds its hosts
   to the agent sandbox's allowlist at startup. A shared verifier has that same access.
-  A separate verifier inherits the task's baseline without Legion's agent hosts unless
-  it sets its own `[verifier.environment]`. An empty effective list blocks all egress.
+  A separate verifier starts in a fresh sandbox. Its `[verifier]` policy replaces the
+  task baseline at creation. Without an override it inherits the original baseline,
+  excluding Legion's agent hosts. An empty effective allowlist blocks all egress.
+  If you define `[verifier.environment]`, set the policy there and omit the phase
+  override. Harbor rejects a policy change after that sandbox starts.
 - Allow exact hostnames, IPv4 or IPv6 addresses and CIDR ranges. Wildcards, URLs and
   ports are unsupported. [HF Sandbox](https://huggingface.co/docs/huggingface_hub/en/concepts/sandbox#network-policies)
   resolves names once at startup and allows TCP to those addresses on any port.
@@ -296,8 +297,8 @@ JUDGE_API_KEY = "${JUDGE_API_KEY}"  # read from the environment Harbor runs in
 Upstream judge adapters mostly use shared mode and a public network ([omnimath][h-omnimath]):
 the verifier then runs in the agent's container with open egress. We recommend separate and
 allowlist instead, so nothing the agent left behind can reach the judge key. On
-`hf-sandbox`, put the judge's allowlist in `[verifier.environment]` so it applies from
-startup, and omit the phase override under `[verifier]` (see [Network policies](#network-policies)).
+`hf-sandbox`, the separate verifier above starts with just the judge's allowlist
+(see [Network policies](#network-policies)).
 
 References, pinned to Harbor 0.25.0 (`fdba28f`), the version Legion runs:
 
@@ -434,8 +435,7 @@ Harbor treats as sensitive are refused: those containing `KEY`, `TOKEN` (but not
 `SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`. An `[environment.env]` secret goes in the worker
 host's environment instead: on Slurm add `NAME=value` to `run.env`, which every worker job
 sources ([Slurm](slurm.md)). The [pybot spec](../experiments/pybot/team.yaml) illustrates
-`workers.env`, but its [pinned image needs an update](../experiments/pybot/README.md)
-before it can run on HF Sandbox.
+`workers.env`.
 
 `[verifier.env]` is resolved once, when the verifier runs, and only through the names the spec
 lists in `task.secrets`:
@@ -508,10 +508,6 @@ See [local usage](local.md) for launching and inspecting a run, and
 [escape-room](../experiments/escape-room/) for an existing task integration.
 
 ## s3-aggregation
-
-> [!WARNING]
-> The [pinned image](../experiments/s3-aggregation/README.md) needs a rebuild for
-> unprivileged HF Sandbox setup before you can run this recipe.
 
 The [s3-aggregation dataset](https://huggingface.co/datasets/HuggingFaceSwarms/s3-aggregation)
 adapts the information-aggregation task of [s³](https://arxiv.org/abs/2611.08615): each of N
