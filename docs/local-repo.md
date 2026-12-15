@@ -90,11 +90,16 @@ commands.
 
 ## Untracked files blocking sync
 
-Both `sync` and `publish` fetch the team's `main` before merging. If an incoming change
-would overwrite an untracked local file (even an ignored one), the tool stops before the
-merge with `ok: false`, `stage: untracked` and up to 20 blocking paths in `files`. When
-`truncated` is true, retry after handling those paths to see the rest. The checkout stays
-intact and `publish` reports `commits_pushed: 0`.
+Both `sync` and `publish` check paths changed upstream since the merge base. If a path
+collides with an untracked local file (even an ignored one), the tool stops before
+merging with `ok: false`, `stage: untracked` and up to 20 blocking paths in `files`.
+When `truncated` is true, retry after handling those paths to see the rest.
+
+Git can also generate new paths during a merge, for example when resolving a directory
+rename. The check cannot predict those paths, so back up valuable ignored files before
+syncing. If Git itself refuses to overwrite untracked files, the tool returns
+`stage: untracked` with Git's diagnostic in `detail`. In either case, `publish` reports
+`commits_pushed: 0`.
 
 1. For your own tested changes, use `local_workspace.commit` with those exact paths.
    Move other blocking copies, including ignored files, into a fresh backup directory

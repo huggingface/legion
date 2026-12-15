@@ -161,23 +161,34 @@ def commit(files: list[str], message: str) -> dict:
 
 
 def _untracked_collisions(upstream):
-    """Check incoming changes since the merge base, including file/directory clashes.
-
-    Git can silently overwrite ignored files on a non-fast-forward merge, so include them
-    here. Use NUL-delimited paths, not the quoted, sometimes abbreviated merge diagnostic.
-    """
-    # A modification can also overwrite a local copy if our branch deleted the tracked file.
+    """Check paths changed upstream, including ignored files Git might silently replace."""
+    # A modification can overwrite a local copy if our branch deleted the tracked file.
     changed = _git("diff", "--no-renames", "--diff-filter=AMT", "--name-only", "-z",
-                   f"HEAD...{upstream}", "--").stdout
-    if not changed:
+                   f"HEAD...{upstream}", "--", check=False)
+    if changed.returncode:  # e.g. no merge base: let merge report the actual error
         return []
-    incoming = {Path(name) for name in changed.split("\0")[:-1]}
-    directories = {parent for path in incoming for parent in path.parents}
+
+    # Limit Git's walk to incoming paths and any files blocking their parent directories.
+    # Passing a directory itself would enumerate unrelated ignored builds beneath it.
+    root = _workspace().resolve()
+    paths = set()
+    for name in changed.stdout.split("\0")[:-1]:
+        for parent in reversed(Path(name).parents):
+            item = root / parent
+            if item.is_symlink() or item.is_file():
+                name = str(parent)
+                break
+        paths.add(name)
+
+    # Bound argv for large changes. Use literal NUL-delimited names until JSON display.
+    paths = sorted(paths)
     blocked = []
-    for name in _git("ls-files", "--others", "-z").stdout.split("\0")[:-1]:
-        path = Path(name)
-        if path in directories or path in incoming or any(p in incoming for p in path.parents):
-            blocked.append(name)
+    for i in range(0, len(paths), 128):
+        names = _git("ls-files", "--others", "-z", "--", *paths[i:i + 128]).stdout
+        blocked.extend(os.fsencode(n).decode("utf-8", "backslashreplace")
+                       for n in names.split("\0")[:-1])
+        if len(blocked) > 20:
+            break
     return blocked
 
 
@@ -201,7 +212,7 @@ def sync() -> dict:
     NOT the shared team repository, whose Git metadata lives outside the folder.
     Commit only your own checked work via local_workspace.commit; leave unchanged starter
     files and all reference executables untracked. Teammates only see published commits.
-    If sync or publish reports untracked, it lists local paths blocking incoming files.
+    If sync or publish reports untracked, check files or the Git diagnostic in detail.
     Commit your own tested files or move local copies to a safe place outside the task folder,
     then sync again. On a conflict, edit the marked regions keeping useful changes
     from both sides, test, then commit them; never reset or discard a whole side.
@@ -226,10 +237,13 @@ def sync() -> dict:
     merged = _git("-c", "core.editor=true", "merge", "--no-edit", "--no-overwrite-ignore",
                   upstream, check=False)
     if merged.returncode:
-        detail = (merged.stdout + merged.stderr)[-4000:]
-        hint = (UNTRACKED_HINT if "untracked working tree files" in detail else
-                "Resolve the conflicts by editing, test and commit them, then sync again.")
-        return {"ok": False, "stage": "merge", "detail": detail, "next": hint}
+        detail = os.fsencode(merged.stdout + merged.stderr).decode("utf-8", "backslashreplace")
+        # Git can generate conflict paths outside the upstream diff.
+        if "untracked working tree files" in detail:
+            return {"ok": False, "stage": "untracked", "detail": detail[:4000],
+                    "next": UNTRACKED_HINT}
+        return {"ok": False, "stage": "merge", "detail": detail[-4000:],
+                "next": "Resolve the conflicts by editing, test and commit them, then sync again."}
     return {"ok": True, "head": _out("rev-parse", "HEAD")}
 
 

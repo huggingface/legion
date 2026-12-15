@@ -629,6 +629,64 @@ async def test_publish_protects_ignored_files_on_diverged_branches(tmp_path, tea
     assert all((b / path).read_text() == "team\n" for path in files)
 
 
+async def test_untracked_paths_preserve_cr_escape_invalid_utf8_and_limit_output(tmp_path, team):
+    resource, url, tokens, _, _ = await team(None)
+    portable = portable_tools(tmp_path)
+    (ea, a), (eb, b) = (agent_env(tmp_path, portable, resource, url, tokens, name, {})
+                        for name in AGENTS)
+    await workspace_tool(portable, ea, "attach")
+    shell = ["--git-dir=" + ea["LEGION_LOCAL_REPO_GIT_DIR"], "--work-tree=" + str(a)]
+    # Use shell_git for names the JSON commit tool cannot accept.
+    for name in ("x\ry", os.fsdecode(b"caf\xe9")):
+        (a / name).write_text("team")
+        (b / name).write_text("mine")
+    git_out(*shell, "add", "-A")
+    git_out(*shell, "commit", "-qm", "Unusual names")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+    blocked = await workspace_tool(portable, eb, "sync")
+    assert blocked["files"] == [r"caf\xe9", "x\ry"] and not blocked["truncated"]
+
+    more = [f"file{i:02}" for i in range(20)]
+    for name in more:
+        (a / name).write_text("team")
+        (b / name).write_text("mine")
+    await workspace_tool(portable, ea, "commit", files=more, message="More additions")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+    blocked = await workspace_tool(portable, eb, "publish")
+    assert blocked["stage"] == "untracked" and blocked["truncated"]
+    assert blocked["files"] == [r"caf\xe9", *more[:19]]
+
+
+async def test_sync_protects_local_copy_after_deletion(tmp_path, team):
+    source = {"config": "original"}
+    resource, url, tokens, _, _ = await team(source)
+    portable = portable_tools(tmp_path)
+    (ea, a), (eb, b) = (agent_env(tmp_path, portable, resource, url, tokens, name, source)
+                        for name in AGENTS)
+    (b / "config").unlink()
+    (b / ".gitignore").write_text("config\n")
+    await workspace_tool(portable, eb, "commit", files=["config", ".gitignore"], message="Untrack")
+    (b / "config").write_text("private")
+    (a / "config").write_text("team")
+    await workspace_tool(portable, ea, "commit", files=["config"], message="Update")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+    blocked = await workspace_tool(portable, eb, "sync")
+    assert blocked["stage"] == "untracked" and blocked["files"] == ["config"]
+    assert (b / "config").read_text() == "private"
+
+
+async def test_sync_without_merge_base_reports_git_error(tmp_path, team):
+    resource, url, tokens, _, _ = await team(None)
+    portable = portable_tools(tmp_path)
+    env, folder = agent_env(tmp_path, portable, resource, url, tokens, AGENTS[0], {})
+    await workspace_tool(portable, env, "attach")
+    shell = ["--git-dir=" + env["LEGION_LOCAL_REPO_GIT_DIR"], "--work-tree=" + str(folder)]
+    git_out(*shell, "checkout", "--orphan", "unrelated")
+    git_out(*shell, "commit", "--allow-empty", "-qm", "Unrelated")
+    result = await workspace_tool(portable, env, "sync")
+    assert result["stage"] == "merge" and "unrelated histories" in result["detail"]
+
+
 async def test_an_empty_seed_leaves_the_starter_files_untracked(tmp_path, team):
     """Without a prepared seed, main starts as one empty-tree commit: a task folder that holds
     starter files syncs teammates' work without publishing its starter/reference files."""
