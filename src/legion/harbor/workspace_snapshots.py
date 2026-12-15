@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from legion.git_bundle import copy_checked_bundle, git
@@ -35,8 +35,9 @@ def _pathspecs(patterns):
     return shlex.join(f":(exclude,glob)**/{p}{'**' if p.endswith('/') else ''}" for p in patterns)
 
 
-def _capture_command(directory: str, published: str | None, final: bool) -> str:
+def _capture_command(directory: str, published: str | None, final: bool, exclude: Sequence[str]) -> str:
     """Build a fresh index and export only changes since the last successful transfer."""
+    omitted = shlex.join(f":(exclude,literal){path}" for path in exclude)
     return "bash -c " + shlex.quote(rf"""
         set -e
         umask 077
@@ -55,7 +56,7 @@ def _capture_command(directory: str, published: str | None, final: bool) -> str:
         find . -name .git -prune -fprintf "$scratch/markers" '%P\0' -o \
             \( -type l -o -type f -size -{MAX_FILE_BYTES + 1}c \) -fprintf "$scratch/eligible" '%P\0'
         # Exclude nested worktrees even if previously tracked. Paths may contain newlines.
-        paths=(. {_pathspecs(PRIVATE_EXCLUDES)})
+        paths=(. {_pathspecs(PRIVATE_EXCLUDES)} {omitted})
         while IFS= read -r -d '' marker; do
             if [[ "$marker" == */.git ]]; then paths+=(":(exclude,literal)${{marker%/.git}}"); fi
         done < "$scratch/markers"
@@ -116,7 +117,8 @@ def _prefer_durable(local: Path, durable: Path) -> bool:
 
 class WorkspaceSnapshots:
     def __init__(self, interval: float, bundle: Path, secrets: Callable[[], set[str]],
-                 *, checkpoint: RepoCheckpoint | None = None):
+                 *, checkpoint: RepoCheckpoint | None = None, exclude: Sequence[str] = ()):
+        self.exclude = exclude
         self.interval, self.bundle, self.secrets = interval, bundle, secrets
         self.checkpoint = checkpoint
         self.task: asyncio.Task | None = None
@@ -143,7 +145,8 @@ class WorkspaceSnapshots:
             stage = Path(folder)
             if self.directory is None:
                 await self._restore(environment, stage, deadline)
-            command = _capture_command(self.directory, self.published if self.bundle.is_file() else None, final)
+            published = self.published if self.bundle.is_file() else None
+            command = _capture_command(self.directory, published, final, self.exclude)
             result = await environment.exec(command, timeout_sec=60)
             if result.return_code:
                 raise RuntimeError(f"snapshot Git command exited {result.return_code}")

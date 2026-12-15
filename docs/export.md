@@ -395,8 +395,11 @@ already record published commits and cannot also set an interval.
 The worker commits uncommitted work on a private `snapshots` branch without
 changing the agent's Git index. It skips nested repositories, files over 32 MiB,
 Git and Legion state, and common credential files. Git ignores, worker cache
-exclusions and `target/` apply to untracked files. A normal exit allows up to
-25 seconds for a final commit, even for an unchanged tree.
+exclusions and `target/` apply to untracked files. To omit specific files or
+directories even when tracked, list literal workspace-relative paths in the
+top-level `snapshot_exclude` field. For example, `snapshot_exclude: [executable]`
+omits `./executable` and keeps `src/executable`. A normal exit allows up to 25
+seconds for a final commit, even for an unchanged tree.
 
 A changed snapshot replaces the local bundle after the worker checks it.
 With a run ID and shared Slurm storage or a bucket, the worker checkpoints

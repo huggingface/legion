@@ -183,6 +183,7 @@ class SpecLimits(Limits):
 class Spec(Config):
     mode: EvalMode | None = None
     snapshot_interval_s: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
+    snapshot_exclude: list[str] = Field(default_factory=list)
     selector: RunSelector | None = None
     stop_on_success: bool = False
     agents: Agents = Field(default_factory=Agents)
@@ -200,6 +201,15 @@ class Spec(Config):
     # agent names: legion's random `<adjective>-<noun>` (words), or the upstream roster() names
     # (`agent-001`, ... numbered across the roles in order) for a task that relies on them
     naming: Literal["words", "consecutive-id"] = "words"
+
+    @field_validator("snapshot_exclude")
+    @classmethod
+    def _snapshot_paths(cls, names):
+        for name in names:
+            path = Path(name)
+            if not path.parts or path.is_absolute() or ".." in path.parts or "\0" in name:
+                raise ValueError("snapshot_exclude paths must be relative to the workspace")
+        return [str(Path(name)) for name in names]
 
     @field_validator("compute", mode="before")
     @classmethod
@@ -482,6 +492,8 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
         config.pop("success_check", None)
     if spec.snapshot_interval_s is not None:
         config["snapshot_interval_s"] = spec.snapshot_interval_s
+        if spec.snapshot_exclude:
+            config["snapshot_exclude"] = spec.snapshot_exclude
         config["agents"] = {"count": 1}  # the worker's reduced spec still validates as solo
     if spec.stop_on_success:
         config["stop_on_success"] = True

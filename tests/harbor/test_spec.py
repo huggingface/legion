@@ -1083,6 +1083,13 @@ def test_snapshot_interval_requires_a_positive_finite_number(interval):
         Spec(task={"repo": "org/tasks", "selector": "x"}, model="m", snapshot_interval_s=interval)
 
 
+@pytest.mark.parametrize("path", ["", ".", "../outside", "/absolute", "bad\0path"])
+def test_snapshot_exclusions_are_workspace_relative(path):
+    with pytest.raises(ValidationError, match="snapshot_exclude"):
+        Spec(task={"repo": "org/tasks", "selector": "x"}, model="m",
+             snapshot_interval_s=600, snapshot_exclude=[path])
+
+
 def test_workspace_snapshot_interval_compiles_only_for_solo(tmp_path):
     spec = tmp_path / "spec.yaml"
     spec.write_text("""\

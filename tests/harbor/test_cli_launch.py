@@ -227,6 +227,7 @@ def test_programbench_recovery_spec_compiles(monkeypatch, pins, filename):
     assert ts.turn_timeout == "30m"
     if filename == "serial.yaml":
         assert ts.harbor.config["snapshot_interval_s"] == 600
+        assert ts.harbor.config["snapshot_exclude"] == ["executable"]
     else:
         assert "snapshot_interval_s" not in ts.harbor.config
         assert (ts.loop.wake.max, ts.loop.wake.window) == (6, "1h")

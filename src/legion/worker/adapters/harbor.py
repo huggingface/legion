@@ -606,6 +606,7 @@ class HarborAdapter:
                 channel.snapshots = WorkspaceSnapshots(
                     config.snapshot_interval_s, resource_root / "resources" / BUNDLE,
                     self.host.secrets if self.host is not None else self.secrets,
+                    exclude=config.snapshot_exclude,
                     checkpoint=self.host.snapshot_checkpoint if self.host is not None else None)
             self._endpoint(channel, tc.agent.base_url)
             trial.agent.channel = channel

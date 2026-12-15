@@ -53,9 +53,10 @@ async def test_snapshot_selection_and_final_commit_preserve_agent_index(tmp_path
     git("init", "-q", str(workspace))
     (workspace / ".gitignore").write_text("ignored\ntracked\n")
     (workspace / "tracked").write_text("image")
-    git("-C", str(workspace), "add", "-f", "tracked")
+    (workspace / "executable").write_bytes(b"reference")
+    git("-C", str(workspace), "add", "-f", "tracked", "executable")
     index = (workspace / ".git/index").read_bytes()
-    for name in ("ignored", ".env", "target/build", "src/.venv/cache", "new\nfile"):
+    for name in ("ignored", ".env", "target/build", "src/.venv/cache", "src/executable", "new\nfile"):
         (workspace / name).parent.mkdir(exist_ok=True, parents=True)
         (workspace / name).write_text("data")
     with (workspace / "large").open("wb") as file:
@@ -64,13 +65,14 @@ async def test_snapshot_selection_and_final_commit_preserve_agent_index(tmp_path
     (workspace / "nested/uncommitted").write_text("data")
     bundle = tmp_path / "repository.bundle"
     sandbox = ShellSandbox(workspace)
-    snapshots = WorkspaceSnapshots(0.05, bundle, set)
+    snapshots = WorkspaceSnapshots(0.05, bundle, set, exclude=["executable"])
     snapshots.start(sandbox)
     try:
         async with asyncio.timeout(10):
             while not bundle.is_file():
                 await asyncio.sleep(0.01)
         (workspace / "tracked").unlink()
+        (workspace / "executable").write_bytes(b"rebuilt")
         (workspace / "code").write_text("final")
     finally:
         await snapshots.finish(sandbox)
@@ -78,7 +80,9 @@ async def test_snapshot_selection_and_final_commit_preserve_agent_index(tmp_path
     repo = tmp_path / "repo.git"
     git("clone", "-q", "--mirror", str(bundle), str(repo))
     names = git("-C", str(repo), "ls-tree", "-rz", "--name-only", SNAPSHOT_REF, capture_output=True)
-    assert names.stdout.split(b"\0") == [b".gitignore", b"code", b"new\nfile", b""]
+    assert names.stdout.split(b"\0") == [b".gitignore", b"code", b"new\nfile", b"src/executable", b""]
+    assert not git("-C", str(repo), "rev-list", SNAPSHOT_REF, "--", "executable",
+                   capture_output=True).stdout
     first = git("-C", str(repo), "rev-list", "--max-parents=0", SNAPSHOT_REF, capture_output=True, text=True)
     assert git("-C", str(repo), "show", f"{first.stdout.strip()}:tracked", capture_output=True).stdout == b"image"
 
