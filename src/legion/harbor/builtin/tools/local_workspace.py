@@ -173,9 +173,10 @@ def _untracked_collisions(upstream):
     root = _workspace().resolve()
     paths = set()
     for name in changed.stdout.split("\0")[:-1]:
-        for parent in reversed(Path(name).parents):
+        # Git lists nested repositories as a single path. Skip the task root's own .git.
+        for parent in reversed(Path(name).parents[:-1]):
             item = root / parent
-            if item.is_symlink() or item.is_file():
+            if item.is_symlink() or item.is_file() or (item / ".git").exists():
                 name = str(parent)
                 break
         paths.add(name)
@@ -212,6 +213,7 @@ def sync() -> dict:
     NOT the shared team repository, whose Git metadata lives outside the folder.
     Commit only your own checked work via local_workspace.commit; leave unchanged starter
     files and all reference executables untracked. Teammates only see published commits.
+    Back up valuable ignored files first because a merge can create paths that overwrite them.
     If sync or publish reports untracked, check files or the Git diagnostic in detail.
     Commit your own tested files or move local copies to a safe place outside the task folder,
     then sync again. On a conflict, edit the marked regions keeping useful changes

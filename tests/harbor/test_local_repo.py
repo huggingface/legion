@@ -629,6 +629,27 @@ async def test_publish_protects_ignored_files_on_diverged_branches(tmp_path, tea
     assert all((b / path).read_text() == "team\n" for path in files)
 
 
+async def test_sync_protects_ignored_nested_repo_on_diverged_branches(tmp_path, team):
+    resource, url, tokens, _, _ = await team(None)
+    portable = portable_tools(tmp_path)
+    (ea, a), (eb, b) = (agent_env(tmp_path, portable, resource, url, tokens, name, {})
+                        for name in AGENTS)
+    (a / "vendor").mkdir()
+    (a / "vendor/lib.rs").write_text("team")
+    await workspace_tool(portable, ea, "commit", files=["vendor/lib.rs"], message="Add library")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+
+    git_out("init", "-q", str(b))  # the task's own .git must not block all incoming paths
+    git_out("init", "-q", str(b / "vendor"))
+    (b / "vendor/lib.rs").write_text("private")
+    (b / "unrelated").write_text("local")
+    (b / ".gitignore").write_text("vendor/\n")
+    await workspace_tool(portable, eb, "commit", files=[".gitignore"], message="Ignore vendor")
+    blocked = await workspace_tool(portable, eb, "sync")
+    assert (b / "vendor/lib.rs").read_text() == "private"
+    assert blocked["stage"] == "untracked" and blocked["files"] == ["vendor/"]
+
+
 async def test_untracked_paths_preserve_cr_escape_invalid_utf8_and_limit_output(tmp_path, team):
     resource, url, tokens, _, _ = await team(None)
     portable = portable_tools(tmp_path)

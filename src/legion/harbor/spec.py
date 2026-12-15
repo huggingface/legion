@@ -295,6 +295,8 @@ class Spec(Config):
             raise ValueError("success_check requires a docker or podman sidecar: role "
                              f"{next(iter(sandboxed))} runs on {next(iter(sandboxed.values()))}")
         roles = self.roles()
+        if self.snapshot_exclude and self.snapshot_interval_s is None:
+            raise ValueError("snapshot_exclude requires snapshot_interval_s")
         if self.snapshot_interval_s is not None and (
                 self.mode in ("team", "parallel") or self.spawn or "local_repo" in self.resources
                 or sum(r.count for r in roles.values()) != 1 or any(r.ramp for r in roles.values())):

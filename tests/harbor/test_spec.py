@@ -1090,6 +1090,12 @@ def test_snapshot_exclusions_are_workspace_relative(path):
              snapshot_interval_s=600, snapshot_exclude=[path])
 
 
+def test_snapshot_exclude_requires_interval():
+    with pytest.raises(ValidationError, match="snapshot_exclude requires snapshot_interval_s"):
+        Spec(task={"repo": "org/tasks", "selector": "x"}, model="m", mode="team",
+             snapshot_exclude=["executable"])
+
+
 def test_workspace_snapshot_interval_compiles_only_for_solo(tmp_path):
     spec = tmp_path / "spec.yaml"
     spec.write_text("""\
