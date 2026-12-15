@@ -225,7 +225,10 @@ def test_programbench_recovery_spec_compiles(monkeypatch, pins, filename):
     assert ts.resume_prompt == spec.loop.resume_prompt
     assert ts.max_nudges == spec.loop.max_nudges == 12
     assert ts.turn_timeout == "30m"
-    if filename == "team.yaml":
+    if filename == "serial.yaml":
+        assert ts.harbor.config["snapshot_interval_s"] == 600
+    else:
+        assert "snapshot_interval_s" not in ts.harbor.config
         assert (ts.loop.wake.max, ts.loop.wake.window) == (6, "1h")
         assert "no-op status or heartbeat" in ts.loop.prompt
         assert "no-op status or heartbeat" in ts.resume_prompt
