@@ -21,7 +21,13 @@ from pathlib import Path
 REQUIRES = ["local_repo", "gateway"]
 REMOTE = "team"
 LIMIT = 24000
-UNTRACKED = "untracked working tree files"  # Git's merge refusal (LC_ALL=C)
+UNTRACKED_HINT = (
+    "Untracked files block sync. If they are your own checked work, name them explicitly "
+    "in local_workspace.commit. Move ignored or other blocking copies to a fresh backup "
+    "directory outside the task folder. Leave unchanged starter files and all reference "
+    "executables untracked. Run local_workspace.sync again, resolve any conflicts, test "
+    "and commit the resolutions before local_workspace.publish."
+)
 
 
 def _workspace():
@@ -43,12 +49,15 @@ def _git(*args, check=True):
             ["git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null",
              "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never",
              "-c", f"user.name={agent}", "-c", f"user.email={agent}@legion.invalid", *args],
-            cwd=workspace, capture_output=True, text=True, timeout=120, check=False, env=env,
+            cwd=workspace, capture_output=True, timeout=120, check=False, env=env,
         )
     except FileNotFoundError:
         raise RuntimeError("Git is not installed in this task environment") from None
     except subprocess.TimeoutExpired:
         raise RuntimeError("Git timed out; inspect the checkout before retrying") from None
+    # Preserve literal paths in -z output, including carriage returns.
+    proc.stdout = os.fsdecode(proc.stdout)
+    proc.stderr = os.fsdecode(proc.stderr)
     if check and proc.returncode:
         raise RuntimeError("Git failed: " + (proc.stdout + proc.stderr)[-2000:].strip())
     return proc
@@ -151,6 +160,27 @@ def commit(files: list[str], message: str) -> dict:
     return {"commit": _out("rev-parse", "HEAD")}
 
 
+def _untracked_collisions(upstream):
+    """Check incoming changes since the merge base, including file/directory clashes.
+
+    Git can silently overwrite ignored files on a non-fast-forward merge, so include them
+    here. Use NUL-delimited paths, not the quoted, sometimes abbreviated merge diagnostic.
+    """
+    # A modification can also overwrite a local copy if our branch deleted the tracked file.
+    changed = _git("diff", "--no-renames", "--diff-filter=AMT", "--name-only", "-z",
+                   f"HEAD...{upstream}", "--").stdout
+    if not changed:
+        return []
+    incoming = {Path(name) for name in changed.split("\0")[:-1]}
+    directories = {parent for path in incoming for parent in path.parents}
+    blocked = []
+    for name in _git("ls-files", "--others", "-z").stdout.split("\0")[:-1]:
+        path = Path(name)
+        if path in directories or path in incoming or any(p in incoming for p in path.parents):
+            blocked.append(name)
+    return blocked
+
+
 def sync() -> dict:
     """Fetch the team's main and merge it into your checkout.
 
@@ -171,7 +201,9 @@ def sync() -> dict:
     NOT the shared team repository, whose Git metadata lives outside the folder.
     Commit only your own checked work via local_workspace.commit; leave unchanged starter
     files and all reference executables untracked. Teammates only see published commits.
-    Commit your checked edits first. On a conflict, edit the marked regions keeping useful changes
+    If sync or publish reports untracked, it lists local paths blocking incoming files.
+    Commit your own tested files or move local copies to a safe place outside the task folder,
+    then sync again. On a conflict, edit the marked regions keeping useful changes
     from both sides, test, then commit them; never reset or discard a whole side.
     """
     _attach()
@@ -184,15 +216,18 @@ def sync() -> dict:
         return {"ok": False, "stage": "uncommitted", "files": dirty.splitlines(),
                 "next": "Commit your checked changes before syncing. No files were changed."}
     _out("fetch", "-q", REMOTE, "main")
-    merged = _git("-c", "core.editor=true", "merge", "--no-edit", f"refs/remotes/{REMOTE}/main",
-                  check=False)
+    upstream = f"refs/remotes/{REMOTE}/main"
+    blocked = _untracked_collisions(upstream)
+    if blocked:
+        return {"ok": False, "stage": "untracked", "files": blocked[:20],
+                "truncated": len(blocked) > 20,
+                "detail": "Untracked files block incoming changes. No files were changed.",
+                "next": UNTRACKED_HINT}
+    merged = _git("-c", "core.editor=true", "merge", "--no-edit", "--no-overwrite-ignore",
+                  upstream, check=False)
     if merged.returncode:
         detail = (merged.stdout + merged.stderr)[-4000:]
-        hint = ("Untracked files block the merge (see detail). If they are your own checked work, "
-                "commit them via local_workspace.commit. Leave unchanged starter files and all "
-                "reference executables untracked; preserve or move aside those copies before "
-                "syncing again."
-                if UNTRACKED in detail else
+        hint = (UNTRACKED_HINT if "untracked working tree files" in detail else
                 "Resolve the conflicts by editing, test and commit them, then sync again.")
         return {"ok": False, "stage": "merge", "detail": detail, "next": hint}
     return {"ok": True, "head": _out("rev-parse", "HEAD")}
@@ -227,8 +262,9 @@ def publish() -> dict:
     The team's final main is the submitted program. A refused push means a teammate published
     first (publish again to merge their work) or a limit refused it (the result says what to do).
     Success includes commits_pushed; nothing_to_publish returns ok=false and commits_pushed=0,
-    including when the workspace is clean and up to date. Untracked starter files and a task's
-    own .git do not skip sync. Tracked/staged edits prevent sync: with no unpublished commits,
+    including when the workspace is clean and up to date. Publish never stages or commits
+    untracked files. Collisions return untracked with the same recovery steps as sync.
+    Tracked/staged edits prevent sync: with no unpublished commits,
     nothing_to_publish then reports synced=false. Commit only your own checked changes before
     retrying; unresolved merges return conflict. Leave unchanged starter files and all reference
     executables untracked.

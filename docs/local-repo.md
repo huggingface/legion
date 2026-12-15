@@ -16,10 +16,8 @@ tools: [local_workspace.*, message_board.*]
 Without a seed, `main` starts as one commit of the empty tree, the same commit on every run.
 Each agent's starter files stay in its folder, untracked: none shows as deleted. Commit only
 your own checked changes for the submission; leave unchanged starter files and all reference
-executables untracked. These files do not prevent syncing teammates' work unless a teammate
-publishes a file of the same name. In that case, commit your copy only if it is your own work;
-otherwise preserve or move aside the starter/reference copy before syncing. Identical committed
-copies merge cleanly.
+executables untracked. They can stay in place unless they [block an incoming
+change](#untracked-files-blocking-sync).
 
 To start from the task source instead, set both `seed_repository` and `seed_commit` (the spec
 refuses one without the other):
@@ -89,6 +87,23 @@ code 0, so inspect the JSON result.
 
 `status` also gives the shell form (`git --git-dir=... --work-tree=...`) for other Git
 commands.
+
+## Untracked files blocking sync
+
+Both `sync` and `publish` fetch the team's `main` before merging. If an incoming change
+would overwrite an untracked local file (even an ignored one), the tool stops before the
+merge with `ok: false`, `stage: untracked` and up to 20 blocking paths in `files`. When
+`truncated` is true, retry after handling those paths to see the rest. The checkout stays
+intact and `publish` reports `commits_pushed: 0`.
+
+1. For your own tested changes, use `local_workspace.commit` with those exact paths.
+   Move other blocking copies, including ignored files, into a fresh backup directory
+   outside the task folder. Keep starter files and reference executables out of commits.
+2. Run `local_workspace.sync` again. Identical committed additions merge cleanly.
+   If both agents added different content, combine the useful changes from both sides,
+   test and use `local_workspace.commit` on the resolved files to complete the merge.
+3. Compare any saved copies with the merged files and incorporate work you still need.
+   Test and commit those changes before running `local_workspace.publish`.
 
 ## Policy and limits
 

@@ -555,6 +555,80 @@ async def test_options_and_reused_state_are_checked(tmp_path, team):
     await small.stop()
 
 
+async def test_untracked_additions_block_sync_and_publish_until_committed(tmp_path, team):
+    resource, url, tokens, seed, _ = await team(None)
+    portable = portable_tools(tmp_path)
+    (ea, a), (eb, b) = (agent_env(tmp_path, portable, resource, url, tokens, name,
+                                  {"executable": "reference\n"}) for name in AGENTS)
+    for env, folder, command in ((ea, a, "cargo build"), (eb, b, "cargo test")):
+        assert (await workspace_tool(portable, env, "sync"))["head"] == seed
+        (folder / "compile.sh").write_text(command + "\n")
+        (folder / "Cargo.toml").write_text('[package]\nname = "app"\n')
+    files = ["Cargo.toml", "compile.sh"]
+    await workspace_tool(portable, ea, "commit", files=files, message="Build the app")
+    first = await workspace_tool(portable, ea, "publish")
+    assert first["ok"]
+
+    for tool in ("sync", "publish"):
+        blocked = await workspace_tool(portable, eb, tool)
+        assert not blocked["ok"] and blocked["stage"] == "untracked"
+        assert blocked["files"] == files and not blocked["truncated"]
+        assert "local_workspace.commit" in blocked["next"]
+        assert "local_workspace.sync" in blocked["next"]
+        if tool == "publish":
+            assert blocked["commits_pushed"] == 0
+        assert (await workspace_tool(portable, eb, "attach"))["head"] == seed
+        assert (await workspace_tool(portable, eb, "diff"))["untracked"] == [*files, "executable"]
+        assert (b / "compile.sh").read_text() == "cargo test\n"
+        assert (b / "Cargo.toml").read_text() == (a / "Cargo.toml").read_text()
+        assert local_repo.refs(resource.repository)["refs/heads/main"] == first["head"]
+
+    # Explicit commit turns the differing addition into a normal add/add conflict.
+    await workspace_tool(portable, eb, "commit", files=files, message="Test the app")
+    conflict = await workspace_tool(portable, eb, "sync")
+    assert not conflict["ok"] and conflict["stage"] == "merge"
+    marked = (b / "compile.sh").read_text()
+    assert "<<<<<<<" in marked and "cargo build" in marked and "cargo test" in marked
+    assert (b / "Cargo.toml").read_text() == (a / "Cargo.toml").read_text()
+    (b / "compile.sh").write_text("cargo build && cargo test\n")
+    await workspace_tool(portable, eb, "commit", files=["compile.sh"], message="Build and test")
+    final = await workspace_tool(portable, eb, "publish")
+    assert final["ok"] and (await workspace_tool(portable, ea, "sync"))["head"] == final["head"]
+    assert (a / "compile.sh").read_text() == "cargo build && cargo test\n"
+    assert (b / "executable").read_text() == "reference\n"
+    tree = git_out("-C", str(resource.repository), "ls-tree", "--name-only", "main")
+    assert tree.splitlines() == files
+
+
+async def test_publish_protects_ignored_files_on_diverged_branches(tmp_path, team):
+    resource, url, tokens, _, _ = await team(None)
+    portable = portable_tools(tmp_path)
+    (ea, a), (eb, b) = (agent_env(tmp_path, portable, resource, url, tokens, name, {})
+                        for name in AGENTS)
+    (a / "src").mkdir()
+    files = ["config file", "src/main.rs", "data"]
+    for path in files:
+        (a / path).write_text("team\n")
+    await workspace_tool(portable, ea, "commit", files=files, message="Config")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+    (b / ".gitignore").write_text("config file\nsrc\ndata/\n")
+    (b / "data").mkdir()
+    local = ["config file", "data/input", "src"]
+    for path in local:
+        (b / path).write_text("private\n")
+    await workspace_tool(portable, eb, "commit", files=[".gitignore"], message="Ignore config")
+    blocked = await workspace_tool(portable, eb, "publish")
+    assert not blocked["ok"] and blocked["stage"] == "untracked"
+    assert blocked["files"] == local and blocked["commits_pushed"] == 0
+    backup = tmp_path / "saved"
+    backup.mkdir()
+    for path in ("config file", "data", "src"):
+        (b / path).rename(backup / path)
+    assert (await workspace_tool(portable, eb, "publish"))["ok"]
+    assert all((backup / path).read_text() == "private\n" for path in local)
+    assert all((b / path).read_text() == "team\n" for path in files)
+
+
 async def test_an_empty_seed_leaves_the_starter_files_untracked(tmp_path, team):
     """Without a prepared seed, main starts as one empty-tree commit: a task folder that holds
     starter files syncs teammates' work without publishing its starter/reference files."""
