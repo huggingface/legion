@@ -13,7 +13,6 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
-import yaml
 from harbor.models.task.id import GitTaskId
 from typer.testing import CliRunner
 
@@ -232,56 +231,51 @@ def test_programbench_recovery_spec_compiles(monkeypatch, pins, filename):
 
 
 def test_the_antbench_spec_compiles(tmp_path, monkeypatch, pins):
-    """The launcher compiles it with each of README.md's levels; the world job's env launcher
-    reads its block and roster, and README.md's binary advertise route."""
+    """team.yaml, its <placeholders> filled in with README.md's examples, then with each row of
+    its level table, compiles; the board is private behind the gateway; the world job's env
+    launcher reads its block and roster from the filled-in spec."""
     folder = EXPERIMENTS / "antbench"
-    spec_file, readme = folder / "team.yaml", (folder / "README.md").read_text()
-    rev = load_spec_yaml(spec_file.read_text())["task"]["revision"]
-    swarm = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, {"BUCKET_ID": "ns/runs"})
-    cells = [[c.strip(" `") for c in line.strip("|").split("|")] for line in readme.splitlines()
-             if re.match(r"\| [123] \|", line) or "(the spec's)" in line]
-    budgets, levels = cells[3][1:], cells[:3]  # the level table, then the spec model's budgets
-    for (_, task, _, goal, until, timeout, hours), budget in zip(levels, budgets, strict=True):
-        env = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK": task.replace("<seed>", "881"),
-               "ANTBENCH_GOAL": goal, "LOOP_UNTIL": until, "RUN_TIMEOUT": timeout,
-               "TRIAL_HOURS": hours, "BUDGET_USD": budget}
-        s = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, env)
+    text, readme = (folder / "team.yaml").read_text(), (folder / "README.md").read_text()
+    cells = lambda line: [c.strip(" `") for c in line.strip("|").split("|")]
+    examples = {c[0]: c[2] for line in readme.splitlines() if line.startswith("| `<")
+                for c in [cells(line)]}
+    assert set(re.findall(r"<[a-z-]+>", text)) <= set(examples)  # README.md names every one
+    head = next(cells(line) for line in readme.splitlines() if line.startswith("| level |"))
+    rows = [dict(zip(head, cells(line), strict=True)) for line in readme.splitlines()
+            if re.match(r"\| [123] \|", line)]
+    assert len(rows) == 3 and examples["<task>"] == rows[1]["<task>"].replace("<seed>", "881")
+    rev = load_spec_yaml(text)["task"]["revision"]
+    for row in [{}, *rows]:
+        values = examples | {k: v.replace("<seed>", "881") for k, v in row.items() if k in examples}
+        filled = re.sub(r"<[a-z-]+>", lambda m, v=values: v[m[0]], text)
+        path = tmp_path / str(row.get("level", "examples")) / "spec.yaml"
+        path.parent.mkdir()
+        path.write_text(filled)
+        s = experiment_spec(monkeypatch, pins, path, rev)
         h = s.types["agent"].harbor
-        assert h.task["task"]["path"] == env["ANTBENCH_TASK"]
+        assert (s.swarm, s.bucket_id) == ("antbench-tunnel-1", "alice/antbench")
+        assert h.task["task"]["path"] == values["<task>"]
         assert h.resources["world"]["env"]["description"] == (
-            f"You control one ant of a team that must {goal} together.")
+            f"You control one ant of a team that must {values['<goal>']} together.")
+        assert h.resources["message_board"] == {"space_id": "antbench-tunnel-1-board",
+                                                "private": True, "transport": "gateway"}
+        assert h.config["tools"] == ["world.*", "message_board.*"]
         assert (s.types["agent"].loop.while_.until, h.config["limits"]["trial_hours"],
-                s.limits.budget_usd) == (until, float(hours), float(budget))
+                s.limits.budget_usd) == (values["<loop-until>"], float(values["<trial-hours>"]),
+                                         float(values["<budget-usd>"]))
         # the compile checked it outlasts the loop; the launcher sizes the jobs from it
-        assert Spec.load(spec_file, env=env).limits.run_timeout_seconds == float(timeout)
-    ts = swarm.types["agent"]
-    assert "ANTBENCH_ENV_SECRET" in ts.secrets
-    config, _ = env_world.load(spec_file, {})
+        assert Spec.load(path, env={}).limits.run_timeout_seconds == float(values["<run-timeout>"])
+    assert "ANTBENCH_ENV_SECRET" in s.types["agent"].secrets
+    config, roster = env_world.load(path, {})  # the world job sets no spec variable
+    assert roster == [f"agent-{i:03d}" for i in range(1, 11)]
     # the worker expands the prefix: HF Jobs sets it only inside the network group
     assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}antbench:8000"
-    # comms none: AntBench's three tools (text or binary add advertise, README.md)
+    # comms none in the world: AntBench's three tools
     assert list(config.tools) == ["observe", "ready", "action"]
     action = config.tools["action"].parameters
     move = {"run_id": "r", "action_seq": 1, "direction": [1, 0], "mode": "lift"}
     assert check_args(action, move) is None
     assert "must be one of" in check_args(action, {**move, "direction": [2, 0]})
-    # binary comms as README.md says: its snippets, named by their first comment line
-    snippets = dict(part.split("\n", 1) for fence in re.findall(r"```yaml\n(.*?)```", readme,
-                                                                re.DOTALL)
-                    for part in re.split(r"^# ", fence, flags=re.MULTILINE)[1:])
-    route = load_spec_yaml(snippets["text or binary: under resources.world.env.tools"])
-    route["advertise"]["parameters"]["properties"].update(
-        load_spec_yaml(snippets["binary: advertise's advertisement"]))
-    data = load_spec_yaml(spec_file.read_text())
-    data["resources"]["world"]["env"]["tools"].update(route)
-    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data, sort_keys=False))
-    experiment_spec(monkeypatch, pins, tmp_path / "spec.yaml", rev, {"BUCKET_ID": "ns/runs"})
-    advertise = env_world.load(tmp_path / "spec.yaml", {})[0].tools["advertise"]
-    assert (advertise.method, advertise.path) == ("POST", "/v1/advertise")
-    signal = {"run_id": "r", "signal_seq": 1, "advertisement": 0}
-    assert check_args(advertise.parameters, signal) is None
-    assert check_args(advertise.parameters, {**signal, "advertisement": 1}) is None
-    assert "must be one of" in check_args(advertise.parameters, {**signal, "advertisement": 2})
 
 
 def test_links_in_the_shipped_folders_and_init(tmp_path, pins):
