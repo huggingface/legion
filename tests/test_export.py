@@ -119,6 +119,8 @@ def run(tmp_path) -> Path:
         {"id": 7, "seq": 1, "sender": {"display_name": "agent-001"},
          "body": f"I get 2, key {HUB_TOKEN}", "created_at": 900.0, "reply_to": None}]))
     write(board / "channels.json", json.dumps([{"id": 1, "name": "general"}]))
+    write(root / "_workers/w0/resources/gateway/tools.json", json.dumps(
+        {"agent-001": {"offered": ["read"], "stripped": ["Agent"], "described": [], "violations": []}}))
     return root
 
 
@@ -146,6 +148,7 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     assert "1 runs, 2 trials" in res.output
     job = out / RUN
     JobResult.model_validate_json((job / "result.json").read_text())
+    assert json.loads((job / "tools.json").read_text())["agent-001"]["stripped"] == ["Agent"]
     assert sorted(p.name for p in job.iterdir() if p.is_dir()) == [
         f"{RUN}-agent-001-t1", f"{RUN}-agent-002-t1"]  # nothing from the linked agent-003
     for agent in ("agent-001", "agent-002"):

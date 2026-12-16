@@ -441,7 +441,8 @@ resources:
   ```
   A model can still call a tool it was not offered, and a code tool (Codex's `exec`) calls nested
   tools as `tools.<name>(...)` in its input: the gateway flags both as violations (a WARNING,
-  the run goes on). The export `resources/gateway/tools.json` has, per agent, the tool names
+  the run goes on). The gateway's `resources/gateway/tools.json`, which `legion export` copies to
+  `<job>/tools.json`, has, per agent, the tool names
   it was `offered`, those `stripped`, blocked names an offered tool's description names
   (`described`, such as a code tool's nested tools) and the `violations`.
 - Sandboxes keep the open web, and containers their task's network policy: a model server

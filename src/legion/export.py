@@ -11,6 +11,7 @@ One Harbor job per run (a sweep attempt), one Harbor trial folder per agent Tria
     <out>/<job>/latency.json                     the run's derived latency (legion.latency)
     <out>/<job>/latency.jsonl                    every agent's summary for it, one after another
     <out>/<job>/board.jsonl                       board history for replay
+    <out>/<job>/tools.json                        the gateway's tools per agent (offered, stripped, violations)
     <out>/<job>/local_repo/repository.bundle      team or solo Git history
     <out>/<job>/local_repo/{commit,repository}.json   team seed and push history
     <out>/<job>/snapshot-task.json                pinned grading task and run start
@@ -943,6 +944,9 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
             else:
                 board_bytes = secrets.clean(f.read())
                 put_or_drop(job / "board.jsonl", board["board.jsonl"], secrets)
+    # shortcut: one worker's gateway record; merge them per worker when a gateway run spans workers
+    if tools := resource_files(source, run, "gateway", ("tools.json",)).get("tools.json"):
+        put_or_drop(job / "tools.json", tools, secrets)
     board_md = board_markdown(board_bytes, load_json(board.get("channels.json"))) \
         if board_bytes is not None else None
     text = prompts(source)
