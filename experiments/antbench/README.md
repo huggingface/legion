@@ -1,17 +1,19 @@
 # antbench
 
-Ten agents play one [AntBench](https://huggingface.co/spaces/HuggingFaceSwarms/AntBench) game
+Ten agents play one AntBench game
 together: each controls one ant, and the ants must carry a heavy load to its goal in a world
 that runs in real time and does not wait for them. A game lasts at most one hour of game time
 (3,600 s at speed 1), or until the load is in place.
 
-The dataset `HuggingFaceSwarms/antbench` (private) holds both halves, pinned by commit in the
-spec (`task.revision`): the world (`world/`: AntBench's service and `entrypoint.sh`) and 18
-tasks (`tasks/<task>/`): the gates `antbench-ant`, the tunnel `antbench-ant-tunnel`, the boulder
-`antbench-ant-boulder`, and five seeded variants of each (`antbench-ant-gates-spread-<seed>`,
-`antbench-ant-tunnel-spread-<seed>`, `antbench-ant-boulder-random-<seed>`, seeds 881, 3834, 4065,
-6751 and 9378). Each also has a `-solo` twin for a one-ant `harbor run` (the gates' is
-`antbench-ant-gates-solo`), which this experiment does not use. `ANTBENCH_TASK`
+The dataset [`HuggingFaceSwarms/antbench`](https://huggingface.co/datasets/HuggingFaceSwarms/antbench)
+holds both halves, pinned by commit in the spec (`task.revision`): the world (`world/`:
+AntBench's service and `entrypoint.sh`) and 19 team tasks (`tasks/<task>/`): the paper Gates
+`antbench-ant-paper-gates` (below), the gates `antbench-ant`, the tunnel `antbench-ant-tunnel`,
+the boulder `antbench-ant-boulder`, and five seeded variants of each of the last three
+(`antbench-ant-gates-spread-<seed>`, `antbench-ant-tunnel-spread-<seed>`,
+`antbench-ant-boulder-random-<seed>`, seeds 881, 3834, 4065, 6751 and 9378). Each also has a
+`-solo` twin for a one-ant `harbor run` (the gates' is `antbench-ant-gates-solo`), which this
+experiment does not use. `ANTBENCH_TASK`
 (`task.selector`) picks the task; each task's `world.env` holds the game's settings (layout, seed,
 comms), which the world reads: agents never read the file (`observe` shows some settings, not
 the seed). The task text names no harness: legion adds how to call the tools.
@@ -26,6 +28,9 @@ time (the world stops it); `-e ANT_STOP_AFTER_S=<s>` on the world job overrides 
 | 2 | `antbench-ant-tunnel-spread-<seed>` | 1800 | `carry a log through a tunnel` | 75m | 6000 | 1 |
 | 3 | `antbench-ant-gates-spread-<seed>` | unset (3,600 s) | `carry a load past two walls` | 105m | 7800 | 2 |
 
+Level 3 also sets `TURN_TIMEOUT=70m` in `run.env`, so one agent turn can outlast the hour-long
+game; levels 1 and 2 keep the spec's default, 30m.
+
 `BUDGET_USD` (ten agents, one game) per level and model:
 
 | model | level 1 | level 2 | level 3 |
@@ -33,6 +38,60 @@ time (the world stops it); `-e ANT_STOP_AFTER_S=<s>` on the world job overrides 
 | DeepSeek V4.1 Flash (the spec's) | 30 | 30 | 50 |
 | Gemini 4 Hydrogen (below) | 50 | 50 | 150 |
 | Gemini 4 Neon (below) | 15 | 100 | - |
+
+**Paper Gates** (`antbench-ant-paper-gates`) is the headline level: the large-ant H2 arena of
+Dreyer et al., PNAS 2025 ([doi:10.1073/pnas.2414274121](https://doi.org/10.1073/pnas.2414274121),
+supplementary Table S1), with the load's start fitted from the paper's Movie S3, for comparison
+with the real ants' games. It is a fixed layout (seed 7) with the published gap; the
+[dataset's README](https://huggingface.co/datasets/HuggingFaceSwarms/antbench) has the geometry
+and credit. Its `world.env` sets comms `none` and no cap, as
+level 3. Play it with the settings below for comparable paper games; each is an option, set
+where the table says:
+
+| setting | value | where |
+|---|---|---|
+| task | `antbench-ant-paper-gates` | `run.env`: `ANTBENCH_TASK` |
+| goal | `carry a load past two walls` | `run.env`: `ANTBENCH_GOAL` (the spec's default) |
+| ants | 10 | the spec's `agents.count` (its default) |
+| lifters | 5 | world job: `-e ANT_REQUIRED_LIFTERS=5` (half of 10, rounded up, is also the default) |
+| steering | `all`: the load moves only while at least 5 attached ants apply force (lift = steer) | world job: `-e ANT_STEERING=all` |
+| comms | text signals, up to 256 characters | world job: `-e ANT_COMMS=text`, and the spec's `advertise` route (Comms, below) |
+| game cap | 3,600 s | world job: `-e ANT_STOP_AFTER_S=3600` (the native horizon; `result.json` records it as `stop_after_s`) |
+| timing | `LOOP_UNTIL` 105m, `RUN_TIMEOUT` 7800, `TRIAL_HOURS` 2, `TURN_TIMEOUT` 70m | `run.env`, as level 3 |
+| budget | `BUDGET_USD` 50 (DeepSeek V4.1 Flash, the spec's): measured $2.02 for one paper game (Dec 16) | `run.env` |
+| team file | `team-paper.md`: there is no board and `advertise` is the only channel | the spec: `team_file: team-paper.md` |
+
+```bash
+# run.env, after `legion init`
+ANTBENCH_TASK=antbench-ant-paper-gates
+ANTBENCH_GOAL='carry a load past two walls'
+LOOP_UNTIL=105m
+RUN_TIMEOUT=7800
+TRIAL_HOURS=2
+TURN_TIMEOUT=70m
+BUDGET_USD=50
+```
+
+```yaml
+# paper Gates: the team file, at the spec's top level
+team_file: team-paper.md
+```
+
+```bash
+# Launch, step 1: the world job's extra settings
+WORLD=(-e ANT_STEERING=all -e ANT_COMMS=text -e ANT_REQUIRED_LIFTERS=5 -e ANT_STOP_AFTER_S=3600)
+```
+
+`team_file` is read next to the spec (`legion init` copies the folder); legion adds its line to
+every agent's instructions. Leave it out for comms `none` or with a board. The task text is the
+same with or without `advertise` (it describes the tool "if you have it") and for either
+steering mode (it explains both; `observe.settings.steering` says which applies).
+
+**Replaying a paper game needs Python 3.12.** The world job runs `python:3.12-slim`; replay its
+`episode.jsonl` with `python3.12` too. Python 3.12 changed floating-point `sum()`, which the paper
+geometry uses, so a paper game replayed under 3.11 can give a different load centre of mass
+and final fingerprint. See the dataset's
+[`validation/PAPER_GATES.md`](https://huggingface.co/datasets/HuggingFaceSwarms/antbench/blob/main/validation/PAPER_GATES.md).
 
 Each agent runs a Trial in its own HF Sandbox with Pi preinstalled. One worker and
 the controller run on HF Jobs (`compute: hf-jobs`). Agents call AntBench's routes
@@ -54,7 +113,7 @@ agents read `done`, and exits.
 **The score** is the world's `result.json`, not a per-agent reward: every Trial's verifier writes
 0. The world replays its log from the seed and checks the final state, so `success` and
 `verified` are the team's score; `ticks` and `timing` say how long the game took. It lands with
-the transcript (`episode.jsonl`) in `$BUCKET_ID` under `antbench/<run name>/`; `python3
+the transcript (`episode.jsonl`) in `$BUCKET_ID` under `antbench/<run name>/`; `python3.12
 ant_service.py replay episode.jsonl` in the dataset's `world/antbench` re-scores it offline.
 
 **Reporting a game.** `result.json` also records `clock_started_utc`, the seats that had not
@@ -73,8 +132,8 @@ and, per seat, `commands_applied` and `last_command_tick` (`null`: no command ap
 - Compare only games with the same dataset revision, task text, harness and model provider,
   clock speed and seeds.
 
-**Comms.** The tasks play with comms `none`: the spec offers `observe`, `ready` and `action`
-only, with AntBench's own tool texts (`local-tools.json`), and agents coordinate through what
+**Comms.** The tasks play with comms `none` (paper Gates settings use text, above): the spec
+offers `observe`, `ready` and `action` only, with AntBench's own tool texts (`local-tools.json`), and agents coordinate through what
 their ants sense. For the other modes, change the spec (in the run folder) and the world job:
 
 - **Text** signals nearby ants see: add the route below under `resources.world.env.tools`, and
