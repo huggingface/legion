@@ -146,7 +146,8 @@ The backend checks apply to each role:
   or hf-sandbox);
 - the 24 h sandbox cap (`limits.trial_hours` plus the role's `turn_timeout`);
 - `resources.spawn`, which needs a mount, so it is refused when any role is on a sandbox;
-- a local board, which a sandbox role cannot reach: use `message_board.space_id` or `url`.
+- a local board, which a sandbox role reaches only through the worker's gateway
+  (`message_board.transport: gateway`): otherwise use `message_board.space_id` or `url`.
 
 `success_check` runs in a task sidecar, so it needs every role's backend to run Compose
 services. Launch refuses it when a role is on a sandbox. Each worker then checks Harbor's

@@ -263,13 +263,14 @@ class Config(Settings):
             and board is not None
             and not board.get("space_id")
             and not board.get("url")  # legion: a board that is up (message_board.py)
+            and board.get("transport") != "gateway"  # legion: relayed by the worker's gateway
         ):
             # Agents reach a local board through a mounted Unix socket, and a
             # sandbox can't mount it. A run without a board is fine.
             raise ValueError(
                 f"environment.backend {self.environment.backend} can't reach a local board: set "
-                "message_board.space_id to put the board on a Space, or remove "
-                "resources.message_board"
+                "message_board.space_id to put the board on a Space, transport: gateway, or "
+                "remove resources.message_board"
             )
         return self
 

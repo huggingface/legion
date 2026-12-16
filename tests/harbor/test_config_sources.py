@@ -86,6 +86,9 @@ def test_config_defaults_and_hf_sandbox_board(tmp_path, monkeypatch):
     data["environment"] = {"backend": "e2b"}  # also a remote VM
     with pytest.raises(ValidationError, match="e2b can't reach a local board"):
         Config.model_validate({**data, "resources": {"message_board": None}})
+    # unless the worker's gateway relays it
+    board = {"message_board": {"transport": "gateway"}, "gateway": {}}
+    assert Config.model_validate({**data, "resources": board}).tools == ["message_board.*"]
 
 
 @pytest.mark.parametrize("count", [0, 2])

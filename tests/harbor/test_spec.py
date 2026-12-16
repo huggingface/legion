@@ -187,6 +187,10 @@ def on(d, answers, safety):
         # mixed backends: every role reaches the board and the world over the network
         (lambda d: on(d, "docker", "podman")["resources"]["message_board"].pop("url"),
          "the roles use different backends: agents reach the board over the network"),
+        # even through a gateway: each role's worker would start its own local board
+        (lambda d: on(d, "docker", "podman")["resources"].update(gateway={}, message_board={
+            "transport": "gateway", "channels": ["general"]}),
+         "the roles use different backends: agents reach the board over the network"),
         (lambda d: on(d, "docker", "hf-sandbox")["resources"]["message_board"].update(
             transport="unix"), "resources.message_board.transport: roles on a sandbox or on different backends"),
         (lambda d: on(d, "docker", "hf-sandbox")["resources"].update(
@@ -558,6 +562,12 @@ def test_a_space_board_is_public_and_on_one_worker(tmp_path):
     data["resources"]["gateway"] = {}
     board = for_backend(compiled().types["answers"].harbor.resources, "e2b")["message_board"]
     assert board["transport"] == "gateway"  # not forced to http on a sandbox
+    # a local board: the gateway relays sandboxes to it
+    data["resources"]["message_board"] = {"transport": "gateway", "channels": ["general"]}
+    assert compiled().types["answers"].harbor.resources["message_board"]["transport"] == "gateway"
+    data["agents"]["roles"]["answers"]["workers"]["agents_per_worker"] = 2  # each worker its own
+    with pytest.raises(ValueError, match="local board lives on one worker"):
+        compiled()
 
 
 def test_a_local_repo_team_is_on_one_worker(tmp_path):

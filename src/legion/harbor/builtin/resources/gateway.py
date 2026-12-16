@@ -232,8 +232,9 @@ class Resource:
         self.client = self.server = self.task = None
         # The board's calls block (a long-poll: 25 s), so they get their own threads, never the
         # worker's default pool that sandbox calls share. Enough for every agent of the type
-        # (`agents`) to hold CALLS_MAX at once; threads start only when used.
-        self.board_pool = ThreadPoolExecutor(CALLS_MAX * max(len(agents), 1),
+        # (`agents`; empty under naming: words, so at least 64) to hold CALLS_MAX at once;
+        # threads start only when used.
+        self.board_pool = ThreadPoolExecutor(CALLS_MAX * max(len(agents), 64),
                                              thread_name_prefix="gateway-board")
 
     async def start(self):

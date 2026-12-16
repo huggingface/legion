@@ -401,6 +401,27 @@ async def test_agents_get_no_hub_token_so_a_private_url_space_is_refused(
         forward.close()
 
 
+async def test_a_local_board_through_the_gateway(tmp_path, monkeypatch):
+    """A sandbox mounts no socket: the worker's gateway relays its agents to the local board."""
+    local = BoardResource({"transport": "gateway"}, state_dir=tmp_path / "board",
+                          agents=["agent-001"], secrets=[])
+    gateway = Gateway({"port": 0}, state_dir=tmp_path / "gateway", agents=[], secrets=[])
+    gateway.board = local
+    try:
+        await local.start()
+        await gateway.start()
+        assert local.bind("agent-001")["mounts"] == [] and local.metadata["transport"] == "gateway"
+        for key, value in gateway.bind("agent-001")["env"].items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.delenv("MSGBOARD_SOCKET", raising=False)
+        await asyncio.to_thread(board_tools.post, "through the gateway")
+        with Client(local.url, local.operator_token) as client:
+            assert client.read(client.channel_id("general"))["messages"][-1]["body"] == "through the gateway"
+    finally:
+        await gateway.stop()
+        await local.stop()
+
+
 async def test_checkpoint_recovers_original_board_sequence_and_timestamps(tmp_path):
     store = RepoCheckpoint(path=tmp_path / "shared" / "board.sqlite3")
     first = BoardResource({"kickoff": "begin"}, state_dir=tmp_path / "first",

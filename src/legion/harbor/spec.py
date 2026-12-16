@@ -390,12 +390,13 @@ class Spec(Config):
         kinds = set(backends.values())
         mixed = len(kinds) > 1  # every role reaches the board and the world over the network
         board = self.resources.get("message_board")
-        if (sandboxed or mixed) and board is not None and not board.get("space_id") and not \
-                board.get("url"):
+        if board is not None and not board.get("space_id") and not board.get("url") and (
+                mixed or (sandboxed and board.get("transport") != "gateway")):
             why = (f"role {next(iter(sandboxed))} runs on a sandbox" if sandboxed
                    else "the roles use different backends")
             raise ValueError(f"{why}: agents reach the board over the network, so it can't be a "
-                             "local board: set message_board.url or space_id")
+                             "local board: set message_board.url or space_id, or transport: "
+                             "gateway")
         if sandboxed and (board or {}).get("rules"):
             # no mounts, no rule proxy: the board runs its rules unenforced and warns
             board.setdefault("transport", "http")
@@ -688,6 +689,13 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
                          "deploys it, so a run of more than one worker (a role each, or "
                          "agents_per_worker below the count) cannot: deploy the board once and "
                          "set message_board.url and token_env, or fit the run on one worker")
+    if ("message_board" in spec.resources and not board.get("space_id") and not board.get("url")
+            and sum(most) > 1 and any(spec.backend_of(r) in SANDBOXES for r in roles.values())):
+        # each worker starts its own local board: a team split across workers would get two
+        raise ValueError("resources.message_board: a local board lives on one worker, so a run "
+                         "of more than one worker (a role each, agents_per_worker below the "
+                         "count, or workers.max_extra) cannot share it: set message_board.url, "
+                         "or fit the run on one worker")
     if "local_repo" in spec.resources and sum(most) > 1:
         # each worker runs its own resources: a second worker would hold a second repository
         raise ValueError("resources.local_repo: the team's repository lives on one worker, so a "
