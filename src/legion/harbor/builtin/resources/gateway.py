@@ -216,8 +216,8 @@ def strip_tools(api, payload, patterns):
                 if (inner := kept(t["tools"], f"{t.get('name')}.")) or not t["tools"]:
                     out.append({**t, "tools": inner})
                 continue
-            fn = t["function"] if api == "openai_chat_completions" and isinstance(
-                t.get("function"), dict) else t
+            fn = next((t[k] for k in ("function", "custom") if isinstance(t.get(k), dict)), t) \
+                if api == "openai_chat_completions" else t
             name = prefix + str(fn.get("name") or t.get("type"))  # a built-in: its type
             if blocked(patterns, name):
                 stripped.add(name)
@@ -228,14 +228,16 @@ def strip_tools(api, payload, patterns):
             out.append(t)
         return out
 
-    def codex(item):  # Codex's tools come in `input`
-        return isinstance(item, dict) and item.get("type") == "additional_tools"
+    def listed(item):  # Responses' tools in `input`: Codex's, and a tool search's results
+        return isinstance(item, dict) and item.get("type") in ("additional_tools",
+                                                               "tool_search_output")
 
     def tools_in():
-        return bool(payload.get("tools")) or any(codex(i) for i in payload.get("input") or [])
+        return bool(payload.get("tools")) or any(
+            listed(i) and i.get("tools") for i in payload.get("input") or [])
 
     had = tools_in()
-    lists = [payload] + [i for i in payload.get("input") or [] if codex(i)]
+    lists = [payload] + [i for i in payload.get("input") or [] if listed(i)]
     if api == "google_generate_content":
         lists = [t for t in payload.get("tools") or [] if isinstance(t, dict)]
     for holder in lists:
@@ -250,10 +252,11 @@ def strip_tools(api, payload, patterns):
         for key in ("tools", "functionDeclarations", "function_declarations"):
             if isinstance(holder.get(key), list) and holder[key]:
                 holder[key] = kept(holder[key])
-                if not holder[key]:
+                if not holder[key] and holder.get("type") != "tool_search_output":  # its call's
                     del holder[key]  # an empty list some APIs refuse
     if isinstance(payload.get("input"), list):
-        payload["input"] = [i for i in payload["input"] if not codex(i) or i.get("tools")]
+        payload["input"] = [i for i in payload["input"] if not isinstance(i, dict)
+                            or i.get("type") != "additional_tools" or i.get("tools")]
     if isinstance(payload.get("tools"), list):
         payload["tools"] = [t for t in payload["tools"] if t != {}]  # a Gemini entry left empty
     if had and not tools_in():  # none left: nothing to choose among either
@@ -262,13 +265,14 @@ def strip_tools(api, payload, patterns):
     choice = payload.get("tool_choice")
     if isinstance(choice, dict):
         target = (choice.get("name") or (choice.get("function") or {}).get("name")
+                  or (choice.get("custom") or {}).get("name")
                   or (choice.get("type") if choice.get("type") not in CHOICE_TYPES else None))
         allowed = choice.get("allowed_tools", choice)  # Chat Completions' nests it
         if target and blocked(patterns, str(target)):
             del payload["tool_choice"]
         elif choice.get("type") == "allowed_tools" and isinstance(allowed.get("tools"), list):
             allowed["tools"] = [t for t in allowed["tools"] if not blocked(patterns, str(
-                (t.get("function") or t).get("name") or t.get("type")))]
+                (t.get("function") or t.get("custom") or t).get("name") or t.get("type")))]
             if not allowed["tools"]:
                 del payload["tool_choice"]
     for key in ("toolConfig", "tool_config"):  # Gemini's; a choice it left without names: AUTO
@@ -289,22 +293,26 @@ def strip_tools(api, payload, patterns):
 
 
 def tool_calls(api, data):
-    """The (name, code) of each tool call in one answer or stream event of `api`: a streamed
-    call's name comes once; code is a custom tool's whole input (Codex's `exec`), else None."""
+    """The (part, name, code) of each tool call in one answer or stream event of `api`: code is a
+    custom tool's input (Codex's `exec`), else None. A streamed Chat Completions call comes in
+    parts, its name and input split anywhere: `part` is its (choice, call) index, else None."""
     if api == "openai_responses":
         answer = data.get("response", data)
         items = [data.get("item")] + (answer.get("output") or [] if isinstance(answer, dict) else [])
-        return [((f"{i['namespace']}." if i.get("namespace") else "") + str(i.get("name")),
+        return [(None, (f"{i['namespace']}." if i.get("namespace") else "") + str(i.get("name")),
                  i.get("input") if i.get("type") == "custom_tool_call" else None)
                 for i in items if isinstance(i, dict) and i.get("name")]
     if api == "anthropic_messages":
         blocks = [data.get("content_block") or {}] + (data.get("content") or [])
-        return [(b.get("name"), None) for b in blocks
+        return [(None, b.get("name"), None) for b in blocks
                 if b.get("type") in ("tool_use", "server_tool_use")]
     if api == "google_generate_content":
-        return [(p["functionCall"].get("name"), None) for c in data.get("candidates") or []
+        return [(None, p["functionCall"].get("name"), None) for c in data.get("candidates") or []
                 for p in (c.get("content") or {}).get("parts") or [] if p.get("functionCall")]
-    return [((c.get("function") or {}).get("name"), None) for choice in data.get("choices") or []
+    return [((choice.get("index", 0), c["index"]) if "index" in c else None,
+             (c.get("function") or c.get("custom") or {}).get("name"),
+             (c.get("custom") or {}).get("input"))
+            for choice in data.get("choices") or []
             for c in (choice.get("delta") or choice.get("message") or {}).get("tool_calls") or []]
 
 
@@ -693,6 +701,7 @@ class Relay(StreamingResponse):
         self.api, self.path = api, path
         self.last, self.done, self.closed = None, False, False
         self.called, self.code = set(), []  # its tool calls' names, its custom tools' inputs
+        self.parts = {}  # a streamed Chat Completions call's (choice, call) -> [name, input]
         super().__init__(self.relay(), response.status_code,
                          {k: response.headers[k] for k in FORWARD_OUT if k in response.headers})
 
@@ -719,7 +728,9 @@ class Relay(StreamingResponse):
         answered = self.done or (self.stream and self.last is not None)
         self.gateway._count(self.name, self.last, self.status_code if answered else "broken off",
                             self.started, self.path)
-        self.gateway._violations(self.name, self.path, self.called, "\n".join(self.code))
+        self.gateway._violations(
+            self.name, self.path, self.called | {n for n, _ in self.parts.values() if n},
+            "\n".join(self.code + [code for _, code in self.parts.values()]))
         await self.r.aclose()
 
     def _usage(self, data):
@@ -728,7 +739,12 @@ class Relay(StreamingResponse):
         except ValueError:
             return None
         with contextlib.suppress(AttributeError, TypeError):  # not the API's shape: no calls
-            for name, code in tool_calls(self.api, data):
+            for part, name, code in tool_calls(self.api, data):
+                if part is not None:
+                    call = self.parts.setdefault(part, ["", ""])
+                    call[0] += name if isinstance(name, str) else ""
+                    call[1] += code if isinstance(code, str) else ""
+                    continue
                 if name:
                     self.called.add(str(name))
                 if isinstance(code, str):

@@ -423,7 +423,8 @@ resources:
   and 120 s per call, after which its processes are killed. Agents get `LEGION_LOCAL_REPO_URL` and `LEGION_LOCAL_REPO_TOKEN` and send the token as
   `X-World-Token` (Git's `http.extraHeader`). Git calls share the world and board calls' cap.
 - Subagent tools are blocked: before forwarding an inference call the gateway takes out of its
-  tool lists every tool whose name matches `blocked_tools` (`fnmatch` patterns) or, unless
+  tool lists (Responses' include those in `input`: Codex's `additional_tools` and a tool search's
+  `tool_search_output`) every tool whose name matches `blocked_tools` (`fnmatch` patterns) or, unless
   `block_subagents: false`, today's harnesses' subagent tools: Claude Code's `Agent`, `Task`,
   `ListAgents`, `SendMessage` and `Workflow`; Codex's `collaboration.*` (`spawn_agent`,
   `wait_agent`, ...) and `list_agent_models`; Antigravity's `invoke_subagent`, `define_subagent`,

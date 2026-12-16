@@ -121,6 +121,10 @@ def run(tmp_path) -> Path:
     write(board / "channels.json", json.dumps([{"id": 1, "name": "general"}]))
     write(root / "_workers/w0/resources/gateway/tools.json", json.dumps(
         {"agent-001": {"offered": ["read"], "stripped": ["Agent"], "described": [], "violations": []}}))
+    write(root / "_workers/w1/resources/gateway/tools.json", json.dumps(  # agent-001 resumed there
+        {"agent-001": {"offered": ["bash"], "stripped": ["Agent"], "described": [],
+                       "violations": ["Agent"]},
+         "agent-002": {"offered": ["read"], "stripped": [], "described": [], "violations": []}}))
     return root
 
 
@@ -148,7 +152,10 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     assert "1 runs, 2 trials" in res.output
     job = out / RUN
     JobResult.model_validate_json((job / "result.json").read_text())
-    assert json.loads((job / "tools.json").read_text())["agent-001"]["stripped"] == ["Agent"]
+    tools = json.loads((job / "tools.json").read_text())  # every worker's, merged
+    assert tools["agent-001"] == {"offered": ["bash", "read"], "stripped": ["Agent"],
+                                  "described": [], "violations": ["Agent"]}
+    assert tools["agent-002"]["offered"] == ["read"]
     assert sorted(p.name for p in job.iterdir() if p.is_dir()) == [
         f"{RUN}-agent-001-t1", f"{RUN}-agent-002-t1"]  # nothing from the linked agent-003
     for agent in ("agent-001", "agent-002"):

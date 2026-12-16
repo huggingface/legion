@@ -686,6 +686,23 @@ COLLABORATION = [f"collaboration.{n}" for n in ("followup_task", "interrupt_agen
       "tools": [{"type": "function", "function": {"name": n}} for n in ("Task", "web_search", "read")]},
      {"messages": [], "tools": [{"type": "function", "function": {"name": n}} for n in ("Task", "read")]},
      {"offered": ["Task", "read"], "stripped": ["web_search"]}),
+    # custom tools, and a choice of one
+    ("openai_chat_completions", "/v1", "/chat/completions", {},
+     {"messages": [], "tool_choice": {"type": "custom", "custom": {"name": "Task"}},
+      "tools": [{"type": "custom", "custom": {"name": n, "format": {"type": "text"}}}
+                for n in ("Task", "apply_patch")]},
+     {"messages": [], "tools": [
+         {"type": "custom", "custom": {"name": "apply_patch", "format": {"type": "text"}}}]},
+     {"offered": ["apply_patch"], "stripped": ["Task"]}),
+    # a tool search's results, kept (empty or not) for the call they answer
+    ("openai_responses", "/v1", "/responses", {},
+     {"input": [{"type": "tool_search_output", "call_id": "ts1", "tools": [
+         {"type": "namespace", "name": "collaboration", "description": "",
+          "tools": [{"type": "function", "name": "spawn_agent"}]},
+         {"type": "function", "name": "lookup"}]}]},
+     {"input": [{"type": "tool_search_output", "call_id": "ts1",
+                 "tools": [{"type": "function", "name": "lookup"}]}]},
+     {"offered": ["lookup"], "stripped": ["collaboration.spawn_agent"]}),
     ("openai_responses", "/v1", "/responses", {},
      {"stream": True, "input": [CODEX_TOOLS, {"type": "message", "role": "user", "content": "hi"}],
       "tool_choice": "auto"},
@@ -760,6 +777,21 @@ async def test_blocked_tools_are_taken_out_of_each_request(
 
 
 @pytest.mark.parametrize("api, upstream, path, events, violation", [
+    # a streamed call's name in parts
+    ("openai_chat_completions", "/v1", "/chat/completions", [
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1",
+                                                            "function": {"name": "Ag"}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {
+            "name": "ent", "arguments": "{}"}}]}}]},
+        {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 5}}], "Agent"),
+    # a custom tool's nested call, its input in parts
+    ("openai_chat_completions", "/v1", "/chat/completions", [
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "custom",
+                                                            "custom": {"name": "exec", "input": "await tools.spa"}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "custom": {
+            "input": "wn_agent({})"}}]}}]},
+        {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 5}}],
+     "tools.spawn_agent("),
     # a call of a tool it was not offered
     ("anthropic_messages", "", "/v1/messages", [
         {"type": "message_start", "message": {"id": "m1", "usage": {"input_tokens": 9}}},
