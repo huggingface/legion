@@ -25,6 +25,7 @@ from legion.harbor import env as env_world
 from legion.harbor.builtin.resources import local_repo
 from legion.harbor.tools.runner import load_module
 from legion.models import TokenUsage
+from legion.world.protocol import TOKEN_HEADER
 
 from ..worker_fakes import until
 from . import test_world
@@ -498,7 +499,7 @@ async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
             assert r.status_code == 402
             answers.append(r.content)
         assert len(Model.seen) == 2 and len(events) == 2  # refusals never reach the model
-        assert (await gw.export(tmp_path)) == {"usage": "usage.json"}
+        assert (await gw.export(tmp_path)) == {"usage": "usage.json", "tools": "tools.json"}
         assert json.loads((tmp_path / "usage.json").read_text())["agent-001"]["calls"] == 3
         assert not [a for a in answers if KEY.encode() in a] and KEY not in caplog.text
         # the agent hung up after the usage line, before [DONE]: answered, not broken off
@@ -651,6 +652,161 @@ async def test_codex_claude_code_and_antigravity_go_through_the_gateway(
         calls = 2 if gemini else 1  # refusals never reach the model
         assert len(Model.seen) == calls and len(events) == calls
         assert KEY not in caplog.text
+    finally:
+        watching.cancel()
+        await gw.stop()
+
+
+# A real Codex request's tools, trimmed to names: in `input`, in namespaces
+CODEX_TOOLS = {"type": "additional_tools", "role": "developer", "tools": [
+    {"type": "namespace", "name": "functions", "description": "", "tools": [
+        {"type": "custom", "name": "exec", "description": "Run JavaScript code to orchestrate/"
+         "compose tool calls\n- for example `await tools.exec_command(...)`.\n### `write_stdin`"},
+        {"type": "function", "name": "wait"}, {"type": "function", "name": "list_agent_models"}]},
+    {"type": "namespace", "name": "clock", "description": "Tools for reading and waiting on time.",
+     "tools": [{"type": "function", "name": "sleep"}]},
+    {"type": "namespace", "name": "collaboration",
+     "description": "Tools for spawning and managing sub-agents.",
+     "tools": [{"type": "function", "name": n} for n in (
+         "followup_task", "interrupt_agent", "list_agents", "send_message", "spawn_agent",
+         "wait_agent")]}]}
+MALFORMED = {"openai_chat_completions": {"tool_choice": {"function": "x"}},
+             "openai_responses": {"input": 5},
+             "anthropic_messages": {"tool_choice": {"function": "x"}},
+             "google_generate_content": {"tools": {"functionDeclarations": [{"name": "x"}]}}}
+COLLABORATION = [f"collaboration.{n}" for n in ("followup_task", "interrupt_agent", "list_agents",
+                                                "send_message", "spawn_agent", "wait_agent")]
+
+
+@pytest.mark.parametrize("api, upstream, path, options, ask, sent, tools", [
+    # the subagent tools off: only the run's own names
+    ("openai_chat_completions", "/v1", "/chat/completions",
+     {"block_subagents": False, "blocked_tools": ["web_*"]},
+     {"messages": [], "tool_choice": {"type": "function", "function": {"name": "web_search"}},
+      "tools": [{"type": "function", "function": {"name": n}} for n in ("Task", "web_search", "read")]},
+     {"messages": [], "tools": [{"type": "function", "function": {"name": n}} for n in ("Task", "read")]},
+     {"offered": ["Task", "read"], "stripped": ["web_search"]}),
+    ("openai_responses", "/v1", "/responses", {},
+     {"stream": True, "input": [CODEX_TOOLS, {"type": "message", "role": "user", "content": "hi"}],
+      "tool_choice": "auto"},
+     {"stream": True, "input": [{**CODEX_TOOLS, "tools": [
+         {**CODEX_TOOLS["tools"][0], "tools": CODEX_TOOLS["tools"][0]["tools"][:2]},
+         CODEX_TOOLS["tools"][1]]}, {"type": "message", "role": "user", "content": "hi"}],
+      "tool_choice": "auto"},
+     {"offered": ["clock.sleep", "functions.exec", "functions.wait"],
+      "stripped": [*COLLABORATION, "functions.list_agent_models"]}),
+    # the run's own names on top of the subagent tools
+    ("anthropic_messages", "", "/v1/messages", {"blocked_tools": ["Web*"]},
+     {"stream": True, "tool_choice": {"type": "tool", "name": "Agent"}, "tools": [
+         {"name": "Agent", "input_schema": {}}, {"name": "WebSearch", "input_schema": {}},
+         {"name": "Bash", "description": "Not for searching: use `Agent`.", "input_schema": {}}]},
+     {"stream": True, "tools": [
+         {"name": "Bash", "description": "Not for searching: use `Agent`.", "input_schema": {}}]},
+     {"offered": ["Bash"], "stripped": ["Agent", "WebSearch"], "described": ["Agent"]}),
+    ("google_generate_content", "", f"/v1beta/models/{MODEL}:generateContent", {},
+     {"contents": [], "tools": [{"functionDeclarations": [{"name": "invoke_subagent"},
+                                                          {"name": "view_file"}]},
+                                {"functionDeclarations": [{"name": "swarm_wait"}]}],
+      "toolConfig": {"functionCallingConfig": {
+          "mode": "ANY", "allowedFunctionNames": ["invoke_subagent", "view_file"]}}},
+     {"contents": [], "tools": [{"functionDeclarations": [{"name": "view_file"}]}],
+      "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["view_file"]}}},
+     {"offered": ["view_file"], "stripped": ["invoke_subagent", "swarm_wait"]}),
+    # a built-in by its key; a forced choice left without names: back to AUTO
+    ("google_generate_content", "", f"/v1beta/models/{MODEL}:generateContent",
+     {"blocked_tools": ["googleSearch"]},
+     {"contents": [], "tools": [{"functionDeclarations": [{"name": "invoke_subagent"},
+                                                          {"name": "view_file"}]},
+                                {"googleSearch": {}}, {"codeExecution": {}}],
+      "toolConfig": {"functionCallingConfig": {"mode": "ANY",
+                                               "allowedFunctionNames": ["invoke_subagent"]}}},
+     {"contents": [], "tools": [{"functionDeclarations": [{"name": "view_file"}]},
+                                {"codeExecution": {}}]},
+     {"offered": ["codeExecution", "view_file"], "stripped": ["googleSearch", "invoke_subagent"]}),
+    # every tool blocked: no tools, nor a choice among them
+    ("openai_responses", "/v1", "/responses", {"blocked_tools": ["*"]},
+     {"stream": True, "input": [CODEX_TOOLS, {"type": "message", "role": "user", "content": "hi"}],
+      "tool_choice": "auto", "parallel_tool_calls": True},
+     {"stream": True, "input": [{"type": "message", "role": "user", "content": "hi"}]},
+     {"stripped": ["clock.sleep", *COLLABORATION, "functions.exec", "functions.list_agent_models",
+                   "functions.wait"]}),
+])
+async def test_blocked_tools_are_taken_out_of_each_request(
+        model, tmp_path, api, upstream, path, options, ask, sent, tools):
+    """Each API's tool list loses the blocked tools (the subagent tools by default, and the run's
+    own), keeps the rest in order, and drops a tool_choice naming a stripped one; the export has
+    each agent's offered and stripped names."""
+    gw = Gateway({"port": 0, **options}, state_dir=tmp_path, agents=[], secrets=[])
+    await gw.start()
+    agent = AgentConfig(name="pi", model_name=MODEL, base_url=f"{model}{upstream}",
+                        model_api_key_name="KEY", model_api_format=api, env={"KEY": KEY})
+    try:
+        gw.bind("agent-001")
+        gw.route("agent-001", agent, KEY, {})
+        model_field = {} if api == "google_generate_content" else {"model": MODEL}
+        async with httpx.AsyncClient(base_url=agent.base_url,
+                                     headers={TOKEN_HEADER: agent.env["KEY"]}) as client:
+            r = await client.post(path, json={**model_field, **ask})
+            assert r.status_code == 200
+            assert Model.seen[-1]["body"] == {**model_field, **sent}
+            # tool fields of the wrong type: refused, never sent on
+            r = await client.post(path, json={**model_field, **MALFORMED[api]})
+            assert r.status_code == 400 and len(Model.seen) == 1
+        await gw.export(tmp_path)
+        assert json.loads((tmp_path / "tools.json").read_text()) == {"agent-001": {
+            "offered": [], "stripped": [], "described": [], "violations": [], **tools}}
+    finally:
+        await gw.stop()
+
+
+@pytest.mark.parametrize("api, upstream, path, events, violation", [
+    # a call of a tool it was not offered
+    ("anthropic_messages", "", "/v1/messages", [
+        {"type": "message_start", "message": {"id": "m1", "usage": {"input_tokens": 9}}},
+        {"type": "content_block_start", "index": 0,
+         "content_block": {"type": "tool_use", "id": "t1", "name": "Agent", "input": {}}},
+        {"type": "content_block_delta", "index": 0,
+         "delta": {"type": "input_json_delta", "partial_json": '{"prompt": "go"}'}},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+         "usage": {"output_tokens": 5}},
+        {"type": "message_stop"}], "Agent"),
+    # a code tool's nested call, its input streamed in parts
+    ("openai_responses", "/v1", "/responses", [
+        {"type": "response.output_item.added", "item": {
+            "type": "custom_tool_call", "id": "c1", "name": "exec", "input": ""}},
+        {"type": "response.custom_tool_call_input.delta", "delta": "await tools.spawn_"},
+        {"type": "response.output_item.done", "item": {
+            "type": "custom_tool_call", "id": "c1", "name": "exec",
+            "input": 'const r = await tools.spawn_agent({task_name: "t"});'}},
+        {"type": "response.completed", "response": {"id": "r1", "status": "completed",
+                                                    "usage": {"input_tokens": 9}}}],
+     "tools.spawn_agent("),
+    ("google_generate_content", "", f"/v1beta/models/{MODEL}:streamGenerateContent", [
+        {"candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "invoke_subagent", "args": {"task": "go"}}}]}}],
+         "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 5}}],
+     "invoke_subagent"),
+])
+async def test_a_blocked_tool_called_in_an_answer_is_a_violation(
+        model, tmp_path, caplog, monkeypatch, api, upstream, path, events, violation):
+    """A model can call a tool it was not offered, or a blocked tool nested in a code tool's
+    arguments: the answer streams through as it came, logged and exported as a violation."""
+    monkeypatch.setitem(NATIVE, f"/v1{path.removeprefix('/v1')}", events)
+    gw, usage, watching = await started(tmp_path)
+    agent = AgentConfig(name="pi", model_name=MODEL, base_url=f"{model}{upstream}",
+                        model_api_key_name="KEY", model_api_format=api, env={"KEY": KEY})
+    try:
+        gw.bind("agent-001")
+        gw.route("agent-001", agent, KEY, {})
+        async with httpx.AsyncClient(base_url=agent.base_url,
+                                     headers={TOKEN_HEADER: agent.env["KEY"]}) as client:
+            r = await client.post(path, json={"model": MODEL, "stream": True, "input": []})
+        assert r.status_code == 200 and r.text.count("data: ") == len(events)
+        assert usage[0][2]["input"] == 9  # the usage still counted
+        assert f"agent-001 {'/inference' + path}: blocked tools called: {violation}" in caplog.text
+        await gw.export(tmp_path)
+        assert json.loads((tmp_path / "tools.json").read_text())["agent-001"]["violations"] == [
+            violation]
     finally:
         watching.cancel()
         await gw.stop()

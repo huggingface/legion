@@ -119,6 +119,8 @@ Gemini's `generateContent`) to the role's upstream, still `api.openai.com`, `api
 `loop.while.agent_usd` stops an agent mid-turn. Antigravity gets the gateway as
 `GOOGLE_GEMINI_BASE_URL`; on docker and podman that URL is plain http (the host alias), which
 Harbor accepts only with `HARBOR_ALLOW_INSECURE_MODEL_BASE_URL=true`, set there by legion.
+The gateway also takes each harness's subagent tools out of every model call (on by default;
+`resources.gateway.block_subagents`, `blocked_tools`: [gateway](world.md#gateway)).
 
 ## Backends per role
 

@@ -422,6 +422,28 @@ resources:
   cap of the repository's `upload_max` (20 MiB by default; 413), also after inflating a gzip body,
   and 120 s per call, after which its processes are killed. Agents get `LEGION_LOCAL_REPO_URL` and `LEGION_LOCAL_REPO_TOKEN` and send the token as
   `X-World-Token` (Git's `http.extraHeader`). Git calls share the world and board calls' cap.
+- Subagent tools are blocked: before forwarding an inference call the gateway takes out of its
+  tool lists every tool whose name matches `blocked_tools` (`fnmatch` patterns) or, unless
+  `block_subagents: false`, today's harnesses' subagent tools: Claude Code's `Agent`, `Task`,
+  `ListAgents`, `SendMessage` and `Workflow`; Codex's `collaboration.*` (`spawn_agent`,
+  `wait_agent`, ...) and `list_agent_models`; Antigravity's `invoke_subagent`, `define_subagent`,
+  `manage_subagents`, `send_message`, `run_workflow`, `swarm` and `swarm_*` (Pi has none). A run's `blocked_tools` adds to that
+  list; `block_subagents: false` drops it, keeping the run's own names. Names are data: a new
+  harness's subagent tools are new names. A namespaced tool (Codex) matches as `ns.name` and as
+  `name`, a Gemini built-in (`googleSearch`, ...) by its key. A `tool_choice` naming a stripped
+  tool is dropped, stripped names leave an `allowed_tools` choice and Gemini's
+  `allowedFunctionNames` (none left: its `functionCallingConfig` goes, back to AUTO). The rest of the request, its order
+  included, is unchanged. Blocking needs `resources.gateway`: a run without it blocks nothing.
+  ```yaml
+  resources:
+    gateway:
+      blocked_tools: [WebSearch, WebFetch]   # on top of the subagent tools
+  ```
+  A model can still call a tool it was not offered, and a code tool (Codex's `exec`) calls nested
+  tools as `tools.<name>(...)` in its input: the gateway flags both as violations (a WARNING,
+  the run goes on). The export `resources/gateway/tools.json` has, per agent, the tool names
+  it was `offered`, those `stripped`, blocked names an offered tool's description names
+  (`described`, such as a code tool's nested tools) and the `violations`.
 - Sandboxes keep the open web, and containers their task's network policy: a model server
   they reach without a key is not behind the gateway.
 - The gateway counts tokens only, and only what a call reports. A stream cut mid-way is

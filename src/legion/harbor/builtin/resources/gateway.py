@@ -19,7 +19,10 @@ by legion.harbor.resources.for_backend).
   `usageMetadata`, streamed as SSE, forced with `alt=sse`) is emitted as a `usage`
   event (`watch`), which the worker counts as the agent's, live.
   Once the agent reaches its current per-agent budget (`capped`, the worker's), 402,
-  except in its final round.
+  except in its final round. Tools named in `blocked_tools` (and SUBAGENT_TOOLS unless
+  `block_subagents` is false) are taken out of each request's tool lists (`strip_tools`), and a
+  `tool_choice` naming one is dropped; a response calling one, or a custom tool's input (Codex's
+  `exec`) calling `tools.<name>(`, its nested tools, is a violation, logged at WARNING.
 - `GET /world/manifest`, `POST /world/tools/<name>`: to resources.world (transport gateway),
   which adds the world secret and the agent's name after the socket proxy's checks, or for an
   env world (`env`) calls the env's upstream with the agent's own credential.
@@ -36,7 +39,8 @@ by legion.harbor.resources.for_backend).
 Checkpoint failures and timed-out pushes return 503 with a retry message. Every other path is
 404, a call without a live token 401, a call past CALLS_MAX in flight 429
 (inference has its own; world, board and git calls share one). One log line per call; refusals at
-WARNING. `export` writes each agent's calls and tokens.
+WARNING. `export` writes each agent's calls and tokens, and its tools: offered, stripped,
+described (a blocked name in an offered tool's description) and violations.
 """
 
 import asyncio
@@ -44,6 +48,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import tempfile
 import time
@@ -51,6 +56,7 @@ import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from secrets import token_urlsafe
 from urllib.parse import urlsplit
@@ -79,6 +85,15 @@ GEMINI = APIS["google_generate_content"]  # then `<model>:<method>`, the model i
 GEMINI_METHODS = ("generateContent", "streamGenerateContent")
 ANTHROPIC_VERSION = "2023-06-01"
 FORWARD_OUT = ("content-type", "retry-after")
+# Today's harnesses' subagent tools. A namespaced tool (Responses) is also `<namespace>.<name>`.
+SUBAGENT_TOOLS = ("Agent", "Task", "ListAgents", "SendMessage", "Workflow",  # Claude Code
+                  "collaboration.*", "spawn_agent", "list_agent_models",  # Codex
+                  "invoke_subagent", "define_subagent", "manage_subagents", "send_message",
+                  "run_workflow", "swarm", "swarm_*")  # Antigravity
+NAMED = re.compile(r"(?:`|\btools\.)([A-Za-z_][\w.]*)")  # a description's named tools
+NESTED = re.compile(r"\btools\.([A-Za-z_][\w.]*)\s*\(")  # a code tool's call of a nested tool
+# a tool_choice's types that name no tool
+CHOICE_TYPES = ("auto", "any", "none", "required", "function", "custom", "tool", "allowed_tools")
 log = logging.getLogger("legion.gateway")
 
 
@@ -91,6 +106,10 @@ class Options(BaseModel):
     # token (never the agent's own header), so an upstream can key sessions per agent (a capture
     # proxy recording each agent's tokens for training). Off: upstreams learn no agent names.
     agent_header: bool = False
+    # Tool names (fnmatch patterns) taken out of every inference request, on top of SUBAGENT_TOOLS
+    # unless `block_subagents` is false.
+    blocked_tools: list[str] = []
+    block_subagents: bool = True
 
 
 @dataclass
@@ -172,6 +191,123 @@ def api_usage(api, data, last=None):
     return usage(u) if u else None
 
 
+def blocked(patterns, name):
+    """Whether a tool name matches a pattern: as given, a code tool's nested `ns__name` as
+    `ns.name`, and a namespaced `ns.name` also as its bare `name`."""
+    dotted = name.replace("__", ".", 1)
+    return any(fnmatchcase(n, p) for n in {name, dotted, dotted.rpartition(".")[2]}
+               for p in patterns)
+
+
+def strip_tools(api, payload, patterns):
+    """Take the tools `patterns` match out of a request of `api`, in place, keeping the order of
+    the rest. Returns the names (namespaced: `ns.name`) offered, stripped and described."""
+    offered, stripped, described = set(), set(), set()
+    if payload.get("tools") is not None and not isinstance(payload["tools"], list):
+        raise TypeError("tools is not a list")
+
+    def kept(tools, prefix=""):
+        out = []
+        for t in tools:
+            if not isinstance(t, dict):
+                out.append(t)
+                continue
+            if t.get("type") == "namespace" and isinstance(t.get("tools"), list):  # Responses
+                if (inner := kept(t["tools"], f"{t.get('name')}.")) or not t["tools"]:
+                    out.append({**t, "tools": inner})
+                continue
+            fn = t["function"] if api == "openai_chat_completions" and isinstance(
+                t.get("function"), dict) else t
+            name = prefix + str(fn.get("name") or t.get("type"))  # a built-in: its type
+            if blocked(patterns, name):
+                stripped.add(name)
+                continue
+            offered.add(name)
+            described.update(n for n in NAMED.findall(str(fn.get("description") or ""))
+                             if blocked(patterns, n))
+            out.append(t)
+        return out
+
+    def codex(item):  # Codex's tools come in `input`
+        return isinstance(item, dict) and item.get("type") == "additional_tools"
+
+    def tools_in():
+        return bool(payload.get("tools")) or any(codex(i) for i in payload.get("input") or [])
+
+    had = tools_in()
+    lists = [payload] + [i for i in payload.get("input") or [] if codex(i)]
+    if api == "google_generate_content":
+        lists = [t for t in payload.get("tools") or [] if isinstance(t, dict)]
+    for holder in lists:
+        if api == "google_generate_content":  # a built-in (googleSearch, ...): its key
+            for key in [k for k in holder if k not in ("functionDeclarations",
+                                                       "function_declarations")]:
+                if blocked(patterns, key):
+                    stripped.add(key)
+                    del holder[key]
+                else:
+                    offered.add(key)
+        for key in ("tools", "functionDeclarations", "function_declarations"):
+            if isinstance(holder.get(key), list) and holder[key]:
+                holder[key] = kept(holder[key])
+                if not holder[key]:
+                    del holder[key]  # an empty list some APIs refuse
+    if isinstance(payload.get("input"), list):
+        payload["input"] = [i for i in payload["input"] if not codex(i) or i.get("tools")]
+    if isinstance(payload.get("tools"), list):
+        payload["tools"] = [t for t in payload["tools"] if t != {}]  # a Gemini entry left empty
+    if had and not tools_in():  # none left: nothing to choose among either
+        for key in ("tools", "tool_choice", "parallel_tool_calls", "toolConfig", "tool_config"):
+            payload.pop(key, None)
+    choice = payload.get("tool_choice")
+    if isinstance(choice, dict):
+        target = (choice.get("name") or (choice.get("function") or {}).get("name")
+                  or (choice.get("type") if choice.get("type") not in CHOICE_TYPES else None))
+        allowed = choice.get("allowed_tools", choice)  # Chat Completions' nests it
+        if target and blocked(patterns, str(target)):
+            del payload["tool_choice"]
+        elif choice.get("type") == "allowed_tools" and isinstance(allowed.get("tools"), list):
+            allowed["tools"] = [t for t in allowed["tools"] if not blocked(patterns, str(
+                (t.get("function") or t).get("name") or t.get("type")))]
+            if not allowed["tools"]:
+                del payload["tool_choice"]
+    for key in ("toolConfig", "tool_config"):  # Gemini's; a choice it left without names: AUTO
+        if (config := payload.get(key)) is None:
+            continue
+        for calling_key in ("functionCallingConfig", "function_calling_config"):
+            if (calling := config.get(calling_key)) is None:
+                continue
+            for names_key in ("allowedFunctionNames", "allowed_function_names"):
+                if isinstance(names := calling.get(names_key), list) and names:
+                    calling[names_key] = [n for n in names if not blocked(patterns, str(n))]
+                    if not calling[names_key]:
+                        del config[calling_key]
+                        if not config:
+                            del payload[key]
+                        break
+    return offered, stripped, described
+
+
+def tool_calls(api, data):
+    """The (name, code) of each tool call in one answer or stream event of `api`: a streamed
+    call's name comes once; code is a custom tool's whole input (Codex's `exec`), else None."""
+    if api == "openai_responses":
+        answer = data.get("response", data)
+        items = [data.get("item")] + (answer.get("output") or [] if isinstance(answer, dict) else [])
+        return [((f"{i['namespace']}." if i.get("namespace") else "") + str(i.get("name")),
+                 i.get("input") if i.get("type") == "custom_tool_call" else None)
+                for i in items if isinstance(i, dict) and i.get("name")]
+    if api == "anthropic_messages":
+        blocks = [data.get("content_block") or {}] + (data.get("content") or [])
+        return [(b.get("name"), None) for b in blocks
+                if b.get("type") in ("tool_use", "server_tool_use")]
+    if api == "google_generate_content":
+        return [(p["functionCall"].get("name"), None) for c in data.get("candidates") or []
+                for p in (c.get("content") or {}).get("parts") or [] if p.get("functionCall")]
+    return [((c.get("function") or {}).get("name"), None) for choice in data.get("choices") or []
+            for c in (choice.get("delta") or choice.get("message") or {}).get("tool_calls") or []]
+
+
 def _no_constant(name):
     raise ValueError(f"{name} is not JSON")  # NaN, Infinity: json.loads takes them otherwise
 
@@ -228,6 +364,9 @@ class Resource:
         self.tokens, self.names, self.upstreams = {}, {}, {}  # name -> token, token -> name
         self.inflight, self.inferring = Counter(), Counter()  # world and board; inference
         self.totals = {}  # name -> {"calls", "tokens"}
+        self.blocked = [*(SUBAGENT_TOOLS if self.options.block_subagents else ()),
+                        *self.options.blocked_tools]
+        self.tools = {}  # name -> {"offered", "stripped", "described", "violations"}: sets
         self.metadata, self.url = {}, None
         self.client = self.server = self.task = None
         # The board's calls block (a long-poll: 25 s), so they get their own threads, never the
@@ -304,7 +443,9 @@ class Resource:
 
     async def export(self, directory):
         write_json(directory / "usage.json", self.totals)
-        return {"usage": "usage.json"}
+        write_json(directory / "tools.json", {name: {k: sorted(v) for k, v in seen.items()}
+                                              for name, seen in self.tools.items()})
+        return {"usage": "usage.json", "tools": "tools.json"}
 
     async def stop(self):
         if self.server is not None:
@@ -476,6 +617,12 @@ class Resource:
             return self._refuse(name, path, 400, "the body is not a JSON object")
         if (model if gemini else payload.get("model")) != up.model:
             return self._refuse(name, path, 403, f"model must be {up.model}")
+        try:
+            found = strip_tools(up.api, payload, self.blocked)
+        except (AttributeError, TypeError):
+            return self._refuse(name, path, 400, "the body's tools are malformed")
+        for key, names in zip(("offered", "stripped", "described"), found, strict=True):
+            self._tools(name)[key].update(names)
         stream = method == "streamGenerateContent" if gemini else bool(payload.get("stream"))
         if stream and up.api == "openai_chat_completions":  # usage on the last chunk, also
             payload["stream_options"] = {**(payload.get("stream_options") or {}),  # unasked
@@ -502,6 +649,19 @@ class Resource:
         except httpx.HTTPError as exc:
             return self._refuse(name, path, 502, f"upstream unreachable ({type(exc).__name__})")
         return Relay(self, name, r, stream, started, up.api, path)
+
+    def _tools(self, name):
+        return self.tools.setdefault(name, {k: set() for k in (
+            "offered", "stripped", "described", "violations")})
+
+    def _violations(self, name, path, called, code):
+        """A response's calls of blocked tools: by name, or nested in a custom tool's code."""
+        found = {n for n in called if blocked(self.blocked, n)} | {
+            f"tools.{n}(" for n in NESTED.findall(code) if blocked(self.blocked, n)}
+        if found:
+            self._tools(name)["violations"].update(found)
+            log.warning("gateway %s %s: blocked tools called: %s", name, path,
+                        ", ".join(sorted(found)))
 
     def _count(self, name, used, status, started, path="/inference/chat/completions"):
         """One inference call's end: its usage to the agent's counters (emit) and the totals."""
@@ -532,6 +692,7 @@ class Relay(StreamingResponse):
             gateway, name, response, stream, started)
         self.api, self.path = api, path
         self.last, self.done, self.closed = None, False, False
+        self.called, self.code = set(), []  # its tool calls' names, its custom tools' inputs
         super().__init__(self.relay(), response.status_code,
                          {k: response.headers[k] for k in FORWARD_OUT if k in response.headers})
 
@@ -558,12 +719,23 @@ class Relay(StreamingResponse):
         answered = self.done or (self.stream and self.last is not None)
         self.gateway._count(self.name, self.last, self.status_code if answered else "broken off",
                             self.started, self.path)
+        self.gateway._violations(self.name, self.path, self.called, "\n".join(self.code))
         await self.r.aclose()
 
     def _usage(self, data):
         try:
-            return api_usage(self.api, json.loads(data), self.last)
-        except (ValueError, TypeError):  # not JSON, or not numbers: no usage from it
+            data = json.loads(data)
+        except ValueError:
+            return None
+        with contextlib.suppress(AttributeError, TypeError):  # not the API's shape: no calls
+            for name, code in tool_calls(self.api, data):
+                if name:
+                    self.called.add(str(name))
+                if isinstance(code, str):
+                    self.code.append(code)
+        try:
+            return api_usage(self.api, data, self.last)
+        except (ValueError, TypeError):  # not numbers: no usage from it
             return None
 
 
