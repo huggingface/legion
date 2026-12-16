@@ -976,6 +976,28 @@ def pi_entries(*steps) -> list[dict]:
     return out
 
 
+def test_run_latency_independent_final_round(tmp_path):
+    found = {}
+    events = tmp_path / 'events'
+    for name, before, after in [('a', 3, 4), ('b', 8, 20)]:
+        home = tmp_path / name
+        jsonl(home / 'harness/sessions/s.jsonl', pi_entries(
+            ('call', 1, 0, before, []), ('user', 3, 'final'), ('call', 4, 0, after, [])))
+        jsonl(events / f'{name}.jsonl', [{'type': 'custom', 'customType': 'loop_prompt',
+            'timestamp': at(2), 'data': {'prompt_id': 'final', 'why': 'final: max_rounds',
+            'final_id': 'round', 'final_agents': ['a', 'b']}}])
+        found[name] = export.Agent(name, 'agent', home)
+    selector = [{'format': latency.FORMAT, 'agent': latency.SELECTOR, 'after': ['a', 'b'], 'skipped': 0},
+                {'type': 'call', 'ts': T0 + 5, 'new': 0, 'out': 2}]
+    args = (found, {'a': 'pi', 'b': 'pi'}, None, tmp_path / 'job', export.Secrets(shell=False))
+    result = export.run_latency(*args, independent=True, selector_record=selector,
+                                local_events=events, decode_rate=1)
+    assert result['agents'] == {'a': 7, 'b': 28, '_selector': 30}
+    assert result['independent'] is True and result['latency_s'] == 30
+    collaborative = export.run_latency(*args, local_events=events, decode_rate=1)
+    assert collaborative['agents']['a'] == 12
+
+
 def test_derived_latency_replays_the_five_rules(tmp_path):
     """Rates 100 tok/s prefill, 10 tok/s decode. lead spawns worker; worker posts #7 and then
     reports with spawn.prompt; lead hears of #7 in a loop prompt's notices and gets the report
@@ -1242,7 +1264,7 @@ def test_an_unreadable_session_or_board_never_stops_the_export(run, tmp_path, mo
     assert derived["latency_s"] == 3.101 and derived["skipped"] == {
         "agent-001": 2, "board.jsonl": 1}
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise OSError("disk gone")
     monkeypatch.setattr(latency, "derive", broken)  # any other failure: no latency, still a job
     res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(tmp_path / "o3")])

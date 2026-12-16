@@ -46,6 +46,28 @@ def test_final_barrier_joins_only_pre_final_participant_clocks(reason, expected)
         'a': expected, 'b': 28, 'outside': 70}
 
 
+@pytest.mark.parametrize('reason', sorted(latency.FINAL_BARRIER_REASONS))
+def test_independent_final_does_not_join_workers_but_selector_does(reason):
+    def final(ts):
+        return {'type': 'prompt', 'ts': ts,
+                'final': {'id': 'round', 'reason': reason, 'agents': ['a', 'b']}}
+    a = stream('a', call(1, 3), final(2), call(3, 4))
+    b = stream('b', call(4, 8), final(5), call(6, 20))
+    selection = stream(latency.SELECTOR, call(7, 2))
+    selection[0]['after'] = ['a', 'b']
+    streams = [a, b, selection]
+    result = latency.derive(streams, decode_rate=1, independent=True)
+    assert result['agents'] == {'a': 7, 'b': 28, '_selector': 30}
+    assert result['latency_s'] == 30
+    assert latency.summarize_at([3, 6, 7], streams, decode_rate=1, independent=True) == [
+        {'derived_lat_s': 7, 'prefix_output_tokens': 7},
+        {'derived_lat_s': 28, 'prefix_output_tokens': 35},
+        {'derived_lat_s': 30, 'prefix_output_tokens': 37},
+    ]
+    assert latency.derive(streams, decode_rate=1)['agents']['a'] == 12
+    assert latency.summarize_at([3], streams, decode_rate=1)[0]['derived_lat_s'] == 7
+
+
 def test_exact_post_anchors_ignore_host_skew_and_later_sender_work(tmp_path):
     board_file = tmp_path / 'board.jsonl'
     board_file.write_text('{"message":{"id":7,"sender":{"external_id":"a"},"created_at":1}}\n'

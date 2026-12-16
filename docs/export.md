@@ -272,10 +272,11 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    Selector prompts can include ATIF tool calls and bounded tool observations alongside agent
    messages. The context window sets the candidate text budget when it is known.
 
-A final round joins all participating pre-final clocks when its stop reason is `quiet`,
+A collaborative run's final round joins all participating pre-final clocks when its stop reason is `quiet`,
 `agents_done`, `max_rounds`, `agent_output_tokens`, or `agent_usd`. Deadline and manual
 releases can reach each participant independently. Legacy events without a reason
-replay without a final-round join.
+replay without a final-round join. Independent parallel workers do not join at the final round;
+the selector still joins their completed clocks.
 
 The rates are the report's 15,000 (prefill) and 50 (decode) tokens per second. Each agent's
 summary in `<job>/latency.jsonl` counts tokens, so `legion.latency.derive` re-rates a run.

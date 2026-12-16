@@ -867,7 +867,8 @@ def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list
         board = latency_module.Board(board_path)
         if board.skipped:
             raise ValueError(f'{name}: board evidence is malformed')
-        result = latency_module.derive(summaries, board, prefill_rate, decode_rate)
+        result = latency_module.derive(summaries, board, prefill_rate, decode_rate,
+                                       independent=meta.get('independent') is True)
         reported = {r.get('agent'): (r.get('agent_tokens') or {}).get('output') for r in group}
         first = group[0]
         scope = _clock_scope(first.get('mode'), first.get('planned_agents'), agents, meta, summaries)

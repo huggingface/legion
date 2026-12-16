@@ -1187,7 +1187,7 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
         job.mkdir(parents=True, exist_ok=True)
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW  # as put(): never a link
         with os.fdopen(os.open(part, flags, 0o644), "wb") as f:
-            derived = latency.derive(summaries(f), index, prefill_rate, decode_rate)
+            derived = latency.derive(summaries(f), index, prefill_rate, decode_rate, independent=independent)
         part.replace(job / "latency.jsonl")
     finally:
         part.unlink(missing_ok=True)

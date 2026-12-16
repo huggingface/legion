@@ -558,6 +558,37 @@ def test_first_success_requires_clean_run(mode, arm, run, peer, accuracy, cost):
     }
 
 
+def test_rerate_archived_independent_final_round(tmp_path):
+    job = tmp_path / 'job'
+    job.mkdir()
+    index = tmp_path / 'index.jsonl'
+    streams = []
+    for name, before, after in [('a', 3, 4), ('b', 8, 20)]:
+        streams.append([
+            {'format': latency.FORMAT, 'agent': name, 'sources': {'s': 1}},
+            {'type': 'call', 'ts': 1, 'new': 0, 'out': before},
+            {'type': 'prompt', 'ts': 2, 'final': {'id': 'round', 'reason': 'max_rounds', 'agents': ['a', 'b']}},
+            {'type': 'call', 'ts': 3, 'new': 0, 'out': after},
+        ])
+    selector = [{'format': latency.FORMAT, 'agent': latency.SELECTOR, 'sources': {'s': 1}, 'after': ['a', 'b']},
+                {'type': 'call', 'ts': 4, 'new': 0, 'out': 2}]
+    streams.append(selector)
+    old = latency.derive(streams, decode_rate=1)
+    assert old['agents']['a'] == 12
+    (job / 'latency.json').write_text(json.dumps({**old, 'board': False, 'independent': True}))
+    (job / 'latency.jsonl').write_text(''.join(latency.dumps(s) for s in streams))
+    rows = [{**row('job', 'task', 'yes', 1, 35, 30), 'agent': name, 'trial': f't-{name}',
+             'mode': 'parallel', 'planned_agents': 2, 'latency_complete': True,
+             'worker_latency_complete': True, 'agent_latency_s': old['agents'][name]}
+            for name in ('a', 'b')]
+    index.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    loaded = evidence.load_paths([index])
+    rerated = evidence.rerate(loaded, prefill_rate=100, decode_rate=1)
+    assert {r['agent']: r['agent_latency_s'] for r in rerated} == {'a': 7, 'b': 28}
+    assert all(r['latency_s'] == 30 for r in rerated)
+    assert evidence.summarize(rerated, prefill_rate=100, decode_rate=1)['arms']['S1']['latency_s']['mean'] == 17.5
+
+
 def test_rerate_spawned_helper_and_reject_unsafe_or_corrupt_files(tmp_path):
     root = tmp_path / 'out'
     job = root / 'job'

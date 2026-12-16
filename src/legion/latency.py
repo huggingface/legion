@@ -585,7 +585,8 @@ def _topological(lanes: dict[str, list[_Step]], edges: dict[_Node, set[_Node]],
             {name for name, values in tainted.items() if values and values[-1]} | incomplete)
 
 
-def _graph(summaries: Iterable[list[dict]], board: Board, prefill_rate: float, decode_rate: float):
+def _graph(summaries: Iterable[list[dict]], board: Board, prefill_rate: float, decode_rate: float,
+           independent: bool):
     heads, lanes, outputs = {}, {}, {}
     selection = None
     for summary in summaries:
@@ -631,7 +632,7 @@ def _graph(summaries: Iterable[list[dict]], board: Board, prefill_rate: float, d
                 spawns.setdefault((name, row["child"]), node)
             elif kind == "prompt":
                 prompts[name].append(node)
-                if (final := row.get("final")) and final["reason"] in FINAL_BARRIER_REASONS:
+                if not independent and (final := row.get("final")) and final["reason"] in FINAL_BARRIER_REASONS:
                     finals[final["id"]].setdefault(name, node)
             elif kind == "sent":
                 deliveries.append((node, row["to"]))
@@ -680,7 +681,7 @@ def _graph(summaries: Iterable[list[dict]], board: Board, prefill_rate: float, d
                     notices = row.get("notices") or [row.get("notice") or ""]
                     ids = {mid for line in notices for mid in board.notice(line, step.ts, name)}
                 refs = [(mid, None) for mid in ids]
-                if (final := row.get("final")) and final["reason"] in FINAL_BARRIER_REASONS:
+                if not independent and (final := row.get("final")) and final["reason"] in FINAL_BARRIER_REASONS:
                     for peer in final["agents"]:
                         if peer == name:
                             continue
@@ -716,11 +717,12 @@ def _graph(summaries: Iterable[list[dict]], board: Board, prefill_rate: float, d
 
 
 def derive(summaries: Iterable[list[dict]], board: Board | None = None,
-           prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE) -> dict:
+           prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE, *,
+           independent: bool = False) -> dict:
     """Replay the five rules over each agent's steps and their causal dependencies."""
     validate_rates(prefill_rate, decode_rate)
     lanes, edges, _, incomplete, missing, outputs, selection = _graph(
-        summaries, board or Board(None), prefill_rate, decode_rate)
+        summaries, board or Board(None), prefill_rate, decode_rate, independent)
     clock, incomplete = _topological(lanes, edges, incomplete, missing)
     if selection is not None:
         after = _selector_after(selection[0])
@@ -739,7 +741,8 @@ def derive(summaries: Iterable[list[dict]], board: Board | None = None,
 
 
 def summarize_at(timestamps: Iterable[float], summaries: Iterable[list[dict]], board: Board | None = None,
-                 prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE) -> list[dict]:
+                 prefill_rate: float = PREFILL_RATE, decode_rate: float = DECODE_RATE, *,
+                 independent: bool = False) -> list[dict]:
     """Replay one graph at sorted inclusive Unix-second cutoffs.
 
     Calls and tools enter the clock when recorded as finished. An edge enters when both
@@ -753,7 +756,7 @@ def summarize_at(timestamps: Iterable[float], summaries: Iterable[list[dict]], b
     if not cutoffs:
         return []
     lanes, edges, available_at, _, missing, _, selection = _graph(
-        summaries, board or Board(None), prefill_rate, decode_rate)
+        summaries, board or Board(None), prefill_rate, decode_rate, independent)
     if selection is not None:
         after = _selector_after(selection[0])
         if set(after) - lanes.keys():
