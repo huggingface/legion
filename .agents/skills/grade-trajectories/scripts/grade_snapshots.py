@@ -145,12 +145,14 @@ def replay(job: Path, commits: list[Commit], summaries: list, started: float) ->
             not math.isfinite(at) for _, at in board.messages.values()):
         raise ValueError("malformed board.jsonl evidence")
     # The copy available here can be shorter than the board used during export.
-    derived = latency.derive(summaries, board, **rates)
+    independent = meta.get("independent") is True
+    derived = latency.derive(summaries, board, **rates, independent=independent)
     incomplete = sorted(set(meta.get("incomplete_agents") or ()) | set(derived["incomplete_agents"]))
     complete = (derived["latency_s"] is not None and not incomplete and not meta.get("missing_sessions")
                 and not meta.get("skipped") and not meta.get("error"))
     ordered = sorted(commits, key=lambda c: c.timestamp)
-    clocks = latency.summarize_at((c.timestamp for c in ordered), summaries, board, **rates)
+    clocks = latency.summarize_at((c.timestamp for c in ordered), summaries, board, **rates,
+                                  independent=independent)
     if not complete:
         for clock in clocks:
             clock["derived_lat_s"] = None

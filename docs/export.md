@@ -287,6 +287,11 @@ intervals. Declared modes supply their natural arms. Sweep rows use `axes.arm` f
 additional grouping. See [single-mode results](results.md#single-mode-results) for the
 metrics and a worked command.
 
+Parallel exports created before the independent final-round replay fix retain their stored,
+inflated `agent_latency_s` and S1 latency. Re-export them or pass
+`--prefill-rate 15000 --decode-rate 50` explicitly to `legion results` to re-rate them at
+the default rates; without explicit rates, comparison uses the stored clocks.
+
 What each harness records, and what is approximated:
 
 | | Pi | Codex | Claude Code |

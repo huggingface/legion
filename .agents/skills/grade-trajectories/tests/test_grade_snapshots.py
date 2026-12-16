@@ -39,6 +39,27 @@ def test_sampling_uses_elapsed_time_and_always_includes_head():
     assert same_time[-1] in grader.sample(same_time, 4, "time", 0)
 
 
+@pytest.mark.parametrize("independent,expected", [(True, 23), (False, 28)])
+def test_replay_respects_independent_final_round(tmp_path, independent, expected):
+    (tmp_path / "latency.json").write_text(json.dumps({"independent": independent, "prefill_rate": 100,
+                                                       "decode_rate": 1}))
+
+    def stream(name, before, after, peers):
+        return [{"format": latency.FORMAT, "agent": name},
+                {"type": "call", "ts": 1, "new": 0, "out": before},
+                {"type": "prompt", "ts": 2, "final": {"id": "f", "reason": "max_rounds", "agents": peers}},
+                {"type": "call", "ts": 3, "new": 0, "out": after}]
+    summaries = [stream("a", 3, 20, ["a", "b"]), stream("b", 8, 1, ["a", "b"])]
+    commits = [grader.Commit("head", 3)]
+    result = grader.replay(tmp_path, commits, summaries, 0)
+    assert result["latency_complete"]
+    assert result["snapshots"][0]["derived_lat_s"] == expected
+    summaries[0][2]["final"]["agents"].append("missing")
+    result = grader.replay(tmp_path, commits, summaries, 0)
+    assert result["latency_complete"] is independent
+    assert result["snapshots"][0]["derived_lat_s"] == (23 if independent else None)
+
+
 def make_bundle(root: Path, timestamps=(100, 110, 120), branch="snapshots") -> Path:
     repo = root / "repo"
     git("init", "-qb", branch, str(repo))
