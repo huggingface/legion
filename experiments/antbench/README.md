@@ -28,6 +28,9 @@ time (the world stops it); `-e ANT_STOP_AFTER_S=<s>` on the world job overrides 
 | 2 | `antbench-ant-tunnel-spread-<seed>` | 1800 | `carry a log through a tunnel` | 75m | 6000 | 1 |
 | 3 | `antbench-ant-gates-spread-<seed>` | unset (3,600 s) | `carry a load past two walls` | 105m | 7800 | 2 |
 
+Level 3 also sets `TURN_TIMEOUT=70m` in `run.env`, so one agent turn can outlast the hour-long
+game; levels 1 and 2 keep the spec's default, 30m.
+
 `BUDGET_USD` (ten agents, one game) per level and model:
 
 | model | level 1 | level 2 | level 3 |
@@ -54,7 +57,9 @@ where the table says:
 | steering | `all`: the load moves only while at least 5 attached ants apply force (lift = steer) | world job: `-e ANT_STEERING=all` |
 | comms | text signals, up to 256 characters | world job: `-e ANT_COMMS=text`, and the spec's `advertise` route (Comms, below) |
 | game cap | 3,600 s | world job: `-e ANT_STOP_AFTER_S=3600` (the native horizon; `result.json` records it as `stop_after_s`) |
-| timing | `LOOP_UNTIL` 105m, `RUN_TIMEOUT` 7800, `TRIAL_HOURS` 2 | `run.env`, as level 3 |
+| timing | `LOOP_UNTIL` 105m, `RUN_TIMEOUT` 7800, `TRIAL_HOURS` 2, `TURN_TIMEOUT` 70m | `run.env`, as level 3 |
+| budget | `BUDGET_USD` 50 (DeepSeek V4.1 Flash, the spec's): measured $2.02 for one paper game (Dec 16) | `run.env` |
+| team file | `team-paper.md`: there is no board and `advertise` is the only channel | the spec: `team_file: team-paper.md` |
 
 ```bash
 # run.env, after `legion init`
@@ -63,6 +68,13 @@ ANTBENCH_GOAL='carry a load past two walls'
 LOOP_UNTIL=105m
 RUN_TIMEOUT=7800
 TRIAL_HOURS=2
+TURN_TIMEOUT=70m
+BUDGET_USD=50
+```
+
+```yaml
+# paper Gates: the team file, at the spec's top level
+team_file: team-paper.md
 ```
 
 ```bash
@@ -70,9 +82,10 @@ TRIAL_HOURS=2
 WORLD=(-e ANT_STEERING=all -e ANT_COMMS=text -e ANT_REQUIRED_LIFTERS=5 -e ANT_STOP_AFTER_S=3600)
 ```
 
-Set `BUDGET_USD` as for level 3, or higher: text comms add turns. The task text is the same
-with or without `advertise` (it describes the tool "if you have it") and for either steering
-mode (it explains both; `observe.settings.steering` says which applies).
+`team_file` is read next to the spec (`legion init` copies the folder); legion adds its line to
+every agent's instructions. Leave it out for comms `none` or with a board. The task text is the
+same with or without `advertise` (it describes the tool "if you have it") and for either
+steering mode (it explains both; `observe.settings.steering` says which applies).
 
 **Replaying a paper game needs Python 3.12.** The world job runs `python:3.12-slim`; replay its
 `episode.jsonl` with `python3.12` too. Python 3.12 changed floating-point `sum()`, which the paper

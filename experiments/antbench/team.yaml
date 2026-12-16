@@ -115,7 +115,8 @@ environment:
 workers:
   agents_per_worker: 10                       # one worker
   flavor: cpu-basic
-  turn_timeout: 30m                           # a longer turn ends; the loop's next round goes on
+  turn_timeout: ${TURN_TIMEOUT:-30m}          # a longer turn ends; the loop's next round goes on;
+                                              # 30m for levels 1-2, 70m for 3 and paper Gates
 loop:
   prompt: >-
     Keep controlling your ant until observe says done. If it already says done, reply with one
