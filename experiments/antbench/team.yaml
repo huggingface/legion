@@ -1,43 +1,44 @@
-# Ten agents each control one ant of an AntBench game, on HF Jobs: each agent a Trial of an
-# AntBench team task (one of the dataset's 18, task.selector) in its own HF Sandbox. The AntBench
-# world runs in one trusted job you start first, in the run's network group; agents reach it
-# through the world.* tools via the worker's gateway, which adds each ant's credential. The
-# score is the world's result.json, not a per-agent reward. Needs, cost, launch: README.md.
-# `legion init` writes every ${VAR} below into run.env.
-name: antbench-1
-bucket_id: ${BUCKET_ID}                              # <namespace>/<name>: the world job saves the result there
+# One AntBench game: ten agents each control one ant, and the ants must carry a load together.
+# Each agent runs Pi on DeepSeek V4.1 Flash (HF Inference Providers) in its own HF Sandbox. The
+# controller, one worker and the world run on HF Jobs. The agents talk on a private message
+# board, a new Space per game. Fill in every <...> value: README.md lists each one, with the
+# values for Tunnel, Layout 1.
+name: <run-name>                            # a new name for every game
+bucket_id: <your-username>/antbench         # your Hub account: the results go there
 compute: hf-jobs
 harness: pi
-naming: consecutive-id                               # agent-00K plays ant K-1 (the world's seats)
+naming: consecutive-id                      # agent-001 plays ant 0, agent-002 ant 1, ...
 model: deepseek-ai/DeepSeek-V4.1-Flash-1017
-# [input, output, cached] USD per 1M tokens (router fireworks-ai, as on 2026-12-02): re-read the
-# router's /v1/models (input_cache_read is the cached rate) before a run, Harbor reports no cost
-# for router models
+# USD per 1M tokens: input, output, cached input (fireworks-ai, router /v1/models, 2026-12-15)
 pricing: [0.15, 0.60, 0.003]
 inference:
   hf_router:
     provider: fireworks-ai
-  api_key_env: HF_INFERENCE_TOKEN             # inference only: never the workers' HF_TOKEN
-  reasoning_effort: medium
+  api_key_env: HF_INFERENCE_TOKEN           # inference only; only the worker's gateway holds it
+  reasoning_effort: high                    # as on the leaderboard
 task:
-  repo: HuggingFaceSwarms/antbench          # tasks/<task> and world/
-  selector: ${ANTBENCH_TASK:-antbench-ant}    # the world job plays the same task (README.md)
-  revision: '7e9c910a7db9b80ff037f7a2e83515a9d0f353f0'   # the only pin (README.md, the test read it)
+  repo: HuggingFaceSwarms/antbench          # the tasks and the world (private)
+  selector: <task>                          # the game (README.md, Levels)
+  revision: '7e9c910a7db9b80ff037f7a2e83515a9d0f353f0'
 agents:
-  count: 10                                   # the world gets one ant per agent; half of them lift
+  count: 10                                 # one ant each; 5 of them must lift the load together
 resources:
-  gateway: {}                                 # sandboxes hold only a gateway token, never a key
+  gateway: {}                               # sandboxes hold only a gateway token, never a key
+  message_board:                            # deployed by the worker at start, kept afterwards
+    space_id: <run-name>-board              # a new Space for every game, in your account
+    private: true
+    transport: gateway                      # the gateway adds the Space's token
   world:
     transport: gateway
-    env:                                      # the world job's launcher reads it from this file too
+    env:                                    # the world job reads this block too
       name: ant-transport
-      description: You control one ant of a team that must ${ANTBENCH_GOAL:-carry a load past two walls} together.
+      description: You control one ant of a team that must <goal> together.   # README.md, Levels
       upstream: 'http://$${HF_NETWORK_GROUP_PREFIX}antbench:8000'   # the world job, in the group
-      secret_env: ANTBENCH_ENV_SECRET         # seeds every ant's credential; a new one per run
-      credential_env: 'ANT_TOKEN_{seat}'      # AntBench reads ant i's credential from ANT_TOKEN_i
+      secret_env: ANTBENCH_ENV_SECRET       # seeds every ant's credential; new for each game
+      credential_env: 'ANT_TOKEN_{seat}'    # AntBench reads ant i's credential from ANT_TOKEN_i
       headers:
         Authorization: Bearer {credential}
-      tools:                                  # AntBench's local-tools.json, word for word
+      tools:                                # AntBench's local-tools.json, word for word
         observe:
           method: GET
           path: /v1/observe
@@ -106,27 +107,26 @@ resources:
                 enum: [walk, lift, push]
             required: [run_id, action_seq, direction, mode]
             additionalProperties: false
-        # comms none (the tasks' default): no advertise. Text, binary or a board: README.md
 tools:
   - world.*
+  - message_board.*
 environment:
   backend: hf-sandbox
-  flavor: cpu-basic                           # each sandbox's; its idle timeout is turn_timeout + 60 s
-workers:
-  agents_per_worker: 10                       # one worker
   flavor: cpu-basic
-  turn_timeout: 30m                           # a longer turn ends; the loop's next round goes on
+workers:
+  agents_per_worker: 10                     # one worker: a Space board allows only one
+  flavor: cpu-basic
+  turn_timeout: 30m                         # a longer turn ends; the loop starts the next one
 loop:
   prompt: >-
     Keep controlling your ant until observe says done. If it already says done, reply with one
     line and stop.
   every: turn_end
   while:
-    until: ${LOOP_UNTIL:-75m}                 # from launch: 75m for levels 1-2, 105m for 3
-    max_rounds: 8                             # loop prompts per agent (mid-game restarts too);
-                                              # after done each is a one-line turn
+    until: <loop-until>                     # README.md, Levels; counted from launch
+    max_rounds: 8                           # per agent; after done each round is one line
 limits:
-  run_timeout_seconds: ${RUN_TIMEOUT:-6000}  # 6000 for levels 1-2, 7800 for 3
-  agent_max_turns: 300                        # per round
-  budget_usd: ${BUDGET_USD:-30}               # the whole run, per level and model (README.md)
-  trial_hours: ${TRIAL_HOURS:-1}              # 1 for levels 1-2, 2 for 3
+  run_timeout_seconds: <run-timeout>        # README.md, Levels
+  agent_max_turns: 300                      # per round
+  budget_usd: <budget-usd>                  # README.md, Levels: USD of tokens, then all stop
+  trial_hours: <trial-hours>                # README.md, Levels
