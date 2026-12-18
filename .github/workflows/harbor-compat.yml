@@ -1,0 +1,47 @@
+# Legion's offline suite on another Harbor than the pin: an early warning for the next pin bump.
+# Weekly on Harbor's latest release, or by hand on `harbor` (an exact PyPI version, nightlies
+# included). Not a required check.
+name: Harbor compat
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"  # Mondays
+  workflow_dispatch:
+    inputs:
+      harbor:
+        description: "harbor==X.Y.Z[.devN] (default: the latest release)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-suffix: harbor-compat  # other Harbor builds stay out of ci.yml's cache
+      - run: uv sync --all-extras --locked
+      - name: Install Harbor
+        env:
+          REQ: ${{ inputs.harbor }}
+          # prints the installed Harbor; exits 1 unless it is the requested version (normalized)
+          CHECK: >-
+            import sys, importlib.metadata as m; from packaging.version import Version as V;
+            got = m.version("harbor"); print("harbor", got); sys.exit(V(got) != V(sys.argv[1]))
+        run: |
+          v=${REQ:-harbor==$(curl -fsS https://pypi.org/pypi/harbor/json | jq -r .info.version)}
+          [[ "$v" =~ ^harbor==[0-9]+(\.[0-9]+)*(\.dev[0-9]+)?$ ]] || { echo "want harbor==X.Y.Z[.devN]"; exit 1; }
+          uv pip install "harbor[e2b]==${v#harbor==}"
+          uv run --no-sync python -c "$CHECK" "${v#harbor==}" >> "$GITHUB_STEP_SUMMARY"
+      # The pin canary fails on any other Harbor by design: its docstring lists what a bump re-checks.
+      - run: >-
+          uv run --no-sync pytest -q -n auto -rfE -m 'not live'
+          --deselect tests/harbor/test_envs.py::test_the_copied_start_matches_the_pinned_harbor
