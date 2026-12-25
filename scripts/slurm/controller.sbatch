@@ -26,8 +26,8 @@
 #SBATCH --job-name=legion-ctl
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=2
-#SBATCH --mem=3800M           # 1900 MB per CPU: fits a MaxMemPerCPU of 2000 (more silently raises the CPU count)
+#SBATCH --cpus-per-task=1     # CTL_CPUS / CTL_MEM raise both for a large swarm
+#SBATCH --mem=1900M           # fits a MaxMemPerCPU of 2000 (more silently raises the CPU count)
 #SBATCH --time=60:00:00
 #SBATCH --requeue
 #SBATCH --dependency=singleton  # one controller per run (the job name legion-ctl-<run> is per run)
