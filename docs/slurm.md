@@ -38,12 +38,13 @@ The jobs are named `legion-world-<run>` and `legion-ctl-<run>` (one of each per 
 `--dependency=singleton`); `legion launch` submits one only when no job of that name is pending
 or running, with `-o logs/%x-%j.out`, `-p` from `WORLD_PARTITION` / `CTL_PARTITION`, else
 `SLURM_PARTITION`, and `--qos`, `-c`, `--mem` from `WORLD_QOS` / `CTL_QOS`, `WORLD_CPUS` /
-`CTL_CPUS`, `WORLD_MEM` / `CTL_MEM` when set (cluster.env or run.env). It waits up to 30 min (a
-node may have to scale up). The controller restores its checkpoint (`<bucket>/controller/<run>`,
-or `LEGION_STATE_URL` in run.env) at every start, and sbatch'es the workers with
-`slurm/worker.sbatch`. `legion stop --release` sends a running world `scancel --signal=TERM
---batch` and waits up to 11 min for it to end, then `scancel -n` both names; `--delete` does the
-same once the swarm is gone. A self-driven run (every type has a `loop:`) releases itself once
+`CTL_CPUS`, `WORLD_MEM` / `CTL_MEM` when set (cluster.env or run.env). The controller asks for
+1 CPU and 1900M by default; raise both for a swarm of hundreds of workers. `legion launch` waits
+up to 30 min (a node may have to scale up). The controller restores its checkpoint
+(`<bucket>/controller/<run>`, or `LEGION_STATE_URL` in run.env) at every start, and sbatch'es the
+workers with `slurm/worker.sbatch`. `legion stop --release` sends a running world
+`scancel --signal=TERM --batch` and waits up to 11 min for it to end, then `scancel -n` both
+names; `--delete` does the same once the swarm is gone. A self-driven run (every type has a `loop:`) releases itself once
 every loop is over and every agent idle (docs/live.md "Lifecycle"): its workers end, and the
 controller and world jobs stay until `legion stop --release` or their time limit.
 
